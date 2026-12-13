@@ -40,6 +40,14 @@ let encode ~circid_len c =
     String.concat "" [ hdr; Wire.be8 c.cmd; c.body; String.make (body_len - l) '\000' ]
   end
 
+(* How many bytes the cell at [off] needs in all, once its header is in. *)
+let wanted ~circid_len buf off =
+  let avail = String.length buf - off and hdr = circid_len + 1 in
+  if avail < hdr then None
+  else if is_var (Wire.u8 buf (off + circid_len)) then
+    if avail < hdr + 2 then None else Some (hdr + 2 + Wire.u16 buf (off + hdr))
+  else Some (hdr + body_len)
+
 (* Try to decode one cell at [off] in [buf]. Returns [Some (cell, next_off)]
    or [None] if more bytes are needed. *)
 let decode ~circid_len buf off =

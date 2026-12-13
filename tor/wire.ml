@@ -1,8 +1,11 @@
 (* Byte-level helpers. All Tor integers are big-endian. *)
 
-let u8 s o = Char.code (String.unsafe_get s o)
-let u16 s o = String.get_uint16_be s o
-let u32 s o = Int32.to_int (String.get_int32_be s o) land 0xFFFF_FFFF
+(* Bounds-checked: reading past the end raises Failure "truncated message",
+   like [sub], so every parser fails the same way on short input. *)
+let check s o n = if o < 0 || o + n > String.length s then failwith "truncated message"
+let u8 s o = check s o 1; Char.code (String.unsafe_get s o)
+let u16 s o = check s o 2; String.get_uint16_be s o
+let u32 s o = check s o 4; Int32.to_int (String.get_int32_be s o) land 0xFFFF_FFFF
 
 let be8 n = String.make 1 (Char.chr (n land 0xff))
 

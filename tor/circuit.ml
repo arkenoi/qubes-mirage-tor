@@ -17,9 +17,12 @@ let circ_increment = 100
 let stream_window = 500
 let stream_increment = 50
 
+type kind = [ `Connect | `Dir | `Resolve ]
+
 type stream = {
   sid : int;
   circ : t;
+  kind : kind;
   data : string Queue.t;
   cond : unit Lwt_condition.t; (* data arrived / state changed / window opened *)
   mutable deliver : int;
@@ -33,15 +36,20 @@ and t = {
   chan : Channel.t;
   id : int32;
   mutable layers : Crypto.layer array;
-  handshake : Cell.t Lwt_mvar.t;
-  ctrl : R.msg Lwt_mvar.t;
+  (* One-shot waiters: a CREATED or EXTENDED2 is accepted only while one is
+     pending (and EXTENDED2 only from the hop that was asked); anything else
+     is dropped or kills the circuit, so nothing queues up. *)
+  mutable handshake : Cell.t Lwt.u option;
+  mutable extending : (int * R.msg Lwt.u) option;
   streams : (int, stream) Hashtbl.t;
   mutable dead : string option;
   mutable cdeliver : int;
   mutable cpackage : int;
   ccond : unit Lwt_condition.t;
   sent_digests : string Queue.t;
+  mutable data_sent : int; (* DATA cells sent; every 100th one's digest is kept *)
   mutable early_left : int;
+  mutable next_sid : int;
   created_at : float;
   name : string;
 }
@@ -49,7 +57,10 @@ and t = {
 let hops t = Array.length t.layers
 let alive t = t.dead = None && Channel.alive t.chan
 
-let kill t reason =
+(* Mark dead, fail the streams, wake every waiter. Unless the circuit died
+   because of the other side (DESTROY, TRUNCATED, channel closed), tell the
+   guard with a DESTROY; origin circuits give no reason (NONE). *)
+let kill ?(destroy = true) t reason =
   if t.dead = None then begin
     t.dead <- Some reason;
     Log.info (fun m -> m "%s: circuit closed: %s" t.name reason);
@@ -57,7 +68,13 @@ let kill t reason =
     Hashtbl.iter (fun _ s ->
         (match s.state with `Opening | `Open -> s.state <- `Failed reason | _ -> ());
         Lwt_condition.broadcast s.cond ()) t.streams;
-    Lwt_condition.broadcast t.ccond ()
+    Lwt_condition.broadcast t.ccond ();
+    (match t.handshake with Some u -> t.handshake <- None; Lwt.wakeup_later_exn u (Circuit_closed reason) | None -> ());
+    (match t.extending with Some (_, u) -> t.extending <- None; Lwt.wakeup_later_exn u (Circuit_closed reason) | None -> ());
+    if destroy && Channel.alive t.chan then
+      Lwt.async (fun () ->
+          Lwt.catch (fun () -> Channel.send t.chan { Cell.circ = t.id; cmd = Cell.destroy; body = "\000" })
+            (fun _ -> Lwt.return_unit))
   end
 
 let send_relay ?(early = false) t ~hop (msg : R.msg) =
@@ -68,9 +85,10 @@ let send_relay ?(early = false) t ~hop (msg : R.msg) =
           let plain = R.encode_plain msg in
           let body, digest = Crypto.seal t.layers hop plain in
           if msg.rcmd = R.data then begin
-            (* remember digest of each cell that will trigger a SENDME *)
-            if (t.cpackage - 1) mod circ_increment = 0 then Queue.push digest t.sent_digests;
-            t.cpackage <- t.cpackage - 1
+            (* the exit answers every 100th DATA cell with a SENDME carrying
+               that cell's digest; cells leave in this order *)
+            t.data_sent <- t.data_sent + 1;
+            if t.data_sent mod circ_increment = 0 then Queue.push digest t.sent_digests
           end;
           let cmd = if early && t.early_left > 0 then (t.early_left <- t.early_left - 1; Cell.relay_early) else Cell.relay in
           { Cell.circ = t.id; cmd; body })
@@ -78,13 +96,14 @@ let send_relay ?(early = false) t ~hop (msg : R.msg) =
 let last t = hops t - 1
 
 let destroy t =
-  if alive t then begin
-    let id = t.id in
-    kill t "closed by us";
-    Lwt.catch (fun () -> Channel.send t.chan { Cell.circ = id; cmd = Cell.destroy; body = "\000" })
-      (fun _ -> Lwt.return_unit)
-  end
-  else Lwt.return_unit
+  if alive t then kill t "closed by us";
+  Lwt.return_unit
+
+let end_stream t s reason =
+  Hashtbl.remove t.streams s.sid;
+  (* a writer may be waiting for the circuit window *)
+  Lwt_condition.broadcast t.ccond ();
+  ignore reason
 
 (* Incoming relay message for stream [s] *)
 let stream_msg t s (m : R.msg) =
@@ -94,23 +113,48 @@ let stream_msg t s (m : R.msg) =
     else Queue.push m.data s.data
   end
   else if m.rcmd = R.connected then begin
-    s.reply <- Some m.data;
-    s.state <- `Open
+    match s.kind, s.state with
+    | (`Connect | `Dir), `Opening -> s.reply <- Some m.data; s.state <- `Open
+    | _ ->
+        (* CONNECTED on a RESOLVE, or twice: the stream is unusable *)
+        s.state <- `Failed "unexpected CONNECTED";
+        end_stream t s "unexpected CONNECTED"
   end
   else if m.rcmd = R.resolved then begin
-    s.reply <- Some m.data;
-    s.state <- `Eof "resolved";
-    Hashtbl.remove t.streams s.sid
+    if s.kind = `Resolve then (s.reply <- Some m.data; s.state <- `Eof "resolved")
+    else s.state <- `Failed "unexpected RESOLVED";
+    end_stream t s "resolved"
   end
   else if m.rcmd = R.end_ then begin
     let reason = if String.length m.data > 0 then R.end_reason_to_string (Wire.u8 m.data 0) else "MISC" in
     (match s.state with
      | `Opening -> s.state <- `Failed ("END " ^ reason)
      | _ -> s.state <- `Eof reason);
-    Hashtbl.remove t.streams s.sid
+    end_stream t s reason
   end
-  else if m.rcmd = R.sendme then s.package <- s.package + stream_increment;
+  else if m.rcmd = R.sendme then begin
+    if s.package + stream_increment > stream_window then kill t "stream package window overflow"
+    else s.package <- s.package + stream_increment
+  end;
   Lwt_condition.broadcast s.cond ()
+
+(* A circuit-level SENDME must come from the last hop and be version 1,
+   carrying the digest of the cell it acknowledges (the network requires v1:
+   consensus parameter sendme_accept_min_version=1). *)
+let circuit_sendme t ~hop (m : R.msg) =
+  if hop <> last t then kill t "SENDME from an unexpected hop"
+  else
+    match Queue.take_opt t.sent_digests with
+    | None -> kill t "SENDME with nothing to acknowledge"
+    | Some d ->
+        if String.length m.data < 23 || Wire.u8 m.data 0 <> 1 || Wire.u16 m.data 1 <> 20
+           || not (Crypto.ct_equal d (String.sub m.data 3 20))
+        then kill t "SENDME not authenticated"
+        else if t.cpackage + circ_increment > circ_window then kill t "circuit package window overflow"
+        else begin
+          t.cpackage <- t.cpackage + circ_increment;
+          Lwt_condition.broadcast t.ccond ()
+        end
 
 let on_relay t body =
   match Crypto.unseal t.layers body with
@@ -131,18 +175,16 @@ let on_relay t body =
                     (fun _ -> Lwt.return_unit))
             end
           end;
-          if m.stream = 0 then begin
-            if m.rcmd = R.sendme then begin
-              (match Queue.take_opt t.sent_digests with
-               | Some d when String.length m.data >= 23 && Wire.u8 m.data 0 = 1 ->
-                   if not (Crypto.ct_equal d (String.sub m.data 3 20)) then kill t "SENDME digest mismatch"
-               | _ -> ());
-              t.cpackage <- t.cpackage + circ_increment;
-              Lwt_condition.broadcast t.ccond ()
-            end
-            else if m.rcmd = R.drop then ()
+          if t.dead <> None then ()
+          else if m.stream = 0 then begin
+            if m.rcmd = R.sendme then circuit_sendme t ~hop m
             else if m.rcmd = R.truncated then kill t "TRUNCATED"
-            else Lwt.async (fun () -> Lwt_mvar.put t.ctrl m)
+            else if m.rcmd = R.extended2 then
+              match t.extending with
+              | Some (from, u) when from = hop -> t.extending <- None; Lwt.wakeup_later u m
+              | _ -> kill t "unexpected EXTENDED2"
+            else (* DROP and commands we do not use: dropped, nothing kept *)
+              Log.debug (fun f -> f "%s: dropped relay command %d on stream 0" t.name m.rcmd)
           end
           else
             match Hashtbl.find_opt t.streams m.stream with
@@ -150,19 +192,27 @@ let on_relay t body =
             | Some _ -> kill t "stream message from wrong hop"
             | None -> () (* late cells for a closed stream *))
 
-let handler t (c : Cell.t) =
-  if c.cmd = Cell.relay || c.cmd = Cell.relay_early then on_relay t c.body
+let handle t (c : Cell.t) =
+  if c.cmd = Cell.relay then on_relay t c.body
+  else if c.cmd = Cell.relay_early then
+    (* never sent towards a client; C tor closes the circuit too *)
+    kill t "inbound RELAY_EARLY"
   else if c.cmd = Cell.destroy then
-    kill t ("DESTROY " ^ Cell.destroy_reason_to_string (if c.body = "" then 0 else Wire.u8 c.body 0))
+    kill ~destroy:false t ("DESTROY " ^ Cell.destroy_reason_to_string (if c.body = "" then 0 else Wire.u8 c.body 0))
   else if c.cmd = Cell.created2 || c.cmd = Cell.created_fast then
-    Lwt.async (fun () -> Lwt_mvar.put t.handshake c)
+    match t.handshake with
+    | Some u -> t.handshake <- None; Lwt.wakeup_later u c
+    | None -> kill t "unexpected CREATED"
+
+(* Any exception while handling a cell ends this circuit only. *)
+let handler t c = try handle t c with e -> kill t ("bad cell: " ^ Printexc.to_string e)
 
 let make net chan name =
   let t =
-    { net; chan; id = Channel.alloc_circ_id chan; layers = [||]; handshake = Lwt_mvar.create_empty ();
-      ctrl = Lwt_mvar.create_empty (); streams = Hashtbl.create 7; dead = None;
-      cdeliver = circ_window; cpackage = circ_window; ccond = Lwt_condition.create ();
-      sent_digests = Queue.create (); early_left = 8; created_at = net.Io.now (); name }
+    { net; chan; id = Channel.alloc_circ_id chan; layers = [||]; handshake = None; extending = None;
+      streams = Hashtbl.create 7; dead = None; cdeliver = circ_window; cpackage = circ_window;
+      ccond = Lwt_condition.create (); sent_digests = Queue.create (); data_sent = 0; early_left = 8;
+      next_sid = 1 + Wire.random_int 0xffff; created_at = net.Io.now (); name }
   in
   Channel.register chan t.id (handler t);
   t
@@ -171,11 +221,19 @@ let wait_or_die t p =
   Lwt.catch
     (fun () -> Io.with_timeout t.net 60. p)
     (fun e ->
-      let r = match e with Io.Timeout -> "timeout" | e -> Printexc.to_string e in
+      let r = match e with Io.Timeout -> "timeout" | Circuit_closed r -> r | e -> Printexc.to_string e in
       kill t r;
       Lwt.fail (Circuit_closed r))
 
-let finish_or_kill t = function
+let await_handshake t =
+  let p, u = Lwt.wait () in
+  t.handshake <- Some u;
+  p
+
+(* Every reply is parsed here, so a malformed one ends the circuit through
+   kill (and a DESTROY) instead of leaving it half built. *)
+let finish t f =
+  match (try f () with e -> Error ("bad reply: " ^ Printexc.to_string e)) with
   | Ok layer -> t.layers <- Array.append t.layers [| layer |]; Lwt.return t
   | Error e -> kill t e; Lwt.fail (Circuit_closed e)
 
@@ -183,10 +241,11 @@ let finish_or_kill t = function
 let create_fast net chan =
   let t = make net chan (chan.Channel.name ^ "/fast") in
   let x = Crypto.Fast.client () in
+  let reply = await_handshake t in
   let* () = Channel.send chan { Cell.circ = t.id; cmd = Cell.create_fast; body = x } in
-  let* c = wait_or_die t (Lwt_mvar.take t.handshake) in
+  let* c = wait_or_die t reply in
   if c.cmd <> Cell.created_fast then (kill t "expected CREATED_FAST"; Lwt.fail (Circuit_closed "handshake"))
-  else finish_or_kill t (Crypto.Fast.finish ~x c.body)
+  else finish t (fun () -> Crypto.Fast.finish ~x c.body)
 
 let ntor_hdata ~rsa_id ~ntor_key = Crypto.Ntor.client ~id:rsa_id ~b:ntor_key
 
@@ -194,12 +253,11 @@ let create net chan ~rsa_id ~ntor_key =
   let t = make net chan chan.Channel.name in
   let st, hdata = ntor_hdata ~rsa_id ~ntor_key in
   let body = Wire.be16 2 ^ Wire.be16 (String.length hdata) ^ hdata in
+  let reply = await_handshake t in
   let* () = Channel.send chan { Cell.circ = t.id; cmd = Cell.create2; body } in
-  let* c = wait_or_die t (Lwt_mvar.take t.handshake) in
+  let* c = wait_or_die t reply in
   if c.cmd <> Cell.created2 then (kill t "expected CREATED2"; Lwt.fail (Circuit_closed "handshake"))
-  else
-    let hlen = Wire.u16 c.body 0 in
-    finish_or_kill t (Crypto.Ntor.finish st (Wire.sub c.body 2 hlen))
+  else finish t (fun () -> Crypto.Ntor.finish st (Wire.sub c.body 2 (Wire.u16 c.body 0)))
 
 let extend t ~ip ~port ~rsa_id ?ed_id ~ntor_key () =
   let st, hdata = ntor_hdata ~rsa_id ~ntor_key in
@@ -211,23 +269,27 @@ let extend t ~ip ~port ~rsa_id ?ed_id ~ntor_key () =
     String.concat ""
       ([ Wire.be8 (List.length specs) ] @ specs @ [ Wire.be16 2; Wire.be16 (String.length hdata); hdata ])
   in
+  let reply, u = Lwt.wait () in
+  t.extending <- Some (last t, u);
   let* () = send_relay ~early:true t ~hop:(last t) { R.rcmd = R.extend2; stream = 0; data } in
-  let* m = wait_or_die t (Lwt_mvar.take t.ctrl) in
-  if m.rcmd <> R.extended2 then (kill t "expected EXTENDED2"; Lwt.fail (Circuit_closed "extend"))
-  else
-    let hlen = Wire.u16 m.data 0 in
-    finish_or_kill t (Crypto.Ntor.finish st (Wire.sub m.data 2 hlen))
+  let* m = wait_or_die t reply in
+  finish t (fun () -> Crypto.Ntor.finish st (Wire.sub m.data 2 (Wire.u16 m.data 0)))
 
 (* ---- Streams ---- *)
 
-let new_stream t =
+(* Ids go up from a random start and wrap, skipping ids in use, so a closed
+   stream's id comes back only after the other 65534 have been used. *)
+let new_stream t kind =
   let rec pick n =
-    let sid = 1 + Wire.random_int 0xfffe in
-    if Hashtbl.mem t.streams sid && n > 0 then pick (n - 1) else sid
+    if n = 0 then failwith "no free stream ids"
+    else
+      let sid = t.next_sid in
+      t.next_sid <- (t.next_sid mod 0xffff) + 1;
+      if Hashtbl.mem t.streams sid then pick (n - 1) else sid
   in
-  let sid = pick 100 in
+  let sid = pick 0xffff in
   let s =
-    { sid; circ = t; data = Queue.create (); cond = Lwt_condition.create (); deliver = stream_window;
+    { sid; circ = t; kind; data = Queue.create (); cond = Lwt_condition.create (); deliver = stream_window;
       package = stream_window; state = `Opening; reply = None }
   in
   Hashtbl.replace t.streams sid s;
@@ -239,24 +301,50 @@ let rec wait_state s =
   | `Open | `Eof _ -> Lwt.return_unit
   | `Failed r -> Lwt.fail (Stream_error r)
 
-let open_with t rcmd data =
-  let s = new_stream t in
+let close s =
+  let t = s.circ in
+  match s.state with
+  | `Open | `Opening ->
+      s.state <- `Eof "closed by us";
+      end_stream t s "closed by us";
+      Lwt_condition.broadcast s.cond () (* wake a reader/writer blocked on this stream *);
+      Lwt.catch
+        (fun () -> send_relay t ~hop:(last t) { R.rcmd = R.end_; stream = s.sid; data = "\006" })
+        (fun _ -> Lwt.return_unit)
+  | _ -> Lwt.return_unit
+
+let open_with t kind rcmd data =
+  let s = new_stream t kind in
   let* () = send_relay t ~hop:(last t) { R.rcmd; stream = s.sid; data } in
   let* () =
     Lwt.catch (fun () -> Io.with_timeout t.net 60. (wait_state s))
       (function
-        | Io.Timeout -> Hashtbl.remove t.streams s.sid; Lwt.fail (Stream_error "timeout")
+        | Io.Timeout -> let* () = close s in Lwt.fail (Stream_error "timeout")
         | e -> Lwt.fail e)
   in
   Lwt.return s
 
-let connect t ~host ~port =
-  open_with t R.begin_ (Printf.sprintf "%s:%d\000" (String.lowercase_ascii host) port)
+(* A host for BEGIN/RESOLVE: a DNS name (letters, digits, '-', '_', '.'),
+   an IPv4 literal, or a bracketed IPv6 literal. No NUL, no ':' outside
+   brackets, so the exit connects to exactly the port we name. *)
+let host_ok h =
+  let n = String.length h in
+  let name_char c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '-' || c = '_' || c = '.' in
+  let v6_char c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c = ':' || c = '.' in
+  n > 0 && n <= 255
+  && (if h.[0] = '[' then n > 2 && h.[n - 1] = ']' && String.for_all v6_char (String.sub h 1 (n - 2))
+      else String.for_all name_char h)
 
-let begin_dir t = open_with t R.begin_dir ""
+let connect t ~host ~port =
+  if not (host_ok host) || port < 1 || port > 65535 then Lwt.fail (Stream_error "invalid host or port")
+  else open_with t `Connect R.begin_ (Printf.sprintf "%s:%d\000" (String.lowercase_ascii host) port)
+
+let begin_dir t = open_with t `Dir R.begin_dir ""
 
 let resolve t host =
-  let* s = open_with t R.resolve (String.lowercase_ascii host ^ "\000") in
+  if not (host_ok host) then Lwt.fail (Stream_error "invalid host")
+  else
+  let* s = open_with t `Resolve R.resolve (String.lowercase_ascii host ^ "\000") in
   let body = Option.value ~default:"" s.reply in
   let rec parse o acc =
     if o + 2 > String.length body then List.rev acc
@@ -313,22 +401,13 @@ let write s str =
       in
       let* () = wait () in
       let n = min R.max_data (String.length str - o) in
+      (* take both window slots now, before yielding, so concurrent writers
+         cannot all pass the check on the same last slot *)
       s.package <- s.package - 1;
+      t.cpackage <- t.cpackage - 1;
       let* () = send_relay t ~hop:(last t) { R.rcmd = R.data; stream = s.sid; data = String.sub str o n } in
       chunk (o + n)
   in
   chunk 0
-
-let close s =
-  let t = s.circ in
-  match s.state with
-  | `Open | `Opening ->
-      s.state <- `Eof "closed by us";
-      Hashtbl.remove t.streams s.sid;
-      Lwt_condition.broadcast s.cond () (* wake a reader/writer blocked on this stream *);
-      Lwt.catch
-        (fun () -> send_relay t ~hop:(last t) { R.rcmd = R.end_; stream = s.sid; data = "\006" })
-        (fun _ -> Lwt.return_unit)
-  | _ -> Lwt.return_unit
 
 let n_streams t = Hashtbl.length t.streams

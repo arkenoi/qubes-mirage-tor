@@ -23,13 +23,23 @@ let rec read_cell flow st ~circid_len =
   | Some (c, off') ->
       st := (buf, off');
       Lwt.return c
-  | None -> (
-      let* d = flow.Io.read () in
-      match d with
-      | None -> Lwt.fail (Closed "EOF")
-      | Some d ->
-          st := (String.sub buf off (String.length buf - off) ^ d, 0);
-          read_cell flow st ~circid_len)
+  | None ->
+      (* Collect all the bytes this cell needs before copying, so a cell
+         trickled in tiny TLS records costs linear rather than quadratic
+         copying. Until the header is complete, one more read at a time. *)
+      let have = String.length buf - off in
+      let want = match Cell.wanted ~circid_len buf off with Some w -> w | None -> have + 1 in
+      let b = Buffer.create (max want 64) in
+      Buffer.add_substring b buf off have;
+      let rec fill () =
+        if Buffer.length b >= want then Lwt.return_unit
+        else
+          let* d = flow.Io.read () in
+          match d with None -> Lwt.fail (Closed "EOF") | Some d -> Buffer.add_string b d; fill ()
+      in
+      let* () = fill () in
+      st := (Buffer.contents b, 0);
+      read_cell flow st ~circid_len
 
 let netinfo_body peer =
   (* TIME = 0 (clients), OTHERADDR = peer IPv4, no addresses of our own *)
@@ -61,6 +71,9 @@ let send_with t mk =
 
 let send t c = send_with t (fun () -> c)
 
+let register t id h = Hashtbl.replace t.circs id h
+let unregister t id = Hashtbl.remove t.circs id
+
 let rec reader t st =
   Lwt.catch
     (fun () ->
@@ -68,7 +81,18 @@ let rec reader t st =
       (if c.circ = 0l then ()
        else
          match Hashtbl.find_opt t.circs c.circ with
-         | Some h -> h c
+         | Some h -> (
+             (* A cell that breaks its circuit's handler ends that circuit
+                only, never the channel and the other circuits on it.
+                (Circuit.handler kills its circuit itself; this is the
+                backstop.) Origin circuits send DESTROY with reason NONE. *)
+             try h c
+             with e ->
+               Log.warn (fun m -> m "%s: circuit %08lx: %s" t.name c.circ (Printexc.to_string e));
+               unregister t c.circ;
+               Lwt.async (fun () ->
+                   Lwt.catch (fun () -> send t { Cell.circ = c.circ; cmd = Cell.destroy; body = "\000" })
+                     (fun _ -> Lwt.return_unit)))
          | None -> ());
       Lwt.return_true)
     (fun e ->
@@ -84,9 +108,6 @@ let alloc_circ_id t =
       if Hashtbl.mem t.circs id then go (n - 1) else id
   in
   go 64
-
-let register t id h = Hashtbl.replace t.circs id h
-let unregister t id = Hashtbl.remove t.circs id
 
 (* Open a channel to [addr:port] and authenticate the responder.
    [rsa_id] is the expected SHA1(DER(KP_relayid_rsa)). *)
@@ -106,36 +127,48 @@ let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
           Lwt.catch
             (fun () ->
               let st = ref ("", 0) in
-              let* () =
-                flow.write
-                  (Cell.encode ~circid_len:2
-                     { Cell.circ = 0l; cmd = Cell.versions; body = Wire.be16 4 ^ Wire.be16 5 })
-              in
-              let* v = Io.with_timeout net 30. (read_cell flow st ~circid_len:2) in
-              if v.cmd <> Cell.versions then fail "expected VERSIONS"
-              else
-                let theirs = List.init (String.length v.body / 2) (fun i -> Wire.u16 v.body (2 * i)) in
-                let version = List.fold_left (fun a x -> if (x = 4 || x = 5) && x > a then x else a) 0 theirs in
-                if version < 4 then fail "no common link protocol"
+              (* The whole handshake, from VERSIONS to NETINFO, has one
+                 deadline; each CERTS and AUTH_CHALLENGE may come once, and
+                 padding is limited. *)
+              let negotiate () =
+                let* () =
+                  flow.write
+                    (Cell.encode ~circid_len:2
+                       { Cell.circ = 0l; cmd = Cell.versions; body = Wire.be16 4 ^ Wire.be16 5 })
+                in
+                let* v = read_cell flow st ~circid_len:2 in
+                if v.cmd <> Cell.versions then Lwt.return (Error "expected VERSIONS")
                 else
-                  let rec handshake ident =
-                    let* c = Io.with_timeout net 30. (read_cell flow st ~circid_len:4) in
-                    if c.cmd = Cell.vpadding || c.cmd = Cell.padding then handshake ident
-                    else if c.cmd = Cell.certs then
-                      match Certs.validate ~now:(net.now ()) ~tls_cert_der c.body with
-                      | Error e -> Lwt.return (Error ("CERTS: " ^ e))
-                      | Ok id -> handshake (Some id)
-                    else if c.cmd = Cell.auth_challenge then handshake ident
-                    else if c.cmd = Cell.netinfo then
-                      match ident with
-                      | None -> Lwt.return (Error "NETINFO before CERTS")
-                      | Some id -> Lwt.return (Ok id)
-                    else Lwt.return (Error (Printf.sprintf "unexpected cell %d in handshake" c.cmd))
-                  in
-                  let* h = handshake None in
-                  match h with
-                  | Error e -> fail e
-                  | Ok ident ->
+                  let theirs = List.init (String.length v.body / 2) (fun i -> Wire.u16 v.body (2 * i)) in
+                  let version = List.fold_left (fun a x -> if (x = 4 || x = 5) && x > a then x else a) 0 theirs in
+                  if version < 4 then Lwt.return (Error "no common link protocol")
+                  else
+                    let rec handshake ident ~auth ~pads =
+                      let* c = read_cell flow st ~circid_len:4 in
+                      if c.cmd = Cell.vpadding || c.cmd = Cell.padding then
+                        if pads >= 32 then Lwt.return (Error "too much padding in the handshake")
+                        else handshake ident ~auth ~pads:(pads + 1)
+                      else if c.cmd = Cell.certs then
+                        if ident <> None then Lwt.return (Error "a second CERTS cell")
+                        else
+                          match Certs.validate ~now:(net.now ()) ~tls_cert_der c.body with
+                          | Error e -> Lwt.return (Error ("CERTS: " ^ e))
+                          | Ok id -> handshake (Some id) ~auth ~pads
+                      else if c.cmd = Cell.auth_challenge then
+                        if auth then Lwt.return (Error "a second AUTH_CHALLENGE cell")
+                        else handshake ident ~auth:true ~pads
+                      else if c.cmd = Cell.netinfo then
+                        match ident with
+                        | None -> Lwt.return (Error "NETINFO before CERTS")
+                        | Some id -> Lwt.return (Ok (id, version))
+                      else Lwt.return (Error (Printf.sprintf "unexpected cell %d in handshake" c.cmd))
+                    in
+                    handshake None ~auth:false ~pads:0
+              in
+              let* h = Io.with_timeout net 30. (negotiate ()) in
+              match h with
+              | Error e -> fail e
+              | Ok (ident, version) ->
                       if not (Crypto.ct_equal ident.rsa_id rsa_id) then fail "RSA identity mismatch"
                       else if (match ed_id with Some e -> not (Crypto.ct_equal e ident.ed_id) | None -> false)
                       then fail "Ed25519 identity mismatch"

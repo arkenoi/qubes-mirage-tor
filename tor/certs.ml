@@ -66,6 +66,7 @@ let validate ~now ~tls_cert_der body =
   let ( let* ) = Result.bind in
   match parse_certs_cell body with
   | exception Failure m -> Error m
+  | exception e -> Error (Printexc.to_string e)
   | tbl -> (
       let get t = match Hashtbl.find_opt tbl t with Some c -> Ok c | None -> Error (Printf.sprintf "CERTS: missing type %d" t) in
       try
@@ -112,4 +113,4 @@ let validate ~now ~tls_cert_der body =
         in
         let* () = if Crypto.ct_equal ed_key ed_id then Ok () else Error "cert 7: ed identity mismatch" in
         Ok { rsa_id = Crypto.Rsa.digest rsa; ed_id }
-      with Failure m -> Error m)
+      with Failure m -> Error m | e -> Error (Printexc.to_string e))
