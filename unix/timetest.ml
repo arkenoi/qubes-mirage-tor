@@ -28,11 +28,14 @@ let () =
   let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window (samples [ 0.1; 0.3; -0.2; 0.4; 50.; 51.; -30. ]) in
   check "quorum: 4 of 7 is not enough" (v.agreeing = 4 && v.offset = None && not v.in_window);
   let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window (samples [ 3600.; 3600.5; 3601.; 3599.; 3600.2 ]) in
-  check "window: an agreed time outside it is flagged" (v.offset = Some 3600.2 && not v.in_window);
+  check "window: an agreed time outside it is flagged and not offered" (v.raw_offset = Some 3600.2 && v.offset = None && not v.in_window);
   let failures = [ { T.relay; result = Error "timeout" }; { T.relay; result = Error "timeout" } ] in
   let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window (samples [ 0.; 0.1; 0.2; 0.3; 0.4 ] @ failures) in
   check "failed relays do not count" (v.agreeing = 5 && v.offset = Some 0.2);
   check "no answers" ((T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window failures).median = None);
+  let six_failed = List.init 6 (fun _ -> { T.relay; result = Error "timeout" }) in
+  let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window (samples [ 0.; 0.1; 0.2; 0.3; 0.4 ] @ six_failed) in
+  check "a quorum that is not a majority of the chosen relays is not enough" (v.agreeing = 5 && v.offset = None && v.raw_offset = None);
   let slow = List.map (fun o -> { T.relay; result = Ok (o, 9.) }) [ 30.; 30.; 30. ] in
   let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window (samples [ 0.; 0.1; 0.2; 0.3; 0.4 ] @ slow) in
   check "round trips over the cap do not count" (v.agreeing = 5 && v.offset = Some 0.2);

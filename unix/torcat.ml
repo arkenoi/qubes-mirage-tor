@@ -56,7 +56,7 @@ let time n =
   let* v = Tor.Timesync.measure ~n ~tolerance ~max_rtt ~mono c in
   List.iter (print_sample c) v.samples;
   let n = List.length v.samples in
-  (match v.offset with
+  (match v.raw_offset with
    | Some o ->
        Printf.printf "%d of %d agree within %.0f s: relay clocks minus this machine's = %+.3f s (%s the consensus window)\n"
          v.agreeing n tolerance o (if v.in_window then "inside" else "OUTSIDE")

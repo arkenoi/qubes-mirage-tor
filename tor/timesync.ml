@@ -33,8 +33,9 @@ type verdict = {
   samples : sample list;
   median : float option; (* of every offset measured *)
   agreeing : int; (* offsets within the tolerance of [median] *)
-  offset : float option; (* median of the agreeing offsets, when at least the quorum agree *)
-  in_window : bool; (* our clock plus [offset] lies in the consensus validity window *)
+  raw_offset : float option; (* median of the agreeing offsets, when enough agree *)
+  in_window : bool; (* our clock plus [raw_offset] lies in the consensus validity window *)
+  offset : float option; (* [raw_offset] when it is also in the window; the one to use *)
 }
 
 (* ---- the Date: header, RFC 9110 IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT" ---- *)
@@ -108,35 +109,28 @@ let shuffle l =
   done;
   Array.to_list a
 
-(* Up to [n] relays, uniformly at random: one per /16, none in a family with
-   the guard or with each other. *)
+(* Up to [n] relays, uniformly at random among those whose microdescriptor
+   is already held (fetched in bulk, so no directory server sees or shapes
+   the sample): one per /16, none in a family with the guard or with each
+   other. *)
 let choose (c : Client.t) n =
   let g = c.guard in
+  let md (r : Netdoc.relay) = Client.md_of c r in
+  let related a b = match md a, md b with Some ma, Some mb -> Client.related ma a mb b | _ -> true in
   let pool =
     Array.to_list c.consensus.relays
     |> List.filter (fun (r : Netdoc.relay) ->
-           Client.usable r && Netdoc.has_flag r "V2Dir" && r.rsa_id <> g.rsa_id && not (Client.same_16 r g))
+           Client.usable r && Netdoc.has_flag r "V2Dir" && md r <> None && r.rsa_id <> g.rsa_id
+           && not (Client.same_16 r g))
     |> shuffle
   in
-  let rec spread acc k = function
-    | (r : Netdoc.relay) :: rest when k > 0 ->
-        if List.exists (Client.same_16 r) acc then spread acc k rest else spread (r :: acc) (k - 1) rest
-    | _ -> List.rev acc
-  in
-  (* twice as many as needed: families are known only once the
-     microdescriptors are in *)
-  let cand = spread [] (2 * n) pool in
-  let* () = Client.with_dir_circ c (fun circ -> Client.fetch_mds c circ (g :: cand)) in
-  let md (r : Netdoc.relay) = Hashtbl.find_opt c.mds r.md_digest in
-  let related a b =
-    match md a, md b with Some ma, Some mb -> Client.related ma a mb b | _ -> true
-  in
   let rec keep acc k = function
-    | r :: rest when k > 0 ->
-        if related r g || List.exists (related r) acc then keep acc k rest else keep (r :: acc) (k - 1) rest
+    | (r : Netdoc.relay) :: rest when k > 0 ->
+        if List.exists (Client.same_16 r) acc || related r g || List.exists (related r) acc then keep acc k rest
+        else keep (r :: acc) (k - 1) rest
     | _ -> List.rev acc
   in
-  Lwt.return (keep [] n cand)
+  keep [] n pool
 
 (* ---- the verdict ---- *)
 
@@ -145,29 +139,31 @@ let median l =
   let n = Array.length a in
   if n = 0 then None else Some (if n mod 2 = 1 then a.(n / 2) else (a.((n / 2) - 1) +. a.(n / 2)) /. 2.)
 
-(* Samples count when their round trip is at most [max_rtt]. [window]: the
-   time span in which our corrected clock must fall. *)
+(* Samples count when their round trip is at most [max_rtt]. Enough agree
+   when they are at least [quorum] and more than half of all the relays
+   chosen, answered or not. [window]: the time span in which our corrected
+   clock must fall. *)
 let judge ~quorum ~tolerance ~max_rtt ~now ~window:(lo, hi) samples =
   let offsets =
     List.filter_map (fun s -> match s.result with Ok (o, rtt) when rtt <= max_rtt -> Some o | _ -> None) samples
   in
   let m = median offsets in
   let agree = match m with Some m -> List.filter (fun o -> Float.abs (o -. m) <= tolerance) offsets | None -> [] in
-  let offset = if List.length agree >= quorum then median agree else None in
-  let in_window = match offset with Some o -> now +. o >= lo && now +. o <= hi | None -> false in
-  { samples; median = m; agreeing = List.length agree; offset; in_window }
+  let n_agree = List.length agree in
+  let raw_offset = if n_agree >= quorum && 2 * n_agree > List.length samples then median agree else None in
+  let in_window = match raw_offset with Some o -> now +. o >= lo && now +. o <= hi | None -> false in
+  { samples; median = m; agreeing = n_agree; raw_offset; in_window; offset = (if in_window then raw_offset else None) }
 
 (* Measure against [n] relays. [mono] is a monotonic clock in seconds for
-   the round trips (default: the net's wall clock). The result is accepted
+   the round trips. The result is accepted
    when at least [quorum] offsets from round trips of at most [max_rtt]
    (default twice the tolerance, so a delay can shift it by at most the
    tolerance) lie within [tolerance] seconds of their median; the window is
    the consensus validity period with the same hour of slack
    Netdoc.verify_consensus allows. *)
-let measure ?(n = 7) ?(quorum = 5) ?(tolerance = 2.) ?max_rtt ?(timeout = 90.) ?mono (c : Client.t) =
-  let mono = Option.value mono ~default:c.net.now in
+let measure ?(n = 7) ?(quorum = 5) ?(tolerance = 2.) ?max_rtt ?(timeout = 90.) ~mono (c : Client.t) =
   let max_rtt = Option.value max_rtt ~default:(2. *. tolerance) in
-  let* relays = choose c n in
+  let relays = choose c n in
   let one r =
     Lwt.catch
       (fun () ->

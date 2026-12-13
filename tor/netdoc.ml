@@ -14,12 +14,13 @@ let parse_time date time =
 (* Find the index just after [needle] starting at [from]. *)
 let find_after s ~from needle =
   let nl = String.length needle and sl = String.length s in
+  let rec matches i j = j = nl || (s.[i + j] = needle.[j] && matches i (j + 1)) in
   let rec go i =
     if i + nl > sl then None
-    else if String.sub s i nl = needle then Some (i + nl)
+    else if matches i 0 then Some (i + nl)
     else go (i + 1)
   in
-  go from
+  go (max 0 from)
 
 (* Extract PEM objects following a keyword line. Returns base64-decoded body. *)
 let pem_body ls =
@@ -210,7 +211,13 @@ let verify_consensus ~now ~trusted ~certs c =
     List.filter
       (fun s ->
         List.mem s.identity trusted
-        && (match List.find_opt (fun ac -> ac.fingerprint = s.identity) certs with
+        (* the certificate of this authority for the signing key this
+           signature names, not just any certificate of the authority *)
+        && (match
+              List.find_opt
+                (fun ac -> ac.fingerprint = s.identity && Wire.hex (Crypto.Rsa.digest ac.signing_key) = s.signing_key_digest)
+                certs
+            with
             | None -> false
             | Some ac ->
                 ac.expires > now
@@ -266,10 +273,13 @@ let parse_microdescs text =
     | _ -> List.rev acc
   in
   let st = starts 0 [] in
-  let rec bounds = function
-    | a :: (b :: _ as rest) -> (a, b) :: bounds rest
-    | [ a ] -> [ (a, String.length text) ]
-    | [] -> []
+  let bounds l =
+    let rec go acc = function
+      | a :: (b :: _ as rest) -> go ((a, b) :: acc) rest
+      | [ a ] -> List.rev ((a, String.length text) :: acc)
+      | [] -> List.rev acc
+    in
+    go [] l
   in
   List.filter_map
     (fun (a, b) ->

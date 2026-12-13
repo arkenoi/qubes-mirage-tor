@@ -13,43 +13,75 @@ type cache = {
 
 let no_cache = { load = (fun _ -> Lwt.return_none); store = (fun _ _ -> Lwt.return_unit) }
 
-type pooled = { circ : Circuit.t; exit_md : Netdoc.microdesc }
+type pooled = {
+  circ : Circuit.t;
+  exit_md : Netdoc.microdesc;
+  mutable refused : int list; (* ports its exit refused or timed out on *)
+}
+
+(* Limits for a 96 MB unikernel. Every torified qube reaches the unikernel
+   through fw-tor's single address, so these are totals, not per qube. *)
+let max_circuits = 64 (* pooled exit circuits *)
+let max_streams = 128 (* open exit streams; a reader that stops can leave ~250 KB in each *)
+let max_building = 4 (* circuits built at the same time *)
+let max_waiting = 32 (* circuits queued or being built *)
+let live_grace = 86400. (* a consensus is used until valid-until + 24 h, as in C tor *)
+let md_batch = 500 (* microdescriptors per request; C tor's limit over BEGIN_DIR *)
 
 type t = {
   net : Io.net;
   cache : cache;
   mutable consensus : Netdoc.consensus;
   mutable certs : Netdoc.authority_cert list;
-  mds : (string, Netdoc.microdesc) Hashtbl.t; (* by md digest *)
+  mds : (string, Netdoc.microdesc) Hashtbl.t; (* by md digest, for relays the consensus lists *)
+  mutable paths : float; (* share of paths the held microdescriptors allow (see path_fraction) *)
   mutable guard : Netdoc.relay;
+  pin : (string, string) result option; (* --guard: Ok fingerprint, or Error for a malformed value *)
+  mutable blocked : string option; (* when set, no circuits are built, and this says why *)
   mutable guard_chan : Channel.t option;
   chan_lock : Lwt_mutex.t;
   pool : (string, pooled list) Hashtbl.t; (* isolation key -> circuits *)
-  build_lock : Lwt_mutex.t;
+  inflight : (string, pooled Lwt.t) Hashtbl.t; (* isolation key + port -> build under way *)
+  mutable building : int;
+  mutable waiting : int;
+  slot : unit Lwt_condition.t;
   max_dirtiness : float;
+  mutable refresh_failures : int;
 }
 
 let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
 
 (* ---------- HTTP over BEGIN_DIR ---------- *)
 
-let http_get circ path =
+(* GET [path] over a directory circuit: at most [max] bytes, [deadline]
+   seconds in all, and 30 s at most without data. *)
+let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
+  let net = circ.Circuit.net in
   let* s = Circuit.begin_dir circ in
-  let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n\r\n" path) in
-  let b = Buffer.create 65536 in
-  let rec loop () =
-    let* d = Circuit.read s in
-    match d with Some d -> Buffer.add_string b d; loop () | None -> Lwt.return_unit
-  in
-  let* () = loop () in
-  let resp = Buffer.contents b in
-  match Netdoc.find_after resp ~from:0 "\r\n\r\n" with
-  | None -> Lwt.fail_with ("bad HTTP response for " ^ path)
-  | Some i ->
-      let status = String.sub resp 0 (min (String.length resp) 15) in
-      if not (Wire.starts_with ~prefix:"HTTP/1.0 200" status || Wire.starts_with ~prefix:"HTTP/1.1 200" status)
-      then Lwt.fail_with (Printf.sprintf "%s: %s" path (String.trim (String.sub resp 0 (min 60 (String.length resp)))))
-      else Lwt.return (String.sub resp i (String.length resp - i))
+  Lwt.finalize
+    (fun () ->
+      Io.with_timeout net deadline
+        (let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n\r\n" path) in
+         let b = Buffer.create 65536 in
+         let rec loop () =
+           let* d = Io.with_timeout net 30. (Circuit.read s) in
+           match d with
+           | Some d ->
+               if Buffer.length b + String.length d > max then
+                 Lwt.fail_with (Printf.sprintf "%s: reply larger than %d bytes" path max)
+               else (Buffer.add_string b d; loop ())
+           | None -> Lwt.return_unit
+         in
+         let* () = loop () in
+         let resp = Buffer.contents b in
+         match Netdoc.find_after resp ~from:0 "\r\n\r\n" with
+         | None -> Lwt.fail_with ("bad HTTP response for " ^ path)
+         | Some i ->
+             let status = String.sub resp 0 (min (String.length resp) 15) in
+             if not (Wire.starts_with ~prefix:"HTTP/1.0 200" status || Wire.starts_with ~prefix:"HTTP/1.1 200" status)
+             then Lwt.fail_with (Printf.sprintf "%s: %s" path (String.trim (String.sub resp 0 (min 60 (String.length resp)))))
+             else Lwt.return (String.sub resp i (String.length resp - i))))
+    (fun () -> Circuit.close s)
 
 (* ---------- Path selection (path-spec) ---------- *)
 
@@ -69,6 +101,8 @@ let weight c pos (r : Netdoc.relay) =
   f *. float_of_int (max r.bw 1)
 
 let usable (r : Netdoc.relay) = List.for_all (Netdoc.has_flag r) [ "Running"; "Valid"; "Fast" ]
+let guard_ok r = usable r && List.for_all (Netdoc.has_flag r) [ "Guard"; "Stable"; "V2Dir" ]
+let exit_ok r = Netdoc.has_flag r "Exit" && not (Netdoc.has_flag r "BadExit")
 
 let pick c pos ~exclude =
   let cand =
@@ -76,10 +110,7 @@ let pick c pos ~exclude =
     |> List.filter (fun r ->
            usable r
            && (not (List.exists (fun x -> x r) exclude))
-           && (match pos with
-               | `Guard -> Netdoc.has_flag r "Guard" && Netdoc.has_flag r "Stable" && Netdoc.has_flag r "V2Dir"
-               | `Exit -> Netdoc.has_flag r "Exit" && not (Netdoc.has_flag r "BadExit")
-               | `Middle -> true))
+           && (match pos with `Guard -> guard_ok r | `Exit -> exit_ok r | `Middle -> true))
   in
   let ws = List.map (fun r -> (r, weight c pos r)) cand in
   let total = List.fold_left (fun a (_, w) -> a +. w) 0. ws in
@@ -107,69 +138,167 @@ let in_family (md : Netdoc.microdesc) (r : Netdoc.relay) =
 let related (ma : Netdoc.microdesc) (a : Netdoc.relay) (mb : Netdoc.microdesc) (b : Netdoc.relay) =
   in_family ma b || in_family mb a || List.exists (fun id -> List.mem id mb.family_ids) ma.family_ids
 
+let md_of t (r : Netdoc.relay) = Hashtbl.find_opt t.mds r.md_digest
+let no_md t = fun (r : Netdoc.relay) -> not (Hashtbl.mem t.mds r.md_digest)
+
+(* Bandwidth-weighted share of paths the held microdescriptors allow,
+   guard x middle x exit, as C tor's compute_frac_paths_available. *)
+let path_fraction t =
+  let c = t.consensus in
+  let frac pos eligible =
+    let tot = ref 0. and have = ref 0. in
+    Array.iter
+      (fun r ->
+        if usable r && eligible r then begin
+          let w = weight c pos r in
+          tot := !tot +. w;
+          if Hashtbl.mem t.mds r.Netdoc.md_digest then have := !have +. w
+        end)
+      c.relays;
+    if !tot <= 0. then 0. else !have /. !tot
+  in
+  frac `Guard guard_ok *. frac `Middle (fun _ -> true) *. frac `Exit exit_ok
+
+(* C tor's min_paths_for_circs_pct: 60 unless the consensus says otherwise. *)
+let paths_needed t =
+  float_of_int (max 25 (min 95 (Option.value ~default:60 (List.assoc_opt "min_paths_for_circs_pct" t.consensus.params))))
+  /. 100.
+
 (* ---------- Channels ---------- *)
 
-let relay_ed t (r : Netdoc.relay) =
-  Option.bind (Hashtbl.find_opt t.mds r.md_digest) (fun (m : Netdoc.microdesc) -> m.ed_id)
+let relay_ed t (r : Netdoc.relay) = Option.bind (md_of t r) (fun (m : Netdoc.microdesc) -> m.ed_id)
 
+(* The guard channel checks the guard's Ed25519 identity whenever its
+   microdescriptor is known, also on a channel opened before it was. *)
 let guard_channel t =
   Lwt_mutex.with_lock t.chan_lock (fun () ->
+      let g = t.guard in
+      let ed = relay_ed t g in
+      let matches (c : Channel.t) =
+        Crypto.ct_equal c.ident.rsa_id g.rsa_id
+        && match ed with Some e -> Crypto.ct_equal c.ident.ed_id e | None -> true
+      in
       match t.guard_chan with
-      | Some c when Channel.alive c -> Lwt.return c
-      | _ -> (
-          let g = t.guard in
-          let* r = Channel.connect t.net ~addr:g.ip ~port:g.or_port ~rsa_id:g.rsa_id ?ed_id:(relay_ed t g) () in
+      | Some c when Channel.alive c && matches c -> Lwt.return c
+      | old -> (
+          (match old with Some c when Channel.alive c -> Channel.close c "guard changed or identity mismatch" | _ -> ());
+          t.guard_chan <- None;
+          let* r = Channel.connect t.net ~addr:g.ip ~port:g.or_port ~rsa_id:g.rsa_id ?ed_id:ed () in
           match r with
           | Ok c -> t.guard_chan <- Some c; Lwt.return c
           | Error e -> Lwt.fail_with ("guard: " ^ e)))
 
+(* A one-hop dir circuit through our guard (CREATE_FAST: the TLS link
+   already authenticated the guard). *)
+let with_dir_circ t f =
+  let* ch = guard_channel t in
+  let* circ = Circuit.create_fast t.net ch in
+  Lwt.finalize (fun () -> f circ) (fun () -> Circuit.destroy circ)
+
+(* A one-hop dir circuit through a random fallback directory. *)
+let with_fallback_circ net f =
+  let fallbacks = Array.of_list Dirs_data.fallbacks in
+  let ip, port, id = fallbacks.(Wire.random_int (Array.length fallbacks)) in
+  Log.info (fun m -> m "directory: fallback %s:%d" ip port);
+  let* ch = Channel.connect net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) () in
+  match ch with
+  | Error e -> Lwt.fail_with e
+  | Ok ch ->
+      Lwt.finalize
+        (fun () ->
+          let* circ = Circuit.create_fast net ch in
+          Lwt.finalize (fun () -> f circ) (fun () -> Circuit.destroy circ))
+        (fun () -> Channel.close ch "done"; Lwt.return_unit)
+
 (* ---------- Directory ---------- *)
 
-let fetch_mds t circ (relays : Netdoc.relay list) =
-  let missing = List.filter (fun (r : Netdoc.relay) -> not (Hashtbl.mem t.mds r.md_digest)) relays in
-  if missing = [] then Lwt.return_unit
+(* Fetch the microdescriptors with these digests into [tbl]. Only ones whose
+   digest was asked for, i.e. listed by a verified consensus, are kept. *)
+let fetch_mds_into tbl circ digests =
+  if digests = [] then Lwt.return_unit
   else
-    let path =
-      "/tor/micro/d/" ^ String.concat "-" (List.map (fun (r : Netdoc.relay) -> Wire.b64_encode_nopad r.md_digest) missing)
-    in
-    let* body = http_get circ path in
-    let parsed = Netdoc.parse_microdescs body in
-    Log.debug (fun m -> m "microdescs: asked %d, got %d bytes, parsed %d, matched %d" (List.length missing)
-      (String.length body) (List.length parsed)
-      (List.length (List.filter (fun (md : Netdoc.microdesc) -> List.exists (fun (r : Netdoc.relay) -> r.md_digest = md.digest) missing) parsed)));
-    if parsed = [] then Log.debug (fun m -> m "body: %S" (String.sub body 0 (min 600 (String.length body))));
+    let path = "/tor/micro/d/" ^ String.concat "-" (List.map Wire.b64_encode_nopad digests) in
+    let* body = http_get ~max:(4 lsl 20) circ path in
+    let asked = Hashtbl.create (List.length digests) in
+    List.iter (fun d -> Hashtbl.replace asked d ()) digests;
     List.iter
-      (fun (md : Netdoc.microdesc) ->
-        (* only accept microdescs whose digest a verified consensus lists *)
-        if List.exists (fun (r : Netdoc.relay) -> r.md_digest = md.digest) missing then
-          Hashtbl.replace t.mds md.digest md)
-      parsed;
+      (fun (md : Netdoc.microdesc) -> if Hashtbl.mem asked md.digest then Hashtbl.replace tbl md.digest md)
+      (Netdoc.parse_microdescs body);
     Lwt.return_unit
 
-let get_consensus_from net circ ~cache ~certs =
-  let now = net.Io.now () in
-  let* certs =
-    let valid = List.filter (fun (c : Netdoc.authority_cert) -> c.expires > now) certs in
-    if List.length valid >= List.length trusted / 2 + 1 then Lwt.return valid
-    else
-      let* body = http_get circ ("/tor/keys/fp/" ^ String.concat "+" trusted) in
-      let cs = Netdoc.parse_authority_certs body in
-      Log.info (fun m -> m "fetched %d valid authority certificates" (List.length cs));
-      let* () = cache.store "certs" body in
-      Lwt.return cs
+let rec take n = function
+  | x :: rest when n > 0 -> let a, b = take (n - 1) rest in (x :: a, b)
+  | l -> ([], l)
+
+(* Hold the microdescriptor of every relay the consensus lists as usable,
+   fetched in bulk before any path is chosen: a directory server then
+   learns nothing about our paths and cannot veto one path at a time. *)
+let update_mds t =
+  let wanted = Hashtbl.create 16384 in
+  Array.iter (fun (r : Netdoc.relay) -> if usable r then Hashtbl.replace wanted r.md_digest ()) t.consensus.relays;
+  Hashtbl.filter_map_inplace (fun d md -> if Hashtbl.mem wanted d then Some md else None) t.mds;
+  let missing = Hashtbl.fold (fun d () acc -> if Hashtbl.mem t.mds d then acc else d :: acc) wanted [] in
+  let rec batches acc l = match take md_batch l with [], _ -> List.rev acc | b, rest -> batches (b :: acc) rest in
+  let* () =
+    Lwt_list.iter_s
+      (fun batch ->
+        Lwt.catch
+          (fun () -> with_dir_circ t (fun circ -> fetch_mds_into t.mds circ batch))
+          (fun e -> Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e)); Lwt.return_unit))
+      (batches [] missing)
   in
-  let* text = http_get circ "/tor/status-vote/current/consensus-microdesc" in
+  t.paths <- path_fraction t;
+  Log.info (fun m ->
+      m "microdescriptors: %d held (%d fetched); %.0f%% of paths usable" (Hashtbl.length t.mds) (List.length missing)
+        (100. *. t.paths));
+  Lwt.return_unit
+
+let is_trusted (ac : Netdoc.authority_cert) = List.mem ac.fingerprint trusted
+let signing_digest (ac : Netdoc.authority_cert) = Wire.hex (Crypto.Rsa.digest ac.signing_key)
+
+(* Fetch and verify the current consensus. Authority certificates are kept
+   only for the trusted authorities, matched by signing key, and fetched
+   (by identity and signing key) for every signature whose key we lack, so
+   a signing-key rotation is followed. Only what verified is cached. *)
+let get_consensus_from circ ~cache ~certs =
+  let net = circ.Circuit.net in
+  let now = net.Io.now () in
+  let* text = http_get ~max:(16 lsl 20) ~deadline:300. circ "/tor/status-vote/current/consensus-microdesc" in
   let c = Netdoc.parse_consensus text in
+  let certs = List.filter (fun (ac : Netdoc.authority_cert) -> is_trusted ac && ac.expires > now) certs in
+  let lacking =
+    List.filter
+      (fun (s : Netdoc.signature) ->
+        List.mem s.identity trusted
+        && not (List.exists (fun ac -> ac.Netdoc.fingerprint = s.identity && signing_digest ac = s.signing_key_digest) certs))
+      c.signatures
+  in
+  let* certs, fetched =
+    if lacking = [] then Lwt.return (certs, None)
+    else
+      let path =
+        "/tor/keys/fp-sk/"
+        ^ String.concat "+" (List.map (fun (s : Netdoc.signature) -> s.identity ^ "-" ^ s.signing_key_digest) lacking)
+      in
+      let* body = http_get ~max:(1 lsl 20) circ path in
+      let fresh = List.filter (fun (ac : Netdoc.authority_cert) -> is_trusted ac && ac.expires > now) (Netdoc.parse_authority_certs body) in
+      Log.info (fun m -> m "fetched %d authority certificates" (List.length fresh));
+      let old = List.filter (fun ac -> not (List.exists (fun f -> signing_digest f = signing_digest ac) fresh)) certs in
+      Lwt.return (fresh @ old, Some body)
+  in
   match Netdoc.verify_consensus ~now ~trusted ~certs c with
   | Error e -> Lwt.fail_with e
   | Ok n ->
       Log.info (fun m -> m "consensus verified: %d relays, %d authority signatures" (Array.length c.relays) n);
+      let* () = match fetched with Some b -> cache.store "certs" b | None -> Lwt.return_unit in
       let* () = cache.store "consensus" text in
       Lwt.return (c, certs)
 
 let load_cached net cache =
   let* ct = cache.load "certs" in
-  let certs = match ct with Some b -> (try Netdoc.parse_authority_certs b with _ -> []) | None -> [] in
+  let certs =
+    match ct with Some b -> (try List.filter is_trusted (Netdoc.parse_authority_certs b) with _ -> []) | None -> []
+  in
   let* cc = cache.load "consensus" in
   match cc with
   | None -> Lwt.return (None, certs)
@@ -181,91 +310,158 @@ let load_cached net cache =
         | _ -> Lwt.return (None, certs)
       with _ -> Lwt.return (None, certs))
 
-let rec bootstrap_dir net ~cache ~certs tries =
-  let fallbacks = Array.of_list Dirs_data.fallbacks in
-  let ip, port, id = fallbacks.(Wire.random_int (Array.length fallbacks)) in
-  Log.info (fun m -> m "bootstrapping from fallback %s:%d" ip port);
+(* A consensus outside the validity window means our clock is wrong; other
+   fallbacks would say the same, so give up this round at once. *)
+let clock_problem = function
+  | Failure m -> Wire.starts_with ~prefix:"consensus: not yet valid" m || Wire.starts_with ~prefix:"consensus: expired" m
+  | _ -> false
+
+let rec bootstrap_dir net ~cache ~certs ~extra tries =
   Lwt.catch
     (fun () ->
-      let* ch = Channel.connect net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) () in
-      match ch with
-      | Error e -> Lwt.fail_with e
-      | Ok ch ->
-          let* circ = Circuit.create_fast net ch in
-          let* r = get_consensus_from net circ ~cache ~certs in
-          let* () = Circuit.destroy circ in
-          Channel.close ch "done";
-          Lwt.return r)
+      with_fallback_circ net (fun circ ->
+          let* c, certs = get_consensus_from circ ~cache ~certs in
+          let* x = extra c circ in
+          Lwt.return (c, certs, x)))
     (fun e ->
-      Log.warn (fun m -> m "fallback %s failed: %s" ip (Printexc.to_string e));
-      if tries <= 1 then Lwt.fail e else bootstrap_dir net ~cache ~certs (tries - 1))
+      Log.warn (fun m -> m "fallback directory failed: %s" (Printexc.to_string e));
+      if tries <= 1 || clock_problem e then Lwt.fail e else bootstrap_dir net ~cache ~certs ~extra (tries - 1))
 
-let choose_guard c ~exclude =
-  match pick c `Guard ~exclude with Some g -> g | None -> failwith "no guard candidates"
+let valid_pin s =
+  let s = if String.length s > 0 && s.[0] = '$' then String.sub s 1 (String.length s - 1) else s in
+  let s = String.uppercase_ascii s in
+  if String.length s = 40 && String.for_all (fun c -> (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) s then Some s
+  else None
 
-(* A one-hop dir circuit through our guard (CREATE_FAST: the TLS link
-   already authenticated the guard). *)
-let with_dir_circ t f =
-  let* ch = guard_channel t in
-  let* circ = Circuit.create_fast t.net ch in
-  Lwt.finalize (fun () -> f circ) (fun () -> Circuit.destroy circ)
+let find_fp (c : Netdoc.consensus) fp = Array.find_opt (fun (r : Netdoc.relay) -> Wire.hex r.rsa_id = fp) c.relays
+
+let placeholder_guard fp =
+  { Netdoc.nickname = "(none)"; rsa_id = (try Wire.of_hex fp with _ -> String.make 20 '\000');
+    ip = Ipaddr.V4.any; or_port = 0; dir_port = 0; flags = []; bw = 0; md_digest = "" }
+
+(* The guard for consensus [c]: the pinned one if it is usable (else no
+   guard: blocked), or the current one while it is still a usable guard,
+   or a new one. *)
+let resolve_guard c ~pinned ~current =
+  match pinned with
+  | Some (Error raw) -> (placeholder_guard "", Some (Printf.sprintf "invalid --guard value %S" raw))
+  | Some (Ok fp) -> (
+      match find_fp c fp with
+      | Some r when guard_ok r -> (r, None)
+      | Some r -> (r, Some ("pinned guard " ^ fp ^ " has lost the Guard, Running, Valid, Fast, Stable or V2Dir flag"))
+      | None -> (placeholder_guard fp, Some ("pinned guard " ^ fp ^ " is not in the consensus")))
+  | None -> (
+      let keep = match current with Some (g : Netdoc.relay) -> find_fp c (Wire.hex g.rsa_id) | None -> None in
+      match keep with
+      | Some r when guard_ok r -> (r, None)
+      | _ -> (
+          (match current with
+           | Some g -> Log.warn (fun m -> m "guard %s left the consensus or lost its flags; choosing another" (Wire.hex g.rsa_id))
+           | None -> ());
+          match pick c `Guard ~exclude:[] with Some g -> (g, None) | None -> (placeholder_guard "", Some "no guard candidates")))
+
+let pin_of guard_id = Option.map (fun s -> match valid_pin s with Some fp -> Ok fp | None -> Error s) guard_id
 
 let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) net =
+  let pinned = pin_of guard_id in
   let* cached, certs = load_cached net cache in
-  let* consensus, certs =
+  (* At bootstrap the guard's microdescriptor comes from the fallback, so
+     the first guard channel already checks its Ed25519 identity. *)
+  let guard_md c circ =
+    let g, problem = resolve_guard c ~pinned ~current:None in
+    let tbl = Hashtbl.create 1 in
+    let* () = if problem = None then fetch_mds_into tbl circ [ g.md_digest ] else Lwt.return_unit in
+    Lwt.return (g, problem, tbl)
+  in
+  let* consensus, certs, (guard, blocked, first_mds) =
     match cached with
-    | Some c -> Log.info (fun m -> m "using cached consensus"); Lwt.return (c, certs)
-    | None -> bootstrap_dir net ~cache ~certs 5
+    | Some c ->
+        Log.info (fun m -> m "using cached consensus");
+        let g, problem = resolve_guard c ~pinned ~current:None in
+        Lwt.return (c, certs, (g, problem, Hashtbl.create 1))
+    | None -> bootstrap_dir net ~cache ~certs ~extra:guard_md 5
   in
-  let guard =
-    match guard_id with
-    | Some id -> (
-        match Array.find_opt (fun (r : Netdoc.relay) -> Wire.hex r.rsa_id = String.uppercase_ascii id) consensus.relays with
-        | Some g -> g
-        | None -> Log.warn (fun m -> m "configured guard %s not in consensus" id); choose_guard consensus ~exclude:[])
-    | None -> choose_guard consensus ~exclude:[]
-  in
-  Log.info (fun m -> m "guard: %s %s (%a)" guard.nickname (Wire.hex guard.rsa_id) Ipaddr.V4.pp guard.ip);
+  (match blocked with
+   | Some why -> Log.warn (fun m -> m "no circuits will be built: %s" why)
+   | None -> Log.info (fun m -> m "guard: %s %s (%a)" guard.nickname (Wire.hex guard.rsa_id) Ipaddr.V4.pp guard.ip));
   let t =
-    { net; cache; consensus; certs; mds = Hashtbl.create 64; guard; guard_chan = None;
-      chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; build_lock = Lwt_mutex.create ();
-      max_dirtiness }
+    { net; cache; consensus; certs; mds = first_mds; paths = 0.; guard; pin = pinned;
+      blocked; guard_chan = None; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
+      building = 0; waiting = 0; slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0 }
   in
+  let* () = if blocked = None then update_mds t else Lwt.return_unit in
   Lwt.return t
 
 let guard_fingerprint t = Wire.hex t.guard.rsa_id
 
-(* Background consensus refresh via the guard. *)
-let refresh t =
-  let* r =
-    Lwt.catch
-      (fun () -> Lwt.map Option.some (with_dir_circ t (fun circ -> get_consensus_from t.net circ ~cache:t.cache ~certs:t.certs)))
-      (fun e -> Log.warn (fun m -> m "consensus refresh failed: %s" (Printexc.to_string e)); Lwt.return_none)
-  in
-  (match r with Some (c, certs) -> t.consensus <- c; t.certs <- certs | None -> ());
-  Lwt.return_unit
+(* One line for liteqube.TorStatus. *)
+let status t =
+  match t.blocked with
+  | Some why -> Printf.sprintf "BLOCKED (%s) guard=%s" why (guard_fingerprint t)
+  | None ->
+      Printf.sprintf "ready guard=%s circuits=%d consensus-valid-until=%.0f paths=%.0f%%" (guard_fingerprint t)
+        (Hashtbl.fold (fun _ ps acc -> acc + List.length ps) t.pool 0) t.consensus.valid_until (100. *. t.paths)
 
+(* Refresh the consensus: through the guard, or through a fallback while
+   the guard cannot be used. Only a newer consensus is taken (C tor rejects
+   older ones too); the same one means nothing new yet. *)
+let refresh_once t =
+  let fetch circ = get_consensus_from circ ~cache:t.cache ~certs:t.certs in
+  let* c, certs =
+    if t.blocked <> None then with_fallback_circ t.net fetch else with_dir_circ t fetch
+  in
+  if c.valid_after < t.consensus.valid_after then Lwt.fail_with "directory served an older consensus"
+  else if c.valid_after = t.consensus.valid_after then Lwt.return `Same
+  else begin
+    t.consensus <- c;
+    t.certs <- certs;
+    let old = t.guard in
+    let g, problem = resolve_guard c ~pinned:t.pin ~current:(if t.pin = None then Some old else None) in
+    t.guard <- g;
+    t.blocked <- problem;
+    if not (Crypto.ct_equal g.rsa_id old.rsa_id) then
+      (match t.guard_chan with Some ch -> Channel.close ch "guard changed" | None -> ());
+    let* () = if t.blocked = None then update_mds t else Lwt.return_unit in
+    Lwt.return `Newer
+  end
+
+let refresh_result t =
+  Lwt.catch
+    (fun () -> refresh_once t)
+    (fun e -> Log.warn (fun m -> m "consensus refresh failed: %s" (Printexc.to_string e)); Lwt.return `Failed)
+
+let refresh t = let* _ = refresh_result t in Lwt.return_unit
+
+(* Next refresh: after fresh-until when we got a new one; 5 to 10 minutes
+   when the directory had nothing newer; backing off up to 30 minutes after
+   failures, so a failing directory does not cost a full download a minute. *)
 let rec refresher t =
   let now = t.net.now () in
   let c = t.consensus in
-  let delay = max 60. (c.fresh_until -. now +. random_float () *. max 60. ((c.valid_until -. c.fresh_until) *. 0.5)) in
+  let delay =
+    if t.refresh_failures > 0 then
+      Float.min 1800. (60. *. (2. ** float_of_int (t.refresh_failures - 1))) *. (0.5 +. random_float ())
+    else max 60. (c.fresh_until -. now +. (random_float () *. max 60. ((c.valid_until -. c.fresh_until) *. 0.5)))
+  in
   let* () = t.net.sleep delay in
-  let* () = refresh t in
+  let* r = refresh_result t in
+  (match r with
+   | `Newer -> t.refresh_failures <- 0
+   | `Same -> t.refresh_failures <- 0; ()
+   | `Failed -> t.refresh_failures <- t.refresh_failures + 1);
+  let* () = if r = `Same then t.net.sleep (300. +. (300. *. random_float ())) else Lwt.return_unit in
   refresher t
 
 (* ---------- Circuits ---------- *)
 
-(* guard -> [mid] -> [last]. None, without building anything, when a
-   microdescriptor is missing, [last_ok] rejects the last hop's, or two of
-   the three hops are in one family. *)
+(* guard -> [mid] -> [last], with every microdescriptor already held. None,
+   without building anything, when one is missing, [last_ok] rejects the
+   last hop's, or two of the three hops are in one family. *)
 let three_hops t ?(last_ok = fun _ -> true) (mid : Netdoc.relay) (last : Netdoc.relay) =
   let g = t.guard in
-  let* () = with_dir_circ t (fun circ -> fetch_mds t circ [ g; mid; last ]) in
-  let md r = Hashtbl.find_opt t.mds r.Netdoc.md_digest in
-  match md g, md mid, md last with
+  match md_of t g, md_of t mid, md_of t last with
   | Some mg, Some mm, Some ml
-    when last_ok ml
-         && not (related mg g mm mid || related mg g ml last || related mm mid ml last) ->
+    when last_ok ml && not (related mg g mm mid || related mg g ml last || related mm mid ml last) ->
       let* ch = guard_channel t in
       let* circ = Circuit.create t.net ch ~rsa_id:g.rsa_id ~ntor_key:mg.ntor_key in
       let* circ =
@@ -277,23 +473,34 @@ let three_hops t ?(last_ok = fun _ -> true) (mid : Netdoc.relay) (last : Netdoc.
       Lwt.return (Some (circ, ml))
   | _ -> Lwt.return_none
 
+let ready t =
+  match t.blocked with
+  | Some why -> Error why
+  | None ->
+      if t.net.now () > t.consensus.valid_until +. live_grace then Error "the consensus is too old"
+      else if t.paths < paths_needed t then
+        Error (Printf.sprintf "not enough directory information (%.0f%% of paths)" (100. *. t.paths))
+      else Ok ()
+
+(* Exits are chosen among those whose policy allows the port. *)
 let build_circuit t ~port =
   let c = t.consensus in
   let g = t.guard in
+  let refuses (r : Netdoc.relay) = match md_of t r with Some m -> not (Netdoc.policy_allows m port) | None -> true in
   let rec attempt n =
     if n = 0 then Lwt.fail_with "could not find a path"
     else
-      match pick c `Exit ~exclude:[ not_ g ] with
-      | None -> Lwt.fail_with "no exit candidates"
+      match pick c `Exit ~exclude:[ not_ g; refuses ] with
+      | None -> Lwt.fail_with (Printf.sprintf "no exit allows port %d" port)
       | Some ex -> (
-          match pick c `Middle ~exclude:[ not_ g; not_ ex ] with
+          match pick c `Middle ~exclude:[ not_ g; not_ ex; no_md t ] with
           | None -> Lwt.fail_with "no middle candidates"
           | Some mid -> (
-              let* r = three_hops t ~last_ok:(fun me -> Netdoc.policy_allows me port) mid ex in
+              let* r = three_hops t mid ex in
               match r with
               | Some (circ, me) ->
                   Log.info (fun m -> m "circuit built: %s -> %s -> %s (port %d)" g.nickname mid.nickname ex.nickname port);
-                  Lwt.return { circ; exit_md = me }
+                  Lwt.return { circ; exit_md = me; refused = [] }
               | None -> attempt (n - 1)))
   in
   attempt 8
@@ -301,51 +508,32 @@ let build_circuit t ~port =
 (* guard -> middle -> [last], for a directory request to [last] itself:
    BEGIN_DIR at the last hop, as for onion-service descriptor fetches. *)
 let build_circuit_to t (last : Netdoc.relay) =
-  let c = t.consensus in
-  let g = t.guard in
-  let rec attempt n =
-    if n = 0 then Lwt.fail_with ("could not find a path to " ^ last.nickname)
-    else
-      match pick c `Middle ~exclude:[ not_ g; not_ last ] with
-      | None -> Lwt.fail_with "no middle candidates"
-      | Some mid -> (
-          let* r = three_hops t mid last in
-          match r with
-          | Some (circ, _) ->
-              Log.info (fun m -> m "circuit built: %s -> %s -> %s (directory)" g.nickname mid.nickname last.nickname);
-              Lwt.return circ
-          | None -> attempt (n - 1))
-  in
-  attempt 8
+  match ready t with
+  | Error why -> Lwt.fail_with why
+  | Ok () ->
+      let c = t.consensus in
+      let g = t.guard in
+      let rec attempt n =
+        if n = 0 then Lwt.fail_with ("could not find a path to " ^ last.nickname)
+        else
+          match pick c `Middle ~exclude:[ not_ g; not_ last; no_md t ] with
+          | None -> Lwt.fail_with "no middle candidates"
+          | Some mid -> (
+              let* r = three_hops t mid last in
+              match r with
+              | Some (circ, _) ->
+                  Log.info (fun m -> m "circuit built: %s -> %s -> %s (directory)" g.nickname mid.nickname last.nickname);
+                  Lwt.return circ
+              | None -> attempt (n - 1))
+      in
+      attempt 8
 
-let fresh t p =
-  Circuit.alive p.circ && t.net.now () -. p.circ.Circuit.created_at < t.max_dirtiness
-
-(* Get (or build) a circuit for [isolation] whose exit allows [port]. *)
-let circuit_for t ~isolation ~port =
-  Lwt_mutex.with_lock t.build_lock (fun () ->
-      let existing = Option.value ~default:[] (Hashtbl.find_opt t.pool isolation) in
-      let live = List.filter (fun p -> Circuit.alive p.circ) existing in
-      (* retire dirty circuits with no streams left *)
-      List.iter (fun p -> if not (fresh t p) && Circuit.n_streams p.circ = 0 then Lwt.async (fun () -> Circuit.destroy p.circ)) live;
-      let live = List.filter (fun p -> Circuit.alive p.circ) live in
-      Hashtbl.replace t.pool isolation live;
-      match List.find_opt (fun p -> fresh t p && Netdoc.policy_allows p.exit_md port) live with
-      | Some p -> Lwt.return p.circ
-      | None ->
-          let rec retry n =
-            Lwt.catch (fun () -> build_circuit t ~port)
-              (fun e ->
-                Log.warn (fun m -> m "circuit build failed: %s" (Printexc.to_string e));
-                if n <= 1 then Lwt.fail e else retry (n - 1))
-          in
-          let* p = retry 3 in
-          Hashtbl.replace t.pool isolation (p :: live);
-          Lwt.return p.circ)
+let fresh t p = Circuit.alive p.circ && t.net.now () -. p.circ.Circuit.created_at < t.max_dirtiness
+let n_circuits t = Hashtbl.fold (fun _ ps acc -> acc + List.length ps) t.pool 0
+let n_streams t = Hashtbl.fold (fun _ ps acc -> List.fold_left (fun a p -> a + Circuit.n_streams p.circ) acc ps) t.pool 0
 
 (* Destroy circuits past max_dirtiness that carry no streams, and drop dead
-   ones, across all isolation keys (keys are per client/port, so many are
-   never looked up again). *)
+   ones, across all isolation keys. *)
 let sweep t =
   let keys = Hashtbl.fold (fun k _ acc -> k :: acc) t.pool [] in
   List.iter
@@ -356,7 +544,86 @@ let sweep t =
       if keep = [] then Hashtbl.remove t.pool k else Hashtbl.replace t.pool k keep)
     keys
 
-let n_circuits t = Hashtbl.fold (fun _ ps acc -> acc + List.length ps) t.pool 0
+(* Make room for one more circuit: drop dead ones, then the oldest idle. *)
+let make_room t =
+  sweep t;
+  if n_circuits t >= max_circuits then begin
+    let idle =
+      Hashtbl.fold (fun k ps acc -> List.fold_left (fun a p -> if Circuit.n_streams p.circ = 0 then (k, p) :: a else a) acc ps) t.pool []
+      |> List.sort (fun (_, a) (_, b) -> compare a.circ.Circuit.created_at b.circ.Circuit.created_at)
+    in
+    match idle with
+    | (k, p) :: _ ->
+        Lwt.async (fun () -> Circuit.destroy p.circ);
+        let rest = List.filter (fun q -> q != p) (Option.value ~default:[] (Hashtbl.find_opt t.pool k)) in
+        if rest = [] then Hashtbl.remove t.pool k else Hashtbl.replace t.pool k rest
+    | [] -> ()
+  end;
+  n_circuits t < max_circuits
+
+let rec acquire_slot t =
+  if t.building < max_building then (t.building <- t.building + 1; Lwt.return_unit)
+  else let* () = Lwt_condition.wait t.slot in acquire_slot t
+
+let release_slot t =
+  t.building <- t.building - 1;
+  Lwt_condition.signal t.slot ()
+
+let build_with_retries t ~port =
+  let rec retry n =
+    Lwt.catch (fun () -> build_circuit t ~port)
+      (fun e ->
+        Log.warn (fun m -> m "circuit build failed: %s" (Printexc.to_string e));
+        if n <= 1 then Lwt.fail e else retry (n - 1))
+  in
+  retry 3
+
+let usable_for t p port = fresh t p && Netdoc.policy_allows p.exit_md port && not (List.mem port p.refused)
+
+(* Get (or build) a circuit for [isolation] whose exit allows [port].
+   Lookups never wait for builds; builds for the same key and port are
+   shared; at most [max_building] run at once and [max_waiting] wait. *)
+let circuit_for t ~isolation ~port =
+  match ready t with
+  | Error why -> Lwt.fail_with why
+  | Ok () -> (
+      let existing = Option.value ~default:[] (Hashtbl.find_opt t.pool isolation) in
+      match List.find_opt (fun p -> usable_for t p port) existing with
+      | Some p -> Lwt.return p
+      | None -> (
+          let key = isolation ^ "\000" ^ string_of_int port in
+          match Hashtbl.find_opt t.inflight key with
+          | Some pending -> pending
+          | None ->
+              if t.waiting >= max_waiting then Lwt.fail_with "too many circuits waiting to be built"
+              else begin
+                let result, u = Lwt.wait () in
+                Hashtbl.replace t.inflight key result;
+                t.waiting <- t.waiting + 1;
+                Lwt.async (fun () ->
+                    Lwt.finalize
+                      (fun () ->
+                        Lwt.catch
+                          (fun () ->
+                            let* () = acquire_slot t in
+                            let* p = Lwt.finalize (fun () -> build_with_retries t ~port) (fun () -> release_slot t; Lwt.return_unit) in
+                            if make_room t then begin
+                              let live = List.filter (fun q -> Circuit.alive q.circ) (Option.value ~default:[] (Hashtbl.find_opt t.pool isolation)) in
+                              Hashtbl.replace t.pool isolation (p :: live);
+                              Lwt.wakeup_later u p
+                            end
+                            else begin
+                              Lwt.async (fun () -> Circuit.destroy p.circ);
+                              Lwt.wakeup_later_exn u (Failure "too many circuits")
+                            end;
+                            Lwt.return_unit)
+                          (fun e -> Lwt.wakeup_later_exn u e; Lwt.return_unit))
+                      (fun () ->
+                        t.waiting <- t.waiting - 1;
+                        Hashtbl.remove t.inflight key;
+                        Lwt.return_unit));
+                result
+              end))
 
 let rec janitor t =
   let* () = t.net.sleep 60. in
@@ -364,17 +631,22 @@ let rec janitor t =
   janitor t
 
 let connect t ?(isolation = "") ~host ~port () =
-  let rec go n =
-    let* circ = circuit_for t ~isolation ~port in
-    Lwt.catch (fun () -> Circuit.connect circ ~host ~port)
-      (fun e ->
-        match e with
-        | Circuit.Circuit_closed _ when n > 1 -> go (n - 1)
-        | Circuit.Stream_error r when n > 1 && (r = "END EXITPOLICY" || r = "timeout") -> go (n - 1)
-        | e -> Lwt.fail e)
-  in
-  go 3
+  if n_streams t >= max_streams then Lwt.fail_with "too many open streams"
+  else
+    let rec go n =
+      let* p = circuit_for t ~isolation ~port in
+      Lwt.catch (fun () -> Circuit.connect p.circ ~host ~port)
+        (fun e ->
+          match e with
+          | Circuit.Circuit_closed _ when n > 1 -> go (n - 1)
+          | Circuit.Stream_error r when n > 1 && (r = "END EXITPOLICY" || r = "timeout") ->
+              (* not this circuit again for this port: the retry gets another exit *)
+              p.refused <- port :: p.refused;
+              go (n - 1)
+          | e -> Lwt.fail e)
+    in
+    go 3
 
 let resolve t ?(isolation = "") host =
-  let* circ = circuit_for t ~isolation ~port:443 in
-  Circuit.resolve circ host
+  let* p = circuit_for t ~isolation ~port:443 in
+  Circuit.resolve p.circ host
