@@ -67,34 +67,144 @@ end
 module TT = Tcp.Flow.Make (Term_ip)
 
 (* ---- virtual address mapping for names (AutomapHostsOnResolve-style) ---- *)
+
+(* One entry per (client, name). Addresses are drawn at random from
+   10.192.0.0/10, as C tor does, so an address says nothing about other
+   mappings, and a client can use only its own. (Every qube behind fw-tor
+   arrives with fw-tor's address, so those still share one table.) At most
+   [cap] entries; when full, the least recently used eighth goes. *)
 module Automap = struct
   let base = Ipaddr.V4.of_string_exn "10.192.0.0"
   let size = 1 lsl 22 (* 10.192.0.0/10 *)
   let prefix = Ipaddr.V4.Prefix.make 10 base
 
-  type t = { by_name : (string, Ipaddr.V4.t) Hashtbl.t; by_ip : (Ipaddr.V4.t, string) Hashtbl.t; mutable next : int }
+  type entry = { client : Ipaddr.V4.t; name : string; ip : Ipaddr.V4.t; mutable used : int }
+  type t = { by_name : (string, entry) Hashtbl.t; by_ip : (Ipaddr.V4.t, entry) Hashtbl.t; cap : int; mutable tick : int }
 
-  let create () = { by_name = Hashtbl.create 256; by_ip = Hashtbl.create 256; next = 1 + Tor.Wire.random_int (size - 2) }
-
+  let create ?(cap = 8192) () = { by_name = Hashtbl.create 256; by_ip = Hashtbl.create 256; cap; tick = 0 }
+  let length t = Hashtbl.length t.by_ip
+  let key client name = Ipaddr.V4.to_string client ^ "/" ^ name
   let ip_of_index i = Ipaddr.V4.of_int32 (Int32.add (Ipaddr.V4.to_int32 base) (Int32.of_int i))
+  let touch t e = t.tick <- t.tick + 1; e.used <- t.tick
 
-  let map t name =
-    match Hashtbl.find_opt t.by_name name with
-    | Some ip -> ip
+  let remove t e =
+    Hashtbl.remove t.by_ip e.ip;
+    Hashtbl.remove t.by_name (key e.client e.name)
+
+  let evict t =
+    let all = Hashtbl.fold (fun _ e acc -> e :: acc) t.by_ip [] in
+    let sorted = List.sort (fun a b -> compare a.used b.used) all in
+    List.iteri (fun i e -> if i < max 1 (t.cap / 8) then remove t e) sorted
+
+  let rec fresh_ip t n =
+    let ip = ip_of_index (1 + Tor.Wire.random_int (size - 2)) in
+    if Hashtbl.mem t.by_ip ip && n > 0 then fresh_ip t (n - 1) else ip
+
+  let map t ~client name =
+    match Hashtbl.find_opt t.by_name (key client name) with
+    | Some e -> touch t e; e.ip
     | None ->
-        let ip = ip_of_index t.next in
-        t.next <- (if t.next + 1 >= size - 1 then 1 else t.next + 1);
-        (match Hashtbl.find_opt t.by_ip ip with Some old -> Hashtbl.remove t.by_name old | None -> ());
-        Hashtbl.replace t.by_name name ip;
-        Hashtbl.replace t.by_ip ip name;
+        if Hashtbl.length t.by_ip >= t.cap then evict t;
+        let ip = fresh_ip t 64 in
+        (match Hashtbl.find_opt t.by_ip ip with Some old -> remove t old | None -> ());
+        let e = { client; name; ip; used = 0 } in
+        touch t e;
+        Hashtbl.replace t.by_name (key client name) e;
+        Hashtbl.replace t.by_ip ip e;
         ip
 
-  let lookup t ip = Hashtbl.find_opt t.by_ip ip
+  let lookup t ~client ip =
+    match Hashtbl.find_opt t.by_ip ip with
+    | Some e when Ipaddr.V4.compare e.client client = 0 -> touch t e; Some e.name
+    | _ -> None
+
+  let forget_client t client =
+    Hashtbl.fold (fun _ e acc -> if Ipaddr.V4.compare e.client client = 0 then e :: acc else acc) t.by_ip []
+    |> List.iter (remove t)
 end
+
+(* ---- hosts a client may ask for ---- *)
+
+(* Like C tor's default ClientRejectInternalAddresses: never ask an exit to
+   connect to a private, loopback, link-local, CGNAT, multicast, reserved or
+   documentation address. Our own virtual range (inside 10/8) is mapped
+   before this check. *)
+let internal_v4 =
+  List.map Ipaddr.V4.Prefix.of_string_exn
+    [ "0.0.0.0/8"; "10.0.0.0/8"; "100.64.0.0/10"; "127.0.0.0/8"; "169.254.0.0/16"; "172.16.0.0/12";
+      "192.0.0.0/24"; "192.0.2.0/24"; "192.168.0.0/16"; "198.18.0.0/15"; "198.51.100.0/24"; "203.0.113.0/24";
+      "224.0.0.0/4"; "240.0.0.0/4" ]
+
+let internal_ip4 ip = List.exists (Ipaddr.V4.Prefix.mem ip) internal_v4
+
+let internal_v6 =
+  List.map Ipaddr.V6.Prefix.of_string_exn
+    [ "::/128"; "::1/128"; "100::/64"; "2001:db8::/32"; "fc00::/7"; "fe80::/10"; "fec0::/10"; "ff00::/8" ]
+
+(* IPv4 inside an IPv6 address: mapped, compatible, NAT64, 6to4 *)
+let embedded_v4 ip =
+  let o = Ipaddr.V6.to_octets ip in
+  let v4 at = Ipaddr.V4.of_octets_exn (String.sub o at 4) in
+  let starts p = Ipaddr.V6.Prefix.mem ip (Ipaddr.V6.Prefix.of_string_exn p) in
+  if starts "::ffff:0:0/96" || starts "::/96" || starts "64:ff9b::/96" then Some (v4 12)
+  else if starts "2002::/16" then Some (v4 2)
+  else None
+
+let internal_ip6 ip =
+  List.exists (Ipaddr.V6.Prefix.mem ip) internal_v6
+  || match embedded_v4 ip with Some v4 -> internal_ip4 v4 | None -> false
+
+(* A host name: lowercase, no trailing dot, labels of 1-63 letters, digits,
+   '-' or '_', at most 253 bytes. Anything else (NUL, ':', spaces, ...) is
+   refused, so the exit connects to exactly the host and port we mean. *)
+let clean_name s =
+  let s = String.lowercase_ascii s in
+  let n = String.length s in
+  let s = if n > 1 && s.[n - 1] = '.' then String.sub s 0 (n - 1) else s in
+  let label_ok l =
+    let k = String.length l in
+    k >= 1 && k <= 63 && String.for_all (fun c -> (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '-' || c = '_') l
+  in
+  if String.length s >= 1 && String.length s <= 253 && List.for_all label_ok (String.split_on_char '.' s) then Some s
+  else None
+
+(* 127.1, 0x7f.0.0.1, 2130706433: IP spellings that are not a plain dotted
+   quad. No real name looks like this (top-level domains are not numeric). *)
+let numeric_spelling name =
+  let hexdigit c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') in
+  List.for_all
+    (fun l ->
+      String.for_all (fun c -> c >= '0' && c <= '9') l
+      || (String.length l >= 2 && String.sub l 0 2 = "0x" && String.for_all hexdigit (String.sub l 2 (String.length l - 2))))
+    (String.split_on_char '.' name)
+
+(* The one check every host passes before it goes to an exit, after any
+   virtual address was mapped back to its name: Ok host to use, or why not. *)
+let acceptable_host host =
+  let n = String.length host in
+  if n >= 2 && host.[0] = '[' && host.[n - 1] = ']' then
+    match Ipaddr.V6.of_string (String.sub host 1 (n - 2)) with
+    | Ok ip -> if internal_ip6 ip then Error "internal address" else Ok ("[" ^ Ipaddr.V6.to_string ip ^ "]")
+    | Error _ -> Error "not an IPv6 address"
+  else
+    match clean_name host with
+    | None -> Error "not a valid host name"
+    | Some name -> (
+        match Ipaddr.V4.of_string name with
+        | Ok ip when Ipaddr.V4.to_string ip = name -> if internal_ip4 ip then Error "internal address" else Ok name
+        | _ ->
+            if numeric_spelling name then Error "unusual spelling of an address"
+            else if name = "localhost" || String.ends_with ~suffix:".localhost" name then Error "internal address"
+            else if name = "onion" || String.ends_with ~suffix:".onion" name then
+              Error "onion services are not supported (not sent to an exit)"
+            else Ok name)
+
+(* For callers that only need the yes/no. *)
+let internal_host host = Result.is_error (acceptable_host host)
 
 (* ---- DNS ---- *)
 
-let dns_answer automap query =
+let dns_answer automap ~client query =
   match Dns.Packet.decode query with
   | Error _ -> None
   | Ok pkt -> (
@@ -106,24 +216,26 @@ let dns_answer automap query =
             let p = Dns.Packet.create (fst pkt.header, flags) pkt.question data in
             Some (fst (Dns.Packet.encode `Udp p))
           in
-          let sname = String.lowercase_ascii (Domain_name.to_string name) in
-          if sname = "onion" || String.ends_with ~suffix:".onion" sname then
-            (* onion services are not implemented in this prototype *)
-            reply (`Rcode_error (Dns.Rcode.NXDomain, Dns.Opcode.Query, None))
-          else (
-            match qtype with
-            | `K (Dns.Rr_map.K Dns.Rr_map.A) ->
-                let ip = Automap.map automap sname in
-                let answer = Dns.Name_rr_map.singleton name Dns.Rr_map.A (60l, Ipaddr.V4.Set.singleton ip) in
-                reply (`Answer (answer, Dns.Name_rr_map.empty))
-            | _ -> reply (`Answer (Dns.Name_rr_map.empty, Dns.Name_rr_map.empty)) (* NODATA, e.g. AAAA *))
+          let nxdomain () = reply (`Rcode_error (Dns.Rcode.NXDomain, Dns.Opcode.Query, None)) in
+          (match clean_name (Domain_name.to_string name) with
+          | None -> nxdomain () (* NUL, ':' and the like: no mapping *)
+          | Some sname when sname = "onion" || String.ends_with ~suffix:".onion" sname ->
+              (* onion services are not implemented in this prototype *)
+              nxdomain ()
+          | Some sname -> (
+              match qtype with
+              | `K (Dns.Rr_map.K Dns.Rr_map.A) ->
+                  let ip = Automap.map automap ~client sname in
+                  let answer = Dns.Name_rr_map.singleton name Dns.Rr_map.A (60l, Ipaddr.V4.Set.singleton ip) in
+                  reply (`Answer (answer, Dns.Name_rr_map.empty))
+              | _ -> reply (`Answer (Dns.Name_rr_map.empty, Dns.Name_rr_map.empty)) (* NODATA, e.g. AAAA *)))
       | _ -> None)
 
 (* The complete IPv4+UDP packet answering a client's DNS query [ip]/[udp],
    as a fill function for Ethernet write (returns the packet length). The
    reply comes from the address the client asked (ip.dst). *)
 let dns_reply automap ~(ip : Ipv4_packet.t) ~(udp : Udp_packet.t) query =
-  match dns_answer automap query with
+  match dns_answer automap ~client:ip.src query with
   | None -> None
   | Some reply ->
       let payload = Cstruct.of_string reply in
@@ -142,69 +254,115 @@ let dns_reply automap ~(ip : Ipv4_packet.t) ~(udp : Udp_packet.t) query =
           20 + total)
 
 (* Register a listener the first time a SYN for a port shows up, then feed
-   the segment to the terminating TCP stack. *)
-let tcp_input tcp listening ~on_flow ~src ~dst seg =
+   the segment to the terminating TCP stack. [admit] is asked for every new
+   connection attempt (a SYN without ACK); a refused one is dropped, so the
+   client retries later. *)
+let tcp_input ?(admit = fun () -> true) tcp listening ~on_flow ~src ~dst seg =
   if Cstruct.length seg >= 14 then begin
     let port = Cstruct.BE.get_uint16 seg 2 in
-    let syn = Cstruct.get_uint8 seg 13 land 0x02 <> 0 in
-    if syn && not (Hashtbl.mem listening port) then begin
-      Hashtbl.replace listening port ();
-      TT.listen tcp ~port on_flow
-    end;
-    TT.input tcp ~src ~dst seg
+    let flags = Cstruct.get_uint8 seg 13 in
+    let syn = flags land 0x02 <> 0 and ack = flags land 0x10 <> 0 in
+    if syn && (not ack) && not (admit ()) then Lwt.return_unit
+    else begin
+      if syn && not (Hashtbl.mem listening port) then begin
+        Hashtbl.replace listening port ();
+        TT.listen tcp ~port on_flow
+      end;
+      TT.input tcp ~src ~dst seg
+    end
   end
   else Lwt.return_unit
 
 (* ---- TCP -> Tor: what clients.ml does with each terminated flow ---- *)
 
+(* Limits for a 96 MB unikernel, totals over all clients (every qube behind
+   fw-tor arrives with fw-tor's address). Each half-open connection costs
+   about 6 KB in the TCP stack until it times out, so new ones are rate
+   limited; established ones are capped. *)
+let max_flows = 512
+let syn_rate = 20. (* new connections per second *)
+let syn_burst = 100.
+let socks_timeout = 30.
+
+type bucket = { rate : float; burst : float; mutable tokens : float; mutable last : float }
+
+let take b now =
+  let tokens = Float.min b.burst (b.tokens +. ((now -. b.last) *. b.rate)) in
+  b.last <- now;
+  if tokens >= 1. then (b.tokens <- tokens -. 1.; true) else (b.tokens <- tokens; false)
+
 type ctx = {
-  gw : Ipaddr.V4.t;             (* our own address: SOCKS lives on gw:9050 *)
-  tor : Tor.Client.t Lwt.t;     (* resolved once bootstrap succeeds *)
+  gw : Ipaddr.V4.t; (* our own address: SOCKS lives on gw:9050 *)
+  tor : Tor.Client.t Lwt.t; (* resolved once bootstrap succeeds *)
   automap : Automap.t;
+  now : unit -> float;
+  sleep : float -> unit Lwt.t;
   mutable n_streams : int;
+  mutable n_flows : int;
+  flows : (Ipaddr.V4.t, (int, unit -> unit Lwt.t) Hashtbl.t) Hashtbl.t; (* per client: open flows' close *)
+  mutable next_flow : int;
+  syn : bucket;
+  mutable log_window : float;
+  mutable log_count : int;
+  mutable suppressed : int;
 }
+
+let make_ctx ~gw ~tor ~now ~sleep =
+  { gw; tor; automap = Automap.create (); now; sleep; n_streams = 0; n_flows = 0; flows = Hashtbl.create 16;
+    next_flow = 0; syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = now () };
+    log_window = now (); log_count = 0; suppressed = 0 }
+
+let admit_syn ctx = take ctx.syn (ctx.now ())
 
 let ip_eq a b = Ipaddr.V4.compare a b = 0
 
-(* Like C tor's default ClientRejectInternalAddresses: never ask an exit to
-   connect to a private, loopback, link-local, CGNAT, multicast or reserved
-   address. Our own virtual range (inside 10/8) is mapped before this check. *)
-let internal_v4 =
-  List.map Ipaddr.V4.Prefix.of_string_exn
-    [ "0.0.0.0/8"; "10.0.0.0/8"; "100.64.0.0/10"; "127.0.0.0/8"; "169.254.0.0/16"; "172.16.0.0/12";
-      "192.168.0.0/16"; "224.0.0.0/4"; "240.0.0.0/4" ]
+(* Per-connection log lines: at most 20 a minute, client-chosen strings
+   escaped (%S), since the console is read in dom0. *)
+let note ctx msgf =
+  let now = ctx.now () in
+  if now -. ctx.log_window > 60. then begin
+    if ctx.suppressed > 0 then Log.info (fun f -> f "%d more connection messages suppressed" ctx.suppressed);
+    ctx.log_window <- now;
+    ctx.log_count <- 0;
+    ctx.suppressed <- 0
+  end;
+  if ctx.log_count < 20 then (ctx.log_count <- ctx.log_count + 1; Log.info msgf)
+  else ctx.suppressed <- ctx.suppressed + 1
 
-let internal_host host =
-  match Ipaddr.V4.of_string host with
-  | Ok ip -> List.exists (Ipaddr.V4.Prefix.mem ip) internal_v4
-  | Error _ -> (
-      let n = String.length host in
-      let bare = if n >= 2 && host.[0] = '[' && host.[n - 1] = ']' then String.sub host 1 (n - 2) else host in
-      match Ipaddr.V6.of_string bare with
-      | Ok ip -> not (Ipaddr.V6.is_global ip)
-      | Error _ ->
-          let h = String.lowercase_ascii host in
-          h = "localhost" || String.ends_with ~suffix:".localhost" h)
+(* Every flow is registered under its client, so a client that goes away
+   takes its flows (and their Tor streams) with it. *)
+let tracked ctx ~cli_ip ~close body =
+  let id = ctx.next_flow in
+  ctx.next_flow <- ctx.next_flow + 1;
+  let tbl =
+    match Hashtbl.find_opt ctx.flows cli_ip with
+    | Some t -> t
+    | None -> let t = Hashtbl.create 8 in Hashtbl.replace ctx.flows cli_ip t; t
+  in
+  Hashtbl.replace tbl id close;
+  ctx.n_flows <- ctx.n_flows + 1;
+  Lwt.finalize body (fun () ->
+      ctx.n_flows <- ctx.n_flows - 1;
+      Hashtbl.remove tbl id;
+      if Hashtbl.length tbl = 0 then Hashtbl.remove ctx.flows cli_ip;
+      Lwt.return_unit)
 
+let drop_client ctx ip =
+  Automap.forget_client ctx.automap ip;
+  match Hashtbl.find_opt ctx.flows ip with
+  | None -> Lwt.return_unit
+  | Some tbl ->
+      let closes = Hashtbl.fold (fun _ c acc -> c :: acc) tbl [] in
+      Lwt_list.iter_p (fun c -> Lwt.catch c (fun _ -> Lwt.return_unit)) closes
 
 (* Tor has no half-close: whichever side ends first ends both, as tor's own
    connection_edge_reached_eof does. Client EOF sends RELAY_END (which wakes
    [down]); the exit's END closes the client flow and stops [up] even if the
-   client never answers our FIN. *)
+   client never answers our FIN. If writing to Tor fails, [down] is
+   cancelled too, so a client that stopped reading cannot keep the splice. *)
 let splice ctx flow s =
   let stop, stopper = Lwt.wait () in
   let stopped = Lwt.map (fun () -> `Stop) stop in
-  let up =
-    let rec go () =
-      (* Lwt.choose removes its callback from [stopped] each round *)
-      let* r = Lwt.choose [ Lwt.map (fun r -> `Read r) (TT.read flow); stopped ] in
-      match r with
-      | `Read (Ok (`Data b)) -> let* () = Tor.Circuit.write s (Cstruct.to_string b) in go ()
-      | `Read (Ok `Eof | Error _) -> Tor.Circuit.close s
-      | `Stop -> Lwt.return_unit
-    in
-    go ()
-  in
   let down =
     let rec go () =
       let* d = Tor.Circuit.read s in
@@ -216,10 +374,23 @@ let splice ctx flow s =
     in
     Lwt.finalize go (fun () -> Lwt.wakeup_later stopper (); TT.close flow)
   in
+  let up =
+    let rec go () =
+      (* Lwt.choose removes its callback from [stopped] each round *)
+      let* r = Lwt.choose [ Lwt.map (fun r -> `Read r) (TT.read flow); stopped ] in
+      match r with
+      | `Read (Ok (`Data b)) -> let* () = Tor.Circuit.write s (Cstruct.to_string b) in go ()
+      | `Read (Ok `Eof | Error _) -> Tor.Circuit.close s
+      | `Stop -> Lwt.return_unit
+    in
+    Lwt.catch go (fun e -> Lwt.cancel down; let* () = Tor.Circuit.close s in Lwt.fail e)
+  in
   ctx.n_streams <- ctx.n_streams + 1;
   Lwt.finalize
     (fun () -> Lwt.catch (fun () -> Lwt.join [ up; down ]) (fun _ -> Lwt.join [ Tor.Circuit.close s; TT.close flow ]))
     (fun () -> ctx.n_streams <- ctx.n_streams - 1; Lwt.return_unit)
+
+let with_timeout ctx secs p = Lwt.pick [ p; (let* () = ctx.sleep secs in Lwt.fail_with "timeout") ]
 
 let socks_flow ctx flow ~cli_ip =
   let read () =
@@ -230,58 +401,80 @@ let socks_flow ctx flow ~cli_ip =
     let* _ = TT.write flow (Cstruct.of_string s) in
     Lwt.return_unit
   in
+  let refuse host port why =
+    note ctx (fun f -> f "socks %a -> %S:%d refused: %s" Ipaddr.V4.pp cli_ip host port why);
+    let* () = write Socks.reply_fail in
+    TT.close flow
+  in
   Lwt.catch
     (fun () ->
-      let* auth, host, port, leftover = Socks.handshake ~read ~write in
+      let* auth, host, port, leftover = with_timeout ctx socks_timeout (Socks.handshake ~read ~write) in
       let host =
-        (* allow SOCKS clients to use our virtual addresses too *)
+        (* allow SOCKS clients to use their own virtual addresses too *)
         match Ipaddr.V4.of_string host with
         | Ok ip when Ipaddr.V4.Prefix.mem ip Automap.prefix ->
-            Option.value ~default:host (Automap.lookup ctx.automap ip)
+            Option.value ~default:host (Automap.lookup ctx.automap ~client:cli_ip ip)
         | _ -> host
       in
-      if internal_host host then begin
-        Log.info (fun f -> f "socks %a -> %s:%d refused: internal address" Ipaddr.V4.pp cli_ip host port);
-        let* () = write Socks.reply_fail in
-        TT.close flow
-      end else
-      let* tor = ctx.tor in
-      Lwt.catch
-        (fun () ->
-          let* s = Tor.Client.connect tor ~isolation:(Ipaddr.V4.to_string cli_ip ^ auth) ~host ~port () in
-          let* () = write Socks.reply_ok in
-          let* () = if leftover <> "" then Tor.Circuit.write s leftover else Lwt.return_unit in
-          splice ctx flow s)
-        (fun e ->
-          Log.info (fun f -> f "socks %a -> %s:%d failed: %s" Ipaddr.V4.pp cli_ip host port (Printexc.to_string e));
-          let* () = write Socks.reply_fail in
-          TT.close flow))
+      match acceptable_host host, Lwt.state ctx.tor with
+      | Error why, _ -> refuse host port why
+      | Ok _, (Lwt.Sleep | Lwt.Fail _) -> refuse host port "Tor is not ready yet"
+      | Ok host, Lwt.Return tor -> (
+          let* r =
+            Lwt.catch
+              (fun () -> Lwt.map Result.ok (Tor.Client.connect tor ~isolation:(Ipaddr.V4.to_string cli_ip ^ auth) ~host ~port ()))
+              (fun e -> Lwt.return (Error e))
+          in
+          match r with
+          | Error e -> refuse host port (Printexc.to_string e)
+          | Ok s ->
+              (* after the success reply, a failure ends the stream and the flow, nothing more is written *)
+              let* () = write Socks.reply_ok in
+              Lwt.catch
+                (fun () ->
+                  let* () = if leftover <> "" then Tor.Circuit.write s leftover else Lwt.return_unit in
+                  splice ctx flow s)
+                (fun _ -> let* () = Tor.Circuit.close s in TT.close flow)))
     (fun e ->
-      Log.info (fun f -> f "socks %a: %s" Ipaddr.V4.pp cli_ip (Printexc.to_string e));
+      note ctx (fun f -> f "socks %a: %s" Ipaddr.V4.pp cli_ip (Printexc.to_string e));
       TT.close flow)
 
 let on_flow ctx flow =
   let dst_ip, dst_port = TT.src flow in
   let cli_ip, _ = TT.dst flow in
-  if ip_eq dst_ip ctx.gw && dst_port = Socks.port then socks_flow ctx flow ~cli_ip else
-  let host =
-    if Ipaddr.V4.Prefix.mem dst_ip Automap.prefix then Automap.lookup ctx.automap dst_ip
-    else if internal_host (Ipaddr.V4.to_string dst_ip) then None
-    else Some (Ipaddr.V4.to_string dst_ip)
-  in
-  match host with
-  | None ->
-      Log.info (fun f -> f "%a: unmapped virtual or internal address %a, closing" Ipaddr.V4.pp cli_ip Ipaddr.V4.pp dst_ip);
-      TT.close flow
-  | Some host ->
-      Lwt.catch
-        (fun () ->
-          let* tor = ctx.tor in
-          (* torrc parity: TransPort ... IsolateClientAddr IsolateDestPort *)
-          let isolation = Printf.sprintf "%s/%d" (Ipaddr.V4.to_string cli_ip) dst_port in
-          let* s = Tor.Client.connect tor ~isolation ~host ~port:dst_port () in
-          Log.debug (fun f -> f "%a -> %s:%d" Ipaddr.V4.pp cli_ip host dst_port);
-          splice ctx flow s)
-        (fun e ->
-          Log.info (fun f -> f "%a -> %s:%d failed: %s" Ipaddr.V4.pp cli_ip host dst_port (Printexc.to_string e));
-          TT.close flow)
+  if ctx.n_flows >= max_flows then begin
+    note ctx (fun f -> f "%a: too many open connections, refusing one" Ipaddr.V4.pp cli_ip);
+    TT.close flow
+  end
+  else if ip_eq dst_ip ctx.gw && dst_port = Socks.port then
+    tracked ctx ~cli_ip ~close:(fun () -> TT.close flow) (fun () -> socks_flow ctx flow ~cli_ip)
+  else
+    match Lwt.state ctx.tor with
+    | Lwt.Sleep | Lwt.Fail _ ->
+        (* not parked until Tor is ready: refused now, the client retries *)
+        TT.close flow
+    | Lwt.Return tor ->
+        tracked ctx ~cli_ip ~close:(fun () -> TT.close flow) (fun () ->
+              let host =
+                if Ipaddr.V4.Prefix.mem dst_ip Automap.prefix then
+                  match Automap.lookup ctx.automap ~client:cli_ip dst_ip with
+                  | Some name -> acceptable_host name
+                  | None -> Error "unmapped virtual address"
+                else if internal_ip4 dst_ip then Error "internal address"
+                else Ok (Ipaddr.V4.to_string dst_ip)
+              in
+              match host with
+              | Error why ->
+                  note ctx (fun f -> f "%a -> %a:%d refused: %s" Ipaddr.V4.pp cli_ip Ipaddr.V4.pp dst_ip dst_port why);
+                  TT.close flow
+              | Ok host ->
+                  Lwt.catch
+                    (fun () ->
+                      (* torrc parity: TransPort ... IsolateClientAddr IsolateDestPort *)
+                      let isolation = Printf.sprintf "%s/%d" (Ipaddr.V4.to_string cli_ip) dst_port in
+                      let* s = Tor.Client.connect tor ~isolation ~host ~port:dst_port () in
+                      Log.debug (fun f -> f "%a -> %S:%d" Ipaddr.V4.pp cli_ip host dst_port);
+                      splice ctx flow s)
+                    (fun e ->
+                      note ctx (fun f -> f "%a -> %S:%d failed: %s" Ipaddr.V4.pp cli_ip host dst_port (Printexc.to_string e));
+                      TT.close flow))

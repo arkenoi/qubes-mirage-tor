@@ -50,10 +50,11 @@ type t = {
 }
 
 let status t =
-  Printf.sprintf "clients=%d open-streams=%d mapped-names=%d" (Ipaddr.V4.Map.cardinal t.clients) t.ctx.n_streams
-    (Hashtbl.length t.ctx.automap.Term.Automap.by_name)
+  Printf.sprintf "clients=%d open-streams=%d open-flows=%d mapped-names=%d" (Ipaddr.V4.Map.cardinal t.clients)
+    t.ctx.n_streams t.ctx.n_flows (Term.Automap.length t.ctx.automap)
 
-let tcp_input t ~src ~dst seg = Term.tcp_input t.tcp t.listening ~on_flow:(Term.on_flow t.ctx) ~src ~dst seg
+let tcp_input t ~src ~dst seg =
+  Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx) t.tcp t.listening ~on_flow:(Term.on_flow t.ctx) ~src ~dst seg
 
 let udp_input t client (ip : Ipv4_packet.t) seg =
   match Udp_packet.Unmarshal.of_cstruct seg with
@@ -76,6 +77,7 @@ let ipv4_input t client payload =
       | Ok (ip, seg) ->
           if not (ip_eq ip.src client.ip) then Lwt.return_unit (* spoofed *)
           else if ip.off land 0x3fff <> 0 then Lwt.return_unit (* fragments: unsupported *)
+          else if Cstruct.length ip.options > 0 then Lwt.return_unit (* IP options: not accepted *)
           else if ip.proto = 6 then tcp_input t ~src:ip.src ~dst:ip.dst seg
           else if ip.proto = 17 then udp_input t client ip seg
           else Lwt.return_unit)
@@ -96,33 +98,53 @@ let arp_input client payload =
         (fun _ -> Lwt.return_unit)
   | Ok _ -> Lwt.return_unit
 
+(* The cleanup is registered before anything is awaited, so a vif that goes
+   away while its backend is still connecting is not added afterwards; and
+   it removes only this client, never a newer one with the same address. *)
 let add_client t (vif : Dao.ClientVif.t) ip cleanup =
+  let gone = ref false and added = ref None and listener = ref None in
+  Cleanup.on_cleanup cleanup (fun () ->
+      gone := true;
+      Option.iter Lwt.cancel !listener;
+      (match !added with
+       | Some client ->
+           t.clients <-
+             Ipaddr.V4.Map.update ip (function Some c when c == client -> None | other -> other) t.clients;
+           Lwt.async (fun () -> Term.drop_client t.ctx ip);
+           Log.info (fun f -> f "client %s gone" client.name)
+       | None -> ()));
   let* backend = Netback.make ~domid:vif.domid ~device_id:vif.device_id in
   let* eth = ClientEth.connect backend in
-  let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip } in
-  t.clients <- Ipaddr.V4.Map.add ip client t.clients;
-  Log.info (fun f -> f "client %s connected" client.name);
-  let listener =
-    Lwt.catch
-      (fun () ->
-        let* _ =
-          Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
-              match Ethernet.Packet.of_cstruct frame with
-              | Error _ -> Lwt.return_unit
-              | Ok (eth, payload) -> (
-                  match eth.Ethernet.Packet.ethertype with
-                  | `ARP -> arp_input client payload
-                  | `IPv4 -> ipv4_input t client payload
-                  | `IPv6 -> Lwt.return_unit))
-        in
-        Lwt.return_unit)
-      (function Lwt.Canceled -> Lwt.return_unit | e -> Log.warn (fun f -> f "%s: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
-  in
-  Cleanup.on_cleanup cleanup (fun () ->
-      Lwt.cancel listener;
-      t.clients <- Ipaddr.V4.Map.remove ip t.clients;
-      Log.info (fun f -> f "client %s gone" client.name));
-  Lwt.return_unit
+  if !gone then Lwt.return_unit
+  else begin
+    let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip } in
+    t.clients <- Ipaddr.V4.Map.add ip client t.clients;
+    added := Some client;
+    Log.info (fun f -> f "client %s connected" client.name);
+    (* one bad frame must not end the listener or the VM *)
+    let on_frame frame =
+      Lwt.catch
+        (fun () ->
+          match Ethernet.Packet.of_cstruct frame with
+          | Error _ -> Lwt.return_unit
+          | Ok (eth, payload) -> (
+              match eth.Ethernet.Packet.ethertype with
+              | `ARP -> arp_input client payload
+              | `IPv4 -> ipv4_input t client payload
+              | `IPv6 -> Lwt.return_unit))
+        (fun e -> Log.warn (fun f -> f "%s: frame: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
+    in
+    listener :=
+      Some
+        (Lwt.catch
+           (fun () ->
+             let* _ = Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet on_frame in
+             Lwt.return_unit)
+           (function
+             | Lwt.Canceled -> Lwt.return_unit
+             | e -> Log.warn (fun f -> f "%s: %s" client.name (Printexc.to_string e)); Lwt.return_unit));
+    Lwt.return_unit
+  end
 
 let watch t =
   let known : Cleanup.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
@@ -147,7 +169,10 @@ let create ~gw ~dns_ips ~tor =
   let* tcp = Term.TT.connect term in
   let t =
     { gw; dns_ips; clients = Ipaddr.V4.Map.empty; term; tcp; listening = Hashtbl.create 16;
-      ctx = { Term.gw; tor; automap = Term.Automap.create (); n_streams = 0 } }
+      ctx =
+        Term.make_ctx ~gw ~tor
+          ~now:(fun () -> Ptime.to_float_s (Mirage_ptime.now ()))
+          ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)) }
   in
   term.lookup <- (fun ip -> Option.map (fun c -> send_ipv4 c) (Ipaddr.V4.Map.find_opt ip t.clients));
   Lwt.return t

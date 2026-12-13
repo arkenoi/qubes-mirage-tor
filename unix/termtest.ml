@@ -83,7 +83,7 @@ let contains s sub =
 
 let dns automap q =
   let p = Dns.Packet.create (0x1234, Dns.Packet.Flags.singleton `Recursion_desired) q `Query in
-  match Term.dns_answer automap (fst (Dns.Packet.encode `Udp p)) with
+  match Term.dns_answer automap ~client:cli_ip (fst (Dns.Packet.encode `Udp p)) with
   | None -> fail "no DNS reply"
   | Some r -> ( match Dns.Packet.decode r with Ok p -> p | Error _ -> fail "undecodable DNS reply")
 
@@ -102,7 +102,7 @@ let test_dns () =
   let am = Term.Automap.create () in
   let ip = resolve am "Example.COM" in
   if not (Ipaddr.V4.Prefix.mem ip Term.Automap.prefix) then fail "mapped outside 10.192/10: %s" (pp_ip ip);
-  if Term.Automap.lookup am ip <> Some "example.com" then fail "reverse lookup";
+  if Term.Automap.lookup am ~client:cli_ip ip <> Some "example.com" then fail "reverse lookup";
   if resolve am "example.com" <> ip then fail "mapping not stable";
   if resolve am "example.org" = ip then fail "two names, one address";
   let aaaa = Domain_name.of_string_exn "example.com" in
@@ -178,7 +178,7 @@ let test_termination () =
   Lwt.return_unit
 
 let test_unknown_virtual () =
-  let ctx = { Term.gw; tor = fst (Lwt.wait ()); automap = Term.Automap.create (); n_streams = 0 } in
+  let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep in
   let* c = pair ~on_flow:(Term.on_flow ctx) in
   let closed ip port =
     let* f = connect c (Ipaddr.V4.of_string_exn ip) port in
@@ -203,6 +203,54 @@ let test_unknown_virtual () =
   in
   let* () = Lwt_list.iter_s socks_refused [ "127.0.0.1"; "10.137.0.1"; "localhost"; "[::1]"; "[fe80::1]" ] in
   pass "unmapped virtual and internal addresses (RFC1918, loopback, link-local, CGNAT; SOCKS too) refused without touching Tor";
+  Lwt.return_unit
+
+(* The host gate, the automap and the SOCKS key, without Tor. *)
+let test_hosts () =
+  let refused =
+    [ "127.0.0.1"; "127.1"; "0x7f.0.0.1"; "2130706433"; "0177.0.0.1"; "localhost."; "x.localhost"; "192.0.2.1";
+      "198.18.0.1"; "[::1]"; "[fd00::1]"; "[::ffff:127.0.0.1]"; "[64:ff9b::a00:1]"; "[2002:7f00:1::]"; "[fe80::1]";
+      "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"; "evil.example:25"; "evil.example\000x";
+      "has space.example"; String.make 254 'a' ]
+  in
+  List.iter (fun h -> if Result.is_ok (Term.acceptable_host h) then fail "host %S was accepted" h) refused;
+  let accepted = [ ("Example.COM.", "example.com"); ("8.8.8.8", "8.8.8.8"); ("[2001:4860:4860::8888]", "[2001:4860:4860::8888]"); ("a_b-c.example", "a_b-c.example") ] in
+  List.iter (fun (h, want) -> if Term.acceptable_host h <> Ok want then fail "host %S not accepted as %S" h want) accepted;
+  (* automap: per client, random, bounded *)
+  let am = Term.Automap.create ~cap:64 () in
+  let other = Ipaddr.V4.of_string_exn "10.137.0.51" in
+  let a = Term.Automap.map am ~client:cli_ip "one.example" and b = Term.Automap.map am ~client:cli_ip "two.example" in
+  if Term.Automap.lookup am ~client:other a <> None then fail "another client can use a mapping";
+  if Term.Automap.map am ~client:other "one.example" = a then fail "two clients share an address";
+  if Int32.(abs (sub (Ipaddr.V4.to_int32 b) (Ipaddr.V4.to_int32 a))) = 1l then fail "addresses look sequential";
+  for i = 1 to 200 do ignore (Term.Automap.map am ~client:cli_ip (Printf.sprintf "n%d.example" i)) done;
+  if Term.Automap.length am > 64 then fail "automap grew to %d past its cap" (Term.Automap.length am);
+  let last = Term.Automap.map am ~client:cli_ip "n200.example" in
+  if Term.Automap.lookup am ~client:cli_ip last <> Some "n200.example" then fail "the newest mapping was evicted";
+  Term.Automap.forget_client am cli_ip;
+  if Term.Automap.lookup am ~client:cli_ip last <> None then fail "forget_client left a mapping";
+  (* DNS: a label with NUL and ':' gets no mapping *)
+  (match Domain_name.of_strings [ "evil"; "example:25\000x" ] with
+   | Ok name -> (
+       match (dns am (Dns.Packet.Question.create name Dns.Rr_map.A)).data with
+       | `Rcode_error (Dns.Rcode.NXDomain, _, _) -> ()
+       | _ -> fail "a name with NUL and ':' was mapped")
+   | Error _ -> ());
+  (* SOCKS isolation key: ("a:b","c") and ("a","b:c") differ *)
+  let key user pass =
+    let bytes =
+      Printf.sprintf "\005\001\002\001%c%s%c%s\005\001\000\003\011example.com\000\080" (Char.chr (String.length user)) user
+        (Char.chr (String.length pass)) pass
+    in
+    let fed = ref false in
+    let read () = if !fed then Lwt.return_none else (fed := true; Lwt.return_some (Cstruct.of_string bytes)) in
+    let* auth, _, _, _ = Socks.handshake ~read ~write:(fun _ -> Lwt.return_unit) in
+    Lwt.return auth
+  in
+  let* k1 = key "a:b" "c" in
+  let* k2 = key "a" "b:c" in
+  if k1 = k2 then fail "SOCKS keys collide";
+  pass "host gate (numeric spellings, internal v4/v6 incl. embedded v4, .onion, NUL/':'), automap per client/random/bounded, SOCKS key";
   Lwt.return_unit
 
 (* ---- live tests ---- *)
@@ -252,8 +300,20 @@ let socks_get c host port =
 
 let test_live () =
   let* tor = Hostnet.client () in
-  let ctx = { Term.gw; tor = Lwt.return tor; automap = Term.Automap.create (); n_streams = 0 } in
+  let ctx = Term.make_ctx ~gw ~tor:(Lwt.return tor) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep in
   let* c = pair ~on_flow:(Term.on_flow ctx) in
+  (* names that DNS maps but that point inside: refused when dialled, no stream *)
+  let* () =
+    Lwt_list.iter_s
+      (fun name ->
+        let ip = resolve ctx.automap name in
+        let* f = connect c ip 80 in
+        let* r = timeout 10. (recv f) in
+        if r <> "" || ctx.n_streams <> 0 then fail "%s via DNS was not refused" name;
+        Lwt.return_unit)
+      [ "localhost"; "127.0.0.1"; "192.168.1.1" ]
+  in
+  pass "names mapped by DNS that point inside (localhost, 127.0.0.1, 192.168.1.1) refused when dialled";
   let ip = resolve ctx.automap "example.com" in
   let* r = timeout 120. (http_get c ip "example.com") in
   if not (contains r "200 OK" && contains r "Example Domain") then fail "transparent HTTP: %S" (String.sub r 0 (min 200 (String.length r)));
@@ -295,6 +355,7 @@ let () =
     let* () = test_dns_packet () in
     let* () = test_termination () in
     let* () = test_unknown_virtual () in
+    let* () = test_hosts () in
     if live then test_live () else Lwt.return_unit
   in
   let code =
