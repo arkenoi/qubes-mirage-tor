@@ -83,6 +83,11 @@ let parse_consensus text =
     | None -> failwith "no signatures"
   in
   let signed = String.sub text 0 signed_end in
+  (* Only the signed span is consensus content. It ends with the keyword of
+     the first signature line, so the content is everything before that line;
+     after it, nothing but signatures may follow. *)
+  let body_end = signed_end - String.length "directory-signature " in
+  let body = String.sub text 0 body_end and tail = String.sub text body_end (String.length text - body_end) in
   let va = ref 0. and fu = ref 0. and vu = ref 0. in
   let relays = ref [] and weights = ref [] and params = ref [] and sigs = ref [] in
   let cur = ref None in
@@ -112,8 +117,16 @@ let parse_consensus text =
             go rest
         | [ "m"; d ] -> (match !cur with Some r -> cur := Some { r with md_digest = Wire.b64_decode d } | None -> ()); go rest
         | "directory-footer" :: _ -> push (); go rest
+        | _ -> go rest)
+  in
+  go (lines body);
+  push ();
+  let rec signatures = function
+    | [] -> ()
+    | l :: rest -> (
+        match words l with
+        | [] -> signatures rest
         | "directory-signature" :: args ->
-            push ();
             let alg, identity, skd =
               match args with
               | [ a; i; k ] -> (a, i, k)
@@ -123,11 +136,10 @@ let parse_consensus text =
             let body, rest = pem_body rest in
             sigs := { alg; identity = String.uppercase_ascii identity;
                       signing_key_digest = String.uppercase_ascii skd; sig_ = body } :: !sigs;
-            go rest
-        | _ -> go rest)
+            signatures rest
+        | _ -> failwith "consensus: unsigned content after the signatures")
   in
-  go (lines text);
-  push ();
+  signatures (lines tail);
   { valid_after = !va; fresh_until = !fu; valid_until = !vu;
     relays = Array.of_list (List.rev !relays); weights = !weights; params = !params;
     digest_sha256 = Crypto.sha256 signed; digest_sha1 = Crypto.sha1 signed;
