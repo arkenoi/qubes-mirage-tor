@@ -11,7 +11,7 @@ Debian qube running C tor) in the `fw-tor` chain:
 > (see [Fingerprinting](#what-it-does-not-do--fingerprinting)). It is fit for
 > testing the integration, not for protecting anyone.
 
-## Status (2026-12-13)
+## Status (2026-12-14)
 
 | what | state |
 |---|---|
@@ -21,11 +21,15 @@ Debian qube running C tor) in the `fw-tor` chain:
 | Xen/Qubes unikernel (`unikernel/`, `dist/qubes-tor.xen`) | **compiles and links; never booted** (Xen cannot run in the AppVM it was built in) |
 | liteqube integration (`liteqube/lq-mirage-tor.sh`, branch `feat/mirage-tor`) | written and syntax-checked (`bash -n`); **never run in dom0** |
 | clock measurement (`tor/timesync.ml`, `torcat time`) | works against the live network (see [Clock](#clock)); measures only, nothing sets or serves time yet; not in the Xen image |
+| security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit` except as noted in [Audit](#audit-2026-12-14) |
 
-Xen image: `unikernel/dist/qubes-tor.xen`, 14.9 MB on disk (with debug info).
-The loadable part is 7.0 MB (text 4.0 MB + data 3.0 MB). For comparison, the
+Xen image: `unikernel/dist/qubes-tor.xen`, 15.0 MB on disk (with debug info),
+built from branch `fix/mythos-audit` at `63578a8` (later commits change no
+code in the image).
+sha256 `b0250f558123a8a7d59828e284999db757a93f09aa6554cb7d95ca51ad9d649d`.
+The earlier image (sha256 `27ee5e56…`) predates the audit fixes and was also
+built from a stale pack of `tor/`: do not boot it. For comparison, the
 qubes-mirage-firewall 0.9.5 build is 4.4 MB.
-sha256 `27ee5e5612913eaebc1cadbe86189cd402b0914d47957cdcbaad2a673b48ac20`.
 
 ## What it does
 
@@ -41,18 +45,29 @@ netvm of `fw-tor`:
     torified qube behind its own address. So isolation is in effect per
     destination port across all those qubes. That is the same as `core-tor`
     today, which also sees only `fw-tor`.
-  - Destinations that are private, loopback, link-local, CGNAT, multicast or
-    reserved are refused locally and never sent to an exit (C tor's default
-    `ClientRejectInternalAddresses`). The same goes for SOCKS requests to
-    such addresses, `localhost`, and non-global IPv6.
+  - Destinations that are private, loopback, link-local, CGNAT, multicast,
+    reserved or documentation addresses are refused locally and never sent to
+    an exit (C tor's default `ClientRejectInternalAddresses`). One check runs
+    on the final host of every path (dialled address, name that DNS mapped,
+    SOCKS host): internal IPv4 and IPv6 ranges, IPv4 inside IPv6 (mapped,
+    NAT64, 6to4), numeric spellings other than a plain dotted quad (`127.1`,
+    `0x7f.0.0.1`, `2130706433`), and `localhost`.
 - **DNS (UDP/53) to the Qubes DNS addresses** is answered locally, never forwarded.
   - A records map the name to a virtual address in `10.192.0.0/10`, like
     `VirtualAddrNetwork` + `AutomapHostsOnResolve`. The exit receives the
     hostname in `RELAY_BEGIN`.
-  - AAAA gets NODATA. `.onion` gets NXDOMAIN.
+  - Mappings are per client, drawn at random as C tor does, and at most
+    8192 (the least recently used are evicted). Every qube behind `fw-tor`
+    arrives with `fw-tor`'s address, so those qubes still share mappings.
+  - Names must be letters, digits, `-` and `_`; anything else (NUL, `:`)
+    gets NXDOMAIN. AAAA gets NODATA. `.onion` gets NXDOMAIN.
 - **SOCKS5 on `<own IP>:9050`** supports CONNECT with domain, IPv4 or IPv6
   addresses, and user/password isolation (`IsolateSOCKSAuth`). This keeps
   liteqube's existing users working: the dom0 `dnf` proxy and Tor Browser.
+  `.onion` hosts are refused, never sent to an exit.
+- **Limits**, totals over all clients: 20 new connections a second (burst
+  100), 512 open connections, 128 Tor streams, 64 pooled circuits, 4 circuits
+  built at once. While Tor is not ready, connections are refused, not parked.
 - **Everything else is dropped** (other UDP, ICMP, IPv6, IP fragments, spoofed
   source addresses). It fails closed.
 
@@ -67,10 +82,10 @@ library beyond mirage-crypto.
 | `wire`, `cell` | cell encode and decode for link protocol 4/5; relay cells |
 | `crypto` | relay crypto: AES-128-CTR plus running SHA-1 digests. Also CREATE_FAST/KDF-TOR, ntor (curve25519), Tor's raw PKCS#1 RSA, and Ed25519 |
 | `certs` | the CERTS cell chain (types 4, 5, 2, 7, including the RSA→Ed25519 crosscert), bound to the TLS certificate. TLS certificates themselves are not checked; Tor authenticates relays through this chain |
-| `netdoc` | microdesc consensus with signature quorum (≥5 of 9 authorities), authority key certificates, microdescriptors, exit-policy summaries |
+| `netdoc` | microdesc consensus with signature quorum (≥5 of 9 authorities, certificates matched by signing key), content read only from the signed span; authority key certificates, microdescriptors (family and family-ids), exit-policy summaries |
 | `channel` | TLS link; VERSIONS, CERTS, NETINFO handshake; circuit ID allocation; demultiplexing |
-| `circuit` | CREATE2 (ntor) and EXTEND2 in RELAY_EARLY; streams; SENDME v1 (authenticated circuit SENDMEs); BEGIN, BEGIN_DIR, RESOLVE |
-| `client` | bootstrap from fallback directories; consensus refresh; guard choice; bandwidth-weighted path selection (distinct /16, family, exit policy); a circuit pool keyed by isolation key with 10-minute dirtiness; a janitor that destroys idle expired circuits |
+| `circuit` | CREATE2 (ntor) and EXTEND2 in RELAY_EARLY; streams; SENDME v1 required (authenticated, from the last hop; the consensus sets `sendme_accept_min_version=1`); BEGIN, BEGIN_DIR, RESOLVE |
+| `client` | bootstrap from fallback directories; consensus refresh (newer only, with backoff); all microdescriptors fetched in bulk before paths are chosen, and no circuits below 60% of usable paths; guard choice, re-resolved with every consensus; bandwidth-weighted path selection (distinct /16, family, exit policy); a circuit pool keyed by isolation key with 10-minute dirtiness and the limits above; a janitor that destroys idle expired circuits |
 
 ## Evidence
 
@@ -124,7 +139,8 @@ Not exercised anywhere yet:
 
 ## Memory
 
-These are measured numbers, not guesses. They come from the solo5 test
+These are measured numbers, not guesses, taken before the audit fixes of
+2026-12-14 (see [Audit](#audit-2026-12-14)). They come from the solo5 test
 unikernel under QEMU (`scripts/memfloor.sh`, `scripts/memrefresh.sh`), which
 runs the same Tor code and the same OCaml 5.3 runtime.
 - `top_heap` is the OCaml major heap's high-water mark.
@@ -148,8 +164,10 @@ What the numbers say:
 - **Arena free drops below what `top_heap` explains during long transfers.**
   Those are Cstruct/bigarray buffers (TCP and TLS), which live outside the
   OCaml heap.
-- **Flow control bounds the Tor buffers:** at most about 250 KB in flight per
-  stream (500 cells × 498 B) and about 500 KB per circuit.
+- **Flow control bounds each stream, not each circuit:** at most about 250 KB
+  per stream (500 cells × 498 B). The circuit window does not bound unread
+  data (circuit SENDMEs go out on receipt, as in C tor), so the bound is the
+  128-stream limit: about 32 MB if every stream's reader stopped.
 - **Never call `Gc.compact`.** One call on this runtime made the heap grow
   with every byte forwarded until the VM died. That happened at 64 MB; at
   96 MB `top_heap` reached 60 MB.
@@ -176,8 +194,8 @@ Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get
   - No conflux.
   - No circuit-build-timeout learning (fixed 60 s timeouts).
 - **Guards.**
-  - It picks one guard (Guard + Stable + V2Dir, bandwidth-weighted) when it bootstraps.
-  - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard`.
+  - It picks one guard (Guard + Stable + V2Dir, bandwidth-weighted) when it bootstraps, and re-resolves it against every new consensus: a guard that leaves or loses its flags is replaced.
+  - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard`. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits (fail closed); the status then says `BLOCKED` and why.
   - No prop-271 sampled or filtered guard sets, and no vanguards.
 - **Missing features.** No onion services, no IPv6 exits, no bridges or pluggable transports, no ControlPort.
 - **Uplink changes.** Changing `core-tor-u`'s netvm needs a restart.
@@ -301,7 +319,13 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     cd unikernel                                # Xen/Qubes image
     mirage configure -t xen --extra-repos=opam-overlays:https://github.com/dune-universe/opam-overlays.git#3320932b74afc1d049ceeaf60dfe501d664bb143,mirage-overlays:https://github.com/dune-universe/mirage-opam-overlays.git#797cb363df3ff763c43c8fbec5cd44de2878757e
     make lock && opam install --no-depexts -y ./mirage/qubes-tor-xen.opam --deps-only && make pull
-    make build                                  # -> dist/qubes-tor.xen (Makefile.user packs tor/*.ml into tor.ml)
+    make build                                  # -> dist/qubes-tor.xen (Makefile.user repacks tor/*.ml into tor.ml first)
+
+In a fresh copy of the tree, `make build` stopped on a duplicate rule in the
+vendored dune sources (`duniverse/dune_`, blake3); declaring `duniverse/dune_`
+and `duniverse/csexp` data-only in `duniverse/dune` (and the other vendored
+directories explicitly) let the image build. The original checkout's
+incremental build was not affected.
 
 Never run `make depend` and never omit `--no-depexts`: opam's depext step runs
 `sudo dnf/yum`. `unikernel-virtio/` builds the same way with `-t virtio`:
@@ -317,10 +341,10 @@ Never run `make depend` and never omit `--no-depexts`: opam's depext step runs
 
     # dom0 — read the script before running it
     qvm-run --pass-io <build-qube> 'cat ~/devel/qubes-mirage-tor/liteqube/lq-mirage-tor.sh' > lq-mirage-tor.sh
-    bash lq-mirage-tor.sh install <build-qube> /home/user/devel/qubes-mirage-tor/unikernel/dist/qubes-tor.xen
+    bash lq-mirage-tor.sh install <build-qube> /home/user/devel/qubes-mirage-tor/unikernel/dist/qubes-tor.xen <sha256>
     bash lq-mirage-tor.sh switch
-    sudo xl console core-tor-u        # expect: "consensus verified ...", "guard: ...", "Tor ready; guard ..."
-    bash lq-mirage-tor.sh status      # "ready guard=<FP> circuits=N consensus-valid-until=... clients=1 ..."
+    sudo xl console core-tor-u        # expect: "consensus verified ...", "microdescriptors: ...", "Tor ready: ready guard=..."
+    bash lq-mirage-tor.sh status      # "ready guard=<FP> circuits=N consensus-valid-until=... paths=NN% clients=1 ..."
     # in a torified AppVM: curl https://check.torproject.org/api/ip  -> "IsTor":true
     bash lq-mirage-tor.sh pin-guard   # keep the guard across restarts
     bash lq-mirage-tor.sh rollback    # fw-tor back on core-tor
@@ -338,6 +362,25 @@ To move dom0 `dnf` onto the unikernel by hand, change `proxy=` in
 `2.Network/install.sh`:
 - `USE_MIRAGE_TOR="False"` and `MIRAGE_TOR_IMAGE=./files/qubes-tor.xen`;
 - a block that installs the kernel dir (`default.tor-mirage/`), creates `core-tor-u` the way the mirage-firewall block creates its qubes, sets it as `fw-tor`'s netvm, and points dom0 dnf's SOCKS proxy at it.
+
+## Audit (2026-12-14)
+
+A security audit by four reviewers, each followed by an adversarial verifier
+(Claude Mythos), covered the Tor link and circuit code, the directory and path
+selection (with the clock measurement), the client-facing data path, and the
+platform and dom0 scripts. It found 52 issues, one critical (unsigned lines
+after the consensus signatures were parsed as content). All are fixed on branch
+`fix/mythos-audit` with tests where a test could be written, except:
+
+- Memory-pressure retune (the latch after a transient spike): deferred
+  until a Xen boot can measure it; its inputs are now bounded by the limits.
+- RSA signature payload checked by prefix: the same as C tor; left as is.
+- Isolation and fairness between qubes behind `fw-tor` (shared automap,
+  shared limits): reduced, not closed, since they all arrive with one address.
+- The Memory table above was measured before the fixes; holding all
+  microdescriptors adds about 3 MB (about 9,500 records), not re-measured.
+
+Nothing here has run on Xen yet.
 
 ## Layout
 
