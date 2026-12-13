@@ -1,0 +1,4 @@
+(library
+ (name tor)
+ (libraries lwt mirage-crypto mirage-crypto-rng mirage-crypto-ec
+   mirage-crypto-pk digestif base64 ipaddr eqaf ptime logs fmt zarith x509))

@@ -1,0 +1,4 @@
+(executables
+ (names torcat termtest)
+ (libraries tor lwt lwt.unix tls tls-lwt tls-mirage x509 mirage-crypto-rng.unix logs logs.fmt fmt.tty
+  ipaddr cstruct tcpip tcpip.ipv4 tcpip.tcp tcpip.udp tcpip.checksum dns domain-name mirage-sleep.unix mirage-mtime.unix))

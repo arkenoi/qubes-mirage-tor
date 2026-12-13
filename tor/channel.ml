@@ -1,0 +1,155 @@
+(* A channel: one TLS connection to a relay (tor-spec/negotiating-channels.md). *)
+
+open Lwt.Syntax
+
+let src = Logs.Src.create "tor.channel" ~doc:"Tor channels"
+
+module Log = (val Logs.src_log src : Logs.LOG)
+
+exception Closed of string
+
+type t = {
+  flow : Io.flow;
+  name : string;
+  ident : Certs.identity;
+  wlock : Lwt_mutex.t;
+  circs : (int32, Cell.t -> unit) Hashtbl.t;
+  mutable closed : string option;
+}
+
+let rec read_cell flow st ~circid_len =
+  let buf, off = !st in
+  match Cell.decode ~circid_len buf off with
+  | Some (c, off') ->
+      st := (buf, off');
+      Lwt.return c
+  | None -> (
+      let* d = flow.Io.read () in
+      match d with
+      | None -> Lwt.fail (Closed "EOF")
+      | Some d ->
+          st := (String.sub buf off (String.length buf - off) ^ d, 0);
+          read_cell flow st ~circid_len)
+
+let netinfo_body peer =
+  (* TIME = 0 (clients), OTHERADDR = peer IPv4, no addresses of our own *)
+  String.concat ""
+    [ "\000\000\000\000"; "\004\004"; Ipaddr.V4.to_octets peer; "\000" ]
+
+let alive t = t.closed = None
+
+let close t reason =
+  if t.closed = None then begin
+    t.closed <- Some reason;
+    Log.info (fun m -> m "%s: channel closed: %s" t.name reason);
+    let hs = Hashtbl.fold (fun _ h acc -> h :: acc) t.circs [] in
+    Hashtbl.reset t.circs;
+    (* synthetic DESTROY, reason 8 = CHANNEL_CLOSED *)
+    List.iter (fun h -> h { Cell.circ = 0l; cmd = Cell.destroy; body = "\008" }) hs;
+    Lwt.async (fun () -> Lwt.catch t.flow.close (fun _ -> Lwt.return_unit))
+  end
+
+let send_with t mk =
+  match t.closed with
+  | Some r -> Lwt.fail (Closed r)
+  | None ->
+      Lwt_mutex.with_lock t.wlock (fun () ->
+          let c = mk () in
+          Lwt.catch
+            (fun () -> t.flow.write (Cell.encode ~circid_len:4 c))
+            (fun e -> close t (Printexc.to_string e); Lwt.fail (Closed "write failed")))
+
+let send t c = send_with t (fun () -> c)
+
+let rec reader t st =
+  Lwt.catch
+    (fun () ->
+      let* c = read_cell t.flow st ~circid_len:4 in
+      (if c.circ = 0l then ()
+       else
+         match Hashtbl.find_opt t.circs c.circ with
+         | Some h -> h c
+         | None -> ());
+      Lwt.return_true)
+    (fun e ->
+      close t (match e with Closed r -> r | e -> Printexc.to_string e);
+      Lwt.return_false)
+  |> fun p -> Lwt.bind p (fun continue -> if continue then reader t st else Lwt.return_unit)
+
+let alloc_circ_id t =
+  let rec go n =
+    if n = 0 then failwith "no free circuit ids"
+    else
+      let id = Int32.logor 0x8000_0000l (String.get_int32_be (Wire.random 4) 0) in
+      if Hashtbl.mem t.circs id then go (n - 1) else id
+  in
+  go 64
+
+let register t id h = Hashtbl.replace t.circs id h
+let unregister t id = Hashtbl.remove t.circs id
+
+(* Open a channel to [addr:port] and authenticate the responder.
+   [rsa_id] is the expected SHA1(DER(KP_relayid_rsa)). *)
+let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
+  let name = Fmt.str "%a:%d" Ipaddr.V4.pp addr port in
+  let* r = Io.with_timeout net 30. (net.connect_tls addr port) in
+  match r with
+  | Error e -> Lwt.return (Error (name ^ ": " ^ e))
+  | Ok flow -> (
+      let fail m =
+        let* () = Lwt.catch flow.close (fun _ -> Lwt.return_unit) in
+        Lwt.return (Error (name ^ ": " ^ m))
+      in
+      match flow.peer_cert_der with
+      | None -> fail "no TLS peer certificate"
+      | Some tls_cert_der ->
+          Lwt.catch
+            (fun () ->
+              let st = ref ("", 0) in
+              let* () =
+                flow.write
+                  (Cell.encode ~circid_len:2
+                     { Cell.circ = 0l; cmd = Cell.versions; body = Wire.be16 4 ^ Wire.be16 5 })
+              in
+              let* v = Io.with_timeout net 30. (read_cell flow st ~circid_len:2) in
+              if v.cmd <> Cell.versions then fail "expected VERSIONS"
+              else
+                let theirs = List.init (String.length v.body / 2) (fun i -> Wire.u16 v.body (2 * i)) in
+                let version = List.fold_left (fun a x -> if (x = 4 || x = 5) && x > a then x else a) 0 theirs in
+                if version < 4 then fail "no common link protocol"
+                else
+                  let rec handshake ident =
+                    let* c = Io.with_timeout net 30. (read_cell flow st ~circid_len:4) in
+                    if c.cmd = Cell.vpadding || c.cmd = Cell.padding then handshake ident
+                    else if c.cmd = Cell.certs then
+                      match Certs.validate ~now:(net.now ()) ~tls_cert_der c.body with
+                      | Error e -> Lwt.return (Error ("CERTS: " ^ e))
+                      | Ok id -> handshake (Some id)
+                    else if c.cmd = Cell.auth_challenge then handshake ident
+                    else if c.cmd = Cell.netinfo then
+                      match ident with
+                      | None -> Lwt.return (Error "NETINFO before CERTS")
+                      | Some id -> Lwt.return (Ok id)
+                    else Lwt.return (Error (Printf.sprintf "unexpected cell %d in handshake" c.cmd))
+                  in
+                  let* h = handshake None in
+                  match h with
+                  | Error e -> fail e
+                  | Ok ident ->
+                      if not (Crypto.ct_equal ident.rsa_id rsa_id) then fail "RSA identity mismatch"
+                      else if (match ed_id with Some e -> not (Crypto.ct_equal e ident.ed_id) | None -> false)
+                      then fail "Ed25519 identity mismatch"
+                      else
+                        let* () =
+                          flow.write
+                            (Cell.encode ~circid_len:4
+                               { Cell.circ = 0l; cmd = Cell.netinfo; body = netinfo_body addr })
+                        in
+                        let t =
+                          { flow; name; ident; wlock = Lwt_mutex.create ();
+                            circs = Hashtbl.create 7; closed = None }
+                        in
+                        Log.info (fun m -> m "%s: channel open (link v%d)" name version);
+                        Lwt.async (fun () -> reader t st);
+                        Lwt.return (Ok t))
+            (fun e -> fail (Printexc.to_string e)))

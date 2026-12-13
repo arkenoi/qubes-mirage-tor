@@ -1,0 +1,3 @@
+# Regenerate the packed Tor client before every build.
+tor.ml: $(wildcard ../tor/*.ml)
+	../scripts/pack-tor.sh tor.ml

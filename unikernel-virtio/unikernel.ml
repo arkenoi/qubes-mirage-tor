@@ -1,0 +1,112 @@
+(* Tor client + SOCKS5 inside a solo5 unikernel (test target). *)
+open Lwt.Syntax
+
+let src = Logs.Src.create "tor-socks" ~doc:"Tor SOCKS unikernel"
+
+module Log = (val Logs.src_log src : Logs.LOG)
+
+module Main (S : Tcpip.Stack.V4V6) = struct
+  module T = S.TCP
+  module Tls_t = Tls_mirage.Make (T)
+
+  let tls_config =
+    match Tls.Config.client ~authenticator:(fun ?ip:_ ~host:_ _ -> Ok None) () with
+    | Ok c -> c
+    | Error (`Msg m) -> failwith m
+
+  let connect_tls tcp ip port =
+    let* r = T.create_connection tcp (Ipaddr.V4 ip, port) in
+    match r with
+    | Error e -> Lwt.return (Error (Fmt.str "%a" T.pp_error e))
+    | Ok fl -> (
+        let* r = Tls_t.client_of_flow tls_config fl in
+        match r with
+        | Error e -> Lwt.return (Error (Fmt.str "%a" Tls_t.pp_write_error e))
+        | Ok tls ->
+            let peer_cert_der =
+              match Tls_t.epoch tls with
+              | Ok e -> Option.map X509.Certificate.encode_der e.Tls.Core.peer_certificate
+              | Error () -> None
+            in
+            let read () =
+              let* r = Tls_t.read tls in
+              match r with Ok (`Data b) -> Lwt.return_some (Cstruct.to_string b) | _ -> Lwt.return_none
+            in
+            let write s =
+              let* r = Tls_t.write tls (Cstruct.of_string s) in
+              match r with Ok () -> Lwt.return_unit | Error e -> Lwt.fail_with (Fmt.str "%a" Tls_t.pp_write_error e)
+            in
+            Lwt.return (Ok { Tor.Io.read; write; close = (fun () -> Tls_t.close tls); peer_cert_der }))
+
+  (* What unikernel/memory_pressure.ml would see: malloc-arena free fraction. *)
+  let free_pct () =
+    let m = Solo5_os.Memory.quick_stat () in
+    100. *. float m.free_words /. float m.heap_words
+
+  (* No Gc.compact anywhere: on OCaml 5.3/solo5 one call made the heap grow
+     with every byte forwarded until the VM ran out of memory (measured). *)
+  let mem label =
+    let st = Gc.quick_stat () in
+    let mb w = float_of_int (w * 8) /. 1048576. in
+    let arena = mb (Solo5_os.Memory.quick_stat ()).heap_words in
+    Log.info (fun m -> m "[mem] %s: heap=%.1fMB top_heap=%.1fMB arena=%.1fMB free=%.0f%%" label (mb st.heap_words)
+                 (mb st.top_heap_words) arena (free_pct ()))
+
+  let splice flow s =
+    let up =
+      let rec go () =
+        let* r = T.read flow in
+        match r with
+        | Ok (`Data b) -> let* () = Tor.Circuit.write s (Cstruct.to_string b) in go ()
+        | _ -> Tor.Circuit.close s
+      in
+      go ()
+    in
+    let down =
+      let rec go () =
+        let* d = Tor.Circuit.read s in
+        match d with
+        | Some d -> (let* r = T.write flow (Cstruct.of_string d) in match r with Ok () -> go () | Error _ -> Tor.Circuit.close s)
+        | None -> T.close flow
+      in
+      go ()
+    in
+    Lwt.catch (fun () -> Lwt.join [ up; down ]) (fun _ -> Lwt.join [ Tor.Circuit.close s; T.close flow ])
+
+  let start stack =
+    let tcp = S.tcp stack in
+    let net =
+      { Tor.Io.connect_tls = connect_tls tcp;
+        now = (fun () -> Ptime.to_float_s (Mirage_ptime.now ()));
+        sleep = (fun s -> Mirage_sleep.ns (Int64.of_float (s *. 1e9))) }
+    in
+    mem "boot";
+    let* client = Tor.Client.create net in
+    mem "bootstrapped";
+    (* test hook: force a consensus refresh 25 s in, to measure its peak *)
+    Lwt.async (fun () ->
+        let* () = Mirage_sleep.ns (Duration.of_sec 25) in
+        mem "pre-refresh";
+        let* () = Tor.Client.refresh client in
+        mem "refreshed";
+        Lwt.return_unit);
+    Lwt.async (fun () ->
+        let rec tick () = let* () = Mirage_sleep.ns (Duration.of_sec 15) in mem "tick"; tick () in tick ());
+    T.listen tcp ~port:Socks.port (fun flow ->
+        let read () = let* r = T.read flow in match r with Ok (`Data b) -> Lwt.return_some b | _ -> Lwt.return_none in
+        let write s = let* _ = T.write flow (Cstruct.of_string s) in Lwt.return_unit in
+        Lwt.catch
+          (fun () ->
+            let* auth, host, port, leftover = Socks.handshake ~read ~write in
+            let* s = Tor.Client.connect client ~isolation:auth ~host ~port () in
+            let* () = write Socks.reply_ok in
+            let* () = if leftover <> "" then Tor.Circuit.write s leftover else Lwt.return_unit in
+            let* () = splice flow s in
+            mem "stream-done"; Lwt.return_unit)
+          (fun e ->
+            Log.warn (fun m -> m "socks: %s" (Printexc.to_string e));
+            let* () = write Socks.reply_fail in
+            T.close flow));
+    Log.info (fun m -> m "SOCKS5 listening on :%d" Socks.port);
+    fst (Lwt.wait ())
+end

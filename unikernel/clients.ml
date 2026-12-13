@@ -1,0 +1,153 @@
+(* Client side: we are the netvm for downstream qubes. Each client vif
+   gets a netback; from its traffic we accept exactly two things:
+     - TCP to any address/port: terminated locally by a mirage-tcpip stack
+       running over a fake IP layer, then spliced into a Tor stream
+       (isolated per client IP and destination port, like liteqube's
+       torrc TransPort IsolateClientAddr IsolateDestPort);
+     - UDP/53 to the Qubes DNS addresses: answered locally by mapping the
+       name to a virtual address (10.192.0.0/10); the hostname is later
+       handed to the exit in RELAY_BEGIN, so no DNS leaves except via Tor.
+   Plus SOCKS5 on <our IP>:9050 (Socks), for liteqube's existing users of
+   core-tor's SocksPort.
+   Everything else (UDP, ICMP, IPv6, fragments, spoofed sources) is dropped:
+   fail closed. *)
+
+open Lwt.Syntax
+
+let src = Logs.Src.create "clients" ~doc:"Downstream qubes"
+
+module Log = (val Logs.src_log src : Logs.LOG)
+
+let ip_eq a b = Ipaddr.V4.compare a b = 0
+
+module Netback = Backend.Make (Xenstore.Make (Xen_os.Xs))
+module ClientEth = Ethernet.Make (Netback)
+
+type client = {
+  ip : Ipaddr.V4.t;
+  mac : Macaddr.t;
+  eth : ClientEth.t;
+  name : string;
+}
+
+let send_ipv4 client fill =
+  Lwt.catch
+    (fun () ->
+      let* r = ClientEth.write client.eth client.mac `IPv4 fill in
+      match r with
+      | Ok () -> Lwt.return_unit
+      | Error e -> Log.warn (fun f -> f "%s: write: %a" client.name ClientEth.pp_error e); Lwt.return_unit)
+    (fun e -> Log.warn (fun f -> f "%s: write: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
+
+type t = {
+  gw : Ipaddr.V4.t;
+  dns_ips : Ipaddr.V4.t list;
+  mutable clients : client Ipaddr.V4.Map.t;
+  term : Term.Term_ip.t;
+  tcp : Term.TT.t;
+  listening : (int, unit) Hashtbl.t;
+  ctx : Term.ctx;
+}
+
+let status t =
+  Printf.sprintf "clients=%d open-streams=%d mapped-names=%d" (Ipaddr.V4.Map.cardinal t.clients) t.ctx.n_streams
+    (Hashtbl.length t.ctx.automap.Term.Automap.by_name)
+
+let tcp_input t ~src ~dst seg = Term.tcp_input t.tcp t.listening ~on_flow:(Term.on_flow t.ctx) ~src ~dst seg
+
+let udp_input t client (ip : Ipv4_packet.t) seg =
+  match Udp_packet.Unmarshal.of_cstruct seg with
+  | Error _ -> Lwt.return_unit
+  | Ok (udp, payload) ->
+      if udp.dst_port = 53 && List.exists (ip_eq ip.dst) t.dns_ips then
+        match Term.dns_reply t.ctx.automap ~ip ~udp (Cstruct.to_string payload) with
+        | None -> Lwt.return_unit
+        | Some fill -> send_ipv4 client fill
+      else Lwt.return_unit
+
+(* ---- per-client plumbing ---- *)
+
+let ipv4_input t client payload =
+  match Memory_pressure.status () with
+  | `Memory_critical -> Lwt.return_unit
+  | `Ok -> (
+      match Ipv4_packet.Unmarshal.of_cstruct payload with
+      | Error _ -> Lwt.return_unit
+      | Ok (ip, seg) ->
+          if not (ip_eq ip.src client.ip) then Lwt.return_unit (* spoofed *)
+          else if ip.off land 0x3fff <> 0 then Lwt.return_unit (* fragments: unsupported *)
+          else if ip.proto = 6 then tcp_input t ~src:ip.src ~dst:ip.dst seg
+          else if ip.proto = 17 then udp_input t client ip seg
+          else Lwt.return_unit)
+
+let arp_input client payload =
+  match Arp_packet.decode payload with
+  | Error _ -> Lwt.return_unit
+  | Ok arp when arp.Arp_packet.operation = Arp_packet.Request && not (ip_eq arp.target_ip client.ip) ->
+      (* point-to-point link: answer for anything but the client itself *)
+      let reply =
+        { Arp_packet.operation = Arp_packet.Reply; source_mac = ClientEth.mac client.eth; source_ip = arp.target_ip;
+          target_mac = arp.source_mac; target_ip = arp.source_ip }
+      in
+      Lwt.catch
+        (fun () ->
+          let* _ = ClientEth.write client.eth client.mac `ARP (fun b -> Arp_packet.encode_into reply b; Arp_packet.size) in
+          Lwt.return_unit)
+        (fun _ -> Lwt.return_unit)
+  | Ok _ -> Lwt.return_unit
+
+let add_client t (vif : Dao.ClientVif.t) ip cleanup =
+  let* backend = Netback.make ~domid:vif.domid ~device_id:vif.device_id in
+  let* eth = ClientEth.connect backend in
+  let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip } in
+  t.clients <- Ipaddr.V4.Map.add ip client t.clients;
+  Log.info (fun f -> f "client %s connected" client.name);
+  let listener =
+    Lwt.catch
+      (fun () ->
+        let* _ =
+          Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
+              match Ethernet.Packet.of_cstruct frame with
+              | Error _ -> Lwt.return_unit
+              | Ok (eth, payload) -> (
+                  match eth.Ethernet.Packet.ethertype with
+                  | `ARP -> arp_input client payload
+                  | `IPv4 -> ipv4_input t client payload
+                  | `IPv6 -> Lwt.return_unit))
+        in
+        Lwt.return_unit)
+      (function Lwt.Canceled -> Lwt.return_unit | e -> Log.warn (fun f -> f "%s: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
+  in
+  Cleanup.on_cleanup cleanup (fun () ->
+      Lwt.cancel listener;
+      t.clients <- Ipaddr.V4.Map.remove ip t.clients;
+      Log.info (fun f -> f "client %s gone" client.name));
+  Lwt.return_unit
+
+let watch t =
+  let known : Cleanup.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
+  Dao.watch_clients @@ fun current ->
+  Dao.VifMap.iter
+    (fun k c -> if not (Dao.VifMap.mem k current) then (known := Dao.VifMap.remove k !known; Cleanup.cleanup c))
+    !known;
+  Dao.VifMap.iter
+    (fun k ip ->
+      if not (Dao.VifMap.mem k !known) then begin
+        let c = Cleanup.create () in
+        known := Dao.VifMap.add k c !known;
+        Lwt.async (fun () ->
+            Lwt.catch (fun () -> add_client t k ip c)
+              (fun e -> Log.warn (fun f -> f "client %a: %s" Dao.ClientVif.pp k (Printexc.to_string e)); Lwt.return_unit))
+      end)
+    current;
+  Lwt.return_unit
+
+let create ~gw ~dns_ips ~tor =
+  let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
+  let* tcp = Term.TT.connect term in
+  let t =
+    { gw; dns_ips; clients = Ipaddr.V4.Map.empty; term; tcp; listening = Hashtbl.create 16;
+      ctx = { Term.gw; tor; automap = Term.Automap.create (); n_streams = 0 } }
+  in
+  term.lookup <- (fun ip -> Option.map (fun c -> send_ipv4 c) (Ipaddr.V4.Map.find_opt ip t.clients));
+  Lwt.return t
