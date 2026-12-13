@@ -1,3 +1,10 @@
-# Regenerate the packed Tor client before every build.
-tor.ml: $(wildcard ../tor/*.ml)
+# Regenerate the packed Tor client before every build. This file is included
+# before the generated rules, so keep "all" the default goal and make the
+# generated "build" (a double-colon rule) run after this one.
+.DEFAULT_GOAL := all
+
+build:: tor.ml
+	@:
+
+tor.ml: $(wildcard ../tor/*.ml) ../scripts/pack-tor.sh
 	../scripts/pack-tor.sh tor.ml

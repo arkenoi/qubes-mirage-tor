@@ -29,10 +29,14 @@ let listen t =
   let noop ~src:_ ~dst:_ _ = Lwt.return_unit in
   let* r =
     Netif.listen t.net ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
-        Eth.input t.eth ~arpv4:(A.input t.arp)
-          ~ipv4:(I.input t.ip ~tcp:(T.input t.tcp) ~udp:noop ~default:(fun ~proto:_ -> noop))
-          ~ipv6:(fun _ -> Lwt.return_unit)
-          frame)
+        (* one bad frame is logged, never fatal *)
+        Lwt.catch
+          (fun () ->
+            Eth.input t.eth ~arpv4:(A.input t.arp)
+              ~ipv4:(I.input t.ip ~tcp:(T.input t.tcp) ~udp:noop ~default:(fun ~proto:_ -> noop))
+              ~ipv6:(fun _ -> Lwt.return_unit)
+              frame)
+          (fun e -> Log.warn (fun f -> f "uplink frame: %s" (Printexc.to_string e)); Lwt.return_unit))
   in
   match r with
   | Ok () -> Lwt.return_unit

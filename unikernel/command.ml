@@ -18,9 +18,13 @@ let handler ~user:_ cmd flow =
        Log.warn (fun f -> f "<< %s" s);
        Flow.ewritef flow "%s [while processing %S]" s cmd >|= fun () -> 1
   in
+  (* qrexec names the service with its argument: qvm-run --service sends
+     "QUBESRPC liteqube.TorStatus+ dom0" (an empty argument), so match the
+     name before any '+' *)
+  let service s = match String.index_opt s '+' with Some i -> String.sub s 0 i | None -> s in
   match String.split_on_char ' ' cmd with
-  | [ "QUBESRPC"; "qubes.WaitForSession"; _ ] -> Lwt.return 0
-  | [ "QUBESRPC"; "qubes.SetDateTime"; _ ] -> Lwt.return 0
-  (* qrexec-client-vm core-tor liteqube.TorStatus -> one line of status *)
-  | [ "QUBESRPC"; "liteqube.TorStatus"; _ ] -> Flow.writef flow "%s" (!status ()) >|= fun () -> 0
+  | [ "QUBESRPC"; svc; _ ] when service svc = "qubes.WaitForSession" -> Lwt.return 0
+  | [ "QUBESRPC"; svc; _ ] when service svc = "qubes.SetDateTime" -> Lwt.return 0
+  (* qvm-run --service core-tor-u liteqube.TorStatus -> one line of status *)
+  | [ "QUBESRPC"; svc; _ ] when service svc = "liteqube.TorStatus" -> Flow.writef flow "%s" (!status ()) >|= fun () -> 0
   | _ -> error "Unknown command %S" cmd
