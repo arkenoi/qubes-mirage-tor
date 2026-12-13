@@ -250,6 +250,29 @@ let rec refresher t =
 
 (* ---------- Circuits ---------- *)
 
+(* guard -> [mid] -> [last]. None, without building anything, when a
+   microdescriptor is missing, [last_ok] rejects the last hop's, or two of
+   the three hops are in one family. *)
+let three_hops t ?(last_ok = fun _ -> true) (mid : Netdoc.relay) (last : Netdoc.relay) =
+  let g = t.guard in
+  let* () = with_dir_circ t (fun circ -> fetch_mds t circ [ g; mid; last ]) in
+  let md r = Hashtbl.find_opt t.mds r.Netdoc.md_digest in
+  match md g, md mid, md last with
+  | Some mg, Some mm, Some ml
+    when last_ok ml
+         && not (in_family mg mid || in_family mg last || in_family mm last
+                 || in_family mm g || in_family ml g || in_family ml mid) ->
+      let* ch = guard_channel t in
+      let* circ = Circuit.create t.net ch ~rsa_id:g.rsa_id ~ntor_key:mg.ntor_key in
+      let* circ =
+        Circuit.extend circ ~ip:mid.ip ~port:mid.or_port ~rsa_id:mid.rsa_id ?ed_id:mm.ed_id ~ntor_key:mm.ntor_key ()
+      in
+      let* circ =
+        Circuit.extend circ ~ip:last.ip ~port:last.or_port ~rsa_id:last.rsa_id ?ed_id:ml.ed_id ~ntor_key:ml.ntor_key ()
+      in
+      Lwt.return (Some (circ, ml))
+  | _ -> Lwt.return_none
+
 let build_circuit t ~port =
   let c = t.consensus in
   let g = t.guard in
@@ -261,28 +284,33 @@ let build_circuit t ~port =
       | Some ex -> (
           match pick c `Middle ~exclude:[ not_ g; not_ ex ] with
           | None -> Lwt.fail_with "no middle candidates"
-          | Some mid ->
-              let* () = with_dir_circ t (fun circ -> fetch_mds t circ [ g; mid; ex ]) in
-              let md r = Hashtbl.find_opt t.mds r.Netdoc.md_digest in
-              match md g, md mid, md ex with
-              | Some mg, Some mm, Some me ->
-                  if not (Netdoc.policy_allows me port) then attempt (n - 1)
-                  else if in_family mg mid || in_family mg ex || in_family mm ex
-                          || in_family mm g || in_family me g || in_family me mid then attempt (n - 1)
-                  else
-                    let* ch = guard_channel t in
-                    let* circ = Circuit.create t.net ch ~rsa_id:g.rsa_id ~ntor_key:mg.ntor_key in
-                    let* circ =
-                      Circuit.extend circ ~ip:mid.ip ~port:mid.or_port ~rsa_id:mid.rsa_id ?ed_id:mm.ed_id
-                        ~ntor_key:mm.ntor_key ()
-                    in
-                    let* circ =
-                      Circuit.extend circ ~ip:ex.ip ~port:ex.or_port ~rsa_id:ex.rsa_id ?ed_id:me.ed_id
-                        ~ntor_key:me.ntor_key ()
-                    in
-                    Log.info (fun m -> m "circuit built: %s -> %s -> %s (port %d)" g.nickname mid.nickname ex.nickname port);
-                    Lwt.return { circ; exit_md = me }
-              | _ -> attempt (n - 1))
+          | Some mid -> (
+              let* r = three_hops t ~last_ok:(fun me -> Netdoc.policy_allows me port) mid ex in
+              match r with
+              | Some (circ, me) ->
+                  Log.info (fun m -> m "circuit built: %s -> %s -> %s (port %d)" g.nickname mid.nickname ex.nickname port);
+                  Lwt.return { circ; exit_md = me }
+              | None -> attempt (n - 1)))
+  in
+  attempt 8
+
+(* guard -> middle -> [last], for a directory request to [last] itself:
+   BEGIN_DIR at the last hop, as for onion-service descriptor fetches. *)
+let build_circuit_to t (last : Netdoc.relay) =
+  let c = t.consensus in
+  let g = t.guard in
+  let rec attempt n =
+    if n = 0 then Lwt.fail_with ("could not find a path to " ^ last.nickname)
+    else
+      match pick c `Middle ~exclude:[ not_ g; not_ last ] with
+      | None -> Lwt.fail_with "no middle candidates"
+      | Some mid -> (
+          let* r = three_hops t mid last in
+          match r with
+          | Some (circ, _) ->
+              Log.info (fun m -> m "circuit built: %s -> %s -> %s (directory)" g.nickname mid.nickname last.nickname);
+              Lwt.return circ
+          | None -> attempt (n - 1))
   in
   attempt 8
 

@@ -2,6 +2,7 @@
      torcat fetch HOST PORT [PATH]  - plain HTTP GET through Tor
      torcat resolve HOST            - RELAY_RESOLVE
      torcat socks [PORT]            - SOCKS5 proxy on 127.0.0.1 (IsolateSOCKSAuth)
+     torcat time [N]                - this machine's clock against the Date: of N relays
    Consensus and authority certs are cached in ~/.cache/qubes-mirage-tor. *)
 
 open Lwt.Syntax
@@ -29,6 +30,30 @@ let resolve host =
   let* c = client () in
   let* ips = Tor.Client.resolve c host in
   List.iter (fun ip -> print_endline (Ipaddr.to_string ip)) ips;
+  Lwt.return_unit
+
+(* Relay clocks minus ours, per relay and agreed (Tor.Timesync). *)
+let time n =
+  let* c = client () in
+  let tolerance = 2. in
+  let mono () = Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9 in
+  let* v = Tor.Timesync.measure ~n ~tolerance ~mono c in
+  List.iter
+    (fun (s : Tor.Timesync.sample) ->
+      let r = s.relay in
+      match s.result with
+      | Ok (off, rtt) ->
+          Printf.printf "  %-19s %-15s %+9.3f s   round trip %.2f s\n" r.nickname (Ipaddr.V4.to_string r.ip) off rtt
+      | Error e -> Printf.printf "  %-19s %-15s failed: %s\n" r.nickname (Ipaddr.V4.to_string r.ip) e)
+    v.samples;
+  let n = List.length v.samples in
+  (match v.offset with
+   | Some o ->
+       Printf.printf "%d of %d agree within %.0f s: relay clocks minus this machine's = %+.3f s (%s the consensus window)\n"
+         v.agreeing n tolerance o (if v.in_window then "inside" else "OUTSIDE")
+   | None ->
+       Printf.printf "no quorum: %d of %d agree within %.0f s of the median (%s)\n" v.agreeing n tolerance
+         (match v.median with Some m -> Printf.sprintf "%+.3f s" m | None -> "no answers"));
   Lwt.return_unit
 
 (* ---- minimal SOCKS5 (RFC 1928/1929), CONNECT only ---- *)
@@ -149,6 +174,8 @@ let () =
     | [ "mem"; n ] -> mem (int_of_string n)
     | [ "socks" ] -> let* c = client () in socks c 9150
     | [ "socks"; p ] -> let* c = client () in socks c (int_of_string p)
-    | _ -> prerr_endline "usage: torcat fetch HOST PORT [PATH] | resolve HOST | socks [PORT]"; exit 2
+    | [ "time" ] -> time 7
+    | [ "time"; n ] -> time (int_of_string n)
+    | _ -> prerr_endline "usage: torcat fetch HOST PORT [PATH] | resolve HOST | socks [PORT] | time [N]"; exit 2
   in
   Lwt_main.run main

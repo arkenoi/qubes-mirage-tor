@@ -20,6 +20,7 @@ Debian qube running C tor) in the `fw-tor` chain:
 | the same Tor client in a solo5 unikernel (`unikernel-virtio/`, QEMU) | boots, bootstraps, serves SOCKS, passes `IsTor:true`; used for the memory measurements |
 | Xen/Qubes unikernel (`unikernel/`, `dist/qubes-tor.xen`) | **compiles and links; never booted** (Xen cannot run in the AppVM it was built in) |
 | liteqube integration (`liteqube/lq-mirage-tor.sh`, branch `feat/mirage-tor`) | written and syntax-checked (`bash -n`); **never run in dom0** |
+| clock measurement (`tor/timesync.ml`, `torcat time`) | works against the live network (see [Clock](#clock)); measures only, nothing sets or serves time yet; not in the Xen image |
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 14.9 MB on disk (with debug info).
 The loadable part is 7.0 MB (text 4.0 MB + data 3.0 MB). For comparison, the
@@ -182,13 +183,66 @@ Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get
 - **Uplink changes.** Changing `core-tor-u`'s netvm needs a restart.
 - **Firewall rules.** It does not enforce qvm-firewall rules. In the liteqube chain `fw-tor` (the mirage firewall) still does that, in front of it.
 
+## Clock
+
+For the unikernel to be the only Tor, it has to keep its own clock and become
+liteqube's clockvm. Today its clock is dom0's, read once at boot (solo5 on Xen
+only adds monotonic time after that). It also accepts a consensus only within
+an hour of the consensus's validity window.
+
+**Measurement** (`tor/timesync.ml`, 2026-12-14). This is the first step, and
+the only one testable before a Xen boot.
+- **Source.** Every relay puts a `Date:` header on its directory replies
+  (tor's `dircache.c` does so whenever the server is a relay or bridge).
+- **Relays.** N relays are picked uniformly, not by bandwidth, among Running,
+  Valid, Fast directory caches: one per /16 and per family, none related to
+  the guard.
+- **One sample per relay.** A 3-hop circuit ends at that relay. BEGIN_DIR
+  there sends a GET for the relay's own microdescriptor, and the round trip
+  is timed on a monotonic clock.
+  - Offset = `Date` + 0.5 s − our clock at the midpoint of the round trip.
+  - Each answer is authenticated by the relay's key from the signed consensus.
+  - Only the guard sees our address, and no exit or certificate authority is
+    involved.
+- **Quorum.** The result is accepted when at least 5 offsets lie within 2 s
+  of the median of all of them. It is then the median of those that agree,
+  and it must fall inside the consensus window.
+
+`torcat time [N]` runs it. Live results from this AppVM, whose clock is not
+NTP-synced:
+
+| run | relays | agree | offset (relays minus this machine) |
+|---|---|---|---|
+| 1 | 7 | 5 | +22.96 s; two relays were off on their own, at +62 s and −10.7 s |
+| 2 | 9 | 9 | +23.04 s, spread 0.6 s |
+| 3 | 9 | 9 | +22.89 s, spread 0.5 s |
+| direct HTTPS `Date:` of Google, Cloudflare, Debian, GitHub | | | +22.4 to +23.7 s |
+
+**Not built yet**, in order:
+1. One adjustable offset in the time source at `unikernel/uplink.ml:76`, used
+   by every time check.
+2. A rough correction when a consensus has valid signatures but lies outside
+   our window: the middle of its validity range, never earlier than the build
+   date. This is used only to get circuits built, because an old but genuinely
+   signed consensus can be replayed.
+3. Answers to `qubes.GetDate` (26 bytes) and `qubes.GetDate+nanoseconds`
+   (36 bytes) from the measured offset, and no answer at all before the first
+   successful measurement, so that dom0 keeps its own clock.
+4. A new measurement every hour, and after any skew warning or
+   consensus-window failure.
+5. Finding out whether the monotonic clock stops while the host is suspended.
+
+Whonix workstations' sdwdate would still have no time source. It needs an
+onion client, and control-port answers for `status/bootstrap-phase`,
+`consensus/valid-after` and `consensus/valid-until`.
+
 ## liteqube: core-tor duties
 
 | core-tor duty today | used by | unikernel |
 |---|---|---|
 | TransPort 9040 + DNSPort (redirected), `VirtualAddrNetwork 10.192.0.0/10` | every qube behind `fw-tor` | **yes** (same isolation, same virtual range) |
 | SocksPort `<ip>:9050 IsolateClientAddr IsolateSOCKSAuth` | dom0 `dnf.conf proxy=socks5h://…:9050`, Tor Browser in an AppVM | **yes**; the branch points dnf at the unikernel's IP |
-| `clockvm`, plus htpdate over onion time servers after bootstrap (`liteqube-tor-monitor`) | dom0 time | **no**: `core-tor` stays clockvm. Possible later: answer `qubes.GetDate` from guard NETINFO timestamps |
+| `clockvm`, plus htpdate over onion time servers after bootstrap (`liteqube-tor-monitor`) | dom0 time | **not yet**: the measurement exists (see [Clock](#clock)); answering `qubes.GetDate` comes next |
 | `liteqube.TorSetAP` (per-access-point bridges, called by sys-net on interface up) | sys-net | **no** (no bridges or PT). sys-net will still start `core-tor` through this call |
 | `liteqube.SignalTor+N` bootstrap notices to dom0 | dom0 notifications | **no** push; pull with `qvm-run --service core-tor-u liteqube.TorStatus` |
 | ControlPort 9051 (Tor Browser launcher settings in the README) | Tor Browser | **no** |
@@ -207,10 +261,12 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     scripts/build-libseccomp.sh      # gperf + libseccomp into ~/.local (solo5 needs them; GCC 16 needs -std=gnu17)
     . scripts/env.sh
 
-    dune build ./unix/torcat.exe ./unix/termtest.exe
+    dune build ./unix/torcat.exe ./unix/termtest.exe ./unix/timetest.exe
     ./_build/default/unix/termtest.exe          # offline tests
     ./_build/default/unix/termtest.exe live     # + live Tor network
+    ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
+    ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
 
     cd unikernel                                # Xen/Qubes image
     mirage configure -t xen --extra-repos=opam-overlays:https://github.com/dune-universe/opam-overlays.git#3320932b74afc1d049ceeaf60dfe501d664bb143,mirage-overlays:https://github.com/dune-universe/mirage-opam-overlays.git#797cb363df3ff763c43c8fbec5cd44de2878757e
@@ -255,8 +311,10 @@ To move dom0 `dnf` onto the unikernel by hand, change `proxy=` in
 
 ## Layout
 
-    tor/                 Tor client library (no Mirage or Unix dependency; I/O through Tor.Io.net)
-    unix/                torcat (CLI + SOCKS), termtest (tests of unikernel/term.ml), hostnet (Lwt.Unix glue)
+    tor/                 Tor client library (no Mirage or Unix dependency; I/O through Tor.Io.net);
+                         timesync: relay clock measurement (not packed into the Xen image yet)
+    unix/                torcat (CLI + SOCKS + time), termtest (tests of unikernel/term.ml),
+                         timetest (offline checks of Timesync), hostnet (Lwt.Unix glue)
     unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, clients, term, socks, command;
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
     unikernel-virtio/    test unikernel: Tor + SOCKS over a solo5 virtio stack (QEMU); logs [mem] every 15 s
