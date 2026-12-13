@@ -226,7 +226,8 @@ type microdesc = {
   ntor_key : string; (* 32 bytes *)
   ed_id : string option;
   policy : [ `Accept of portrange list | `Reject of portrange list ];
-  family : string list;
+  family : string list; (* "family": $FINGERPRINTs and nicknames *)
+  family_ids : string list; (* "family-ids": shared family keys, e.g. "ed25519:..." *)
 }
 
 let parse_ports s =
@@ -262,7 +263,7 @@ let parse_microdescs text =
     (fun (a, b) ->
       let t = String.sub text a (b - a) in
       try
-        let ntor = ref "" and ed = ref None and pol = ref (`Reject [ (1, 65535) ]) and fam = ref [] in
+        let ntor = ref "" and ed = ref None and pol = ref (`Reject [ (1, 65535) ]) and fam = ref [] and fids = ref [] in
         List.iter
           (fun l ->
             match words l with
@@ -271,9 +272,11 @@ let parse_microdescs text =
             | [ "p"; "accept"; ps ] -> pol := `Accept (parse_ports ps)
             | [ "p"; "reject"; ps ] -> pol := `Reject (parse_ports ps)
             | "family" :: f -> fam := f
+            | "family-ids" :: ids -> fids := ids
             | _ -> ())
           (lines t);
         if String.length !ntor <> 32 then None
-        else Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; family = !fam }
+        else
+          Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; family = !fam; family_ids = !fids }
       with _ -> None)
     (bounds st)

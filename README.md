@@ -192,31 +192,61 @@ an hour of the consensus's validity window.
 
 **Measurement** (`tor/timesync.ml`, 2026-12-14). This is the first step, and
 the only one testable before a Xen boot.
-- **Source.** Every relay puts a `Date:` header on its directory replies
-  (tor's `dircache.c` does so whenever the server is a relay or bridge).
+- **Source.** Every relay puts a `Date:` header on its directory replies.
+  tor's `dircache.c` stamps 200 replies from `approx_time()`, its clock cached
+  in whole seconds.
 - **Relays.** N relays are picked uniformly, not by bandwidth, among Running,
   Valid, Fast directory caches: one per /16 and per family, none related to
   the guard.
 - **One sample per relay.** A 3-hop circuit ends at that relay. BEGIN_DIR
   there sends a GET for the relay's own microdescriptor, and the round trip
   is timed on a monotonic clock.
-  - Offset = `Date` + 0.5 s − our clock at the midpoint of the round trip.
+  - Offset = `Date` + 0.5 s − our clock at the midpoint of the round trip,
+    within about a second plus half the round trip.
   - Each answer is authenticated by the relay's key from the signed consensus.
   - Only the guard sees our address, and no exit or certificate authority is
     involved.
+- **Round-trip cap.** Samples with a round trip over 4 s (twice the
+  tolerance) don't count. Someone delaying one direction of the guard
+  connection shifts every sample alike, by up to half the delay, so the cap
+  bounds that shift by the tolerance.
 - **Quorum.** The result is accepted when at least 5 offsets lie within 2 s
   of the median of all of them. It is then the median of those that agree,
   and it must fall inside the consensus window.
 
-`torcat time [N]` runs it. Live results from this AppVM, whose clock is not
-NTP-synced:
+**Families.** Since consensus method 37 (tor's `dirvote.h`), microdescriptors
+no longer carry `family` lines, only `family-ids`. Netdoc read only `family`,
+so before this change every family check here and in path selection was a
+no-op. It now reads `family-ids` too: relays sharing a family ID are related
+(`Client.related`). Of the 36 relays sampled in runs 4–7, none listed a
+`family`, and 20 had a family ID.
 
-| run | relays | agree | offset (relays minus this machine) |
-|---|---|---|---|
-| 1 | 7 | 5 | +22.96 s; two relays were off on their own, at +62 s and −10.7 s |
-| 2 | 9 | 9 | +23.04 s, spread 0.6 s |
-| 3 | 9 | 9 | +22.89 s, spread 0.5 s |
-| direct HTTPS `Date:` of Google, Cloudflare, Debian, GitHub | | | +22.4 to +23.7 s |
+`torcat time [N]` runs it, and `torcat time-of RELAY...` samples given relays.
+Live results from this AppVM, whose clock is not NTP-synced:
+
+| run | relays | answered | agree | offset (relays minus this machine) |
+|---|---|---|---|---|
+| 1 | 7 | 7 | 5 | +22.96 s |
+| 2 | 9 | 9 | 9 | +23.04 s |
+| 3 | 9 | 9 | 9 | +22.89 s |
+| 4 | 9 | 9 | 8 | +23.39 s |
+| 5 | 9 | 8 | 8 | +23.19 s |
+| 6 | 9 | 8 | 8 | +22.96 s |
+| 7 | 9 | 9 | 9 | +23.46 s |
+| direct HTTPS `Date:` of Google, Cloudflare, Debian, GitHub | | | | +22.4 to +23.7 s |
+
+- Run medians stay within 0.6 s of each other. Agreeing samples spread about
+  ±0.5 s within a run.
+- 3 of 59 answers were off by more than 2 s, and each repeats when the relay is
+  sampled again by address. They are relay clocks, not the sampler:
+
+  | relay | offset | its clock against the majority |
+  |---|---|---|
+  | 109.122.1.87 | +61.9 s, +61.6 s | about 39 s fast |
+  | 64.65.3.14 | −10.2 s, −10.5 s | about 33 s slow |
+  | 23.129.64.192 | +31.7 s, +31.5 s | about 8 s fast |
+
+- 2 of 61 attempts timed out.
 
 **Not built yet**, in order:
 1. One adjustable offset in the time source at `unikernel/uplink.ml:76`, used

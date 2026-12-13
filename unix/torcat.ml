@@ -3,6 +3,7 @@
      torcat resolve HOST            - RELAY_RESOLVE
      torcat socks [PORT]            - SOCKS5 proxy on 127.0.0.1 (IsolateSOCKSAuth)
      torcat time [N]                - this machine's clock against the Date: of N relays
+     torcat time-of RELAY...        - the same, from relays given by nickname, IP or fingerprint
    Consensus and authority certs are cached in ~/.cache/qubes-mirage-tor. *)
 
 open Lwt.Syntax
@@ -33,19 +34,27 @@ let resolve host =
   Lwt.return_unit
 
 (* Relay clocks minus ours, per relay and agreed (Tor.Timesync). *)
+let mono () = Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9
+let tolerance = 2.
+let max_rtt = 2. *. tolerance
+
+let print_sample (c : Tor.Client.t) (s : Tor.Timesync.sample) =
+  let r = s.relay in
+  let fam =
+    match Hashtbl.find_opt c.mds r.md_digest with
+    | Some md -> Printf.sprintf "family: %d listed, %d IDs" (List.length md.family) (List.length md.family_ids)
+    | None -> "no microdescriptor"
+  in
+  match s.result with
+  | Ok (off, rtt) ->
+      Printf.printf "  %-19s %-15s %+9.3f s   round trip %.2f s%s   %s\n" r.nickname (Ipaddr.V4.to_string r.ip) off rtt
+        (if rtt > max_rtt then " (too long: ignored)" else "") fam
+  | Error e -> Printf.printf "  %-19s %-15s failed: %s   %s\n" r.nickname (Ipaddr.V4.to_string r.ip) e fam
+
 let time n =
   let* c = client () in
-  let tolerance = 2. in
-  let mono () = Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9 in
-  let* v = Tor.Timesync.measure ~n ~tolerance ~mono c in
-  List.iter
-    (fun (s : Tor.Timesync.sample) ->
-      let r = s.relay in
-      match s.result with
-      | Ok (off, rtt) ->
-          Printf.printf "  %-19s %-15s %+9.3f s   round trip %.2f s\n" r.nickname (Ipaddr.V4.to_string r.ip) off rtt
-      | Error e -> Printf.printf "  %-19s %-15s failed: %s\n" r.nickname (Ipaddr.V4.to_string r.ip) e)
-    v.samples;
+  let* v = Tor.Timesync.measure ~n ~tolerance ~max_rtt ~mono c in
+  List.iter (print_sample c) v.samples;
   let n = List.length v.samples in
   (match v.offset with
    | Some o ->
@@ -55,6 +64,26 @@ let time n =
        Printf.printf "no quorum: %d of %d agree within %.0f s of the median (%s)\n" v.agreeing n tolerance
          (match v.median with Some m -> Printf.sprintf "%+.3f s" m | None -> "no answers"));
   Lwt.return_unit
+
+(* The same sample from relays given by nickname, IPv4 address or fingerprint, e.g. to recheck an outlier. *)
+let time_of nicks =
+  let* c = client () in
+  Lwt_list.iter_s
+    (fun nick ->
+      let is (r : Tor.Netdoc.relay) =
+        r.nickname = nick || Ipaddr.V4.to_string r.ip = nick || Tor.Wire.hex r.rsa_id = String.uppercase_ascii nick
+      in
+      match Array.find_opt is c.consensus.relays with
+      | None -> Printf.printf "  %-19s not in the consensus\n" nick; Lwt.return_unit
+      | Some relay ->
+          let* result =
+            Lwt.catch
+              (fun () -> Lwt.map Result.ok (Tor.Io.with_timeout c.net 90. (Tor.Timesync.sample c ~mono relay)))
+              (fun e -> Lwt.return (Error (match e with Failure m -> m | e -> Printexc.to_string e)))
+          in
+          print_sample c { Tor.Timesync.relay; result };
+          Lwt.return_unit)
+    nicks
 
 (* ---- minimal SOCKS5 (RFC 1928/1929), CONNECT only ---- *)
 let socks c port =
@@ -176,6 +205,7 @@ let () =
     | [ "socks"; p ] -> let* c = client () in socks c (int_of_string p)
     | [ "time" ] -> time 7
     | [ "time"; n ] -> time (int_of_string n)
-    | _ -> prerr_endline "usage: torcat fetch HOST PORT [PATH] | resolve HOST | socks [PORT] | time [N]"; exit 2
+    | "time-of" :: (_ :: _ as nicks) -> time_of nicks
+    | _ -> prerr_endline "usage: torcat fetch HOST PORT [PATH] | resolve HOST | socks [PORT] | time [N] | time-of RELAY..."; exit 2
   in
   Lwt_main.run main

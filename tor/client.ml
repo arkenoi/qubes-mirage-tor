@@ -102,6 +102,11 @@ let not_ (r : Netdoc.relay) = fun (x : Netdoc.relay) -> x.rsa_id = r.rsa_id || s
 let in_family (md : Netdoc.microdesc) (r : Netdoc.relay) =
   List.exists (fun f -> String.uppercase_ascii f = "$" ^ Wire.hex r.rsa_id) md.family
 
+(* Same family: either lists the other in "family", or both carry a common
+   family ID (newer relays may declare only "family-ids"). *)
+let related (ma : Netdoc.microdesc) (a : Netdoc.relay) (mb : Netdoc.microdesc) (b : Netdoc.relay) =
+  in_family ma b || in_family mb a || List.exists (fun id -> List.mem id mb.family_ids) ma.family_ids
+
 (* ---------- Channels ---------- *)
 
 let relay_ed t (r : Netdoc.relay) =
@@ -260,8 +265,7 @@ let three_hops t ?(last_ok = fun _ -> true) (mid : Netdoc.relay) (last : Netdoc.
   match md g, md mid, md last with
   | Some mg, Some mm, Some ml
     when last_ok ml
-         && not (in_family mg mid || in_family mg last || in_family mm last
-                 || in_family mm g || in_family ml g || in_family ml mid) ->
+         && not (related mg g mm mid || related mg g ml last || related mm mid ml last) ->
       let* ch = guard_channel t in
       let* circ = Circuit.create t.net ch ~rsa_id:g.rsa_id ~ntor_key:mg.ntor_key in
       let* circ =

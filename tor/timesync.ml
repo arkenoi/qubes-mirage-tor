@@ -1,17 +1,18 @@
-(* How far our clock is from the relays' clocks, from the Date: header that
-   every relay puts on its directory replies (tor's dircache.c adds it
-   whenever the server is a relay or bridge). This only measures; nothing
-   here changes a clock.
+(* How far our clock is from the relays' clocks, from the Date: header on
+   their directory replies. This only measures; nothing here changes a clock.
 
    One sample per relay R: a 3-hop circuit guard -> middle -> R, BEGIN_DIR
    at R, a GET for R's own microdescriptor, the round trip timed on a
-   monotonic clock. R stamps Date: as it writes the reply, in whole seconds,
-   so R's clock at the midpoint of our round trip is Date + 0.5 s, give or
-   take 0.5 s plus half the round trip.
+   monotonic clock. tor's dircache.c stamps a 200 reply's Date: from
+   approx_time(), its clock cached in whole seconds; error replies carry one
+   only from relays. So R's clock at the midpoint of our round trip is about
+   Date + 0.5 s, within about a second plus half the round trip. Samples
+   with a long round trip are ignored: someone delaying one direction of our
+   guard connection shifts every sample alike, by at most half of it.
 
    Relays are picked uniformly, not by bandwidth, among Running, Valid, Fast
-   directory caches (V2Dir): one per /16 and per family, none related to the
-   guard. A lying majority then needs many relays rather than much
+   directory caches (V2Dir): one per /16 and per family (Client.related, which
+   reads family-ids), none related to the guard. A lying majority then needs many relays rather than much
    bandwidth. Each answer is authenticated by the relay's key from the
    signed consensus. The guard sees these circuits as it sees all our
    traffic; no exit and no certificate authority is involved. *)
@@ -128,7 +129,7 @@ let choose (c : Client.t) n =
   let* () = Client.with_dir_circ c (fun circ -> Client.fetch_mds c circ (g :: cand)) in
   let md (r : Netdoc.relay) = Hashtbl.find_opt c.mds r.md_digest in
   let related a b =
-    match md a, md b with Some ma, Some mb -> Client.in_family ma b || Client.in_family mb a | _ -> true
+    match md a, md b with Some ma, Some mb -> Client.related ma a mb b | _ -> true
   in
   let rec keep acc k = function
     | r :: rest when k > 0 ->
@@ -144,9 +145,12 @@ let median l =
   let n = Array.length a in
   if n = 0 then None else Some (if n mod 2 = 1 then a.(n / 2) else (a.((n / 2) - 1) +. a.(n / 2)) /. 2.)
 
-(* [window]: the time span in which our corrected clock must fall. *)
-let judge ~quorum ~tolerance ~now ~window:(lo, hi) samples =
-  let offsets = List.filter_map (fun s -> match s.result with Ok (o, _) -> Some o | Error _ -> None) samples in
+(* Samples count when their round trip is at most [max_rtt]. [window]: the
+   time span in which our corrected clock must fall. *)
+let judge ~quorum ~tolerance ~max_rtt ~now ~window:(lo, hi) samples =
+  let offsets =
+    List.filter_map (fun s -> match s.result with Ok (o, rtt) when rtt <= max_rtt -> Some o | _ -> None) samples
+  in
   let m = median offsets in
   let agree = match m with Some m -> List.filter (fun o -> Float.abs (o -. m) <= tolerance) offsets | None -> [] in
   let offset = if List.length agree >= quorum then median agree else None in
@@ -155,11 +159,14 @@ let judge ~quorum ~tolerance ~now ~window:(lo, hi) samples =
 
 (* Measure against [n] relays. [mono] is a monotonic clock in seconds for
    the round trips (default: the net's wall clock). The result is accepted
-   when at least [quorum] offsets lie within [tolerance] seconds of the
-   median; the window is the consensus validity period with the same hour
-   of slack Netdoc.verify_consensus allows. *)
-let measure ?(n = 7) ?(quorum = 5) ?(tolerance = 2.) ?(timeout = 90.) ?mono (c : Client.t) =
+   when at least [quorum] offsets from round trips of at most [max_rtt]
+   (default twice the tolerance, so a delay can shift it by at most the
+   tolerance) lie within [tolerance] seconds of their median; the window is
+   the consensus validity period with the same hour of slack
+   Netdoc.verify_consensus allows. *)
+let measure ?(n = 7) ?(quorum = 5) ?(tolerance = 2.) ?max_rtt ?(timeout = 90.) ?mono (c : Client.t) =
   let mono = Option.value mono ~default:c.net.now in
+  let max_rtt = Option.value max_rtt ~default:(2. *. tolerance) in
   let* relays = choose c n in
   let one r =
     Lwt.catch
@@ -173,7 +180,8 @@ let measure ?(n = 7) ?(quorum = 5) ?(tolerance = 2.) ?(timeout = 90.) ?mono (c :
   let* samples = Lwt_list.map_p one relays in
   let cons = c.consensus in
   let v =
-    judge ~quorum ~tolerance ~now:(c.net.now ()) ~window:(cons.valid_after -. 3600., cons.valid_until +. 3600.) samples
+    judge ~quorum ~tolerance ~max_rtt ~now:(c.net.now ())
+      ~window:(cons.valid_after -. 3600., cons.valid_until +. 3600.) samples
   in
   Log.info (fun m ->
       m "%d/%d relays answered, %d agree; offset %s" (List.length (List.filter (fun s -> Result.is_ok s.result) samples))

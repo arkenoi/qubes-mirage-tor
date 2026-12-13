@@ -23,14 +23,29 @@ let () =
   check "Date: header name in any case" (T.date_of_response "HTTP/1.0 404 Not found\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\n" = Some 784111777.);
   check "Date: not taken from the body" (T.date_of_response "HTTP/1.0 200 OK\r\n\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\n" = None);
   let now = 1000. and window = (0., 2000.) in
-  let v = T.judge ~quorum:5 ~tolerance:2. ~now ~window (samples [ 0.1; 0.3; -0.2; 0.4; 0.0; 50.; -30. ]) in
+  let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window (samples [ 0.1; 0.3; -0.2; 0.4; 0.0; 50.; -30. ]) in
   check "quorum: 5 of 7 agree, two liars ignored" (v.agreeing = 5 && v.offset = Some 0.1 && v.in_window);
-  let v = T.judge ~quorum:5 ~tolerance:2. ~now ~window (samples [ 0.1; 0.3; -0.2; 0.4; 50.; 51.; -30. ]) in
+  let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window (samples [ 0.1; 0.3; -0.2; 0.4; 50.; 51.; -30. ]) in
   check "quorum: 4 of 7 is not enough" (v.agreeing = 4 && v.offset = None && not v.in_window);
-  let v = T.judge ~quorum:5 ~tolerance:2. ~now ~window (samples [ 3600.; 3600.5; 3601.; 3599.; 3600.2 ]) in
+  let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window (samples [ 3600.; 3600.5; 3601.; 3599.; 3600.2 ]) in
   check "window: an agreed time outside it is flagged" (v.offset = Some 3600.2 && not v.in_window);
   let failures = [ { T.relay; result = Error "timeout" }; { T.relay; result = Error "timeout" } ] in
-  let v = T.judge ~quorum:5 ~tolerance:2. ~now ~window (samples [ 0.; 0.1; 0.2; 0.3; 0.4 ] @ failures) in
+  let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window (samples [ 0.; 0.1; 0.2; 0.3; 0.4 ] @ failures) in
   check "failed relays do not count" (v.agreeing = 5 && v.offset = Some 0.2);
-  check "no answers" ((T.judge ~quorum:5 ~tolerance:2. ~now ~window failures).median = None);
+  check "no answers" ((T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window failures).median = None);
+  let slow = List.map (fun o -> { T.relay; result = Ok (o, 9.) }) [ 30.; 30.; 30. ] in
+  let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window (samples [ 0.; 0.1; 0.2; 0.3; 0.4 ] @ slow) in
+  check "round trips over the cap do not count" (v.agreeing = 5 && v.offset = Some 0.2);
+  let v = T.judge ~quorum:5 ~tolerance:2. ~max_rtt:4. ~now ~window slow in
+  check "only slow samples: no verdict" (v.median = None && v.offset = None);
+  let md ?(family = []) ?(ids = []) () =
+    { Tor.Netdoc.digest = ""; ntor_key = String.make 32 'k'; ed_id = None; policy = `Reject [ (1, 65535) ];
+      family; family_ids = ids }
+  in
+  let ra = { relay with rsa_id = String.make 20 'a' } and rb = { relay with rsa_id = String.make 20 'b' } in
+  let rel = Tor.Client.related in
+  check "family: a shared family ID relates two relays" (rel (md ~ids:[ "ed25519:X" ] ()) ra (md ~ids:[ "ed25519:Y"; "ed25519:X" ] ()) rb);
+  check "family: different family IDs do not" (not (rel (md ~ids:[ "ed25519:X" ] ()) ra (md ~ids:[ "ed25519:Y" ] ()) rb));
+  check "family: a one-sided \"family\" listing does" (rel (md ()) ra (md ~family:[ "$" ^ Tor.Wire.hex ra.rsa_id ] ()) rb);
+  check "family: no declarations, no relation" (not (rel (md ()) ra (md ()) rb));
   if !failed > 0 then exit 1
