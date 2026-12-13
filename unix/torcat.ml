@@ -85,6 +85,18 @@ let time_of nicks =
           Lwt.return_unit)
     nicks
 
+(* Recovery when too few microdescriptors are held: drop two thirds of
+   them, then run the janitor's retry step once. *)
+let mdretry () =
+  let* c = client () in
+  let n = ref 0 in
+  Hashtbl.filter_map_inplace (fun _ md -> incr n; if !n mod 3 = 0 then Some md else None) c.mds;
+  c.paths <- Tor.Client.path_fraction c;
+  print_endline ("after dropping: " ^ Tor.Client.status c);
+  let* () = Tor.Client.ensure_mds c in
+  print_endline ("after ensure_mds: " ^ Tor.Client.status c);
+  Lwt.return_unit
+
 (* ---- minimal SOCKS5 (RFC 1928/1929), CONNECT only ---- *)
 let socks c port =
   let handle (ic, oc) =
@@ -206,6 +218,7 @@ let () =
     | [ "time" ] -> time 7
     | [ "time"; n ] -> time (int_of_string n)
     | "time-of" :: (_ :: _ as nicks) -> time_of nicks
+    | [ "mdretry" ] -> mdretry ()
     | _ -> prerr_endline "usage: torcat fetch HOST PORT [PATH] | resolve HOST | socks [PORT] | time [N] | time-of RELAY..."; exit 2
   in
   Lwt_main.run main

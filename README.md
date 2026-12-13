@@ -68,6 +68,8 @@ netvm of `fw-tor`:
 - **Limits**, totals over all clients: 20 new connections a second (burst
   100), 512 open connections, 128 Tor streams, 64 pooled circuits, 4 circuits
   built at once. While Tor is not ready, connections are refused, not parked.
+  These numbers are first guesses for a 96 MB VM, to tune after the first
+  boot: browsing from a few qubes at once may reach 128 streams.
 - **Everything else is dropped** (other UDP, ICMP, IPv6, IP fragments, spoofed
   source addresses). It fails closed.
 

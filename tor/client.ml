@@ -47,6 +47,8 @@ type t = {
   slot : unit Lwt_condition.t;
   max_dirtiness : float;
   mutable refresh_failures : int;
+  mutable md_failures : int; (* consecutive rounds that left too few microdescriptors *)
+  mutable md_retry_at : float;
 }
 
 let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
@@ -239,12 +241,22 @@ let update_mds t =
   Hashtbl.filter_map_inplace (fun d md -> if Hashtbl.mem wanted d then Some md else None) t.mds;
   let missing = Hashtbl.fold (fun d () acc -> if Hashtbl.mem t.mds d then acc else d :: acc) wanted [] in
   let rec batches acc l = match take md_batch l with [], _ -> List.rev acc | b, rest -> batches (b :: acc) rest in
+  (* a failure to reach the guard ends the round; the janitor retries *)
+  let stop = ref false in
   let* () =
     Lwt_list.iter_s
       (fun batch ->
-        Lwt.catch
-          (fun () -> with_dir_circ t (fun circ -> fetch_mds_into t.mds circ batch))
-          (fun e -> Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e)); Lwt.return_unit))
+        if !stop then Lwt.return_unit
+        else
+          Lwt.catch
+            (fun () -> with_dir_circ t (fun circ -> fetch_mds_into t.mds circ batch))
+            (fun e ->
+              Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e));
+              (match e with
+               | Failure m when Wire.starts_with ~prefix:"guard: " m -> stop := true
+               | Channel.Closed _ | Circuit.Circuit_closed _ -> stop := true
+               | _ -> ());
+              Lwt.return_unit))
       (batches [] missing)
   in
   t.paths <- path_fraction t;
@@ -387,20 +399,13 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) net =
   let t =
     { net; cache; consensus; certs; mds = first_mds; paths = 0.; guard; pin = pinned;
       blocked; guard_chan = None; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
-      building = 0; waiting = 0; slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0 }
+      building = 0; waiting = 0; slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
+      md_failures = 0; md_retry_at = 0. }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
   Lwt.return t
 
 let guard_fingerprint t = Wire.hex t.guard.rsa_id
-
-(* One line for liteqube.TorStatus. *)
-let status t =
-  match t.blocked with
-  | Some why -> Printf.sprintf "BLOCKED (%s) guard=%s" why (guard_fingerprint t)
-  | None ->
-      Printf.sprintf "ready guard=%s circuits=%d consensus-valid-until=%.0f paths=%.0f%%" (guard_fingerprint t)
-        (Hashtbl.fold (fun _ ps acc -> acc + List.length ps) t.pool 0) t.consensus.valid_until (100. *. t.paths)
 
 (* Refresh the consensus: through the guard, or through a fallback while
    the guard cannot be used. Only a newer consensus is taken (C tor rejects
@@ -481,6 +486,31 @@ let ready t =
       else if t.paths < paths_needed t then
         Error (Printf.sprintf "not enough directory information (%.0f%% of paths)" (100. *. t.paths))
       else Ok ()
+
+(* One line for liteqube.TorStatus: ready, BLOCKED (a pin problem: needs
+   the user), or NOT READY (waiting for directory information). *)
+let status t =
+  let tail =
+    Printf.sprintf "guard=%s circuits=%d consensus-valid-until=%.0f paths=%.0f%%" (guard_fingerprint t)
+      (Hashtbl.fold (fun _ ps acc -> acc + List.length ps) t.pool 0) t.consensus.valid_until (100. *. t.paths)
+  in
+  match t.blocked, ready t with
+  | Some why, _ -> Printf.sprintf "BLOCKED (%s) %s" why tail
+  | None, Error why -> Printf.sprintf "NOT READY (%s) %s" why tail
+  | None, Ok () -> "ready " ^ tail
+
+(* Fetch missing microdescriptors again while too few paths are usable:
+   after 1, 2, 4 ... up to 30 minutes. Called by the janitor. *)
+let ensure_mds t =
+  if t.blocked <> None || t.paths >= paths_needed t || t.net.now () < t.md_retry_at then Lwt.return_unit
+  else
+    let* () = update_mds t in
+    if t.paths >= paths_needed t then (t.md_failures <- 0; t.md_retry_at <- 0.)
+    else begin
+      t.md_failures <- t.md_failures + 1;
+      t.md_retry_at <- t.net.now () +. Float.min 1800. (60. *. (2. ** float_of_int (t.md_failures - 1)))
+    end;
+    Lwt.return_unit
 
 (* Exits are chosen among those whose policy allows the port. *)
 let build_circuit t ~port =
@@ -628,6 +658,7 @@ let circuit_for t ~isolation ~port =
 let rec janitor t =
   let* () = t.net.sleep 60. in
   sweep t;
+  let* () = Lwt.catch (fun () -> ensure_mds t) (fun _ -> Lwt.return_unit) in
   janitor t
 
 let connect t ?(isolation = "") ~host ~port () =

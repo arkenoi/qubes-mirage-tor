@@ -152,6 +152,7 @@ let circuit_sendme t ~hop (m : R.msg) =
         then kill t "SENDME not authenticated"
         else if t.cpackage + circ_increment > circ_window then kill t "circuit package window overflow"
         else begin
+          Log.debug (fun f -> f "%s: circuit SENDME accepted" t.name);
           t.cpackage <- t.cpackage + circ_increment;
           Lwt_condition.broadcast t.ccond ()
         end
