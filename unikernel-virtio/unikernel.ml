@@ -75,7 +75,9 @@ module Main (S : Tcpip.Stack.V4V6) = struct
       in
       go ()
     in
-    Lwt.catch (fun () -> Lwt.join [ up; down ]) (fun _ -> Lwt.join [ Tor.Circuit.close s; T.close flow ])
+    Lwt.finalize
+      (fun () -> Lwt.catch (fun () -> Lwt.join [ up; down ]) (fun _ -> Lwt.join [ Tor.Circuit.close s; T.close flow ]))
+      (fun () -> Tor.Circuit.finish s)
 
   let start stack =
     let tcp = S.tcp stack in

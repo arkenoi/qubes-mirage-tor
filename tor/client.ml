@@ -53,7 +53,8 @@ type t = {
   pin : (string, string) result option; (* --guard: Ok fingerprint, or Error for a malformed value *)
   mutable blocked : string option; (* when set, no circuits are built, and this says why *)
   mutable guard_chan : Channel.t option;
-  chan_lock : Lwt_mutex.t;
+  mutable retired : Channel.t list; (* channels to a guard we left while it worked: closed once nothing is on them *)
+  chan_lock : Lwt_mutex.t; (* held by guard_channel while it connects, and while the guard changes *)
   pool : (string, pooled list) Hashtbl.t; (* isolation key -> circuits *)
   inflight : (string, pooled Lwt.t) Hashtbl.t; (* isolation key + port -> build under way *)
   mutable building : int;
@@ -127,7 +128,9 @@ let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
            in
            if code <> "200" then Lwt.fail_with (Printf.sprintf "%s: HTTP status %s" path code)
            else Lwt.return (String.concat "" (List.rev !body))))
-    (fun () -> Circuit.close s)
+    (* whatever the exit sent and we did not read goes too (a reply too
+       large, a bad head, the deadline) *)
+    (fun () -> Circuit.finish s)
 
 (* ---------- Path selection (path-spec) ---------- *)
 
@@ -414,7 +417,10 @@ let load_cached net cache =
         match Netdoc.verify_signed ~now:(net.Io.now ()) ~trusted ~certs sg with
         | Ok _ ->
             let c = Netdoc.parse_body sg in
-            if c.valid_until > net.now () then Lwt.return (Some c, certs) else Lwt.return (None, certs)
+            let now = net.now () in
+            (* as a fetched one: not past its validity, not from the future *)
+            if c.valid_until > now && Netdoc.check_times ~now c = Ok () then Lwt.return (Some c, certs)
+            else Lwt.return (None, certs)
         | Error _ -> Lwt.return (None, certs)
       with _ -> Lwt.return (None, certs))
 
@@ -526,7 +532,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
     { net; cache; consensus; certs; mds = first_mds; paths = 0.; guard; primary = guard; tried_guards = [ guard.rsa_id ];
       guard_failures = 0; guard_down_since = 0.; retry_primary_at = 0.; primary_backoff = 1800.; guard_ed = None;
       offline = false; connect_channel = connect net; pin = pinned;
-      blocked; guard_chan = None; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
+      blocked; guard_chan = None; retired = []; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
       building = 0; waiting = 0; open_streams = 0; slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
       md_failures = 0; md_retry_at = 0. }
   in
@@ -702,21 +708,47 @@ let ensure_mds t =
 
 (* ---------- The guard ---------- *)
 
-let switch_guard t (g : Netdoc.relay) ~chan =
-  (match t.guard_chan with Some c when Channel.alive c -> Channel.close c "guard changed" | _ -> ());
-  t.guard <- g;
-  t.guard_chan <- chan;
-  t.guard_ed <- relay_ed t g;
-  t.guard_failures <- 0;
-  t.guard_down_since <- 0.;
-  if not (List.mem g.rsa_id t.tried_guards) then t.tried_guards <- g.rsa_id :: t.tried_guards
+(* The guard and its channel change together, under chan_lock: a
+   guard_channel connecting meanwhile (it holds the lock) never stores a
+   channel to the guard being left, nor hands one out after. The old
+   guard's channel is closed; with [retire] (leaving a guard that works,
+   for the first guard) it is kept until no circuit is left on it (sweep),
+   so the streams on it go on. *)
+let switch_guard ?(retire = false) t (g : Netdoc.relay) ~chan =
+  Lwt_mutex.with_lock t.chan_lock (fun () ->
+      (match t.guard_chan with
+       | Some c when Channel.alive c -> if retire then t.retired <- c :: t.retired else Channel.close c "guard changed"
+       | _ -> ());
+      t.guard <- g;
+      t.guard_chan <- chan;
+      t.guard_ed <- relay_ed t g;
+      t.guard_failures <- 0;
+      t.guard_down_since <- 0.;
+      if not (List.mem g.rsa_id t.tried_guards) then t.tried_guards <- g.rsa_id :: t.tried_guards;
+      Lwt.return_unit)
+
+(* The first of these guards (RSA ids) that is still a usable guard and
+   answers, with its channel *)
+let rec first_answering t = function
+  | [] -> Lwt.return_none
+  | id :: rest -> (
+      match find_fp t.consensus (Wire.hex id) with
+      | Some g when guard_ok g -> (
+          match relay_ed t g with
+          | None -> first_answering t rest
+          | Some ed -> (
+              let* r = t.connect_channel ~addr:g.ip ~port:g.or_port ~rsa_id:g.rsa_id ~ed_id:(Some ed) in
+              match r with Ok c -> Lwt.return (Some (g, c)) | Error _ -> first_answering t rest))
+      | _ -> first_answering t rest)
 
 (* The janitor's other step (RD1). An unreachable guard is probed every
-   minute; an unpinned one unreachable for [guard_retry] is replaced by
-   another usable guard (at most [max_guards] since boot, so blocking
-   guards one after the other does not walk us through the network), and
-   the first guard is tried again on a backoff and taken back once it
-   answers. A pinned guard is never replaced: status says it is
+   minute; an unpinned one unreachable for [guard_retry] is replaced: by
+   another guard used since boot that answers (in the order they were
+   taken), else by a new one while fewer than [max_guards] have been used
+   (so blocking guards one after the other does not walk us through the
+   network), as C tor's primary guards. The first guard is tried again on
+   a backoff and taken back once it answers; the streams on the guard we
+   leave go on. A pinned guard is never replaced: status says it is
    unreachable. *)
 let check_guard t =
   if t.blocked <> None then Lwt.return_unit
@@ -733,7 +765,7 @@ let check_guard t =
                 match r with
                 | Ok c ->
                     Log.info (fun m -> m "the first guard %s answers again: back to it" (Wire.hex p.rsa_id));
-                    switch_guard t p ~chan:(Some c);
+                    let* () = switch_guard ~retire:true t p ~chan:(Some c) in
                     t.primary_backoff <- 1800.;
                     Lwt.return_unit
                 | Error _ ->
@@ -775,20 +807,27 @@ let check_guard t =
       end
       else begin
       t.offline <- false;
-      if List.length t.tried_guards >= max_guards then begin
-        Log.warn (fun m -> m "all %d guards used since boot are unreachable" max_guards);
+      let others = List.filter (fun id -> not (Crypto.ct_equal id t.guard.rsa_id)) (List.rev t.tried_guards) in
+      let* other = first_answering t others in
+      let replace (g : Netdoc.relay) ~chan =
+        Log.warn (fun m ->
+            m "guard %s unreachable for %.0f s; using %s until it answers again" (Wire.hex t.guard.rsa_id)
+              (now -. t.guard_down_since) (Wire.hex g.rsa_id));
+        let* () = switch_guard t g ~chan in
+        if not (Crypto.ct_equal g.rsa_id t.primary.rsa_id) then t.retry_primary_at <- now +. t.primary_backoff;
         Lwt.return_unit
-      end
-      else
-        match pick t.consensus `Guard ~exclude:[ (fun r -> List.mem r.Netdoc.rsa_id t.tried_guards) ] with
-        | None -> Lwt.return_unit
-        | Some g ->
-            Log.warn (fun m ->
-                m "guard %s unreachable for %.0f s; using %s until it answers again" (Wire.hex t.guard.rsa_id)
-                  (now -. t.guard_down_since) (Wire.hex g.rsa_id));
-            switch_guard t g ~chan:None;
-            t.retry_primary_at <- now +. t.primary_backoff;
-            Lwt.return_unit
+      in
+      match other with
+      | Some (g, c) -> replace g ~chan:(Some c)
+      | None when List.length t.tried_guards >= max_guards ->
+          Log.warn (fun m -> m "all %d guards used since boot are unreachable" max_guards);
+          (* asked again in [guard_retry]; the current guard every minute *)
+          t.guard_down_since <- now;
+          Lwt.return_unit
+      | None -> (
+          match pick t.consensus `Guard ~exclude:[ (fun r -> List.mem r.Netdoc.rsa_id t.tried_guards) ] with
+          | None -> Lwt.return_unit
+          | Some g -> replace g ~chan:None)
       end
   end
 
@@ -798,6 +837,8 @@ let check_guard t =
 let uplink_changed t =
   (match t.guard_chan with Some c when Channel.alive c -> Channel.close c "uplink changed" | _ -> ());
   t.guard_chan <- None;
+  List.iter (fun c -> if Channel.alive c then Channel.close c "uplink changed") t.retired;
+  t.retired <- [];
   t.guard_failures <- 0;
   t.guard_down_since <- 0.;
   t.offline <- false
@@ -829,11 +870,13 @@ let refresh_once t =
     let old = t.guard in
     let g, problem = resolve_guard c ~pinned:t.pin ~current:(if t.pin = None then Some old else None) in
     t.blocked <- problem;
-    if not (Crypto.ct_equal g.rsa_id old.rsa_id) then begin
-      if Crypto.ct_equal old.rsa_id t.primary.rsa_id then t.primary <- g;
-      switch_guard t g ~chan:None
-    end
-    else t.guard <- g;
+    let* () =
+      if not (Crypto.ct_equal g.rsa_id old.rsa_id) then begin
+        if Crypto.ct_equal old.rsa_id t.primary.rsa_id then t.primary <- g;
+        switch_guard t g ~chan:None
+      end
+      else (t.guard <- g; Lwt.return_unit)
+    in
     (* a pin that just became unusable: nothing more goes through it *)
     (if problem <> None then match t.guard_chan with Some ch -> Channel.close ch "pinned guard unusable" | None -> ());
     let* () = if t.blocked = None then update_mds t else Lwt.return_unit in
@@ -888,7 +931,15 @@ let sweep t =
       let keep, drop = List.partition (fun p -> Circuit.alive p.circ && (fresh t p || Circuit.n_streams p.circ > 0)) ps in
       List.iter (fun p -> Lwt.async (fun () -> Circuit.destroy p.circ)) drop;
       if keep = [] then Hashtbl.remove t.pool k else Hashtbl.replace t.pool k keep)
-    keys
+    keys;
+  (* a guard we left while it worked: its channel goes with its last circuit *)
+  t.retired <-
+    List.filter
+      (fun (c : Channel.t) ->
+        if not (Channel.alive c) then false
+        else if Hashtbl.length c.circs = 0 then (Channel.close c "a guard we left: nothing left on it"; false)
+        else true)
+      t.retired
 
 (* Make room for one more circuit: drop dead ones, then the oldest idle. *)
 let make_room t =

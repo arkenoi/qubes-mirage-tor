@@ -419,14 +419,16 @@ let finish s =
 
 let open_with t kind rcmd data =
   let s = new_stream t kind in
-  let* () = send_relay t ~hop:(last t) { R.rcmd; stream = s.sid; data } in
-  let* () =
-    Lwt.catch (fun () -> Io.with_timeout t.net 60. (wait_state s))
-      (function
-        | Io.Timeout -> let* () = close s in Lwt.fail (Stream_error "timeout")
-        | e -> Lwt.fail e)
-  in
-  Lwt.return s
+  Lwt.catch
+    (fun () ->
+      let* () = send_relay t ~hop:(last t) { R.rcmd; stream = s.sid; data } in
+      let* () = Io.with_timeout t.net 60. (wait_state s) in
+      Lwt.return s)
+    (fun e ->
+      (* never handed to anyone: END if it is still open, and whatever the
+         exit sent while it was opening goes *)
+      let* () = finish s in
+      Lwt.fail (match e with Io.Timeout -> Stream_error "timeout" | e -> e))
 
 (* A host for BEGIN/RESOLVE: a DNS name (letters, digits, '-', '_', '.'),
    an IPv4 literal, or a bracketed IPv6 literal. No NUL, no ':' outside

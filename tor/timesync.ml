@@ -80,21 +80,26 @@ let sample (c : Client.t) ~mono (r : Netdoc.relay) =
   Lwt.finalize
     (fun () ->
       let* s = Circuit.begin_dir circ in
-      let req = Printf.sprintf "GET /tor/micro/d/%s HTTP/1.0\r\n\r\n" (Wire.b64_encode_nopad r.md_digest) in
-      let wall0 = c.net.now () and t0 = mono () in
-      let* () = Circuit.write s req in
-      let* first = Circuit.read s in
-      let t1 = mono () in
-      match first with
-      | None -> Lwt.fail_with "no reply"
-      | Some d -> (
-          let* head = read_head s d in
-          let* () = Circuit.close s in
-          match date_of_response head with
-          | None -> Lwt.fail_with "no Date header"
-          | Some date ->
-              let rtt = t1 -. t0 in
-              Lwt.return (date +. 0.5 -. (wall0 +. (rtt /. 2.)), rtt)))
+      let* first, t1, head =
+        (* only the head is read: the rest of the reply goes with the stream *)
+        Lwt.finalize
+          (fun () ->
+            let req = Printf.sprintf "GET /tor/micro/d/%s HTTP/1.0\r\n\r\n" (Wire.b64_encode_nopad r.md_digest) in
+            let wall0 = c.net.now () and t0 = mono () in
+            let* () = Circuit.write s req in
+            let* first = Circuit.read s in
+            let t1 = mono () in
+            match first with
+            | None -> Lwt.fail_with "no reply"
+            | Some d -> let* head = read_head s d in Lwt.return ((wall0, t0), t1, head))
+          (fun () -> Circuit.finish s)
+      in
+      let wall0, t0 = first in
+      match date_of_response head with
+      | None -> Lwt.fail_with "no Date header"
+      | Some date ->
+          let rtt = t1 -. t0 in
+          Lwt.return (date +. 0.5 -. (wall0 +. (rtt /. 2.)), rtt))
     (fun () -> Circuit.destroy circ)
 
 (* ---- which relays ---- *)

@@ -25,7 +25,7 @@ let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) ?(connect 
       guard = relays.(0); primary = relays.(0); tried_guards = [ relays.(0).rsa_id ]; guard_failures = 0;
       guard_down_since = 0.; retry_primary_at = 0.; primary_backoff = 1800.; guard_ed = None; offline = false;
       connect_channel = connect;
-      pin = Option.map (fun p -> Ok p) pin; blocked = None; guard_chan = chan; chan_lock = Lwt_mutex.create ();
+      pin = Option.map (fun p -> Ok p) pin; blocked = None; guard_chan = chan; retired = []; chan_lock = Lwt_mutex.create ();
       pool = Hashtbl.create 7; inflight = Hashtbl.create 7; building = 0; waiting = 0; open_streams = 0; slot = Lwt_condition.create ();
       max_dirtiness = 600.; refresh_failures = 0; md_failures = 0; md_retry_at = 0. }
   in

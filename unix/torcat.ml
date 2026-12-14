@@ -170,7 +170,9 @@ let socks c port =
           in
           go ()
         in
-        Lwt.catch (fun () -> Lwt.join [ up; down ]) (fun _ -> Tor.Circuit.close s))
+        Lwt.finalize
+          (fun () -> Lwt.catch (fun () -> Lwt.join [ up; down ]) (fun _ -> Tor.Circuit.close s))
+          (fun () -> Tor.Circuit.finish s))
       (fun e ->
         Logs.warn (fun m -> m "socks %s:%d: %s" host port (Printexc.to_string e));
         Lwt_io.write oc "\005\001\000\001\000\000\000\000\000\000")
