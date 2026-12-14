@@ -211,21 +211,27 @@ let test_hosts () =
     [ "127.0.0.1"; "127.1"; "0x7f.0.0.1"; "2130706433"; "0177.0.0.1"; "localhost."; "x.localhost"; "192.0.2.1";
       "198.18.0.1"; "[::1]"; "[fd00::1]"; "[::ffff:127.0.0.1]"; "[64:ff9b::a00:1]"; "[2002:7f00:1::]"; "[fe80::1]";
       "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"; "evil.example:25"; "evil.example\000x";
-      "has space.example"; String.make 254 'a' ]
+      "has space.example"; String.make 254 'a';
+      (* the recheck's RT6: mDNS/LAN names, .exit, local-use NAT64, SIIT, Teredo *)
+      "printer.local"; "local"; "foo.exit"; "localhost.localdomain"; "[64:ff9b:1::7f00:1]"; "[::ffff:0:127.0.0.1]";
+      "[2001:0:7f00:1::]" ]
   in
   List.iter (fun h -> if Result.is_ok (Term.acceptable_host h) then fail "host %S was accepted" h) refused;
   let accepted = [ ("Example.COM.", "example.com"); ("8.8.8.8", "8.8.8.8"); ("[2001:4860:4860::8888]", "[2001:4860:4860::8888]"); ("a_b-c.example", "a_b-c.example") ] in
   List.iter (fun (h, want) -> if Term.acceptable_host h <> Ok want then fail "host %S not accepted as %S" h want) accepted;
   (* automap: per client, random, bounded *)
-  let am = Term.Automap.create ~cap:64 () in
+  let clock = ref 0. in
+  let am = Term.Automap.create ~cap:64 ~now:(fun () -> !clock) () in
   let other = Ipaddr.V4.of_string_exn "10.137.0.51" in
-  let a = Term.Automap.map am ~client:cli_ip "one.example" and b = Term.Automap.map am ~client:cli_ip "two.example" in
+  let get = function Some ip -> ip | None -> fail "no mapping" in
+  let a = get (Term.Automap.map am ~client:cli_ip "one.example") and b = get (Term.Automap.map am ~client:cli_ip "two.example") in
   if Term.Automap.lookup am ~client:other a <> None then fail "another client can use a mapping";
-  if Term.Automap.map am ~client:other "one.example" = a then fail "two clients share an address";
+  if Term.Automap.map am ~client:other "one.example" = Some a then fail "two clients share an address";
   if Int32.(abs (sub (Ipaddr.V4.to_int32 b) (Ipaddr.V4.to_int32 a))) = 1l then fail "addresses look sequential";
-  for i = 1 to 200 do ignore (Term.Automap.map am ~client:cli_ip (Printf.sprintf "n%d.example" i)) done;
+  (* a name a second: the oldest are past the TTL when the table is full *)
+  for i = 1 to 200 do clock := !clock +. 1.; ignore (Term.Automap.map am ~client:cli_ip (Printf.sprintf "n%d.example" i)) done;
   if Term.Automap.length am > 64 then fail "automap grew to %d past its cap" (Term.Automap.length am);
-  let last = Term.Automap.map am ~client:cli_ip "n200.example" in
+  let last = get (Term.Automap.map am ~client:cli_ip "n200.example") in
   if Term.Automap.lookup am ~client:cli_ip last <> Some "n200.example" then fail "the newest mapping was evicted";
   Term.Automap.forget_client am cli_ip;
   if Term.Automap.lookup am ~client:cli_ip last <> None then fail "forget_client left a mapping";

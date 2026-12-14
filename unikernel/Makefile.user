@@ -1,13 +1,18 @@
-# Regenerate the packed Tor client and patch mirage-tcpip before every
-# build. This file is included before the generated rules, so keep "all"
-# the default goal and make the generated "build" (a double-colon rule) run
-# after this one.
-.DEFAULT_GOAL := all
+# Repack the Tor client and patch mirage-tcpip before every build. This
+# file is included before the generated rules, so these double-colon
+# "build" rules run before the generated one (dune).
+#
+# A bare `make` builds: mirage's default goal "all" would first run
+# "depends", whose opam depext step runs sudo (see README "Build").
+.DEFAULT_GOAL := build
 
+# tor.ml is repacked every time (cheap): a source copied with an older
+# mtime must not be missed (RU6)
+.PHONY: tor.ml
 build:: tor.ml tcpip-patched
 	@:
 
-tor.ml: $(wildcard ../tor/*.ml) ../scripts/pack-tor.sh
+tor.ml:
 	../scripts/pack-tor.sh tor.ml
 
 # `make pull` fetches mirage-tcpip unpatched; see ../patches/.

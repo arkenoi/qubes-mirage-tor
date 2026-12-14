@@ -71,47 +71,115 @@ module TT = Tcp.Flow.Make (Term_ip)
 (* One entry per (client, name). Addresses are drawn at random from
    10.192.0.0/10, as C tor does, so an address says nothing about other
    mappings, and a client can use only its own. (Every qube behind fw-tor
-   arrives with fw-tor's address, so those still share one table.) At most
-   [cap] entries; when full, the least recently used eighth goes. *)
+   arrives with fw-tor's address, so those still share one table.)
+
+   At most [cap] entries. A full table makes room for a new name by
+   evicting its least recently used entry, one per new name, and only an
+   entry not used for longer than the answers' TTL: a flood of new names
+   cannot unmap a name another qube has just resolved (RT4), and the table
+   size no longer moves in steps of an eighth that a qube could count
+   (RT8). New names are limited to [rate] a second per client address. An
+   evicted address is not handed out again for [quarantine] seconds, so a
+   client that still has it cached is refused, not sent to another name. *)
 module Automap = struct
   let base = Ipaddr.V4.of_string_exn "10.192.0.0"
   let size = 1 lsl 22 (* 10.192.0.0/10 *)
   let prefix = Ipaddr.V4.Prefix.make 10 base
+  let ttl = 60. (* the TTL of our DNS answers *)
+  let quarantine = 600.
+  let rate = 20. (* new names a second per client address *)
+  let burst = 300.
 
-  type entry = { client : Ipaddr.V4.t; name : string; ip : Ipaddr.V4.t; mutable used : int }
-  type t = { by_name : (string, entry) Hashtbl.t; by_ip : (Ipaddr.V4.t, entry) Hashtbl.t; cap : int; mutable tick : int }
+  type entry = { client : Ipaddr.V4.t; name : string; ip : Ipaddr.V4.t; mutable used : float; mutable tick : int }
 
-  let create ?(cap = 8192) () = { by_name = Hashtbl.create 256; by_ip = Hashtbl.create 256; cap; tick = 0 }
+  type t = {
+    by_name : (string, entry) Hashtbl.t;
+    by_ip : (Ipaddr.V4.t, entry) Hashtbl.t;
+    cap : int;
+    now : unit -> float; (* a monotonic clock *)
+    mutable tick : int;
+    lru : (int * entry) Queue.t; (* uses in order; a pair counts while its tick is the entry's latest *)
+    cooling : (Ipaddr.V4.t, unit) Hashtbl.t; (* evicted addresses not handed out again yet *)
+    cooling_q : (float * Ipaddr.V4.t) Queue.t;
+    buckets : (Ipaddr.V4.t, float * float) Hashtbl.t; (* per client address: tokens, when *)
+  }
+
+  let create ?(cap = 8192) ?(now = fun () -> 0.) () =
+    { by_name = Hashtbl.create 256; by_ip = Hashtbl.create 256; cap; now; tick = 0; lru = Queue.create ();
+      cooling = Hashtbl.create 64; cooling_q = Queue.create (); buckets = Hashtbl.create 4 }
+
   let length t = Hashtbl.length t.by_ip
   let key client name = Ipaddr.V4.to_string client ^ "/" ^ name
   let ip_of_index i = Ipaddr.V4.of_int32 (Int32.add (Ipaddr.V4.to_int32 base) (Int32.of_int i))
-  let touch t e = t.tick <- t.tick + 1; e.used <- t.tick
+  let current (t : t) (e : entry) = match Hashtbl.find_opt t.by_ip e.ip with Some x -> x == e | None -> false
 
-  let remove t e =
-    Hashtbl.remove t.by_ip e.ip;
-    Hashtbl.remove t.by_name (key e.client e.name)
+  (* the queue of uses is rebuilt when it grows past a few times the table *)
+  let compact (t : t) =
+    let live = Queue.fold (fun acc (tk, (e : entry)) -> if e.tick = tk && current t e then (tk, e) :: acc else acc) [] t.lru in
+    Queue.clear t.lru;
+    List.iter (fun x -> Queue.push x t.lru) (List.rev live)
 
-  let evict t =
-    let all = Hashtbl.fold (fun _ e acc -> e :: acc) t.by_ip [] in
-    let sorted = List.sort (fun a b -> compare a.used b.used) all in
-    List.iteri (fun i e -> if i < max 1 (t.cap / 8) then remove t e) sorted
+  let touch (t : t) (e : entry) =
+    t.tick <- t.tick + 1;
+    e.tick <- t.tick;
+    e.used <- t.now ();
+    Queue.push (t.tick, e) t.lru;
+    if Queue.length t.lru > (4 * t.cap) + 64 then compact t
+
+  let remove (t : t) (e : entry) =
+    if current t e then begin
+      Hashtbl.remove t.by_ip e.ip;
+      Hashtbl.remove t.by_name (key e.client e.name);
+      Hashtbl.replace t.cooling e.ip ();
+      Queue.push (t.now () +. quarantine, e.ip) t.cooling_q
+    end
+
+  let rec purge t =
+    match Queue.peek_opt t.cooling_q with
+    | Some (until, ip) when until <= t.now () -> ignore (Queue.pop t.cooling_q); Hashtbl.remove t.cooling ip; purge t
+    | _ -> ()
+
+  (* the least recently used entry goes, if it was last used more than
+     [ttl] ago; false if there is none *)
+  let rec evict_one t =
+    match Queue.peek_opt t.lru with
+    | None -> false
+    | Some (tk, (e : entry)) ->
+        if e.tick <> tk || not (current t e) then (ignore (Queue.pop t.lru); evict_one t)
+        else if t.now () -. e.used < ttl then false
+        else (ignore (Queue.pop t.lru); remove t e; true)
+
+  let rate_ok t client =
+    let now = t.now () in
+    let tokens, last = Option.value ~default:(burst, now) (Hashtbl.find_opt t.buckets client) in
+    let tokens = Float.min burst (tokens +. (Float.max 0. (now -. last) *. rate)) in
+    if tokens >= 1. then (Hashtbl.replace t.buckets client (tokens -. 1., now); true)
+    else (Hashtbl.replace t.buckets client (tokens, now); false)
 
   let rec fresh_ip t n =
     let ip = ip_of_index (1 + Tor.Wire.random_int (size - 2)) in
-    if Hashtbl.mem t.by_ip ip && n > 0 then fresh_ip t (n - 1) else ip
+    if (Hashtbl.mem t.by_ip ip || Hashtbl.mem t.cooling ip) && n > 0 then fresh_ip t (n - 1) else ip
 
+  (* The address for [name], or None: too many new names from this client
+     just now, or the table is full of names in use. *)
   let map t ~client name =
     match Hashtbl.find_opt t.by_name (key client name) with
-    | Some e -> touch t e; e.ip
+    | Some e -> touch t e; Some e.ip
     | None ->
-        if Hashtbl.length t.by_ip >= t.cap then evict t;
-        let ip = fresh_ip t 64 in
-        (match Hashtbl.find_opt t.by_ip ip with Some old -> remove t old | None -> ());
-        let e = { client; name; ip; used = 0 } in
-        touch t e;
-        Hashtbl.replace t.by_name (key client name) e;
-        Hashtbl.replace t.by_ip ip e;
-        ip
+        purge t;
+        if not (rate_ok t client) then None
+        else if Hashtbl.length t.by_ip >= t.cap && not (evict_one t) then None
+        else begin
+          let ip = fresh_ip t 64 in
+          (match Hashtbl.find_opt t.by_ip ip with Some old -> remove t old | None -> ());
+          let e = { client; name; ip; used = 0.; tick = 0 } in
+          Hashtbl.replace t.by_name (key client name) e;
+          Hashtbl.replace t.by_ip ip e;
+          touch t e;
+          Some ip
+        end
+
+  let quarantined t ip = purge t; Hashtbl.mem t.cooling ip
 
   let lookup t ~client ip =
     match Hashtbl.find_opt t.by_ip ip with
@@ -137,16 +205,19 @@ let internal_v4 =
 
 let internal_ip4 ip = List.exists (Ipaddr.V4.Prefix.mem ip) internal_v4
 
+(* local-use NAT64 (RFC 8215) and Teredo are refused outright: there is
+   no reason for an exit to connect to either *)
 let internal_v6 =
   List.map Ipaddr.V6.Prefix.of_string_exn
-    [ "::/128"; "::1/128"; "100::/64"; "2001:db8::/32"; "fc00::/7"; "fe80::/10"; "fec0::/10"; "ff00::/8" ]
+    [ "::/128"; "::1/128"; "100::/64"; "2001:db8::/32"; "fc00::/7"; "fe80::/10"; "fec0::/10"; "ff00::/8";
+      "64:ff9b:1::/48"; "2001::/32" ]
 
-(* IPv4 inside an IPv6 address: mapped, compatible, NAT64, 6to4 *)
+(* IPv4 inside an IPv6 address: mapped, compatible, SIIT, NAT64, 6to4 *)
 let embedded_v4 ip =
   let o = Ipaddr.V6.to_octets ip in
   let v4 at = Ipaddr.V4.of_octets_exn (String.sub o at 4) in
   let starts p = Ipaddr.V6.Prefix.mem ip (Ipaddr.V6.Prefix.of_string_exn p) in
-  if starts "::ffff:0:0/96" || starts "::/96" || starts "64:ff9b::/96" then Some (v4 12)
+  if starts "::ffff:0:0/96" || starts "::/96" || starts "::ffff:0:0:0/96" || starts "64:ff9b::/96" then Some (v4 12)
   else if starts "2002::/16" then Some (v4 2)
   else None
 
@@ -194,13 +265,44 @@ let acceptable_host host =
         | Ok ip when Ipaddr.V4.to_string ip = name -> if internal_ip4 ip then Error "internal address" else Ok name
         | _ ->
             if numeric_spelling name then Error "unusual spelling of an address"
-            else if name = "localhost" || String.ends_with ~suffix:".localhost" name then Error "internal address"
+            else if name = "localhost" || String.ends_with ~suffix:".localhost" name || name = "localhost.localdomain" then
+              Error "internal address"
+            else if name = "local" || String.ends_with ~suffix:".local" name then
+              (* mDNS and LAN names, refused as C tor does: they would tell an exit about the local network *)
+              Error "local name"
+            else if name = "exit" || String.ends_with ~suffix:".exit" name then Error ".exit names are not supported"
             else if name = "onion" || String.ends_with ~suffix:".onion" name then
               Error "onion services are not supported (not sent to an exit)"
             else Ok name)
 
 (* For callers that only need the yes/no. *)
 let internal_host host = Result.is_error (acceptable_host host)
+
+(* ---- logs ---- *)
+
+(* At most [per_minute] lines a minute from each log source, the rest
+   counted and reported once a minute: the console is read in dom0, and
+   solo5's console write blocks the unikernel until xenconsoled has taken
+   the line. Our own per-connection lines are limited by [note] too, but the
+   libraries' (a dns warning per truncated query, a tcpip line per timed-out
+   connection) were not (RT7). [now] is monotonic. *)
+let rate_limited ?(per_minute = 30) ~now (r : Logs.reporter) =
+  let tbl : (string, float * int * int) Hashtbl.t = Hashtbl.create 16 in
+  let report src level ~over k msgf =
+    let name = Logs.Src.name src in
+    let t = now () in
+    let w, n, sup =
+      match Hashtbl.find_opt tbl name with
+      | Some (w, n, sup) when t -. w <= 60. && t >= w -> (w, n, sup)
+      | Some (_, _, sup) ->
+          if sup > 0 then r.Logs.report src Logs.Warning ~over:ignore (fun () -> ()) (fun m -> m "%d more lines suppressed" sup);
+          (t, 0, 0)
+      | None -> (t, 0, 0)
+    in
+    if n < per_minute then (Hashtbl.replace tbl name (w, n + 1, sup); r.Logs.report src level ~over k msgf)
+    else (Hashtbl.replace tbl name (w, n, sup + 1); over (); k ())
+  in
+  { Logs.report }
 
 (* ---- DNS ---- *)
 
@@ -224,10 +326,14 @@ let dns_answer automap ~client query =
               nxdomain ()
           | Some sname -> (
               match qtype with
-              | `K (Dns.Rr_map.K Dns.Rr_map.A) ->
-                  let ip = Automap.map automap ~client sname in
-                  let answer = Dns.Name_rr_map.singleton name Dns.Rr_map.A (60l, Ipaddr.V4.Set.singleton ip) in
-                  reply (`Answer (answer, Dns.Name_rr_map.empty))
+              | `K (Dns.Rr_map.K Dns.Rr_map.A) -> (
+                  match Automap.map automap ~client sname with
+                  | Some ip ->
+                      let answer = Dns.Name_rr_map.singleton name Dns.Rr_map.A (60l, Ipaddr.V4.Set.singleton ip) in
+                      reply (`Answer (answer, Dns.Name_rr_map.empty))
+                  | None ->
+                      (* too many new names just now: the client retries *)
+                      reply (`Rcode_error (Dns.Rcode.ServFail, Dns.Opcode.Query, None)))
               | _ -> reply (`Answer (Dns.Name_rr_map.empty, Dns.Name_rr_map.empty)) (* NODATA, e.g. AAAA *)))
       | _ -> None)
 
@@ -319,8 +425,9 @@ let drain_check = 10.
 
 type bucket = { rate : float; burst : float; mutable tokens : float; mutable last : float }
 
+(* [now] is monotonic; a step back still never takes tokens away *)
 let take b now =
-  let tokens = Float.min b.burst (b.tokens +. ((now -. b.last) *. b.rate)) in
+  let tokens = Float.min b.burst (b.tokens +. (Float.max 0. (now -. b.last) *. b.rate)) in
   b.last <- now;
   if tokens >= 1. then (b.tokens <- tokens -. 1.; true) else (b.tokens <- tokens; false)
 
@@ -337,7 +444,8 @@ type ctx = {
   gw : Ipaddr.V4.t; (* our own address: SOCKS lives on gw:9050 *)
   tor : Tor.Client.t Lwt.t; (* resolved once bootstrap succeeds *)
   automap : Automap.t;
-  now : unit -> float;
+  now : unit -> float; (* wall clock *)
+  mono : unit -> float; (* monotonic: rate limits, timeouts, ages *)
   sleep : float -> unit Lwt.t;
   mutable n_streams : int; (* flows spliced into a Tor stream right now *)
   mutable n_flows : int; (* = Hashtbl.length flows *)
@@ -351,10 +459,11 @@ type ctx = {
   mutable suppressed : int;
 }
 
-let make_ctx ?(max_flows = max_flows) ?(memory = fun () -> `Ok) ~gw ~tor ~now ~sleep () =
-  { gw; tor; automap = Automap.create (); now; sleep; n_streams = 0; n_flows = 0; max_flows; memory; flows = Hashtbl.create 64;
-    next_flow = 0; syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = now () };
-    log_window = now (); log_count = 0; suppressed = 0 }
+let make_ctx ?(max_flows = max_flows) ?(memory = fun () -> `Ok) ?mono ~gw ~tor ~now ~sleep () =
+  let mono = match mono with Some m -> m | None -> now in
+  { gw; tor; automap = Automap.create ~now:mono (); now; mono; sleep; n_streams = 0; n_flows = 0; max_flows; memory;
+    flows = Hashtbl.create 64; next_flow = 0; syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = mono () };
+    log_window = mono (); log_count = 0; suppressed = 0 }
 
 (* A new connection attempt (a SYN without ACK) gets in if the rate allows
    and memory is not short. Short of memory, the Tor streams whose readers
@@ -367,15 +476,15 @@ let admit_syn ctx =
   | `Critical ->
       Tor.Circuit.shed_to (!Tor.Circuit.max_queued / 4);
       false
-  | `Ok -> take ctx.syn (ctx.now ())
+  | `Ok -> take ctx.syn (ctx.mono ())
 
 let ip_eq a b = Ipaddr.V4.compare a b = 0
 
 (* Per-connection log lines: at most 20 a minute, client-chosen strings
    escaped (%S), since the console is read in dom0. *)
 let note ctx msgf =
-  let now = ctx.now () in
-  if now -. ctx.log_window > 60. then begin
+  let now = ctx.mono () in
+  if now -. ctx.log_window > 60. || now < ctx.log_window then begin
     if ctx.suppressed > 0 then Log.info (fun f -> f "%d more connection messages suppressed" ctx.suppressed);
     ctx.log_window <- now;
     ctx.log_count <- 0;
@@ -395,7 +504,7 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
   let fid = ctx.next_flow in
   ctx.next_flow <- ctx.next_flow + 1;
   Hashtbl.replace ctx.flows fid
-    { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); since = ctx.now (); socks_pending = socks };
+    { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); since = ctx.mono (); socks_pending = socks };
   ctx.n_flows <- ctx.n_flows + 1;
   Lwt.finalize
     (fun () -> Lwt.catch body (fun _ -> TT.abort flow; Lwt.return_unit))
@@ -427,12 +536,12 @@ let close_within ctx secs flow =
    download is fine); once it is over, [drain_timeout] without progress
    ends it. *)
 let splice ctx flow s =
-  let finished = ref false and last = ref (ctx.now ()) and client_eof = ref false in
+  let finished = ref false and last = ref (ctx.mono ()) and client_eof = ref false in
   let over () = !client_eof || (match s.Tor.Circuit.state with `Eof _ | `Failed _ -> true | `Open | `Opening -> false) in
   let rec watchdog () =
     let* () = ctx.sleep drain_check in
     if !finished then Lwt.return_unit
-    else if over () && ctx.now () -. !last > drain_timeout then (TT.abort flow; Lwt.return_unit)
+    else if over () && ctx.mono () -. !last > drain_timeout then (TT.abort flow; Lwt.return_unit)
     else watchdog ()
   in
   Lwt.async watchdog;
@@ -441,7 +550,7 @@ let splice ctx flow s =
   let rec up () =
     let* r = TT.read flow in
     match r with
-    | Ok (`Data b) -> last := ctx.now (); let* () = Tor.Circuit.write s (Cstruct.to_string b) in up ()
+    | Ok (`Data b) -> last := ctx.mono (); let* () = Tor.Circuit.write s (Cstruct.to_string b) in up ()
     | Ok `Eof | Error _ -> client_eof := true; Tor.Circuit.close s
   in
   Lwt.async (fun () -> Lwt.catch up (fun _ -> Tor.Circuit.close s));
@@ -451,7 +560,7 @@ let splice ctx flow s =
     | None -> Lwt.return_unit
     | Some d -> (
         let* r = TT.write flow (Cstruct.of_string d) in
-        match r with Ok () -> last := ctx.now (); down () | Error _ -> Lwt.fail Exit)
+        match r with Ok () -> last := ctx.mono (); down () | Error _ -> Lwt.fail Exit)
   in
   ctx.n_streams <- ctx.n_streams + 1;
   Lwt.finalize
@@ -535,7 +644,7 @@ let socks_flow ?(on_handshake = ignore) ctx flow ~cli_ip =
 let make_room ctx =
   ctx.n_flows < ctx.max_flows
   ||
-  let now = ctx.now () in
+  let now = ctx.mono () in
   match
     Hashtbl.fold
       (fun _ r acc ->

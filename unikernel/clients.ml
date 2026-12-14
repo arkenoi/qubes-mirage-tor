@@ -174,6 +174,7 @@ let create ~gw ~dns_ips ~tor =
       ctx =
         Term.make_ctx ~gw ~tor
           ~memory:(fun () -> match Memory_pressure.status () with `Ok -> `Ok | `Memory_critical -> `Critical)
+          ~mono:(fun () -> Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9)
           ~now:(fun () -> Ptime.to_float_s (Mirage_ptime.now ()))
           ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)) () }
   in

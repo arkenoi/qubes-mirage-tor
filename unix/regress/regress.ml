@@ -688,6 +688,55 @@ let tx_inflight () =
   let inflight = Int32.to_int (Int32.sub (top ()) last_ack) in
   check "tx_inflight" (inflight <= 262144) "a client that took 1.5 MB promptly, then stopped acknowledging: %d KB in flight" (inflight / 1024)
 
+
+(* RT4/RT8: a flood of new names from one qube (all qubes behind fw-tor
+   share one key): a name resolved within the TTL stays mapped, the flood
+   is cut by the rate and by the full table, and an evicted address is not
+   handed to another name while clients may still have it cached *)
+let automap_flood () =
+  let clock = ref 1000. in
+  let am = Term.Automap.create ~cap:64 ~now:(fun () -> !clock) () in
+  let fw = Raw.gw in
+  let old_ip = Option.get (Term.Automap.map am ~client:fw "old.example") in
+  clock := !clock +. 120.;
+  let victim = Option.get (Term.Automap.map am ~client:fw "victim.example") in
+  clock := !clock +. 10.;
+  (* 2000 new names as fast as the client can send them *)
+  let got = ref 0 in
+  for i = 1 to 2000 do if Term.Automap.map am ~client:fw (Printf.sprintf "x%d.evil.example" i) <> None then incr got done;
+  let victim_kept = Term.Automap.lookup am ~client:fw victim = Some "victim.example" in
+  let old_gone = Term.Automap.lookup am ~client:fw old_ip = None in
+  let old_quarantined = Term.Automap.quarantined am old_ip in
+  check "automap_flood" (victim_kept && old_gone && old_quarantined && !got <= 64)
+    "2000 new names in a burst: %d mapped; a name resolved 10 s before still mapped %b; one unused for 130 s evicted %b, its address quarantined %b"
+    !got victim_kept old_gone old_quarantined
+
+(* RT7: library log lines are limited too *)
+let log_flood () =
+  let lines = ref 0 in
+  let counting = { Logs.report = (fun _ _ ~over k _ -> incr lines; over (); k ()) } in
+  let clock = ref 0. in
+  Logs.set_reporter (Term.rate_limited ~now:(fun () -> !clock) counting);
+  let src = Logs.Src.create "dns" in
+  Logs.Src.set_level src (Some Logs.Warning);
+  let module L = (val Logs.src_log src : Logs.LOG) in
+  for _ = 1 to 1000 do L.warn (fun m -> m "truncated packet") done;
+  let first = !lines in
+  clock := 61.;
+  L.warn (fun m -> m "later");
+  check "log_flood" (first <= 30 && !lines <= first + 2) "1000 warnings from one source in a minute: %d printed; a minute later %d more (with the count of the suppressed)"
+    first (!lines - first)
+
+(* RT9: a wall clock stepped back does not stop new connections *)
+let clock_step () =
+  let wall = ref 1_000_000. and mono = ref 0. in
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(fst (Lwt.wait ())) ~now:(fun () -> !wall) ~mono:(fun () -> !mono) ~sleep:Mock.sleep () in
+  for _ = 1 to 50 do ignore (Term.admit_syn ctx) done;
+  wall := !wall -. 3600.;
+  mono := !mono +. 1.;
+  let ok = Term.admit_syn ctx in
+  check "clock_step" ok "the wall clock stepped back an hour: a new connection admitted %b" ok
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -701,7 +750,8 @@ let tests =
     ("dir_error_text", 1., dir_error_text); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
     ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., flow_table_full);
     ("memory_policy", 1., memory_policy); ("tx_inflight", 1., tx_inflight);
-    ("guard_replaced", 100., guard_replaced ~pinned:false); ("pinned_guard_kept", 100., guard_replaced ~pinned:true) ]
+    ("guard_replaced", 100., guard_replaced ~pinned:false); ("pinned_guard_kept", 100., guard_replaced ~pinned:true);
+    ("automap_flood", 1., automap_flood); ("log_flood", 1., log_flood); ("clock_step", 1., clock_step) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

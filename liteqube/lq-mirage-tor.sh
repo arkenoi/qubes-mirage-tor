@@ -2,7 +2,7 @@
 # lq-mirage-tor -- run in dom0. Swap liteqube's Tor gateway between the
 # Debian core-tor and the qubes-mirage-tor unikernel, without touching core-tor.
 #
-#   lq-mirage-tor.sh install BUILD_QUBE PATH/TO/qubes-tor.xen [SHA256]
+#   lq-mirage-tor.sh install BUILD_QUBE PATH/TO/qubes-tor.xen SHA256|--no-hash
 #   lq-mirage-tor.sh switch       # fw-tor -> core-tor-u
 #   lq-mirage-tor.sh status       # qrexec liteqube.TorStatus
 #   lq-mirage-tor.sh pin-guard    # persist the current guard via kernelopts
@@ -25,24 +25,27 @@ die() { echo "lq-mirage-tor: $*" >&2; exit 1; }
 MAX_IMAGE=$((64 * 1024 * 1024))
 
 cmd_install() {
-    local src_vm=${1:?build qube} src_path=${2:?path to qubes-tor.xen} want=${3:-}
+    local src_vm=${1:?build qube} src_path=${2:?path to qubes-tor.xen}
+    local want=${3:?the image sha256 (sha256sum in the build qube), or --no-hash to install unchecked}
     TMP_IMAGE=$(mktemp)
     trap 'rm -f -- "${TMP_IMAGE:-}"' EXIT
     local tmp=${TMP_IMAGE}
     # The path travels on stdin, never inside the command line the build
     # qube's shell parses; the copy into dom0 is capped.
-    printf '%s\n' "${src_path}" | qvm-run --pass-io --no-gui "${src_vm}" 'IFS= read -r p && cat -- "$p"' \
-        | head -c $((MAX_IMAGE + 1)) > "${tmp}"
+    # (a pipeline cut short by head ends with SIGPIPE: under pipefail that
+    # must not end the script before the size check says why)
+    { printf '%s\n' "${src_path}" | qvm-run --pass-io --no-gui "${src_vm}" 'IFS= read -r p && cat -- "$p"' \
+        | head -c $((MAX_IMAGE + 1)) > "${tmp}"; } || true
     [ "$(stat -c %s "${tmp}")" -le "${MAX_IMAGE}" ] || die "image larger than ${MAX_IMAGE} bytes: ${src_path}"
     # The same check as liteqube's installer and upgrade.sh: ELF, and a Solo5 unikernel.
     head -c 4 "${tmp}" | grep -q $'\x7fELF' || die "not an ELF image: ${src_path}"
     grep -q -a Solo5 "${tmp}" || die "not a Solo5/Xen unikernel: ${src_path}"
     local got; got=$(sha256sum < "${tmp}" | cut -d' ' -f1)
-    if [ -n "${want}" ]; then
+    if [ "${want}" = "--no-hash" ]; then
+        echo "image sha256: ${got}  (NOT checked: compare with sha256sum in the build qube)"
+    else
         [ "${got}" = "$(printf '%s' "${want}" | tr 'A-F' 'a-f')" ] || die "sha256 ${got} is not the expected ${want}"
         echo "image sha256 ${got} matches"
-    else
-        echo "image sha256: ${got}  (compare with sha256sum in the build qube)"
     fi
     sudo mkdir -p "${KDIR}"
     sudo install -m 0644 "${tmp}" "${KDIR}/vmlinuz"
@@ -91,8 +94,10 @@ cmd_status() {
 
 cmd_pin_guard() {
     local fp
-    fp=$(cmd_status | sed -n 's/.*guard=\([0-9A-F]\{40\}\).*/\1/p')
-    [ -n "${fp}" ] || die "no guard reported yet (is ${VM} bootstrapped?)"
+    # only from a status that says ready, at its start, first line only: a
+    # status of a failing bootstrap carries error text (RU5)
+    fp=$(cmd_status | head -c 4096 | head -n 1 | sed -n 's/^ready guard=\([0-9A-F]\{40\}\) .*/\1/p')
+    [ -n "${fp}" ] || die "${VM} is not ready (lq-mirage-tor.sh status): pin only a guard in use"
     qvm-prefs --quiet --set "${VM}" kernelopts "--guard=${fp}"
     echo "guard ${fp} pinned via kernelopts (takes effect on next start)"
 }
