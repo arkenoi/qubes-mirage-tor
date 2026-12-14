@@ -22,7 +22,7 @@ type pooled = {
 (* Limits for a 96 MB unikernel. Every torified qube reaches the unikernel
    through fw-tor's single address, so these are totals, not per qube. *)
 let max_circuits = 64 (* pooled exit circuits *)
-let max_streams = 128 (* open exit streams; a reader that stops can leave ~250 KB in each *)
+let max_streams = 128 (* exit streams held by their users, from the connect until they are done with them *)
 let max_building = 4 (* circuits built at the same time *)
 let max_waiting = 32 (* circuits queued or being built *)
 let live_grace = 86400. (* a consensus is used until valid-until + 24 h, as in C tor *)
@@ -46,6 +46,7 @@ type t = {
   inflight : (string, pooled Lwt.t) Hashtbl.t; (* isolation key + port -> build under way *)
   mutable building : int;
   mutable waiting : int;
+  mutable open_streams : int; (* stream slots taken, see connect *)
   slot : unit Lwt_condition.t;
   max_dirtiness : float;
   mutable refresh_failures : int;
@@ -403,7 +404,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) net =
   let t =
     { net; cache; consensus; certs; mds = first_mds; paths = 0.; guard; pin = pinned;
       blocked; guard_chan = None; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
-      building = 0; waiting = 0; slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
+      building = 0; waiting = 0; open_streams = 0; slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
       md_failures = 0; md_retry_at = 0. }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
@@ -564,7 +565,8 @@ let build_circuit_to t (last : Netdoc.relay) =
 
 let fresh t p = Circuit.alive p.circ && t.net.now () -. p.circ.Circuit.created_at < t.max_dirtiness
 let n_circuits t = Hashtbl.fold (fun _ ps acc -> acc + List.length ps) t.pool 0
-let n_streams t = Hashtbl.fold (fun _ ps acc -> List.fold_left (fun a p -> a + Circuit.n_streams p.circ) acc ps) t.pool 0
+let n_streams t = t.open_streams
+let n_idle t = Hashtbl.fold (fun _ ps acc -> List.fold_left (fun a p -> if Circuit.n_streams p.circ = 0 then a + 1 else a) acc ps) t.pool 0
 
 (* Destroy circuits past max_dirtiness that carry no streams, and drop dead
    ones, across all isolation keys. *)
@@ -630,6 +632,9 @@ let circuit_for t ~isolation ~port =
           | Some pending -> pending
           | None ->
               if t.waiting >= max_waiting then Lwt.fail_with "too many circuits waiting to be built"
+              else if n_circuits t - n_idle t + t.waiting >= max_circuits then
+                (* every circuit carries streams: no room, so no build *)
+                Lwt.fail_with "too many circuits"
               else begin
                 let result, u = Lwt.wait () in
                 Hashtbl.replace t.inflight key result;
@@ -669,9 +674,16 @@ let rec janitor t =
   let* () = Lwt.catch (fun () -> ensure_mds t) (fun _ -> Lwt.return_unit) in
   janitor t
 
+(* A stream to [host:port]. Its slot is taken here, before any wait, and
+   given back when the caller is done with the stream: when it closes it
+   (Circuit.close or finish) or has read it to its end, so a stream that
+   still holds data for its reader still counts. *)
 let connect t ?(isolation = "") ~host ~port () =
-  if n_streams t >= max_streams then Lwt.fail_with "too many open streams"
-  else
+  if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
+  else begin
+    t.open_streams <- t.open_streams + 1;
+    let released = ref false in
+    let release () = if not !released then (released := true; t.open_streams <- t.open_streams - 1) in
     let rec go n =
       let* p = circuit_for t ~isolation ~port in
       Lwt.catch (fun () -> Circuit.connect p.circ ~host ~port)
@@ -684,7 +696,13 @@ let connect t ?(isolation = "") ~host ~port () =
               go (n - 1)
           | e -> Lwt.fail e)
     in
-    go 3
+    Lwt.catch
+      (fun () ->
+        let* s = go 3 in
+        s.Circuit.on_done <- Some release;
+        Lwt.return s)
+      (fun e -> release (); Lwt.fail e)
+  end
 
 let resolve t ?(isolation = "") host =
   let* p = circuit_for t ~isolation ~port:443 in

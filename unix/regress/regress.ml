@@ -184,7 +184,7 @@ let pair ctx =
 let tor_setup () =
   let flow, r = Mock.mk_link () in
   let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
-  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(Lwt.return tor) ~now:Mock.now ~sleep:Mock.sleep in
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(Lwt.return tor) ~now:Mock.now ~sleep:Mock.sleep () in
   let c, _ = Lwt_main.run (pair ctx) in
   (r, tor, ctx, c)
 
@@ -551,6 +551,79 @@ let md_withheld () =
   check "md_withheld" have "one of five exits withheld by the guard (status before: %s); after the janitor's fetch, all held: %b"
     (String.sub st0 0 (min 40 (String.length st0))) have
 
+
+(* RT10/RTV1 at the table: with every slot taken by SOCKS handshakes that
+   do not finish, a new connection still gets in *)
+let flow_table_full () =
+  let t = Raw.create ~max_flows:8 () in
+  List.iter (fun i -> ignore (Raw.handshake t ~sport:(32000 + i))) (List.init 8 Fun.id);
+  Raw.settle 0.2;
+  let full = t.ctx.n_flows in
+  run_wait 2.;
+  (* a polite SOCKS client now *)
+  let ok = Raw.handshake t ~sport:33000 in
+  Raw.settle 0.1;
+  Raw.seg t ~sport:33000 ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t 33000)) ~flags:(Raw.ack lor Raw.psh) hello;
+  Raw.settle 0.3;
+  let answered = Raw.any t 33000 (fun o -> o.data = "\005\000") in
+  check "flow_table_full" (full = 8 && ok && answered && t.ctx.n_flows <= 8)
+    "8 of 8 slots held by stalled SOCKS handshakes; a new SOCKS client: handshake %b, method reply %b; slots %d" ok answered
+    t.ctx.n_flows
+
+(* U2: short of memory, new connections are refused but the packets of
+   existing ones get through (so they can end and free what they hold) *)
+let memory_policy () =
+  let short = ref false in
+  let t = Raw.create ~memory:(fun () -> if !short then `Critical else `Ok) () in
+  ignore (Raw.handshake t ~sport:34000);
+  Raw.settle 0.1;
+  short := true;
+  (* a new connection: refused *)
+  Raw.seg t ~sport:34001 ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "";
+  Raw.settle 0.1;
+  let refused = Raw.outs t 34001 = [] in
+  (* the existing one still works: the greeting is answered *)
+  Raw.seg t ~sport:34000 ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t 34000)) ~flags:(Raw.ack lor Raw.psh) hello;
+  Raw.settle 0.3;
+  let served = Raw.any t 34000 (fun o -> o.data = "\005\000") in
+  check "memory_policy" (refused && served) "memory short: a new SYN refused %b; an existing connection still served %b" refused served
+
+
+(* found while reading: what the stack keeps in flight for a client that
+   took data quickly (so the congestion window grew) and then stops
+   acknowledging, with a large advertised window *)
+let tx_inflight () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 8000 (* 4 MB *);
+  let t = Raw.create ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let p = 42000 in
+  (* window scale 7: 65535 << 7, about 8 MB *)
+  Raw.seg t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180\001\003\003\007" "";
+  Raw.settle 0.05;
+  let isn = Raw.isn t p in
+  let req = "GET / HTTP/1.0\r\n\r\n" in
+  let cseq = Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length req)) in
+  Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req;
+  let top () =
+    List.fold_left (fun a (o : Raw.out) -> let e = Int32.add o.seq (Int32.of_int (String.length o.data)) in if Int32.compare e a > 0 then e else a)
+      (Int32.succ isn) (Raw.outs t p)
+  in
+  (* acknowledge everything promptly until 1.5 MB came *)
+  let rec ack_loop () =
+    let tp = top () in
+    if Int32.to_int (Int32.sub tp isn) < 1_500_000 then begin
+      Raw.seg t ~sport:p ~seq:cseq ~ack:tp ~flags:Raw.ack ~win:65535 "";
+      Raw.settle 0.005;
+      ack_loop ()
+    end
+    else tp
+  in
+  let last_ack = ack_loop () in
+  Raw.settle 1.;
+  let inflight = Int32.to_int (Int32.sub (top ()) last_ack) in
+  check "tx_inflight" (inflight <= 262144) "a client that took 1.5 MB promptly, then stopped acknowledging: %d KB in flight" (inflight / 1024)
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -562,7 +635,8 @@ let tests =
     ("room_before_build", 1., room_before_build); ("cancelled_writer", 1., cancelled_writer); ("end_reasons", 1., end_reasons);
     ("dir_newlines", 1., dir_newlines); ("dir_md_newlines", 1., dir_md_newlines); ("dir_certs_time", 1., dir_certs_time);
     ("dir_error_text", 1., dir_error_text); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
-    ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld) ]
+    ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., flow_table_full);
+    ("memory_policy", 1., memory_policy); ("tx_inflight", 1., tx_inflight) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

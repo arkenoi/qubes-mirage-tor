@@ -329,6 +329,8 @@ type flow_rec = {
   fid : int;
   cli : Ipaddr.V4.t;
   abort : unit -> unit;
+  since : float;
+  mutable socks_pending : bool; (* still in the SOCKS handshake *)
 }
 
 type ctx = {
@@ -339,6 +341,8 @@ type ctx = {
   sleep : float -> unit Lwt.t;
   mutable n_streams : int; (* flows spliced into a Tor stream right now *)
   mutable n_flows : int; (* = Hashtbl.length flows *)
+  max_flows : int;
+  memory : unit -> [ `Ok | `Critical ]; (* the VM's memory (unikernel/memory_pressure.ml) *)
   flows : (int, flow_rec) Hashtbl.t;
   mutable next_flow : int;
   syn : bucket;
@@ -347,12 +351,23 @@ type ctx = {
   mutable suppressed : int;
 }
 
-let make_ctx ~gw ~tor ~now ~sleep =
-  { gw; tor; automap = Automap.create (); now; sleep; n_streams = 0; n_flows = 0; flows = Hashtbl.create 64;
+let make_ctx ?(max_flows = max_flows) ?(memory = fun () -> `Ok) ~gw ~tor ~now ~sleep () =
+  { gw; tor; automap = Automap.create (); now; sleep; n_streams = 0; n_flows = 0; max_flows; memory; flows = Hashtbl.create 64;
     next_flow = 0; syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = now () };
     log_window = now (); log_count = 0; suppressed = 0 }
 
-let admit_syn ctx = take ctx.syn (ctx.now ())
+(* A new connection attempt (a SYN without ACK) gets in if the rate allows
+   and memory is not short. Short of memory, the Tor streams whose readers
+   have waited longest give up their queued data too. Packets of
+   connections that exist always get through: dropping their ACKs, FINs
+   and resets would keep the memory held (the old policy dropped every
+   client packet, which latched). *)
+let admit_syn ctx =
+  match ctx.memory () with
+  | `Critical ->
+      Tor.Circuit.shed_to (!Tor.Circuit.max_queued / 4);
+      false
+  | `Ok -> take ctx.syn (ctx.now ())
 
 let ip_eq a b = Ipaddr.V4.compare a b = 0
 
@@ -376,10 +391,11 @@ let with_deadline ctx secs p = Lwt.pick [ p; (let* () = ctx.sleep secs in Lwt.fa
 (* Every flow is registered under its client until it is gone. Whatever
    [body] does, the flow is aborted when it fails, and the slot is given
    back exactly once. *)
-let tracked ctx ~cli_ip flow body =
+let tracked ?(socks = false) ctx ~cli_ip flow body =
   let fid = ctx.next_flow in
   ctx.next_flow <- ctx.next_flow + 1;
-  Hashtbl.replace ctx.flows fid { fid; cli = cli_ip; abort = (fun () -> TT.abort flow) };
+  Hashtbl.replace ctx.flows fid
+    { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); since = ctx.now (); socks_pending = socks };
   ctx.n_flows <- ctx.n_flows + 1;
   Lwt.finalize
     (fun () -> Lwt.catch body (fun _ -> TT.abort flow; Lwt.return_unit))
@@ -450,9 +466,10 @@ let splice ctx flow s =
     (fun () ->
       finished := true;
       ctx.n_streams <- ctx.n_streams - 1;
-      Tor.Circuit.close s)
+      (* the stream's slot is free only now that nothing waits in it *)
+      Tor.Circuit.finish s)
 
-let socks_flow ctx flow ~cli_ip =
+let socks_flow ?(on_handshake = ignore) ctx flow ~cli_ip =
   let read () =
     let* r = TT.read flow in
     match r with Ok (`Data b) -> Lwt.return_some b | _ -> Lwt.return_none
@@ -478,6 +495,7 @@ let socks_flow ctx flow ~cli_ip =
       TT.abort flow;
       Lwt.return_unit
   | Ok (auth, host, port, leftover) -> (
+      on_handshake ();
       let host =
         (* allow SOCKS clients to use their own virtual addresses too *)
         match Ipaddr.V4.of_string host with
@@ -502,23 +520,50 @@ let socks_flow ctx flow ~cli_ip =
                 Lwt.catch (fun () -> let* () = with_deadline ctx reply_timeout (write Socks.reply_ok) in Lwt.return_true)
                   (fun _ -> Lwt.return_false)
               in
-              if not ok then (TT.abort flow; Tor.Circuit.close s)
+              if not ok then (TT.abort flow; Tor.Circuit.finish s)
               else
                 Lwt.catch
                   (fun () ->
                     let* () = if leftover <> "" then Tor.Circuit.write s leftover else Lwt.return_unit in
                     splice ctx flow s)
-                  (fun _ -> TT.abort flow; Tor.Circuit.close s)))
+                  (fun _ -> TT.abort flow; Tor.Circuit.finish s)))
+
+(* With the table full, a SOCKS handshake that has taken more than a
+   second (an honest one takes milliseconds) makes room. Under the SYN
+   rate the table does not fill otherwise: open streams are capped (128)
+   and every other phase ends on its own. *)
+let make_room ctx =
+  ctx.n_flows < ctx.max_flows
+  ||
+  let now = ctx.now () in
+  match
+    Hashtbl.fold
+      (fun _ r acc ->
+        if r.socks_pending && now -. r.since > 1. then match acc with Some o when o.since <= r.since -> acc | _ -> Some r else acc)
+      ctx.flows None
+  with
+  | Some old ->
+      (* gone from the table now; its body ends on the abort *)
+      Hashtbl.remove ctx.flows old.fid;
+      ctx.n_flows <- ctx.n_flows - 1;
+      old.abort ();
+      true
+  | None -> false
 
 let on_flow ctx flow =
   let dst_ip, dst_port = TT.src flow in
   let cli_ip, _ = TT.dst flow in
-  if ctx.n_flows >= max_flows then begin
+  if not (make_room ctx) then begin
     note ctx (fun f -> f "%a: too many open connections, refusing one" Ipaddr.V4.pp cli_ip);
     TT.abort flow;
     Lwt.return_unit
   end
-  else if ip_eq dst_ip ctx.gw && dst_port = Socks.port then tracked ctx ~cli_ip flow (fun () -> socks_flow ctx flow ~cli_ip)
+  else if ip_eq dst_ip ctx.gw && dst_port = Socks.port then begin
+    let fid = ctx.next_flow in
+    tracked ~socks:true ctx ~cli_ip flow (fun () ->
+        socks_flow ctx flow ~cli_ip ~on_handshake:(fun () ->
+            match Hashtbl.find_opt ctx.flows fid with Some r -> r.socks_pending <- false | None -> ()))
+  end
   else
     match Lwt.state ctx.tor with
     | Lwt.Sleep | Lwt.Fail _ ->

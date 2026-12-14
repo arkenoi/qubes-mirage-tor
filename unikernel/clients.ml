@@ -68,19 +68,18 @@ let udp_input t client (ip : Ipv4_packet.t) seg =
 
 (* ---- per-client plumbing ---- *)
 
+(* Memory is checked when a connection is admitted (Term.admit_syn), not
+   here: packets of existing connections always get through. *)
 let ipv4_input t client payload =
-  match Memory_pressure.status () with
-  | `Memory_critical -> Lwt.return_unit
-  | `Ok -> (
-      match Ipv4_packet.Unmarshal.of_cstruct payload with
-      | Error _ -> Lwt.return_unit
-      | Ok (ip, seg) ->
-          if not (ip_eq ip.src client.ip) then Lwt.return_unit (* spoofed *)
-          else if ip.off land 0x3fff <> 0 then Lwt.return_unit (* fragments: unsupported *)
-          else if Cstruct.length ip.options > 0 then Lwt.return_unit (* IP options: not accepted *)
-          else if ip.proto = 6 then tcp_input t ~src:ip.src ~dst:ip.dst seg
-          else if ip.proto = 17 then udp_input t client ip seg
-          else Lwt.return_unit)
+  match Ipv4_packet.Unmarshal.of_cstruct payload with
+  | Error _ -> Lwt.return_unit
+  | Ok (ip, seg) ->
+      if not (ip_eq ip.src client.ip) then Lwt.return_unit (* spoofed *)
+      else if ip.off land 0x3fff <> 0 then Lwt.return_unit (* fragments: unsupported *)
+      else if Cstruct.length ip.options > 0 then Lwt.return_unit (* IP options: not accepted *)
+      else if ip.proto = 6 then tcp_input t ~src:ip.src ~dst:ip.dst seg
+      else if ip.proto = 17 then udp_input t client ip seg
+      else Lwt.return_unit
 
 let arp_input client payload =
   match Arp_packet.decode payload with
@@ -174,8 +173,9 @@ let create ~gw ~dns_ips ~tor =
     { gw; dns_ips; clients = Ipaddr.V4.Map.empty; term; tcp; listening = Hashtbl.create 16;
       ctx =
         Term.make_ctx ~gw ~tor
+          ~memory:(fun () -> match Memory_pressure.status () with `Ok -> `Ok | `Memory_critical -> `Critical)
           ~now:(fun () -> Ptime.to_float_s (Mirage_ptime.now ()))
-          ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)) }
+          ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)) () }
   in
   term.lookup <- (fun ip -> Option.map (fun c -> send_ipv4 c) (Ipaddr.V4.Map.find_opt ip t.clients));
   Lwt.return t

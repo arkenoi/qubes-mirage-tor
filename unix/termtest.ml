@@ -178,7 +178,7 @@ let test_termination () =
   Lwt.return_unit
 
 let test_unknown_virtual () =
-  let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep in
+  let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
   let* c = pair ~on_flow:(Term.on_flow ctx) in
   let closed ip port =
     let* f = connect c (Ipaddr.V4.of_string_exn ip) port in
@@ -300,7 +300,7 @@ let socks_get c host port =
 
 let test_live () =
   let* tor = Hostnet.client () in
-  let ctx = Term.make_ctx ~gw ~tor:(Lwt.return tor) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep in
+  let ctx = Term.make_ctx ~gw ~tor:(Lwt.return tor) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
   let* c = pair ~on_flow:(Term.on_flow ctx) in
   (* names that DNS maps but that point inside: refused when dialled, no stream *)
   let* () =

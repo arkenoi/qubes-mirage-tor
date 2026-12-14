@@ -21,7 +21,7 @@ let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) () =
   let t =
     { T.Client.net; cache = T.Client.no_cache; consensus = Mock.consensus_of relays; certs = []; mds; paths = 1.;
       guard = relays.(0); pin = None; blocked = None; guard_chan = chan; chan_lock = Lwt_mutex.create ();
-      pool = Hashtbl.create 7; inflight = Hashtbl.create 7; building = 0; waiting = 0; slot = Lwt_condition.create ();
+      pool = Hashtbl.create 7; inflight = Hashtbl.create 7; building = 0; waiting = 0; open_streams = 0; slot = Lwt_condition.create ();
       max_dirtiness = 600.; refresh_failures = 0; md_failures = 0; md_retry_at = 0. }
   in
   t.paths <- T.Client.path_fraction t;

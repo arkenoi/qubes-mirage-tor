@@ -21,6 +21,7 @@ type kind = [ `Connect | `Dir | `Resolve ]
 
 type stream = {
   sid : int;
+  uid : int; (* unique over all circuits, for [backlog] *)
   circ : t;
   kind : kind;
   data : string Queue.t;
@@ -29,6 +30,9 @@ type stream = {
   mutable package : int;
   mutable state : [ `Opening | `Open | `Eof of string | `Failed of string ];
   mutable reply : string option; (* CONNECTED / RESOLVED body *)
+  mutable queued : int; (* bytes in [data] *)
+  mutable since : float; (* when its reader last took data, or data began to wait *)
+  mutable on_done : (unit -> unit) option; (* run once, when the stream is closed or read to its end *)
 }
 
 and t = {
@@ -57,6 +61,42 @@ and t = {
 let hops t = Array.length t.layers
 let alive t = t.dead = None && Channel.alive t.chan
 
+(* ---- What streams hold for their readers ----
+
+   A stream may hold up to 500 cells (its window) for a reader that does
+   not take them, also after its END. All streams together may hold
+   [max_queued] bytes; above that, the streams whose readers have waited
+   longest without taking anything are dropped, as C tor's OOM handler
+   drops the circuits with the oldest queued cells. *)
+let max_queued = ref (8 lsl 20)
+let queued_total = ref 0
+let backlog : (int, stream) Hashtbl.t = Hashtbl.create 64 (* streams holding data, by uid *)
+let next_uid = ref 0
+
+let queue_push s d now =
+  if s.queued = 0 then (s.since <- now; Hashtbl.replace backlog s.uid s);
+  Queue.push d s.data;
+  s.queued <- s.queued + String.length d;
+  queued_total := !queued_total + String.length d
+
+let queue_take s now =
+  match Queue.take_opt s.data with
+  | None -> None
+  | Some d ->
+      s.queued <- s.queued - String.length d;
+      queued_total := !queued_total - String.length d;
+      if s.queued = 0 then Hashtbl.remove backlog s.uid else s.since <- now;
+      Some d
+
+let queue_clear s =
+  queued_total := !queued_total - s.queued;
+  s.queued <- 0;
+  Queue.clear s.data;
+  Hashtbl.remove backlog s.uid
+
+(* the stream's holder is done with it: give back what it holds *)
+let release s = match s.on_done with Some f -> s.on_done <- None; f () | None -> ()
+
 (* Mark dead, fail the streams, wake every waiter. Unless the circuit died
    because of the other side (DESTROY, TRUNCATED, channel closed), tell the
    guard with a DESTROY; origin circuits give no reason (NONE). *)
@@ -79,6 +119,8 @@ let kill ?(destroy = true) t reason =
 
 (* [sent] is set once the cell is encoded and on its way (under the
    channel's write lock); a caller cancelled before that sent nothing. *)
+let shed_hook = ref (fun () -> ())
+
 let send_relay ?(early = false) ?sent t ~hop (msg : R.msg) =
   match t.dead with
   | Some r -> Lwt.fail (Circuit_closed r)
@@ -108,12 +150,49 @@ let end_stream t s reason =
   Lwt_condition.broadcast t.ccond ();
   ignore reason
 
+(* Drop a stream whose reader stalled: its data goes, its reader gets an
+   error (and resets its client), the exit gets END RESOURCELIMIT. *)
+let drop s why =
+  let t = s.circ in
+  queue_clear s;
+  (match s.state with
+   | `Open | `Opening | `Eof _ -> s.state <- `Failed why
+   | `Failed _ -> ());
+  if Hashtbl.mem t.streams s.sid then begin
+    Hashtbl.remove t.streams s.sid;
+    if alive t then
+      Lwt.async (fun () ->
+          Lwt.catch (fun () -> send_relay t ~hop:(hops t - 1) { R.rcmd = R.end_; stream = s.sid; data = "\011" })
+            (fun _ -> Lwt.return_unit))
+  end;
+  Lwt_condition.broadcast s.cond ();
+  Lwt_condition.broadcast t.ccond ()
+
+(* Bring the total down to [target] bytes, dropping the streams whose
+   readers have waited longest. *)
+let shed_to target =
+  let rec go () =
+    if !queued_total > target then
+      match Hashtbl.fold (fun _ s acc -> match acc with Some v when v.since <= s.since -> acc | _ -> Some s) backlog None with
+      | Some s ->
+          Log.warn (fun m -> m "%s: stream dropped: its reader stalled the longest (%d KB queued in all)" s.circ.name (!queued_total / 1024));
+          drop s "dropped: memory for queued data is full";
+          go ()
+      | None -> ()
+  in
+  go ()
+
+let () = shed_hook := fun () -> shed_to (!max_queued * 9 / 10)
+
 (* Incoming relay message for stream [s] *)
 let stream_msg t s (m : R.msg) =
   if m.rcmd = R.data then begin
     s.deliver <- s.deliver - 1;
     if s.deliver < 0 then kill t "stream deliver window violated"
-    else Queue.push m.data s.data
+    else begin
+      queue_push s m.data (t.net.Io.now ());
+      if !queued_total > !max_queued then !shed_hook ()
+    end
   end
   else if m.rcmd = R.connected then begin
     match s.kind, s.state with
@@ -302,9 +381,10 @@ let new_stream t kind =
       if Hashtbl.mem t.streams sid then pick (n - 1) else sid
   in
   let sid = pick 0xffff in
+  incr next_uid;
   let s =
-    { sid; circ = t; kind; data = Queue.create (); cond = Lwt_condition.create (); deliver = stream_window;
-      package = stream_window; state = `Opening; reply = None }
+    { sid; uid = !next_uid; circ = t; kind; data = Queue.create (); cond = Lwt_condition.create (); deliver = stream_window;
+      package = stream_window; state = `Opening; reply = None; queued = 0; since = 0.; on_done = None }
   in
   Hashtbl.replace t.streams sid s;
   s
@@ -315,6 +395,8 @@ let rec wait_state s =
   | `Open | `Eof _ -> Lwt.return_unit
   | `Failed r -> Lwt.fail (Stream_error r)
 
+(* Our side ends the stream: END to the exit if it is still open. What the
+   exit sent before stays readable; [release] is for a holder done with it. *)
 let close s =
   let t = s.circ in
   match s.state with
@@ -326,6 +408,14 @@ let close s =
         (fun () -> send_relay t ~hop:(last t) { R.rcmd = R.end_; stream = s.sid; data = "\006" })
         (fun _ -> Lwt.return_unit)
   | _ -> Lwt.return_unit
+
+(* The holder is done: the stream is ended (END if still open), its data
+   dropped, its slot given back. *)
+let finish s =
+  let* () = close s in
+  queue_clear s;
+  release s;
+  Lwt.return_unit
 
 let open_with t kind rcmd data =
   let s = new_stream t kind in
@@ -380,9 +470,10 @@ let resolve t host =
   if List.mem `Error answers then Lwt.fail (Stream_error "resolve failed")
   else Lwt.return (List.filter_map (function `Ip ip -> Some ip | `Error -> None) answers)
 
-(* Read: None at EOF. Sends stream-level SENDMEs as the consumer drains. *)
+(* Read: None at EOF. Sends stream-level SENDMEs as the consumer drains.
+   Once it returns None or fails with nothing left, the stream is released. *)
 let rec read s =
-  match Queue.take_opt s.data with
+  match queue_take s (s.circ.net.Io.now ()) with
   | Some d ->
       let t = s.circ in
       while s.deliver <= stream_window - stream_increment && Queue.length s.data < 10 && alive t do
@@ -395,8 +486,8 @@ let rec read s =
       Lwt.return (Some d)
   | None -> (
       match s.state with
-      | `Eof _ -> Lwt.return None
-      | `Failed r -> Lwt.fail (Stream_error r)
+      | `Eof _ -> release s; Lwt.return None
+      | `Failed r -> release s; Lwt.fail (Stream_error r)
       | `Opening | `Open -> let* () = Lwt_condition.wait s.cond in read s)
 
 let write s str =

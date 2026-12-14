@@ -18,10 +18,10 @@ type t = {
   mutable dport : int;
 }
 
-let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) () =
+let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flows ?memory () =
   let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
   let tcp = Lwt_main.run (Term.connect_stack term) in
-  let ctx = Term.make_ctx ~gw ~tor ~now:Mock.now ~sleep:Mock.sleep in
+  let ctx = Term.make_ctx ?max_flows ?memory ~gw ~tor ~now:Mock.now ~sleep:Mock.sleep () in
   let t = { ctx; tcp; listening = Hashtbl.create 4; sent = Hashtbl.create 64; dst; dport } in
   term.lookup <-
     (fun _ ->
