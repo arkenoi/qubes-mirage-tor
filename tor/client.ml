@@ -58,8 +58,19 @@ let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
 
 (* ---------- HTTP over BEGIN_DIR ---------- *)
 
+(* Directory replies are capped near the real documents' size (a
+   microdesc consensus is about 3.6 MB, a batch of 500 microdescriptors
+   well under 1 MB, nine authority certificates about 36 KB), and nothing
+   in them is parsed before it is authenticated (get_consensus_from,
+   fetch_mds_into). *)
+let max_consensus = 8 lsl 20
+let max_md_batch = 2 lsl 20
+let max_certs_reply = 128 lsl 10
+
 (* GET [path] over a directory circuit: at most [max] bytes, [deadline]
-   seconds in all, and 30 s at most without data. *)
+   seconds in all, and 30 s at most without data. A failure says only the
+   status code: the reply's own text (chosen by the directory) never goes
+   into an error, which may end up in the status line. *)
 let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
   let net = circ.Circuit.net in
   let* s = Circuit.begin_dir circ in
@@ -67,25 +78,43 @@ let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
     (fun () ->
       Io.with_timeout net deadline
         (let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n\r\n" path) in
-         let b = Buffer.create 65536 in
+         (* the head until the blank line, then the body as a list of
+            pieces, joined once: the reply is copied once, not three times *)
+         let head = Buffer.create 1024 and body = ref [] and total = ref 0 in
+         let in_body = ref false in
          let rec loop () =
            let* d = Io.with_timeout net 30. (Circuit.read s) in
            match d with
-           | Some d ->
-               if Buffer.length b + String.length d > max then
-                 Lwt.fail_with (Printf.sprintf "%s: reply larger than %d bytes" path max)
-               else (Buffer.add_string b d; loop ())
            | None -> Lwt.return_unit
+           | Some d ->
+               total := !total + String.length d;
+               if !total > max then Lwt.fail_with (Printf.sprintf "%s: reply larger than %d bytes" path max)
+               else begin
+                 if !in_body then body := d :: !body
+                 else begin
+                   Buffer.add_string head d;
+                   let h = Buffer.contents head in
+                   match Netdoc.find_after h ~from:0 "\r\n\r\n" with
+                   | Some i ->
+                       in_body := true;
+                       Buffer.truncate head i;
+                       body := [ String.sub h i (String.length h - i) ]
+                   | None -> if Buffer.length head > 16384 then failwith ("bad HTTP response for " ^ path)
+                 end;
+                 loop ()
+               end
          in
          let* () = loop () in
-         let resp = Buffer.contents b in
-         match Netdoc.find_after resp ~from:0 "\r\n\r\n" with
-         | None -> Lwt.fail_with ("bad HTTP response for " ^ path)
-         | Some i ->
-             let status = String.sub resp 0 (min (String.length resp) 15) in
-             if not (Wire.starts_with ~prefix:"HTTP/1.0 200" status || Wire.starts_with ~prefix:"HTTP/1.1 200" status)
-             then Lwt.fail_with (Printf.sprintf "%s: %s" path (String.trim (String.sub resp 0 (min 60 (String.length resp)))))
-             else Lwt.return (String.sub resp i (String.length resp - i))))
+         if not !in_body then Lwt.fail_with ("bad HTTP response for " ^ path)
+         else
+           let h = Buffer.contents head in
+           let code =
+             match String.split_on_char ' ' (String.sub h 0 (min 16 (String.length h))) with
+             | ("HTTP/1.0" | "HTTP/1.1") :: c :: _ when String.length c = 3 && String.for_all (fun ch -> ch >= '0' && ch <= '9') c -> c
+             | _ -> "unreadable"
+           in
+           if code <> "200" then Lwt.fail_with (Printf.sprintf "%s: HTTP status %s" path code)
+           else Lwt.return (String.concat "" (List.rev !body))))
     (fun () -> Circuit.close s)
 
 (* ---------- Path selection (path-spec) ---------- *)
@@ -223,12 +252,13 @@ let fetch_mds_into tbl circ digests =
   if digests = [] then Lwt.return_unit
   else
     let path = "/tor/micro/d/" ^ String.concat "-" (List.map Wire.b64_encode_nopad digests) in
-    let* body = http_get ~max:(4 lsl 20) circ path in
+    let* body = http_get ~max:max_md_batch circ path in
     let asked = Hashtbl.create (List.length digests) in
     List.iter (fun d -> Hashtbl.replace asked d ()) digests;
+    (* a piece is parsed only if its digest is one we asked for *)
     List.iter
-      (fun (md : Netdoc.microdesc) -> if Hashtbl.mem asked md.digest then Hashtbl.replace tbl md.digest md)
-      (Netdoc.parse_microdescs body);
+      (fun (md : Netdoc.microdesc) -> Hashtbl.replace tbl md.digest md)
+      (Netdoc.parse_microdescs ~wanted:(Hashtbl.mem asked) body);
     Lwt.return_unit
 
 let rec take n = function
@@ -273,43 +303,53 @@ let update_mds t =
 let is_trusted (ac : Netdoc.authority_cert) = List.mem ac.fingerprint trusted
 let signing_digest (ac : Netdoc.authority_cert) = Wire.hex (Crypto.Rsa.digest ac.signing_key)
 
-(* Fetch and verify the current consensus. Authority certificates are kept
-   only for the trusted authorities, matched by signing key, and fetched
-   (by identity and signing key) for every signature whose key we lack, so
-   a signing-key rotation is followed. Only what verified is cached. *)
-let get_consensus_from circ ~cache ~certs =
+(* Fetch and verify the current consensus: its signatures are checked
+   before its body is parsed. Authority certificates are kept only for the
+   trusted authorities, matched by signing key, and fetched (by identity
+   and signing key) for every signature whose key we lack, so a
+   signing-key rotation is followed. Returns the text too, for the cache:
+   the caller stores it once it has taken the consensus. *)
+let get_consensus_from circ ~certs =
   let net = circ.Circuit.net in
   let now = net.Io.now () in
-  let* text = http_get ~max:(16 lsl 20) ~deadline:300. circ "/tor/status-vote/current/consensus-microdesc" in
-  let c = Netdoc.parse_consensus text in
+  let* text = http_get ~max:max_consensus ~deadline:300. circ "/tor/status-vote/current/consensus-microdesc" in
+  let sg = Netdoc.split_consensus text in
   let certs = List.filter (fun (ac : Netdoc.authority_cert) -> is_trusted ac && ac.expires > now) certs in
   let lacking =
     List.filter
       (fun (s : Netdoc.signature) ->
         List.mem s.identity trusted
         && not (List.exists (fun ac -> ac.Netdoc.fingerprint = s.identity && signing_digest ac = s.signing_key_digest) certs))
-      c.signatures
+      sg.s_signatures
   in
-  let* certs, fetched =
-    if lacking = [] then Lwt.return (certs, None)
+  let* certs =
+    if lacking = [] then Lwt.return certs
     else
       let path =
         "/tor/keys/fp-sk/"
         ^ String.concat "+" (List.map (fun (s : Netdoc.signature) -> s.identity ^ "-" ^ s.signing_key_digest) lacking)
       in
-      let* body = http_get ~max:(1 lsl 20) circ path in
+      let* body = http_get ~max:max_certs_reply circ path in
       let fresh = List.filter (fun (ac : Netdoc.authority_cert) -> is_trusted ac && ac.expires > now) (Netdoc.parse_authority_certs body) in
       Log.info (fun m -> m "fetched %d authority certificates" (List.length fresh));
       let old = List.filter (fun ac -> not (List.exists (fun f -> signing_digest f = signing_digest ac) fresh)) certs in
-      Lwt.return (fresh @ old, Some body)
+      Lwt.return (fresh @ old)
   in
-  match Netdoc.verify_consensus ~now ~trusted ~certs c with
+  match Netdoc.verify_signed ~now ~trusted ~certs sg with
   | Error e -> Lwt.fail_with e
-  | Ok n ->
-      Log.info (fun m -> m "consensus verified: %d relays, %d authority signatures" (Array.length c.relays) n);
-      let* () = match fetched with Some b -> cache.store "certs" b | None -> Lwt.return_unit in
-      let* () = cache.store "consensus" text in
-      Lwt.return (c, certs)
+  | Ok n -> (
+      let c = Netdoc.parse_body sg in
+      match Netdoc.check_times ~now c with
+      | Error e -> Lwt.fail_with e
+      | Ok () ->
+          Log.info (fun m -> m "consensus verified: %d relays, %d authority signatures" (Array.length c.relays) n);
+          Lwt.return (c, certs, text))
+
+(* only a consensus we took goes to the cache, with the certificates it
+   was verified with (all of them, not just the ones fetched last) *)
+let store_cache cache text certs =
+  let* () = cache.store "certs" (String.concat "" (List.map (fun (ac : Netdoc.authority_cert) -> ac.text) certs)) in
+  cache.store "consensus" text
 
 let load_cached net cache =
   let* ct = cache.load "certs" in
@@ -321,10 +361,12 @@ let load_cached net cache =
   | None -> Lwt.return (None, certs)
   | Some text -> (
       try
-        let c = Netdoc.parse_consensus text in
-        match Netdoc.verify_consensus ~now:(net.Io.now ()) ~trusted ~certs c with
-        | Ok _ when c.valid_until > net.now () -> Lwt.return (Some c, certs)
-        | _ -> Lwt.return (None, certs)
+        let sg = Netdoc.split_consensus text in
+        match Netdoc.verify_signed ~now:(net.Io.now ()) ~trusted ~certs sg with
+        | Ok _ ->
+            let c = Netdoc.parse_body sg in
+            if c.valid_until > net.now () then Lwt.return (Some c, certs) else Lwt.return (None, certs)
+        | Error _ -> Lwt.return (None, certs)
       with _ -> Lwt.return (None, certs))
 
 (* A consensus outside the validity window means our clock is wrong; other
@@ -337,7 +379,8 @@ let rec bootstrap_dir net ~cache ~certs ~extra tries =
   Lwt.catch
     (fun () ->
       with_fallback_circ net (fun circ ->
-          let* c, certs = get_consensus_from circ ~cache ~certs in
+          let* c, certs, text = get_consensus_from circ ~certs in
+          let* () = store_cache cache text certs in
           let* x = extra c circ in
           Lwt.return (c, certs, x)))
     (fun e ->
@@ -416,8 +459,8 @@ let guard_fingerprint t = Wire.hex t.guard.rsa_id
    the guard cannot be used. Only a newer consensus is taken (C tor rejects
    older ones too); the same one means nothing new yet. *)
 let refresh_once t =
-  let fetch circ = get_consensus_from circ ~cache:t.cache ~certs:t.certs in
-  let* c, certs =
+  let fetch circ = get_consensus_from circ ~certs:t.certs in
+  let* c, certs, text =
     if t.blocked <> None then with_fallback_circ t.net fetch else with_dir_circ t fetch
   in
   if c.valid_after < t.consensus.valid_after then Lwt.fail_with "directory served an older consensus"
@@ -425,6 +468,7 @@ let refresh_once t =
   else begin
     t.consensus <- c;
     t.certs <- certs;
+    let* () = store_cache t.cache text certs in
     let old = t.guard in
     let g, problem = resolve_guard c ~pinned:t.pin ~current:(if t.pin = None then Some old else None) in
     t.guard <- g;

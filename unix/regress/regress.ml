@@ -465,21 +465,42 @@ let top_heap_mb () = float_of_int ((Gc.quick_stat ()).top_heap_words * 8) /. 104
 
 let heap_growth f =
   Gc.full_major ();
+  Gc.compact ();
   let h0 = top_heap_mb () in
   let r = try ignore (f ()); "returned" with Failure m -> "Failure: " ^ m | e -> Printexc.to_string e in
   (top_heap_mb () -. h0, r)
 
-(* RU2/RD2: a consensus reply of newlines, through what the client does
-   before any signature is checked *)
+(* RU2/RD2: replies of newlines from the guard, through what the client
+   does with them before anything is authenticated *)
 let dir_newlines () =
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
   let doc = "network-status-version 3 microdesc\n" ^ String.make (2 lsl 20) '\n' ^ "\ndirectory-signature " in
-  let grown, r = heap_growth (fun () -> T.Netdoc.parse_consensus doc) in
-  check "dir_newlines" (grown < 16.) "2 MB of newlines as a consensus: heap +%.0f MB (%s)" grown r
+  r.serve <- (fun ~hop:_ _ -> Some doc);
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  let grown, res =
+    heap_growth (fun () ->
+        Lwt_main.run
+          (Lwt.catch (fun () -> let* _ = T.Client.get_consensus_from c ~certs:[] in Lwt.return "accepted")
+             (fun e -> Lwt.return (Printexc.to_string e))))
+  in
+  check "dir_newlines" (grown < 16.) "2 MB of newlines served as the consensus: heap +%.0f MB (%s)" grown res
 
 let dir_md_newlines () =
-  let doc = "onion-key\n" ^ String.make (2 lsl 20) '\n' in
-  let grown, r = heap_growth (fun () -> T.Netdoc.parse_microdescs doc) in
-  check "dir_md_newlines" (grown < 16.) "2 MB of newlines as microdescriptors: heap +%.0f MB (%s)" grown r
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let doc = "onion-key\n" ^ String.make ((2 lsl 20) - 100) '\n' in
+  r.serve <- (fun ~hop:_ _ -> Some doc);
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  let tbl = Hashtbl.create 1 in
+  let grown, res =
+    heap_growth (fun () ->
+        Lwt_main.run
+          (Lwt.catch (fun () -> let* () = T.Client.fetch_mds_into tbl c [ String.make 32 'd' ] in Lwt.return "done")
+             (fun e -> Lwt.return (Printexc.to_string e))))
+  in
+  check "dir_md_newlines" (grown < 16. && Hashtbl.length tbl = 0) "2 MB of newlines served as microdescriptors: heap +%.0f MB (%s, %d kept)" grown res
+    (Hashtbl.length tbl)
 
 (* RD3: certificate replies are parsed in quadratic time *)
 let dir_certs_time () =

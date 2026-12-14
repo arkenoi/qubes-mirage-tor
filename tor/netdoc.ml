@@ -4,6 +4,30 @@
 let lines s = String.split_on_char '\n' s
 let words l = List.filter (( <> ) "") (String.split_on_char ' ' l)
 
+(* [f] on each line of [s] from [from] up to [upto], one substring at a
+   time: a document is never held as a list of all its lines (an empty
+   line costs 40 bytes of heap in such a list: 2 MB of newlines was 80 MB). *)
+let iter_lines ?(from = 0) ?upto s f =
+  let upto = match upto with Some u -> u | None -> String.length s in
+  let rec go i =
+    if i < upto then begin
+      let j = match String.index_from_opt s i '\n' with Some j when j < upto -> j | _ -> upto in
+      f (String.sub s i (j - i));
+      go (j + 1)
+    end
+  in
+  go from
+
+(* the lines from [from] up to [upto], as a list, for the small pieces
+   (one certificate, one microdescriptor) that are parsed whole *)
+let lines_of ?(from = 0) ?upto s =
+  let acc = ref [] in
+  iter_lines ~from ?upto s (fun l -> acc := l :: !acc);
+  List.rev !acc
+
+let sha256_sub s off len = Digestif.SHA256.(to_raw_string (digest_string ~off ~len s))
+let sha1_sub s off len = Digestif.SHA1.(to_raw_string (digest_string ~off ~len s))
+
 let parse_time date time =
   (* "YYYY-MM-DD" "HH:MM:SS" -> seconds since epoch *)
   Scanf.sscanf (date ^ " " ^ time) "%d-%d-%d %d:%d:%d" (fun y mo d h mi s ->
@@ -75,7 +99,23 @@ let kv_list ws =
       | None -> None)
     ws
 
-let parse_consensus text =
+(* What a consensus is before its signatures are checked: where the signed
+   span ends, its digests, and the signatures (the only content allowed
+   after the span). Nothing of the body is parsed until the signatures are
+   good (parse_body), so an unsigned document costs no more than its bytes. *)
+type signed = {
+  text : string;
+  body_end : int; (* the body is text[0, body_end) *)
+  s_digest_sha256 : string; (* of the signed span, text[0, body_end + "directory-signature "] *)
+  s_digest_sha1 : string;
+  s_signatures : signature list;
+}
+
+let max_signatures = 32 (* 9 authorities, two algorithms each, and room *)
+let max_pem = 8192 (* characters in one signature object *)
+let max_relays = 50_000 (* about 10,000 today *)
+
+let split_consensus text =
   if not (Wire.starts_with ~prefix:"network-status-version 3 microdesc" text) then
     failwith "not a microdesc consensus";
   let signed_end =
@@ -83,68 +123,93 @@ let parse_consensus text =
     | Some i -> i
     | None -> failwith "no signatures"
   in
-  let signed = String.sub text 0 signed_end in
   (* Only the signed span is consensus content. It ends with the keyword of
      the first signature line, so the content is everything before that line;
      after it, nothing but signatures may follow. *)
   let body_end = signed_end - String.length "directory-signature " in
-  let body = String.sub text 0 body_end and tail = String.sub text body_end (String.length text - body_end) in
+  let sigs = ref [] and n = ref 0 in
+  (* state: expecting a signature line, a BEGIN line, or object lines *)
+  let st = ref `Sig and pending = ref None and obj = Buffer.create 512 in
+  iter_lines ~from:body_end text (fun l ->
+      match !st with
+      | `Sig -> (
+          match words l with
+          | [] -> ()
+          | "directory-signature" :: args ->
+              let alg, identity, skd =
+                match args with
+                | [ a; i; k ] -> (a, i, k)
+                | [ i; k ] -> ("sha1", i, k)
+                | _ -> failwith "bad directory-signature"
+              in
+              incr n;
+              if !n > max_signatures then failwith "consensus: too many signatures";
+              pending := Some (alg, String.uppercase_ascii identity, String.uppercase_ascii skd);
+              st := `Begin
+          | _ -> failwith "consensus: unsigned content after the signatures")
+      | `Begin ->
+          if Wire.starts_with ~prefix:"-----BEGIN" l then (Buffer.clear obj; st := `Obj) else failwith "expected object"
+      | `Obj ->
+          if Wire.starts_with ~prefix:"-----END" l then begin
+            let sig_ = match Base64.decode (Buffer.contents obj) with Ok v -> v | Error (`Msg m) -> failwith m in
+            (match !pending with
+             | Some (alg, identity, signing_key_digest) -> sigs := { alg; identity; signing_key_digest; sig_ } :: !sigs
+             | None -> ());
+            pending := None;
+            st := `Sig
+          end
+          else begin
+            Buffer.add_string obj (String.trim l);
+            if Buffer.length obj > max_pem then failwith "consensus: signature object too long"
+          end);
+  (match !st with `Sig -> () | `Begin -> failwith "expected object" | `Obj -> failwith "unterminated object");
+  { text; body_end; s_digest_sha256 = sha256_sub text 0 signed_end; s_digest_sha1 = sha1_sub text 0 signed_end;
+    s_signatures = List.rev !sigs }
+
+(* The body, parsed: only for a signed span whose signatures are good. *)
+let parse_body sg =
   let va = ref 0. and fu = ref 0. and vu = ref 0. in
-  let relays = ref [] and weights = ref [] and params = ref [] and sigs = ref [] in
+  let relays = ref [] and n = ref 0 and weights = ref [] and params = ref [] in
   let cur = ref None in
-  let push () = match !cur with Some r -> relays := r :: !relays; cur := None | None -> () in
-  let rec go = function
-    | [] -> ()
-    | l :: rest -> (
-        match words l with
-        | "valid-after" :: d :: t :: _ -> va := parse_time d t; go rest
-        | "fresh-until" :: d :: t :: _ -> fu := parse_time d t; go rest
-        | "valid-until" :: d :: t :: _ -> vu := parse_time d t; go rest
-        | "params" :: ws -> params := kv_list ws; go rest
-        | "bandwidth-weights" :: ws -> weights := kv_list ws; go rest
-        | [ "r"; nick; id; _date; _time; ip; orp; dirp ] ->
-            push ();
-            cur :=
-              Some
-                { nickname = nick; rsa_id = Wire.b64_decode id; ip = Ipaddr.V4.of_string_exn ip;
-                  or_port = int_of_string orp; dir_port = int_of_string dirp; flags = [];
-                  bw = 0; md_digest = "" };
-            go rest
-        | "s" :: fl -> (match !cur with Some r -> cur := Some { r with flags = fl } | None -> ()); go rest
-        | "w" :: ws ->
-            (match !cur, List.assoc_opt "Bandwidth" (kv_list ws) with
-             | Some r, Some bw -> cur := Some { r with bw }
-             | _ -> ());
-            go rest
-        | [ "m"; d ] -> (match !cur with Some r -> cur := Some { r with md_digest = Wire.b64_decode d } | None -> ()); go rest
-        | "directory-footer" :: _ -> push (); go rest
-        | _ -> go rest)
+  let push () =
+    match !cur with
+    | Some r ->
+        incr n;
+        if !n > max_relays then failwith "consensus: too many relays";
+        relays := r :: !relays;
+        cur := None
+    | None -> ()
   in
-  go (lines body);
+  iter_lines ~upto:sg.body_end sg.text (fun l ->
+      match words l with
+      | "valid-after" :: d :: t :: _ -> va := parse_time d t
+      | "fresh-until" :: d :: t :: _ -> fu := parse_time d t
+      | "valid-until" :: d :: t :: _ -> vu := parse_time d t
+      | "params" :: ws -> params := kv_list ws
+      | "bandwidth-weights" :: ws -> weights := kv_list ws
+      | [ "r"; nick; id; _date; _time; ip; orp; dirp ] ->
+          push ();
+          cur :=
+            Some
+              { nickname = nick; rsa_id = Wire.b64_decode id; ip = Ipaddr.V4.of_string_exn ip;
+                or_port = int_of_string orp; dir_port = int_of_string dirp; flags = []; bw = 0; md_digest = "" }
+      | "s" :: fl -> (match !cur with Some r -> cur := Some { r with flags = fl } | None -> ())
+      | "w" :: ws -> (
+          match !cur, List.assoc_opt "Bandwidth" (kv_list ws) with
+          | Some r, Some bw -> cur := Some { r with bw }
+          | _ -> ())
+      | [ "m"; d ] -> (match !cur with Some r -> cur := Some { r with md_digest = Wire.b64_decode d } | None -> ())
+      | "directory-footer" :: _ -> push ()
+      | _ -> ());
   push ();
-  let rec signatures = function
-    | [] -> ()
-    | l :: rest -> (
-        match words l with
-        | [] -> signatures rest
-        | "directory-signature" :: args ->
-            let alg, identity, skd =
-              match args with
-              | [ a; i; k ] -> (a, i, k)
-              | [ i; k ] -> ("sha1", i, k)
-              | _ -> failwith "bad directory-signature"
-            in
-            let body, rest = pem_body rest in
-            sigs := { alg; identity = String.uppercase_ascii identity;
-                      signing_key_digest = String.uppercase_ascii skd; sig_ = body } :: !sigs;
-            signatures rest
-        | _ -> failwith "consensus: unsigned content after the signatures")
-  in
-  signatures (lines tail);
-  { valid_after = !va; fresh_until = !fu; valid_until = !vu;
-    relays = Array.of_list (List.rev !relays); weights = !weights; params = !params;
-    digest_sha256 = Crypto.sha256 signed; digest_sha1 = Crypto.sha1 signed;
-    signatures = List.rev !sigs }
+  { valid_after = !va; fresh_until = !fu; valid_until = !vu; relays = Array.of_list (List.rev !relays);
+    weights = !weights; params = !params; digest_sha256 = sg.s_digest_sha256; digest_sha1 = sg.s_digest_sha1;
+    signatures = sg.s_signatures }
+
+(* Everything, without checking anything: for tests and for a consensus
+   whose signatures the caller checks next (verify_consensus). The client
+   checks before it parses (Client.get_consensus_from). *)
+let parse_consensus text = parse_body (split_consensus text)
 
 (* ---------------- Authority key certificates ---------------- *)
 
@@ -153,25 +218,45 @@ type authority_cert = {
   identity_key : Crypto.Rsa.t;
   signing_key : Crypto.Rsa.t;
   expires : float;
+  text : string; (* the certificate as served, its certification included *)
 }
 
-(* A /tor/keys/... response can contain several certificates. *)
+(* A /tor/keys/... response can contain several certificates. Each starts
+   at a line beginning "dir-key-certificate-version" and ends with its own
+   certification object, before the next one starts: one pass over the
+   reply (the old search from every occurrence of the keyword to the end
+   was quadratic: 1 MB took 11 minutes). At most [max_certs] certificates of
+   at most [max_cert] bytes each are looked at. *)
+let max_certs = 16
+let max_cert = 32768
+let cert_kw = "dir-key-certificate-version"
+
 let parse_authority_certs text =
-  let starts =
-    let rec go from acc =
-      match find_after text ~from "dir-key-certificate-version" with
-      | Some i -> go i ((i - String.length "dir-key-certificate-version") :: acc)
+  let n = String.length text in
+  (* line-anchored starts, in order *)
+  let rec starts from acc k =
+    if k >= max_certs then List.rev acc
+    else
+      match find_after text ~from cert_kw with
       | None -> List.rev acc
-    in
-    go 0 []
+      | Some e ->
+          let i = e - String.length cert_kw in
+          if i = 0 || text.[i - 1] = '\n' then starts e (i :: acc) (k + 1) else starts e acc k
+  in
+  let st = starts 0 [] 0 in
+  let rec bounds = function
+    | a :: (b :: _ as rest) -> (a, b) :: bounds rest
+    | [ a ] -> [ (a, n) ]
+    | [] -> []
   in
   List.filter_map
-    (fun st ->
+    (fun (st, limit) ->
       try
+        if limit - st > max_cert then failwith "certificate too long";
         let cert_end =
           match find_after text ~from:st "\ndir-key-certification\n" with
-          | Some i -> i
-          | None -> failwith "no certification"
+          | Some i when i <= limit -> i
+          | _ -> failwith "no certification"
         in
         let signed = String.sub text st (cert_end - st) in
         let fp = ref "" and idk = ref None and sk = ref None and exp = ref 0. in
@@ -188,9 +273,11 @@ let parse_authority_certs text =
               | _ -> go rest)
         in
         go (lines signed);
-        let cert_sig, _ =
-          pem_body (lines (String.sub text cert_end (String.length text - cert_end)))
-        in
+        let sig_lines = lines_of ~from:cert_end ~upto:limit text in
+        let cert_sig, rest = pem_body sig_lines in
+        (* the text kept: up to the end of the certification object *)
+        let consumed = List.fold_left (fun a l -> a + String.length l + 1) 0 sig_lines - List.fold_left (fun a l -> a + String.length l + 1) 0 rest in
+        let text_end = min limit (cert_end + consumed) in
         match !idk, !sk with
         | Some identity_key, Some signing_key ->
             (* identity key must hash to the fingerprint *)
@@ -199,14 +286,15 @@ let parse_authority_certs text =
             else if not (Crypto.Rsa.verify identity_key ~digest:(Crypto.sha1 signed) cert_sig) then None
             (* cross-cert: signing key signs SHA1(DER(identity key)) *)
             else if not (Crypto.Rsa.verify signing_key ~digest:(Crypto.Rsa.digest identity_key) !crosscert) then None
-            else Some { fingerprint = !fp; identity_key; signing_key; expires = !exp }
+            else
+              Some { fingerprint = !fp; identity_key; signing_key; expires = !exp; text = String.sub text st (text_end - st) }
         | _ -> None
       with _ -> None)
-    starts
+    (bounds st)
 
-(* Verify consensus signatures. [trusted] = v3ident hex list.
-   Requires signatures from more than half of the trusted authorities. *)
-let verify_consensus ~now ~trusted ~certs c =
+(* Consensus signatures: [trusted] = v3ident hex list. Good signatures
+   from more than half of the trusted authorities are needed. *)
+let check_signatures ~now ~trusted ~certs ~digest_sha256 ~digest_sha1 signatures =
   let good =
     List.filter
       (fun s ->
@@ -223,18 +311,31 @@ let verify_consensus ~now ~trusted ~certs c =
                 ac.expires > now
                 && Wire.hex (Crypto.Rsa.digest ac.signing_key) = s.signing_key_digest
                 && (match s.alg with
-                    | "sha256" -> Crypto.Rsa.verify ac.signing_key ~digest:c.digest_sha256 s.sig_
-                    | "sha1" -> Crypto.Rsa.verify ac.signing_key ~digest:c.digest_sha1 s.sig_
+                    | "sha256" -> Crypto.Rsa.verify ac.signing_key ~digest:digest_sha256 s.sig_
+                    | "sha1" -> Crypto.Rsa.verify ac.signing_key ~digest:digest_sha1 s.sig_
                     | _ -> false)))
-      c.signatures
+      signatures
   in
   let ids = List.sort_uniq compare (List.map (fun s -> s.identity) good) in
   let need = (List.length trusted / 2) + 1 in
   if List.length ids < need then
     Error (Printf.sprintf "consensus: only %d/%d valid authority signatures" (List.length ids) need)
-  else if now > c.valid_until +. 3600. then Error "consensus: expired"
-  else if now < c.valid_after -. 3600. then Error "consensus: not yet valid (clock?)"
   else Ok (List.length ids)
+
+let check_times ~now c =
+  if now > c.valid_until +. 3600. then Error "consensus: expired"
+  else if now < c.valid_after -. 3600. then Error "consensus: not yet valid (clock?)"
+  else Ok ()
+
+let verify_signed ~now ~trusted ~certs sg =
+  check_signatures ~now ~trusted ~certs ~digest_sha256:sg.s_digest_sha256 ~digest_sha1:sg.s_digest_sha1 sg.s_signatures
+
+let verify_consensus ~now ~trusted ~certs c =
+  match
+    check_signatures ~now ~trusted ~certs ~digest_sha256:c.digest_sha256 ~digest_sha1:c.digest_sha1 c.signatures
+  with
+  | Error e -> Error e
+  | Ok n -> ( match check_times ~now c with Error e -> Error e | Ok () -> Ok n)
 
 (* ---------------- Microdescriptors ---------------- *)
 
@@ -261,44 +362,39 @@ let policy_allows md port =
   let inr = List.exists (fun (a, b) -> port >= a && port <= b) in
   match md.policy with `Accept l -> inr l | `Reject l -> not (inr l)
 
-(* Split concatenated microdescriptors. Each begins with "onion-key". *)
-let parse_microdescs text =
-  let rec starts from acc =
-    let next =
-      if from = 0 && Wire.starts_with ~prefix:"onion-key" text then Some 0
-      else Option.map (fun i -> i - String.length "onion-key") (find_after text ~from "\nonion-key")
-    in
-    match next with
-    | Some i when i >= from -> starts (i + 1) (i :: acc)
+(* Split concatenated microdescriptors: each begins with a line
+   "onion-key". A slice is parsed only if its SHA-256 is [wanted] (a digest
+   a verified consensus lists, that we asked for): other bytes are hashed,
+   never parsed. *)
+let parse_microdescs ?(wanted = fun _ -> true) text =
+  let n = String.length text in
+  let next_start from =
+    if from = 0 && Wire.starts_with ~prefix:"onion-key" text then Some 0
+    else Option.map (fun i -> i - String.length "onion-key") (find_after text ~from:(max 0 (from - 1)) "\nonion-key")
+  in
+  let parse a b =
+    let t = String.sub text a (b - a) in
+    try
+      let ntor = ref "" and ed = ref None and pol = ref (`Reject [ (1, 65535) ]) and fam = ref [] and fids = ref [] in
+      iter_lines t (fun l ->
+          match words l with
+          | [ "ntor-onion-key"; k ] -> ntor := Wire.b64_decode k
+          | [ "id"; "ed25519"; k ] -> ed := Some (Wire.b64_decode k)
+          | [ "p"; "accept"; ps ] -> pol := `Accept (parse_ports ps)
+          | [ "p"; "reject"; ps ] -> pol := `Reject (parse_ports ps)
+          | "family" :: f -> fam := f
+          | "family-ids" :: ids -> fids := ids
+          | _ -> ());
+      if String.length !ntor <> 32 then None
+      else Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; family = !fam; family_ids = !fids }
+    with _ -> None
+  in
+  let rec go from acc =
+    match next_start from with
+    | Some a when a >= from || (from = 0 && a = 0) -> (
+        let b = match next_start (a + 1) with Some b when b > a -> b | _ -> n in
+        let acc = if wanted (sha256_sub text a (b - a)) then match parse a b with Some m -> m :: acc | None -> acc else acc in
+        if b >= n then List.rev acc else go b acc)
     | _ -> List.rev acc
   in
-  let st = starts 0 [] in
-  let bounds l =
-    let rec go acc = function
-      | a :: (b :: _ as rest) -> go ((a, b) :: acc) rest
-      | [ a ] -> List.rev ((a, String.length text) :: acc)
-      | [] -> List.rev acc
-    in
-    go [] l
-  in
-  List.filter_map
-    (fun (a, b) ->
-      let t = String.sub text a (b - a) in
-      try
-        let ntor = ref "" and ed = ref None and pol = ref (`Reject [ (1, 65535) ]) and fam = ref [] and fids = ref [] in
-        List.iter
-          (fun l ->
-            match words l with
-            | [ "ntor-onion-key"; k ] -> ntor := Wire.b64_decode k
-            | [ "id"; "ed25519"; k ] -> ed := Some (Wire.b64_decode k)
-            | [ "p"; "accept"; ps ] -> pol := `Accept (parse_ports ps)
-            | [ "p"; "reject"; ps ] -> pol := `Reject (parse_ports ps)
-            | "family" :: f -> fam := f
-            | "family-ids" :: ids -> fids := ids
-            | _ -> ())
-          (lines t);
-        if String.length !ntor <> 32 then None
-        else
-          Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; family = !fam; family_ids = !fids }
-      with _ -> None)
-    (bounds st)
+  go 0 []

@@ -117,8 +117,71 @@ and bypass_checks text certs c =
        (if bad = [] then "" else " (accepted: " ^ String.concat "; " (List.map fst bad) ^ ")"))
     (bad = [])
 
+(* The parser was rewritten (round 2): it must read the genuine documents
+   exactly as the one at 3c2841e did. *)
+let differential text certs_text =
+  let module N = Tor.Netdoc in
+  let module O = Netdoc_old in
+  let a = O.parse_consensus text and b = N.parse_consensus text in
+  let same_relay (x : O.relay) (y : N.relay) =
+    x.nickname = y.nickname && x.rsa_id = y.rsa_id && Ipaddr.V4.compare x.ip y.ip = 0 && x.or_port = y.or_port
+    && x.dir_port = y.dir_port && x.flags = y.flags && x.bw = y.bw && x.md_digest = y.md_digest
+  in
+  let same_sig (x : O.signature) (y : N.signature) =
+    x.alg = y.alg && x.identity = y.identity && x.signing_key_digest = y.signing_key_digest && x.sig_ = y.sig_
+  in
+  check
+    (Printf.sprintf "the new consensus parser reads the cached consensus as the old one (%d relays)" (Array.length b.relays))
+    (a.valid_after = b.valid_after && a.fresh_until = b.fresh_until && a.valid_until = b.valid_until
+    && Array.length a.relays = Array.length b.relays
+    && Array.for_all2 same_relay a.relays b.relays
+    && a.weights = b.weights && a.params = b.params && a.digest_sha256 = b.digest_sha256 && a.digest_sha1 = b.digest_sha1
+    && List.length a.signatures = List.length b.signatures
+    && List.for_all2 same_sig a.signatures b.signatures);
+  let ca = O.parse_authority_certs certs_text and cb = N.parse_authority_certs certs_text in
+  let same_cert (x : O.authority_cert) (y : N.authority_cert) =
+    x.fingerprint = y.fingerprint && x.expires = y.expires
+    && Tor.Crypto.Rsa.digest x.identity_key = Tor.Crypto.Rsa.digest y.identity_key
+    && Tor.Crypto.Rsa.digest x.signing_key = Tor.Crypto.Rsa.digest y.signing_key
+  in
+  check (Printf.sprintf "the new certificate parser reads the cached certificates as the old one (%d)" (List.length cb))
+    (List.length ca = List.length cb && List.for_all2 same_cert ca cb);
+  (* the kept certificate texts parse back to the same certificates *)
+  let again = N.parse_authority_certs (String.concat "" (List.map (fun (c : N.authority_cert) -> c.text) cb)) in
+  check "stored certificate texts parse back to the same set" (List.length again = List.length cb && List.for_all2 (fun (x : N.authority_cert) (y : N.authority_cert) -> x.fingerprint = y.fingerprint && x.expires = y.expires) cb again);
+  (* staged: signatures checked before the body is parsed *)
+  let sg = N.split_consensus text in
+  let now = b.valid_after +. 60. in
+  check "split, verify, then parse gives the same consensus"
+    (match N.verify_signed ~now ~trusted:Tor.Client.trusted ~certs:cb sg with
+     | Ok _ -> let c = N.parse_body sg in Array.length c.relays = Array.length b.relays && c.digest_sha256 = b.digest_sha256
+     | Error _ -> false)
+
+let microdesc_differential () =
+  let module N = Tor.Netdoc in
+  let module O = Netdoc_old in
+  let b64 = Base64.encode_string ~pad:false in
+  let md i extra =
+    Printf.sprintf "onion-key\n-----BEGIN RSA PUBLIC KEY-----\nMIGJAoGB\n-----END RSA PUBLIC KEY-----\nntor-onion-key %s\n%sid ed25519 %s\n"
+      (b64 (String.make 32 (Char.chr (65 + i)))) extra (b64 (String.make 32 (Char.chr (97 + i))))
+  in
+  let docs = [ md 0 "p accept 80,443\n"; md 1 "p reject 1-65535\nfamily $AAAA x\n"; md 2 "family-ids ed25519:abc\n"; "junk\n"; md 3 "" ] in
+  let text = String.concat "" docs in
+  let a = O.parse_microdescs text and b = N.parse_microdescs text in
+  let same (x : O.microdesc) (y : N.microdesc) =
+    x.digest = y.digest && x.ntor_key = y.ntor_key && x.ed_id = y.ed_id && x.family = y.family && x.family_ids = y.family_ids
+    && (match x.policy, y.policy with `Accept p, `Accept q | `Reject p, `Reject q -> p = q | _ -> false)
+  in
+  check (Printf.sprintf "the new microdescriptor parser reads a sample as the old one (%d)" (List.length b))
+    (List.length a = List.length b && List.for_all2 same a b);
+  let wanted d = d = (List.nth b 1).digest in
+  check "only wanted microdescriptors are parsed" (List.map (fun (m : N.microdesc) -> m.digest) (N.parse_microdescs ~wanted text) = [ (List.nth b 1).digest ])
+
 let () =
   (match read (Filename.concat cache "consensus"), read (Filename.concat cache "certs") with
-   | Some text, Some certs -> consensus_checks text (Tor.Netdoc.parse_authority_certs certs)
+   | Some text, Some certs ->
+       differential text certs;
+       consensus_checks text (Tor.Netdoc.parse_authority_certs certs)
    | _ -> print_endline "SKIP consensus checks: no cached consensus (run torcat once)");
+  microdesc_differential ();
   if !failed > 0 then exit 1
