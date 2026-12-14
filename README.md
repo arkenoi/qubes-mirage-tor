@@ -17,7 +17,7 @@ Debian qube running C tor) in the `fw-tor` chain:
 |---|---|
 | Tor client library (`tor/`) | works against the live network (evidence below) |
 | client side of the unikernel (`unikernel/term.ml`: TCP termination, DNS, SOCKS, splice) | tested on unix by `unix/termtest.ml`, including against the live network |
-| the same Tor client in a solo5 unikernel (`unikernel-virtio/`, QEMU) | boots, bootstraps, serves SOCKS, passes `IsTor:true`; used for the memory measurements |
+| the same Tor client in a solo5 unikernel (`unikernel-virtio/`, QEMU) | boots, bootstraps, serves SOCKS, passes `IsTor:true`; used for the memory measurements; rebuilt and rerun after the audit fixes (bulk microdescriptors, 8 MB download, consensus refresh) |
 | Xen/Qubes unikernel (`unikernel/`, `dist/qubes-tor.xen`) | **compiles and links; never booted** (Xen cannot run in the AppVM it was built in) |
 | liteqube integration (`liteqube/lq-mirage-tor.sh`, branch `feat/mirage-tor`) | written and syntax-checked (`bash -n`); **never run in dom0** |
 | clock measurement (`tor/timesync.ml`, `torcat time`) | works against the live network (see [Clock](#clock)); measures only, nothing sets or serves time yet; not in the Xen image |
@@ -141,8 +141,9 @@ Not exercised anywhere yet:
 
 ## Memory
 
-These are measured numbers, not guesses, taken before the audit fixes of
-2026-12-14 (see [Audit](#audit-2026-12-14)). They come from the solo5 test
+These are measured numbers, not guesses. The first table was taken before
+the audit fixes of 2026-12-14 (see [Audit](#audit-2026-12-14)); the second,
+after them, with every microdescriptor held. They come from the solo5 test
 unikernel under QEMU (`scripts/memfloor.sh`, `scripts/memrefresh.sh`), which
 runs the same Tor code and the same OCaml 5.3 runtime.
 - `top_heap` is the OCaml major heap's high-water mark.
@@ -156,6 +157,17 @@ runs the same Tor code and the same OCaml 5.3 runtime.
 | 48 MB | top_heap 27.6 MB, 42% free | 30.4 MB, 29% free | not run | bootstrap + download OK |
 | 64 MB | 27.7 MB, 59% free | 30.2 MB, 48% free | **41.5 MB**, free 38% at the refresh, as low as **20%** during a slow 2nd download | both downloads intact |
 | 96 MB | 27.6 MB, 74% free | 29.9 MB, 65% free | 42.3 MB, ≥ 60% free | both downloads intact |
+
+After the fixes (branch `fix/mythos-audit`, 9,505 microdescriptors held):
+
+| VM RAM | after bootstrap | after an 8 MB download | after a consensus refresh + 2nd download | outcome |
+|---|---|---|---|---|
+| 64 MB | top_heap 36.4 MB, 33% free | 44.2 MB, **9% free** | not run | download intact, but below the 12% at which the Xen build drops client packets: too small now |
+| 96 MB | 34.8 MB, 57% free | 44.4 MB, 42% free | **63.6 MB**, 37% free at the lowest | both downloads intact |
+
+Holding every microdescriptor costs about 8 MB of heap (about 800 bytes per
+record), and the refresh peak rose by about 20 MB. 96 MB still leaves about a
+third free at the worst point measured.
 
 What the numbers say:
 
@@ -180,7 +192,8 @@ What the numbers say:
   - below 25% free, run a full GC (at most once per 256 packets);
   - below 12% free, drop client packets until memory recovers.
 
-**Recommendation: 96 MB** (what `lq-mirage-tor.sh` and the branch use). 64 MB
+**Recommendation: 96 MB** (what `lq-mirage-tor.sh` and the branch use). After
+the audit fixes, 64 MB is too small. 64 MB
 passed every QEMU test, refresh included, but in one run it went down to 20%
 arena free with a single client. Xen netback buffers for each client vif are
 not in these numbers.
@@ -379,8 +392,8 @@ after the consensus signatures were parsed as content). All are fixed on branch
 - RSA signature payload checked by prefix: the same as C tor; left as is.
 - Isolation and fairness between qubes behind `fw-tor` (shared automap,
   shared limits): reduced, not closed, since they all arrive with one address.
-- The Memory table above was measured before the fixes; holding all
-  microdescriptors adds about 3 MB (about 9,500 records), not re-measured.
+- Memory: holding all microdescriptors costs about 8 MB of heap; 64 MB is no
+  longer enough, 96 MB is (see [Memory](#memory)).
 
 Nothing here has run on Xen yet.
 
