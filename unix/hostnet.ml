@@ -66,7 +66,9 @@ let cache =
           (try Some (In_channel.with_open_bin (path k) In_channel.input_all) with _ -> None));
     store =
       (fun k v ->
-        (try Unix.mkdir cache_dir 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+        List.iter
+          (fun d -> try Unix.mkdir d 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+          [ Filename.dirname cache_dir; cache_dir ];
         Out_channel.with_open_bin (path k) (fun oc -> Out_channel.output_string oc v);
         Lwt.return_unit) }
 

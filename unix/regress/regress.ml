@@ -320,6 +320,7 @@ let tcp_outage () =
 (* ---------- the circuit pool (client.ml) on the mock network ---------- *)
 
 let connect ?(iso = "10.137.0.5/443") ?(port = 443) t = T.Client.connect t ~isolation:iso ~host:"example.com" ~port ()
+let connect_k t i = connect ~iso:(Printf.sprintf "k/%d" i) ~port:(100 + i) t
 
 (* RP1: a guard-link write that never returns *)
 let stall_write () =
@@ -336,6 +337,8 @@ let stall_write () =
   let flow2, _ = Mock.mk_link () in
   t.guard_chan <- Some (Compat.mk_chan flow2);
   run_wait 120.;
+  (* the janitor's probe finds the guard answering again *)
+  Lwt_main.run (T.Client.check_guard t);
   let one = Lwt_main.run (Lwt.pick [ outcome (connect ~iso:"y/2" ~port:2 t); (let* () = wait 300. in Lwt.return "STILL PENDING") ]) in
   check "stall_write" (one = "ok" && t.building = 0 && t.waiting = 0)
     "before: %s; 40 connects during the stall: %s; after a healthy link: building=%d waiting=%d, a new connect: %s" first
@@ -359,6 +362,8 @@ let close_hang () =
   (* then a healthy guard link *)
   let flow, _ = Mock.mk_link () in
   t.guard_chan <- Some (Compat.mk_chan flow);
+  (* the janitor's probe finds the guard answering again *)
+  Lwt_main.run (T.Client.check_guard t);
   let one = Lwt_main.run (Lwt.pick [ outcome (connect ~iso:"y/2" ~port:2 t); (let* () = wait 300. in Lwt.return "STILL PENDING") ]) in
   check "close_hang" (resolved = 10 && (not (Lwt_mutex.is_locked t.chan_lock)) && t.building = 0 && t.waiting = 0 && one = "ok")
     "10 connects while every link handshake hangs and its close never returns: %d resolved (%s); then chan_lock held=%b building=%d waiting=%d; with a healthy link, a new connect: %s"
@@ -556,6 +561,44 @@ let guard_down () =
   let st = T.Client.status t in
   check "guard_down" (not (String.starts_with ~prefix:"ready" st)) "three connects fail (%s); status: %s" (tally rs) st
 
+
+(* RD1: an unpinned guard unreachable for 10 minutes is replaced, and the
+   first guard taken back once it answers again; a pinned one is kept *)
+let guard_replaced ~pinned () =
+  let relays = Mock.relays ~guards:4 () in
+  let primary_up = ref false in
+  let links = ref [] in
+  let connect ~addr ~port:_ ~rsa_id ~ed_id:_ =
+    match Array.find_opt (fun (r : T.Netdoc.relay) -> Ipaddr.V4.compare r.ip addr = 0) relays with
+    | Some r when r.rsa_id = relays.(0).rsa_id && not !primary_up -> Lwt.return (Error "unreachable")
+    | Some r ->
+        let flow, _ = Mock.mk_link () in
+        let ed = (Mock.md_of_relay r).ed_id in
+        links := r.nickname :: !links;
+        Lwt.return (Ok (Compat.mk_chan ~rsa_id ?ed_id:ed flow))
+    | None -> ignore rsa_id; Lwt.return (Error "no such relay")
+  in
+  let t = Compat.mk_client ~relays ~connect ?pin:(if pinned then Some (T.Wire.hex relays.(0).rsa_id) else None) () in
+  let first = Lwt_main.run (Lwt_list.map_s (fun i -> outcome (connect_k t i)) [ 1; 2; 3 ]) in
+  let st1 = T.Client.status t in
+  (* the janitor's guard step, every minute for 15 minutes *)
+  let rec janitor n = if n = 0 then Lwt.return_unit else let* () = wait 60. in let* () = T.Client.check_guard t in janitor (n - 1) in
+  Lwt_main.run (janitor 15);
+  let switched = not (T.Crypto.ct_equal t.guard.rsa_id relays.(0).rsa_id) in
+  let after = Lwt_main.run (outcome (connect_k t 4)) in
+  primary_up := true;
+  Lwt_main.run (janitor 40);
+  let back = T.Crypto.ct_equal t.guard.rsa_id relays.(0).rsa_id in
+  let name = if pinned then "pinned_guard_kept" else "guard_replaced" in
+  if pinned then
+    check name ((not switched) && not (String.starts_with ~prefix:"ready" st1))
+      "pinned guard unreachable: connects %s; status %S; after 15 min still that guard: %b; a connect: %s" (tally first)
+      (String.sub st1 0 (min 60 (String.length st1))) (not switched) after
+  else
+    check name (switched && after = "ok" && back && not (String.starts_with ~prefix:"ready" st1))
+      "guard unreachable: connects %s, status %S; 15 min later another guard: %b, a connect: %s; the first guard answers again, 40 min later back to it: %b"
+      (tally first) (String.sub st1 0 (min 60 (String.length st1))) switched after back
+
 (* RD4/D-P2: the guard withholds two exits' microdescriptors *)
 let md_withheld () =
   let flow, r = Mock.mk_link () in
@@ -657,7 +700,8 @@ let tests =
     ("dir_newlines", 1., dir_newlines); ("dir_md_newlines", 1., dir_md_newlines); ("dir_certs_time", 1., dir_certs_time);
     ("dir_error_text", 1., dir_error_text); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
     ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., flow_table_full);
-    ("memory_policy", 1., memory_policy); ("tx_inflight", 1., tx_inflight) ]
+    ("memory_policy", 1., memory_policy); ("tx_inflight", 1., tx_inflight);
+    ("guard_replaced", 100., guard_replaced ~pinned:false); ("pinned_guard_kept", 100., guard_replaced ~pinned:true) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

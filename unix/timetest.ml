@@ -49,6 +49,8 @@ let () =
   let rel = Tor.Client.related in
   check "family: a shared family ID relates two relays" (rel (md ~ids:[ "ed25519:X" ] ()) ra (md ~ids:[ "ed25519:Y"; "ed25519:X" ] ()) rb);
   check "family: different family IDs do not" (not (rel (md ~ids:[ "ed25519:X" ] ()) ra (md ~ids:[ "ed25519:Y" ] ()) rb));
-  check "family: a one-sided \"family\" listing does" (rel (md ()) ra (md ~family:[ "$" ^ Tor.Wire.hex ra.rsa_id ] ()) rb);
+  check "family: a one-sided \"family\" listing does not (C tor needs both)" (not (rel (md ()) ra (md ~family:[ "$" ^ Tor.Wire.hex ra.rsa_id ] ()) rb));
+  check "family: a mutual \"family\" listing does"
+    (rel (md ~family:[ "$" ^ Tor.Wire.hex rb.rsa_id ] ()) ra (md ~family:[ "$" ^ Tor.Wire.hex ra.rsa_id ] ()) rb);
   check "family: no declarations, no relation" (not (rel (md ()) ra (md ()) rb));
   if !failed > 0 then exit 1

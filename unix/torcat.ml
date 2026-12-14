@@ -4,6 +4,8 @@
      torcat socks [PORT]            - SOCKS5 proxy on 127.0.0.1 (IsolateSOCKSAuth)
      torcat time [N]                - this machine's clock against the Date: of N relays
      torcat time-of RELAY...        - the same, from relays given by nickname, IP or fingerprint
+     torcat mdretry | mdretry3      - drop microdescriptors, let the janitor's step fetch them again
+     torcat refresh                 - one consensus refresh
    Consensus and authority certs are cached in ~/.cache/qubes-mirage-tor. *)
 
 open Lwt.Syntax
@@ -95,6 +97,28 @@ let mdretry () =
   print_endline ("after dropping: " ^ Tor.Client.status c);
   let* () = Tor.Client.ensure_mds c in
   print_endline ("after ensure_mds: " ^ Tor.Client.status c);
+  Lwt.return_unit
+
+(* The same while enough are held: drop every tenth (not the guard's) and
+   run the janitor's step, which then fetches them from a random cache over
+   a three-hop circuit, not from the guard. *)
+let mdretry3 () =
+  let* c = client () in
+  let n = ref 0 and g = c.guard.md_digest in
+  Hashtbl.filter_map_inplace (fun d md -> incr n; if !n mod 10 = 0 && d <> g then None else Some md) c.mds;
+  c.paths <- Tor.Client.path_fraction c;
+  Printf.printf "after dropping: %d held; %s\n%!" (Hashtbl.length c.mds) (Tor.Client.status c);
+  let* () = Tor.Client.ensure_mds c in
+  Printf.printf "after ensure_mds: %d held; %s\n%!" (Hashtbl.length c.mds) (Tor.Client.status c);
+  Lwt.return_unit
+
+(* One consensus refresh now (from a random cache over three hops when
+   ready), and what came of it. *)
+let refresh () =
+  let* c = client () in
+  let* r = Tor.Client.refresh_result c in
+  print_endline
+    (match r with `Newer -> "refresh: newer consensus" | `Same -> "refresh: the same consensus" | `Failed -> "refresh: failed");
   Lwt.return_unit
 
 (* ---- minimal SOCKS5 (RFC 1928/1929), CONNECT only ---- *)
@@ -219,6 +243,8 @@ let () =
     | [ "time"; n ] -> time (int_of_string n)
     | "time-of" :: (_ :: _ as nicks) -> time_of nicks
     | [ "mdretry" ] -> mdretry ()
+    | [ "mdretry3" ] -> mdretry3 ()
+    | [ "refresh" ] -> refresh ()
     | _ -> prerr_endline "usage: torcat fetch HOST PORT [PATH] | resolve HOST | socks [PORT] | time [N] | time-of RELAY..."; exit 2
   in
   Lwt_main.run main

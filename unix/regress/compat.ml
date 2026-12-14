@@ -14,13 +14,17 @@ let mk_chan ?(reader = true) ?(rsa_id = Printf.sprintf "%020d" 1) ?(ed_id = T.Cr
 
 (* A client whose consensus is [relays] (default Mock.relays ()) and that
    holds the microdescriptors [have] says it holds (default: all). *)
-let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) () =
+let no_channel ~addr:_ ~port:_ ~rsa_id:_ ~ed_id:_ = Lwt.return (Error "no network in this test")
+
+let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) ?(connect = no_channel) ?pin () =
   let relays = match relays with Some r -> r | None -> Mock.relays () in
   let mds = Hashtbl.create 16 in
   Array.iter (fun (r : T.Netdoc.relay) -> if have r then Hashtbl.replace mds r.md_digest (Mock.md_of_relay r)) relays;
   let t =
     { T.Client.net; cache = T.Client.no_cache; consensus = Mock.consensus_of relays; certs = []; mds; paths = 1.;
-      guard = relays.(0); pin = None; blocked = None; guard_chan = chan; chan_lock = Lwt_mutex.create ();
+      guard = relays.(0); primary = relays.(0); tried_guards = [ relays.(0).rsa_id ]; guard_failures = 0;
+      guard_down_since = 0.; retry_primary_at = 0.; primary_backoff = 1800.; guard_ed = None; connect_channel = connect;
+      pin = Option.map (fun p -> Ok p) pin; blocked = None; guard_chan = chan; chan_lock = Lwt_mutex.create ();
       pool = Hashtbl.create 7; inflight = Hashtbl.create 7; building = 0; waiting = 0; open_streams = 0; slot = Lwt_condition.create ();
       max_dirtiness = 600.; refresh_failures = 0; md_failures = 0; md_retry_at = 0. }
   in
