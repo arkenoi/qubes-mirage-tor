@@ -161,10 +161,15 @@ module Automap = struct
     if (Hashtbl.mem t.by_ip ip || Hashtbl.mem t.cooling ip) && n > 0 then fresh_ip t (n - 1) else ip
 
   (* The address for [name], or None: too many new names from this client
-     just now, or the table is full of names in use. *)
+     just now, or the table is full of names in use. A name asked for again
+     is always answered, but keeps its place in the table (counts as used)
+     only within the client's rate: otherwise a client asking for its own
+     names over and over keeps the whole table in use, and everyone else's
+     new names get SERVFAIL. Within the rate, one client keeps at most
+     about rate x ttl (+ burst) names in use, a fraction of the table. *)
   let map t ~client name =
     match Hashtbl.find_opt t.by_name (key client name) with
-    | Some e -> touch t e; Some e.ip
+    | Some e -> if rate_ok t client then touch t e; Some e.ip
     | None ->
         purge t;
         if not (rate_ok t client) then None
@@ -380,8 +385,15 @@ let connect_stack term =
    then feed the segment to the terminating TCP stack. [admit] is asked for
    every new connection attempt (a SYN without ACK); a refused one is
    dropped, so the client retries later. *)
+(* Every segment the stack keeps (out of order, or not read yet) is a view
+   of the buffer it arrived in, and netback hands each frame over in one
+   buffer of the frame's size, which a client can pad up to 64 KB
+   (feature-sg) around a one-byte segment. So the segment gets a buffer of
+   its own size first: what the stack holds is then what it charges
+   (payload + 256 bytes). *)
 let tcp_input ?(admit = fun () -> true) tcp listening ~on_flow ~src ~dst seg =
   if Cstruct.length seg >= 14 then begin
+    let seg = Cstruct.sub_copy seg 0 (Cstruct.length seg) in
     let port = Cstruct.BE.get_uint16 seg 2 in
     let flags = Cstruct.get_uint8 seg 13 in
     let syn = flags land 0x02 <> 0 and ack = flags land 0x10 <> 0 in
@@ -534,8 +546,10 @@ let close_within ctx secs flow =
    or a client that is gone (reset, timeout, keep-alive), ends the other
    side with a reset. While the stream is open nothing times out (a paused
    download is fine); once it is over, [drain_timeout] without progress
-   ends it. *)
-let splice ctx flow s =
+   ends it. [leftover] (what a SOCKS client sent along with its request)
+   goes first, as client data under the same watch: with the circuit's
+   window used up, its write waits like any other. *)
+let splice ?(leftover = "") ctx flow s =
   let finished = ref false and last = ref (ctx.mono ()) and client_eof = ref false in
   let over () = !client_eof || (match s.Tor.Circuit.state with `Eof _ | `Failed _ -> true | `Open | `Opening -> false) in
   let rec watchdog () =
@@ -553,7 +567,8 @@ let splice ctx flow s =
     | Ok (`Data b) -> last := ctx.mono (); let* () = Tor.Circuit.write s (Cstruct.to_string b) in up ()
     | Ok `Eof | Error _ -> client_eof := true; Tor.Circuit.close s
   in
-  Lwt.async (fun () -> Lwt.catch up (fun _ -> Tor.Circuit.close s));
+  let first () = if leftover = "" then up () else let* () = Tor.Circuit.write s leftover in up () in
+  Lwt.async (fun () -> Lwt.catch first (fun _ -> Tor.Circuit.close s));
   let rec down () =
     let* d = Tor.Circuit.read s in
     match d with
@@ -630,12 +645,7 @@ let socks_flow ?(on_handshake = ignore) ctx flow ~cli_ip =
                   (fun _ -> Lwt.return_false)
               in
               if not ok then (TT.abort flow; Tor.Circuit.finish s)
-              else
-                Lwt.catch
-                  (fun () ->
-                    let* () = if leftover <> "" then Tor.Circuit.write s leftover else Lwt.return_unit in
-                    splice ctx flow s)
-                  (fun _ -> TT.abort flow; Tor.Circuit.finish s)))
+              else Lwt.catch (fun () -> splice ~leftover ctx flow s) (fun _ -> TT.abort flow; Tor.Circuit.finish s)))
 
 (* With the table full, a SOCKS handshake that has taken more than a
    second (an honest one takes milliseconds) makes room. Under the SYN
