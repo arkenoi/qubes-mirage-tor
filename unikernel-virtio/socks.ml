@@ -37,7 +37,8 @@ let handshake ~read ~write =
         let* pl = take r 1 in
         let* pass = take r (Char.code pl.[0]) in
         let* () = write "\001\000" in
-        Lwt.return (":" ^ user ^ ":" ^ pass)
+        (* length-prefixed, so ("a:b","c") and ("a","b:c") are different keys *)
+        Lwt.return (Printf.sprintf ":%d:%s:%d:%s" (String.length user) user (String.length pass) pass)
       else if String.contains methods '\000' then let* () = write "\005\000" in Lwt.return ""
       else let* () = write "\005\255" in Lwt.fail_with "socks: no acceptable auth method"
     in

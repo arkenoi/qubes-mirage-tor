@@ -1,5 +1,10 @@
 (dirs tor unix vendor)
 
 ; vendor/mirage-tcpip: mirage-tcpip 9.0.1 with patches/mirage-tcpip-9.0.1.patch
-; applied (scripts/vendor-tcpip.sh); it shadows the installed tcpip.
-(vendored_dirs vendor)
+; applied (scripts/vendor-tcpip.sh); dune prefers it to the installed tcpip.
+; Nothing else under vendor/ (reference checkouts of tor, torspec, the
+; mirage firewall) is read.
+(subdir
+ vendor
+ (dirs mirage-tcpip)
+ (vendored_dirs mirage-tcpip))
