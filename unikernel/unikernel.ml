@@ -43,6 +43,46 @@ let printable why =
   let s = String.map (fun c -> if ok c then c else '?') why in
   if String.length s > 160 then String.sub s 0 160 ^ "..." else s
 
+(* ---- liteqube's Tor status notices to dom0 (see torsignal.ml) ---- *)
+
+(* One qrexec call to dom0's liteqube.SignalTor+N. The handler takes no
+   input: our side ends its stdin and waits for the exit, 30 s at most. *)
+let signal_tor qrexec n =
+  let service = Torsignal.service n in
+  let call =
+    let finished, u = Lwt.wait () in
+    let client = function
+      | `Ok flow ->
+          let* _ = RExec.Client_flow.write flow "" in
+          let rec drain () =
+            let* r = RExec.Client_flow.read flow in
+            match r with `Stdout _ | `Stderr _ -> drain () | `Eof | `Exit_code _ -> Lwt.return_unit
+          in
+          let* () = drain () in
+          Lwt.wakeup_later u ();
+          Lwt.return_unit
+      | `Permission_denied ->
+          Log.warn (fun f -> f "dom0 refused %s: no qrexec policy for this qube? (lq-mirage-tor.sh install adds one)" service);
+          Lwt.wakeup_later u ();
+          Lwt.return_unit
+      | `Closed | `Error _ -> Lwt.wakeup_later u (); Lwt.return_unit
+    in
+    let* r = RExec.qrexec qrexec ~vm:"dom0" ~service client in
+    match r with `Ok -> finished | `Closed -> Lwt.return_unit
+  in
+  Lwt.catch
+    (fun () -> Lwt.pick [ call; Mirage_sleep.ns (Duration.of_sec 30) ])
+    (fun e -> Log.warn (fun f -> f "%s: %s" service (Printexc.to_string e)); Lwt.return_unit)
+
+(* Every 5 s: the state now, and a notice when core-tor's rule says so. *)
+let rec watch_tor qrexec ~current ~last =
+  let* () = Mirage_sleep.ns (Duration.of_sec 5) in
+  let now = current () in
+  (match Torsignal.to_send ~last ~now with
+   | Some n -> Lwt.async (fun () -> signal_tor qrexec n)
+   | None -> ());
+  watch_tor qrexec ~current ~last:now
+
 let start () =
   Lwt.async_exception_hook := on_async_exception;
   (* the console is read in dom0 and a console write blocks the VM: every
@@ -69,6 +109,15 @@ let start () =
   let uplink_listener = Uplink.listen uplink in
   let net = Uplink.tor_net uplink in
   let tor, tor_ready = Lwt.wait () in
+  let current_tor () =
+    match Lwt.state tor with
+    | Lwt.Return client -> ( match Tor.Client.ready client with Ok () -> Torsignal.Connected | Error _ -> Torsignal.Disconnected)
+    | Lwt.Sleep | Lwt.Fail _ -> Torsignal.Bootstrapping 0
+  in
+  (* as core-tor's monitor starts: nothing logged yet counts as 200 *)
+  Lwt.async (fun () -> watch_tor qrexec ~current:current_tor ~last:Torsignal.Disconnected);
+  Command.tor_monitor :=
+    (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Lwt.async (fun () -> signal_tor qrexec n) | None -> ());
   let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~tor in
   let* () = Dao.set_iptables_error qubesDB "" in
   Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients);

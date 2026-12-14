@@ -11,6 +11,10 @@ module Log = (val Logs.src_log src : Logs.LOG)
 (* [status] is filled in by Unikernel once the Tor client is up. *)
 let status : (unit -> string) ref = ref (fun () -> "bootstrapping")
 
+(* liteqube.TorMonitor: send dom0 the current Tor state again (Unikernel
+   sets it; see torsignal.ml) *)
+let tor_monitor : (unit -> unit) ref = ref ignore
+
 let handler ~user:_ cmd flow =
   let error fmt =
     fmt
@@ -27,4 +31,6 @@ let handler ~user:_ cmd flow =
   | [ "QUBESRPC"; svc; _ ] when service svc = "qubes.SetDateTime" -> Lwt.return 0
   (* qvm-run --service core-tor-u liteqube.TorStatus -> one line of status *)
   | [ "QUBESRPC"; svc; _ ] when service svc = "liteqube.TorStatus" -> Flow.writef flow "%s" (!status ()) >|= fun () -> 0
+  (* as core-tor's: the state again, as liteqube.SignalTor to dom0 *)
+  | [ "QUBESRPC"; svc; _ ] when service svc = "liteqube.TorMonitor" -> !tor_monitor (); Lwt.return 0
   | _ -> error "Unknown command %S" cmd

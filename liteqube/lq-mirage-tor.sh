@@ -22,6 +22,21 @@ LABEL=${LQ_LABEL:-gray}
 
 die() { echo "lq-mirage-tor: $*" >&2; exit 1; }
 
+# The unikernel sends dom0 the Tor status notices core-tor sends
+# (liteqube.SignalTor+N, shown by liteqube's dom0 handler and widget). Its
+# own policy file, before liteqube's 40-config-liteqube.policy.
+POLICY=/etc/qubes/policy.d/39-liteqube-mirage-tor.policy
+
+install_policy() {
+    local tmp; tmp=$(mktemp --suffix=.policy)
+    printf '# lq-mirage-tor.sh: Tor status notices from %s, as from core-tor\nliteqube.SignalTor\t*\t%s\tdom0\tallow\n' "${VM}" "${VM}" > "${tmp}"
+    if command -v qubes-policy-lint >/dev/null 2>&1; then
+        qubes-policy-lint "${tmp}" || { rm -f -- "${tmp}"; die "qubes-policy-lint refused the policy line"; }
+    fi
+    sudo install -m 0644 "${tmp}" "${POLICY}"
+    rm -f -- "${tmp}"
+}
+
 MAX_IMAGE=$((64 * 1024 * 1024))
 
 cmd_install() {
@@ -66,7 +81,8 @@ cmd_install() {
     qvm-features "${VM}" skip-update 1
     # Not a qvm-firewall enforcer: do NOT set the qubes-firewall feature.
     qvm-prefs --quiet --set "${VM}" autostart False
-    echo "installed ${KDIR}/vmlinuz; qube ${VM} (netvm ${UPLINK}, ${MEM} MB)"
+    install_policy
+    echo "installed ${KDIR}/vmlinuz; qube ${VM} (netvm ${UPLINK}, ${MEM} MB); dom0 policy ${POLICY}"
     echo "next: $0 switch"
 }
 

@@ -388,7 +388,7 @@ onion client, and control-port answers for `status/bootstrap-phase`,
 | SocksPort `<ip>:9050 IsolateClientAddr IsolateSOCKSAuth` | dom0 `dnf.conf proxy=socks5h://…:9050`, Tor Browser in an AppVM | **yes**; the branch points dnf at the unikernel's IP |
 | `clockvm`, plus htpdate over onion time servers after bootstrap (`liteqube-tor-monitor`) | dom0 time | **not yet**: the measurement exists (see [Clock](#clock)); answering `qubes.GetDate` comes next |
 | `liteqube.TorSetAP` (per-access-point bridges, called by sys-net on interface up) | sys-net | **no** (no bridges or PT). sys-net will still start `core-tor` through this call |
-| `liteqube.SignalTor+N` bootstrap notices to dom0 | dom0 notifications | **no** push; pull with `qvm-run --service core-tor-u liteqube.TorStatus` |
+| `liteqube.SignalTor+N` bootstrap notices to dom0 | dom0 notifications and the awesome widget | **yes**, the same calls and rule as core-tor's `liteqube-tor-monitor` (connecting at boot, 100 when ready, 200 when not); `liteqube.TorMonitor` sends the state again; `lq-mirage-tor.sh install` adds the dom0 policy line. Untested on Xen. Details: `qvm-run --service core-tor-u liteqube.TorStatus` |
 | ControlPort 9051 (Tor Browser launcher settings in the README) | Tor Browser | **no** |
 
 So the prototype can take over the **data path** (`fw-tor`'s netvm and the SOCKS
@@ -463,6 +463,8 @@ building.
 
 The `install` step needs the image's sha256 (from `sha256sum` in the build
 qube; `--no-hash` installs unchecked) and:
+- adds `/etc/qubes/policy.d/39-liteqube-mirage-tor.policy` with one line,
+  `liteqube.SignalTor * core-tor-u dom0 allow`, for the status notices;
 - copies the image to `/var/lib/qubes/vm-kernels/mirage-tor/` (as `vmlinuz`, with an empty-gzip `initramfs` and an empty `modules.img`, as for mirage-firewall);
 - creates `core-tor-u`: PVH, 96 MB, `provides_network`, netvm `fw-net`, `no-default-kernelopts`, `skip-update`.
 

@@ -737,6 +737,25 @@ let clock_step () =
   let ok = Term.admit_syn ctx in
   check "clock_step" ok "the wall clock stepped back an hour: a new connection admitted %b" ok
 
+
+(* dom0 status notices: core-tor's rule (liteqube-tor-monitor) *)
+let torsignal () =
+  let open Torsignal in
+  let run states =
+    let _, sent =
+      List.fold_left (fun (last, acc) now -> (now, match to_send ~last ~now with Some n -> n :: acc | None -> acc)) (Disconnected, []) states
+    in
+    List.rev sent
+  in
+  let boot = run [ Bootstrapping 0; Bootstrapping 0; Connected; Connected; Disconnected; Disconnected; Connected ] in
+  let failing = run [ Bootstrapping 0; Bootstrapping 0; Bootstrapping 0 ] in
+  let ok =
+    boot = [ 0; 100; 200; 100 ] && failing = [ 0 ] && resend Connected = Some 100 && resend Disconnected = None
+    && service 100 = "liteqube.SignalTor+100"
+  in
+  check "torsignal" ok "boot, ready, outage, back: sent %s; a bootstrap that keeps failing: %s"
+    (String.concat "," (List.map string_of_int boot)) (String.concat "," (List.map string_of_int failing))
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -751,7 +770,8 @@ let tests =
     ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., flow_table_full);
     ("memory_policy", 1., memory_policy); ("tx_inflight", 1., tx_inflight);
     ("guard_replaced", 100., guard_replaced ~pinned:false); ("pinned_guard_kept", 100., guard_replaced ~pinned:true);
-    ("automap_flood", 1., automap_flood); ("log_flood", 1., log_flood); ("clock_step", 1., clock_step) ]
+    ("automap_flood", 1., automap_flood); ("log_flood", 1., log_flood); ("clock_step", 1., clock_step);
+    ("torsignal", 1., torsignal) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
