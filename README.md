@@ -24,9 +24,9 @@ Debian qube running C tor) in the `fw-tor` chain:
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit` except as noted in [Audit](#audit-2026-12-14) |
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.0 MB on disk (with debug info),
-built from branch `fix/mythos-audit` at `63578a8` (later commits change no
-code in the image).
-sha256 `b0250f558123a8a7d59828e284999db757a93f09aa6554cb7d95ca51ad9d649d`.
+built from branch `fix/mythos-audit` at `08717d7` (later commits change only
+this README).
+sha256 `4661c700011c28de7bbed7eb1d403347d02612b95917ed9d0df0c8f795238bbc`.
 The earlier image (sha256 `27ee5e56…`) predates the audit fixes and was also
 built from a stale pack of `tor/`: do not boot it. For comparison, the
 qubes-mirage-firewall 0.9.5 build is 4.4 MB.
