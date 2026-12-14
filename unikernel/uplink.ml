@@ -161,7 +161,18 @@ let connect_tls t ip port =
     end;
     Lwt.return (Error "timeout")
   in
-  Lwt.pick [ attempt; deadline ]
+  let p = Lwt.pick [ attempt; deadline ] in
+  (* A caller that gives up first (its own deadline cancels this) counts as
+     the deadline passing. The attempt cannot be cancelled (TCP connect and
+     reads wait on Lwt.wait), and the deadline's timer is cancelled with
+     the pick: without this, a connection completed afterwards would go to
+     nobody and stay open. *)
+  Lwt.on_cancel p (fun () ->
+      if not !finished then begin
+        timed_out := true;
+        Option.iter T.abort !tcp_flow
+      end);
+  p
 
 (* Take an uplink down: every Tor connection on it aborted first (their
    timers stop; on a shut-down netfront they would raise), then the
