@@ -15,7 +15,13 @@ let main =
         package "shared-memory-ring" ~min:"3.0.0";
         package "mirage-net-xen" ~min:"2.1.4";
         package "ipaddr" ~min:"5.2.0";
-        package "mirage-qubes" ~min:"0.9.1";
+        (* 2.1.0 is not in the pinned opam-repository yet. Before it, calls
+           the unikernel makes (the dom0 status notices) were broken: the
+           protocol-3 request carried the request id as the service name,
+           and the reply raised in start_connection. 2.1.0 speaks qrexec
+           protocol 4 only (Qubes 4.3). *)
+        package "mirage-qubes" ~min:"2.1.0" ~pin_version:"2.1.0"
+          ~pin:"git+https://github.com/mirage/mirage-qubes.git#9196ab92f6d7cf9bf981d9afe6d32323eb0f8d15";
         package "mirage-logs";
         package "mirage-xen" ~min:"8.0.0";
         package "dns";

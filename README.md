@@ -421,6 +421,14 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     make                                        # -> dist/qubes-tor.xen (Makefile.user repacks tor/*.ml into tor.ml
                                                 #    and patches duniverse/mirage-tcpip first)
 
+`config.ml` pins mirage-qubes 2.1.0 to a commit, since the pinned
+opam-repository stops at 2.0.0; `make lock` picks the pin up, and the lock
+then differs from the 2.0.0 one in that package only. 2.0.0's calls from
+the unikernel to dom0 were broken (the protocol-3 request carried the
+request id as the service name, and the reply raised an exception). 2.1.0
+speaks qrexec protocol 4 only: Qubes 4.3; on an older dom0 the qrexec
+agent does not connect and the unikernel stops at boot.
+
 In a fresh copy of the tree, `make build` stopped on a duplicate rule in the
 vendored dune sources (`duniverse/dune_`, blake3); declaring `duniverse/dune_`
 and `duniverse/csexp` data-only in `duniverse/dune` (and the other vendored

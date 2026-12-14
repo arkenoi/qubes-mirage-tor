@@ -57,7 +57,7 @@ let start () =
     (Logs.Src.list ());
   Logs.set_reporter (Term_.rate_limited ~now:mono (Logs.reporter ()));
   let* qrexec = RExec.connect ~domid:0 () in
-  let agent_listener = RExec.listen qrexec Command.handler in
+  let agent_listener = RExec.listen qrexec ~handler:Command.handler () in
   let* qubesDB = DB.connect ~domid:0 () in
   let shutdown_rq =
     let* (`Poweroff | `Reboot) = Xen_os.Lifecycle.await_shutdown_request () in
