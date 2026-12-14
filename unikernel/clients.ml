@@ -108,9 +108,12 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
       Option.iter Lwt.cancel !listener;
       (match !added with
        | Some client ->
-           t.clients <-
-             Ipaddr.V4.Map.update ip (function Some c when c == client -> None | other -> other) t.clients;
-           Lwt.async (fun () -> Term.drop_client t.ctx ip);
+           (* only this client: a newer one with the same address keeps its
+              flows and names *)
+           if (match Ipaddr.V4.Map.find_opt ip t.clients with Some c -> c == client | None -> false) then begin
+             t.clients <- Ipaddr.V4.Map.remove ip t.clients;
+             Lwt.async (fun () -> Term.drop_client t.ctx ip)
+           end;
            Log.info (fun f -> f "client %s gone" client.name)
        | None -> ()));
   let* backend = Netback.make ~domid:vif.domid ~device_id:vif.device_id in
@@ -166,7 +169,7 @@ let watch t =
 
 let create ~gw ~dns_ips ~tor =
   let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
-  let* tcp = Term.TT.connect term in
+  let* tcp = Term.connect_stack term in
   let t =
     { gw; dns_ips; clients = Ipaddr.V4.Map.empty; term; tcp; listening = Hashtbl.create 16;
       ctx =

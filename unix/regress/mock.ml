@@ -190,7 +190,8 @@ let mk_link ?(stall = ref false) () =
   let write s = if !stall then fst (Lwt.wait ()) else (c2r_push (Some s); Lwt.return_unit) in
   let flow =
     { T.Io.read = (fun () -> let* d = Lwt_stream.get r2c in let* () = Lwt.pause () in Lwt.return d);
-      write; close = (fun () -> r2c_push None; Lwt.return_unit); peer_cert_der = None }
+      write; close = (fun () -> r2c_push None; Lwt.return_unit); abort = (fun () -> try r2c_push None with _ -> ());
+      peer_cert_der = None }
   in
   let r =
     { circs = Hashtbl.create 7; to_client = (fun s -> r2c_push (Some s)); creates = 0; destroys = 0; begins = 0;

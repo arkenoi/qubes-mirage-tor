@@ -172,7 +172,7 @@ let wire deliver fill =
 let pair ctx =
   let srv_ip = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
   let cli = { Term.Term_ip.gw = Raw.cli_ip; lookup = (fun _ -> None) } in
-  let* srv = Term.TT.connect srv_ip in
+  let* srv = Term.connect_stack srv_ip in
   let* c = Term.TT.connect cli in
   let listening = Hashtbl.create 4 in
   cli.lookup <-
@@ -215,19 +215,55 @@ let vanish () =
     "client read %d bytes then vanished (%d flow held); 400 s later: %d flows, RELAY_END sent to the exit: %b" got held ctx.n_flows
     (r.ends_from_client >= 1)
 
-(* T11 part 3: the exit ends the stream; the live client never reads, then writes *)
+(* A raw client behind the terminating stack, Tor through the mock: it
+   sends a request, takes one segment of the answer and then advertises a
+   zero window (a client that stopped reading, alive and answering). *)
+let zero_window_client ~fill_end =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 500;
+  r.fill_end <- fill_end;
+  let t = Raw.create ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let p = 41000 in
+  (* no window scaling, a 1000-byte window *)
+  Raw.seg t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~win:1000 ~opts:"\002\004\005\180" "";
+  Raw.settle 0.05;
+  let isn = Raw.isn t p in
+  let req = "GET / HTTP/1.0\r\n\r\n" in
+  Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) ~win:1000 req;
+  Raw.settle 1.;
+  (* acknowledge what came, with a zero window *)
+  let top () =
+    List.fold_left (fun a (o : Raw.out) -> let e = Int32.add o.seq (Int32.of_int (String.length o.data)) in if Int32.compare e a > 0 then e else a)
+      (Int32.succ isn) (Raw.outs t p)
+  in
+  let cseq = Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length req)) in
+  Raw.seg t ~sport:p ~seq:cseq ~ack:(top ()) ~flags:Raw.ack ~win:0 "";
+  (t, r, p, cseq, top)
+
+(* T11 part 3 / RT2: the exit sends 250 KB and ENDs; the live client
+   stopped reading: once over, the rest has drain_timeout to get through *)
 let end_unread () =
-  let r, _, ctx, c = tor_setup () in
-  r.fill <- 2000 (* 1 MB: more than the client's TCP receive buffer *);
-  r.fill_end <- true;
-  Lwt_main.run
-    (let* f = dial c 80 in
-     let* _ = Term.TT.write f (Cstruct.of_string "GET / HTTP/1.0\r\n\r\n") in
-     let* () = wait 5. in
-     let* _ = Term.TT.write f (Cstruct.of_string "more from the client") in
-     Lwt.return_unit);
+  let t, r, _, _, _ = zero_window_client ~fill_end:true in
+  let held = t.ctx.n_flows in
+  run_wait (Term.drain_timeout +. 60.);
+  check "end_unread" (t.ctx.n_flows = 0 && Raw.channels t = 0)
+    "exit sent 250 KB and END, the client advertises a zero window (%d flow): %.0f s later %d flows, %d connections in the stack (ENDs from us: %d)"
+    held (Term.drain_timeout +. 60.) t.ctx.n_flows (Raw.channels t) r.ends_from_client
+
+(* the same while the stream is open: a paused download is left alone,
+   and resumes when the client reads again *)
+let paused_download () =
+  let t, r, p, cseq, top = zero_window_client ~fill_end:false in
   run_wait 600.;
-  check "end_unread" (ctx.n_flows = 0) "exit sends 1 MB and END, the live client never reads: %d flows held 600 s later" ctx.n_flows
+  let still = t.ctx.n_flows = 1 && r.ends_from_client = 0 in
+  let before = top () in
+  Raw.seg t ~sport:p ~seq:cseq ~ack:before ~flags:Raw.ack ~win:65535 "";
+  Raw.settle 0.5;
+  let resumed = Int32.compare (top ()) before > 0 in
+  check "paused_download" (still && resumed)
+    "a client with a zero window for 600 s while the stream is open: flow kept %b, END sent %d; window opened: data flows again %b"
+    still r.ends_from_client resumed
 
 (* RT5: the client's vif goes away while it has an idle connection *)
 let drop_client () =
@@ -260,7 +296,7 @@ let tcp_outage () =
   in
   let srv_ip = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
   let cli = { Term.Term_ip.gw = Raw.cli_ip; lookup = (fun _ -> None) } in
-  let srv = Lwt_main.run (Term.TT.connect srv_ip) and c = Lwt_main.run (Term.TT.connect cli) in
+  let srv = Lwt_main.run (Term.connect_stack srv_ip) and c = Lwt_main.run (Term.TT.connect cli) in
   let listening = Hashtbl.create 4 in
   let on_flow f = let rec go () = let* r = Term.TT.read f in match r with Ok (`Data _) -> go () | _ -> Lwt.return_unit in go () in
   cli.lookup <- (fun _ -> Some (wire (fun ~src ~dst seg -> Term.tcp_input srv listening ~on_flow ~src ~dst seg)));
@@ -305,7 +341,7 @@ let stall_write () =
     "before: %s; 40 connects during the stall: %s; after a healthy link: building=%d waiting=%d, a new connect: %s" first
     (tally (List.map state ps)) t.building t.waiting one
 
-(* RP2: a failed link handshake whose close never returns *)
+(* RP2: link handshakes that time out, and whose close never returns *)
 let close_hang () =
   let net =
     { Mock.net with
@@ -313,14 +349,20 @@ let close_hang () =
         (fun _ _ ->
           Lwt.return
             (Ok { T.Io.read = (fun () -> fst (Lwt.wait ())); write = (fun _ -> Lwt.return_unit);
-                  close = (fun () -> fst (Lwt.wait ())); peer_cert_der = Some "x" })) }
+                  close = (fun () -> fst (Lwt.wait ())); abort = ignore; peer_cert_der = Some "x" })) }
   in
   let t = Compat.mk_client ~net () in
   let ps = List.init 10 (fun i -> outcome (connect ~iso:(Printf.sprintf "k/%d" i) ~port:(100 + i) t)) in
-  run_wait 600.;
-  check "close_hang" (not (Lwt_mutex.is_locked t.chan_lock))
-    "link handshakes time out and close() never returns; 600 s later: chan_lock held=%b, connects: %s"
-    (Lwt_mutex.is_locked t.chan_lock) (tally (List.map state ps))
+  let all = Lwt.join (List.map (fun p -> Lwt.map ignore p) ps) in
+  Lwt_main.run (Lwt.pick [ all; wait 3600. ]);
+  let resolved = count (fun p -> Lwt.state p <> Lwt.Sleep) ps in
+  (* then a healthy guard link *)
+  let flow, _ = Mock.mk_link () in
+  t.guard_chan <- Some (Compat.mk_chan flow);
+  let one = Lwt_main.run (Lwt.pick [ outcome (connect ~iso:"y/2" ~port:2 t); (let* () = wait 300. in Lwt.return "STILL PENDING") ]) in
+  check "close_hang" (resolved = 10 && (not (Lwt_mutex.is_locked t.chan_lock)) && t.building = 0 && t.waiting = 0 && one = "ok")
+    "10 connects while every link handshake hangs and its close never returns: %d resolved (%s); then chan_lock held=%b building=%d waiting=%d; with a healthy link, a new connect: %s"
+    resolved (tally (List.map state ps)) (Lwt_mutex.is_locked t.chan_lock) t.building t.waiting one
 
 (* RP3: streams the exit has ENDed, with 250 KB queued, never read *)
 let ended_uncounted () =
@@ -513,7 +555,8 @@ let md_withheld () =
 
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
-    ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 30., end_unread); ("drop_client", 5., drop_client);
+    ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
+    ("paused_download", 30., paused_download); ("drop_client", 5., drop_client);
     ("tcp_outage", 20., tcp_outage); ("stall_write", 100., stall_write); ("close_hang", 100., close_hang);
     ("ended_uncounted", 1., ended_uncounted); ("cap_during_build", 1., cap_during_build); ("dead_streams", 1., dead_streams);
     ("room_before_build", 1., room_before_build); ("cancelled_writer", 1., cancelled_writer); ("end_reasons", 1., end_reasons);

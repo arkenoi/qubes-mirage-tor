@@ -27,6 +27,8 @@ let max_building = 4 (* circuits built at the same time *)
 let max_waiting = 32 (* circuits queued or being built *)
 let live_grace = 86400. (* a consensus is used until valid-until + 24 h, as in C tor *)
 let md_batch = 500 (* microdescriptors per request; C tor's limit over BEGIN_DIR *)
+let md_round_deadline = 600. (* one round of microdescriptor fetches *)
+let build_deadline = 180. (* one circuit build, its retries included: a build slot is never held longer *)
 
 type t = {
   net : Io.net;
@@ -241,12 +243,14 @@ let update_mds t =
   Hashtbl.filter_map_inplace (fun d md -> if Hashtbl.mem wanted d then Some md else None) t.mds;
   let missing = Hashtbl.fold (fun d () acc -> if Hashtbl.mem t.mds d then acc else d :: acc) wanted [] in
   let rec batches acc l = match take md_batch l with [], _ -> List.rev acc | b, rest -> batches (b :: acc) rest in
-  (* a failure to reach the guard ends the round; the janitor retries *)
-  let stop = ref false in
+  (* A directory that cannot be reached, or is too slow, ends the round
+     (the janitor retries later); so does the round's own deadline. A batch
+     the directory answers badly is skipped. *)
+  let stop = ref false and until = t.net.now () +. md_round_deadline in
   let* () =
     Lwt_list.iter_s
       (fun batch ->
-        if !stop then Lwt.return_unit
+        if !stop || t.net.now () > until then Lwt.return_unit
         else
           Lwt.catch
             (fun () -> with_dir_circ t (fun circ -> fetch_mds_into t.mds circ batch))
@@ -254,7 +258,7 @@ let update_mds t =
               Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e));
               (match e with
                | Failure m when Wire.starts_with ~prefix:"guard: " m -> stop := true
-               | Channel.Closed _ | Circuit.Circuit_closed _ -> stop := true
+               | Channel.Closed _ | Circuit.Circuit_closed _ | Circuit.Stream_error _ | Io.Timeout -> stop := true
                | _ -> ());
               Lwt.return_unit))
       (batches [] missing)
@@ -636,7 +640,11 @@ let circuit_for t ~isolation ~port =
                         Lwt.catch
                           (fun () ->
                             let* () = acquire_slot t in
-                            let* p = Lwt.finalize (fun () -> build_with_retries t ~port) (fun () -> release_slot t; Lwt.return_unit) in
+                            let* p =
+                              Lwt.finalize
+                                (fun () -> Io.with_timeout t.net build_deadline (build_with_retries t ~port))
+                                (fun () -> release_slot t; Lwt.return_unit)
+                            in
                             if make_room t then begin
                               let live = List.filter (fun q -> Circuit.alive q.circ) (Option.value ~default:[] (Hashtbl.find_opt t.pool isolation)) in
                               Hashtbl.replace t.pool isolation (p :: live);

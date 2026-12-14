@@ -77,11 +77,14 @@ let kill ?(destroy = true) t reason =
             (fun _ -> Lwt.return_unit))
   end
 
-let send_relay ?(early = false) t ~hop (msg : R.msg) =
+(* [sent] is set once the cell is encoded and on its way (under the
+   channel's write lock); a caller cancelled before that sent nothing. *)
+let send_relay ?(early = false) ?sent t ~hop (msg : R.msg) =
   match t.dead with
   | Some r -> Lwt.fail (Circuit_closed r)
   | None ->
       Channel.send_with t.chan (fun () ->
+          Option.iter (fun r -> r := true) sent;
           let plain = R.encode_plain msg in
           let body, digest = Crypto.seal t.layers hop plain in
           if msg.rcmd = R.data then begin
@@ -238,15 +241,23 @@ let finish t f =
   | Ok layer -> t.layers <- Array.append t.layers [| layer |]; Lwt.return t
   | Error e -> kill t e; Lwt.fail (Circuit_closed e)
 
+(* A handshake step that fails in any way, cancellation included, takes
+   the circuit with it: nothing stays registered half built. *)
+let step t f =
+  Lwt.catch f (fun e ->
+      kill t (match e with Circuit_closed r -> r | Lwt.Canceled -> "cancelled" | e -> Printexc.to_string e);
+      Lwt.fail e)
+
 (* One-hop circuit without public-key crypto; only for directory fetches. *)
 let create_fast net chan =
   let t = make net chan (chan.Channel.name ^ "/fast") in
   let x = Crypto.Fast.client () in
   let reply = await_handshake t in
-  let* () = Channel.send chan { Cell.circ = t.id; cmd = Cell.create_fast; body = x } in
-  let* c = wait_or_die t reply in
-  if c.cmd <> Cell.created_fast then (kill t "expected CREATED_FAST"; Lwt.fail (Circuit_closed "handshake"))
-  else finish t (fun () -> Crypto.Fast.finish ~x c.body)
+  step t (fun () ->
+      let* () = Channel.send chan { Cell.circ = t.id; cmd = Cell.create_fast; body = x } in
+      let* c = wait_or_die t reply in
+      if c.cmd <> Cell.created_fast then (kill t "expected CREATED_FAST"; Lwt.fail (Circuit_closed "handshake"))
+      else finish t (fun () -> Crypto.Fast.finish ~x c.body))
 
 let ntor_hdata ~rsa_id ~ntor_key = Crypto.Ntor.client ~id:rsa_id ~b:ntor_key
 
@@ -255,10 +266,11 @@ let create net chan ~rsa_id ~ntor_key =
   let st, hdata = ntor_hdata ~rsa_id ~ntor_key in
   let body = Wire.be16 2 ^ Wire.be16 (String.length hdata) ^ hdata in
   let reply = await_handshake t in
-  let* () = Channel.send chan { Cell.circ = t.id; cmd = Cell.create2; body } in
-  let* c = wait_or_die t reply in
-  if c.cmd <> Cell.created2 then (kill t "expected CREATED2"; Lwt.fail (Circuit_closed "handshake"))
-  else finish t (fun () -> Crypto.Ntor.finish st (Wire.sub c.body 2 (Wire.u16 c.body 0)))
+  step t (fun () ->
+      let* () = Channel.send chan { Cell.circ = t.id; cmd = Cell.create2; body } in
+      let* c = wait_or_die t reply in
+      if c.cmd <> Cell.created2 then (kill t "expected CREATED2"; Lwt.fail (Circuit_closed "handshake"))
+      else finish t (fun () -> Crypto.Ntor.finish st (Wire.sub c.body 2 (Wire.u16 c.body 0))))
 
 let extend t ~ip ~port ~rsa_id ?ed_id ~ntor_key () =
   let st, hdata = ntor_hdata ~rsa_id ~ntor_key in
@@ -272,9 +284,10 @@ let extend t ~ip ~port ~rsa_id ?ed_id ~ntor_key () =
   in
   let reply, u = Lwt.wait () in
   t.extending <- Some (last t, u);
-  let* () = send_relay ~early:true t ~hop:(last t) { R.rcmd = R.extend2; stream = 0; data } in
-  let* m = wait_or_die t reply in
-  finish t (fun () -> Crypto.Ntor.finish st (Wire.sub m.data 2 (Wire.u16 m.data 0)))
+  step t (fun () ->
+      let* () = send_relay ~early:true t ~hop:(last t) { R.rcmd = R.extend2; stream = 0; data } in
+      let* m = wait_or_die t reply in
+      finish t (fun () -> Crypto.Ntor.finish st (Wire.sub m.data 2 (Wire.u16 m.data 0))))
 
 (* ---- Streams ---- *)
 
@@ -403,10 +416,24 @@ let write s str =
       let* () = wait () in
       let n = min R.max_data (String.length str - o) in
       (* take both window slots now, before yielding, so concurrent writers
-         cannot all pass the check on the same last slot *)
+         cannot all pass the check on the same last slot; give them back if
+         the cell never left (the writer was cancelled while it waited for
+         the channel's write lock) *)
       s.package <- s.package - 1;
       t.cpackage <- t.cpackage - 1;
-      let* () = send_relay t ~hop:(last t) { R.rcmd = R.data; stream = s.sid; data = String.sub str o n } in
+      let sent = ref false in
+      let* () =
+        Lwt.catch
+          (fun () -> send_relay ~sent t ~hop:(last t) { R.rcmd = R.data; stream = s.sid; data = String.sub str o n })
+          (fun e ->
+            if not !sent then begin
+              s.package <- s.package + 1;
+              t.cpackage <- t.cpackage + 1;
+              Lwt_condition.broadcast s.cond ();
+              Lwt_condition.broadcast t.ccond ()
+            end;
+            Lwt.fail e)
+      in
       chunk (o + n)
   in
   chunk 0

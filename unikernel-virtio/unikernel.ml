@@ -36,7 +36,11 @@ module Main (S : Tcpip.Stack.V4V6) = struct
               let* r = Tls_t.write tls (Cstruct.of_string s) in
               match r with Ok () -> Lwt.return_unit | Error e -> Lwt.fail_with (Fmt.str "%a" Tls_t.pp_write_error e)
             in
-            Lwt.return (Ok { Tor.Io.read; write; close = (fun () -> Tls_t.close tls); peer_cert_der }))
+            (* this test target sees TCP only through Tcpip.Tcp.S, which has no
+               abort: close is the best it can do *)
+            Lwt.return
+              (Ok { Tor.Io.read; write; close = (fun () -> Tls_t.close tls);
+                    abort = (fun () -> Lwt.async (fun () -> T.close fl)); peer_cert_der }))
 
   (* What unikernel/memory_pressure.ml would see: malloc-arena free fraction. *)
   let free_pct () =

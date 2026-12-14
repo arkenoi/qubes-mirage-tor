@@ -42,7 +42,7 @@ let wire deliver fill =
 let pair ~on_flow =
   let srv_ip = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
   let cli = { Term.Term_ip.gw = cli_ip; lookup = (fun _ -> None) } in
-  let* srv = Term.TT.connect srv_ip in
+  let* srv = Term.connect_stack srv_ip in
   let* c = Term.TT.connect cli in
   let listening = Hashtbl.create 4 in
   cli.lookup <- (fun _ -> Some (wire (fun ~src ~dst seg -> Term.tcp_input srv listening ~on_flow ~src ~dst seg)));

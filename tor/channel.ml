@@ -9,6 +9,7 @@ module Log = (val Logs.src_log src : Logs.LOG)
 exception Closed of string
 
 type t = {
+  net : Io.net;
   flow : Io.flow;
   name : string;
   ident : Certs.identity;
@@ -48,6 +49,13 @@ let netinfo_body peer =
 
 let alive t = t.closed = None
 
+(* A cell write that has not completed after this long means the link is
+   gone (the TCP send window stays shut, or the connection died without a
+   word): the channel is torn down, so nothing waits on it for ever. *)
+let write_deadline = 60.
+
+(* Tell every circuit, then end the connection: gracefully if the relay
+   lets us within 5 s, aborted in any case. *)
 let close t reason =
   if t.closed = None then begin
     t.closed <- Some reason;
@@ -56,7 +64,7 @@ let close t reason =
     Hashtbl.reset t.circs;
     (* synthetic DESTROY, reason 8 = CHANNEL_CLOSED *)
     List.iter (fun h -> h { Cell.circ = 0l; cmd = Cell.destroy; body = "\008" }) hs;
-    Lwt.async (fun () -> Lwt.catch t.flow.close (fun _ -> Lwt.return_unit))
+    Lwt.async (fun () -> Io.close_within t.net 5. t.flow)
   end
 
 let send_with t mk =
@@ -64,10 +72,16 @@ let send_with t mk =
   | Some r -> Lwt.fail (Closed r)
   | None ->
       Lwt_mutex.with_lock t.wlock (fun () ->
-          let c = mk () in
-          Lwt.catch
-            (fun () -> t.flow.write (Cell.encode ~circid_len:4 c))
-            (fun e -> close t (Printexc.to_string e); Lwt.fail (Closed "write failed")))
+          match t.closed with
+          | Some r -> Lwt.fail (Closed r) (* closed while we waited for the lock *)
+          | None ->
+              let c = mk () in
+              Lwt.catch
+                (fun () -> Io.with_timeout t.net write_deadline (t.flow.write (Cell.encode ~circid_len:4 c)))
+                (fun e ->
+                  let why = match e with Io.Timeout -> "write stalled" | e -> Printexc.to_string e in
+                  close t why;
+                  Lwt.fail (Closed why)))
 
 let send t c = send_with t (fun () -> c)
 
@@ -113,12 +127,18 @@ let alloc_circ_id t =
    [rsa_id] is the expected SHA1(DER(KP_relayid_rsa)). *)
 let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
   let name = Fmt.str "%a:%d" Ipaddr.V4.pp addr port in
-  let* r = Io.with_timeout net 30. (net.connect_tls addr port) in
+  (* connect_tls keeps its own deadline and cleans up after itself; this
+     one only guards against a platform that does not *)
+  let* r =
+    Lwt.catch (fun () -> Io.with_timeout net (Io.connect_deadline +. 10.) (net.connect_tls addr port))
+      (fun e -> Lwt.return (Error (Printexc.to_string e)))
+  in
   match r with
   | Error e -> Lwt.return (Error (name ^ ": " ^ e))
   | Ok flow -> (
+      (* a failed handshake never waits on the peer: abort, not close *)
       let fail m =
-        let* () = Lwt.catch flow.close (fun _ -> Lwt.return_unit) in
+        flow.abort ();
         Lwt.return (Error (name ^ ": " ^ m))
       in
       match flow.peer_cert_der with
@@ -174,12 +194,13 @@ let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
                       then fail "Ed25519 identity mismatch"
                       else
                         let* () =
-                          flow.write
-                            (Cell.encode ~circid_len:4
-                               { Cell.circ = 0l; cmd = Cell.netinfo; body = netinfo_body addr })
+                          Io.with_timeout net write_deadline
+                            (flow.write
+                               (Cell.encode ~circid_len:4
+                                  { Cell.circ = 0l; cmd = Cell.netinfo; body = netinfo_body addr }))
                         in
                         let t =
-                          { flow; name; ident; wlock = Lwt_mutex.create ();
+                          { net; flow; name; ident; wlock = Lwt_mutex.create ();
                             circs = Hashtbl.create 7; closed = None }
                         in
                         Log.info (fun m -> m "%s: channel open (link v%d)" name version);

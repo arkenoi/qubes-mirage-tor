@@ -49,31 +49,56 @@ let tls_config =
   | Ok c -> c
   | Error (`Msg m) -> failwith m
 
+(* A TLS connection to a relay within Io.connect_deadline. Whatever goes
+   wrong (TCP connect or TLS handshake failing, the deadline passing, a
+   connect that completes only after the deadline) the TCP connection is
+   aborted, never left open with nobody to close it. *)
 let connect_tls t ip port =
-  let* r = T.create_connection t.tcp (ip, port) in
-  match r with
-  | Error e -> Lwt.return (Error (Fmt.str "%a" T.pp_error e))
-  | Ok fl -> (
-      let* r = Tls_t.client_of_flow tls_config fl in
-      match r with
-      | Error e -> Lwt.return (Error (Fmt.str "%a" Tls_t.pp_write_error e))
-      | Ok tls ->
-          let peer_cert_der =
-            match Tls_t.epoch tls with
-            | Ok e -> Option.map X509.Certificate.encode_der e.Tls.Core.peer_certificate
-            | Error () -> None
-          in
-          let read () =
-            let* r = Tls_t.read tls in
-            match r with
-            | Ok (`Data b) -> Lwt.return (Some (Cstruct.to_string b))
-            | Ok `Eof | Error _ -> Lwt.return_none
-          in
-          let write s =
-            let* r = Tls_t.write tls (Cstruct.of_string s) in
-            match r with Ok () -> Lwt.return_unit | Error e -> Lwt.fail_with (Fmt.str "%a" Tls_t.pp_write_error e)
-          in
-          Lwt.return (Ok { Tor.Io.read; write; close = (fun () -> Tls_t.close tls); peer_cert_der }))
+  let timed_out = ref false and tcp_flow = ref None in
+  let give_up fl e = T.abort fl; Lwt.return (Error e) in
+  let attempt =
+    let* r = T.create_connection t.tcp (ip, port) in
+    match r with
+    | Error e -> Lwt.return (Error (Fmt.str "%a" T.pp_error e))
+    | Ok fl when !timed_out -> give_up fl "timeout"
+    | Ok fl -> (
+        tcp_flow := Some fl;
+        let* r = Tls_t.client_of_flow tls_config fl in
+        match r with
+        | Error e -> give_up fl (Fmt.str "%a" Tls_t.pp_write_error e)
+        | Ok _ when !timed_out -> give_up fl "timeout"
+        | Ok tls ->
+            let peer_cert_der =
+              match Tls_t.epoch tls with
+              | Ok e -> Option.map X509.Certificate.encode_der e.Tls.Core.peer_certificate
+              | Error () -> None
+            in
+            let read () =
+              let* r = Tls_t.read tls in
+              match r with
+              | Ok (`Data b) -> Lwt.return (Some (Cstruct.to_string b))
+              | Ok `Eof | Error _ -> Lwt.return_none
+            in
+            let write s =
+              let* r = Tls_t.write tls (Cstruct.of_string s) in
+              match r with Ok () -> Lwt.return_unit | Error e -> Lwt.fail_with (Fmt.str "%a" Tls_t.pp_write_error e)
+            in
+            Lwt.return
+              (Ok { Tor.Io.read; write; close = (fun () -> Tls_t.close tls); abort = (fun () -> T.abort fl); peer_cert_der }))
+  in
+  (* the timer may outlive a successful attempt (if it cannot be
+     cancelled): then it does nothing *)
+  let finished = ref false in
+  let attempt = Lwt.map (fun r -> finished := true; r) attempt in
+  let deadline =
+    let* () = Mirage_sleep.ns (Duration.of_f Tor.Io.connect_deadline) in
+    if not !finished then begin
+      timed_out := true;
+      Option.iter T.abort !tcp_flow
+    end;
+    Lwt.return (Error "timeout")
+  in
+  Lwt.pick [ attempt; deadline ]
 
 let tor_net t =
   { Tor.Io.connect_tls = connect_tls t;

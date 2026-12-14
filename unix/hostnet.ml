@@ -9,28 +9,49 @@ let tls_config =
   | Ok c -> c
   | Error (`Msg m) -> failwith m
 
+(* Like the unikernel's: within Io.connect_deadline, and the socket closed
+   whenever the attempt fails or comes too late. *)
 let connect_tls ip port =
-  Lwt.catch
-    (fun () ->
-      let fd = Lwt_unix.socket Lwt_unix.PF_INET Lwt_unix.SOCK_STREAM 0 in
-      let* () = Lwt_unix.connect fd (Lwt_unix.ADDR_INET (Unix.inet_addr_of_string (Ipaddr.V4.to_string ip), port)) in
-      let* t = Tls_lwt.Unix.client_of_fd tls_config fd in
-      let peer_cert_der =
-        match Tls_lwt.Unix.epoch t with
-        | Ok e -> Option.map X509.Certificate.encode_der e.Tls.Core.peer_certificate
-        | Error () -> None
-      in
-      let buf = Bytes.create 16384 in
-      let read () =
-        Lwt.catch
-          (fun () ->
-            let* n = Tls_lwt.Unix.read t buf in
-            Lwt.return (if n = 0 then None else Some (Bytes.sub_string buf 0 n)))
-          (fun _ -> Lwt.return_none)
-      in
-      Lwt.return
-        (Ok { Tor.Io.read; write = Tls_lwt.Unix.write t; close = (fun () -> Tls_lwt.Unix.close t); peer_cert_der }))
-    (fun e -> Lwt.return (Error (Printexc.to_string e)))
+  let timed_out = ref false and sock = ref None in
+  let shut fd = Lwt.async (fun () -> Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return_unit)) in
+  let attempt =
+    Lwt.catch
+      (fun () ->
+        let fd = Lwt_unix.socket Lwt_unix.PF_INET Lwt_unix.SOCK_STREAM 0 in
+        sock := Some fd;
+        let* () = Lwt_unix.connect fd (Lwt_unix.ADDR_INET (Unix.inet_addr_of_string (Ipaddr.V4.to_string ip), port)) in
+        let* t = Tls_lwt.Unix.client_of_fd tls_config fd in
+        if !timed_out then (shut fd; Lwt.return (Error "timeout"))
+        else
+          let peer_cert_der =
+            match Tls_lwt.Unix.epoch t with
+            | Ok e -> Option.map X509.Certificate.encode_der e.Tls.Core.peer_certificate
+            | Error () -> None
+          in
+          let buf = Bytes.create 16384 in
+          let read () =
+            Lwt.catch
+              (fun () ->
+                let* n = Tls_lwt.Unix.read t buf in
+                Lwt.return (if n = 0 then None else Some (Bytes.sub_string buf 0 n)))
+              (fun _ -> Lwt.return_none)
+          in
+          Lwt.return
+            (Ok { Tor.Io.read; write = Tls_lwt.Unix.write t; close = (fun () -> Tls_lwt.Unix.close t);
+                  abort = (fun () -> shut fd); peer_cert_der }))
+      (fun e -> Option.iter shut !sock; Lwt.return (Error (Printexc.to_string e)))
+  in
+  let finished = ref false in
+  let attempt = Lwt.map (fun r -> finished := true; r) attempt in
+  let deadline =
+    let* () = Lwt_unix.sleep Tor.Io.connect_deadline in
+    if not !finished then begin
+      timed_out := true;
+      Option.iter shut !sock
+    end;
+    Lwt.return (Error "timeout")
+  in
+  Lwt.pick [ attempt; deadline ]
 
 let net =
   { Tor.Io.connect_tls; now = Unix.gettimeofday; sleep = Lwt_unix.sleep }
