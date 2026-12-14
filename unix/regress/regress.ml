@@ -764,6 +764,350 @@ let torsignal () =
   check "torsignal" ok "boot, ready, outage, back: sent %s; a bootstrap that keeps failing: %s"
     (String.concat "," (List.map string_of_int boot)) (String.concat "," (List.map string_of_int failing))
 
+(* ---------- review demonstrations ---------- *)
+
+let st_name (s : T.Circuit.stream) =
+  match s.state with `Open -> "Open" | `Opening -> "Opening" | `Eof r -> "Eof " ^ r | `Failed r -> "Failed " ^ r
+
+(* a link whose reads return everything that arrived (as a TLS read
+   returns a whole record of up to 16 KB, ~32 cells), not one cell each *)
+let coalesce (f : T.Io.flow) =
+  let q = Queue.create () and eof = ref false and cond = Lwt_condition.create () in
+  let rec pump () =
+    let* d = f.read () in
+    (match d with Some d -> Queue.push d q | None -> eof := true);
+    Lwt_condition.broadcast cond ();
+    if !eof then Lwt.return_unit else pump ()
+  in
+  Lwt.async pump;
+  let rec read () =
+    if not (Queue.is_empty q) then begin
+      let* () = Lwt_unix.sleep 0.02 in
+      let b = Buffer.create 4096 in
+      Queue.iter (Buffer.add_string b) q;
+      Queue.clear q;
+      Lwt.return (Some (Buffer.contents b))
+    end
+    else if !eof then Lwt.return_none
+    else let* () = Lwt_condition.wait cond in read ()
+  in
+  { f with T.Io.read }
+
+(* http_get gives up on a reply larger than [max]: what it leaves counted *)
+let review_http_leak () =
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan (coalesce flow) in
+  let body = String.make (200 * 1024) 'x' in
+  r.serve <- (fun ~hop:_ _ -> Some body);
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  let q0 = !T.Circuit.queued_total and b0 = Hashtbl.length T.Circuit.backlog in
+  let res =
+    Lwt_main.run
+      (Lwt.catch (fun () -> let* _ = T.Client.http_get ~max:(16 * 1024) c "/tor/x" in Lwt.return "ok")
+         (fun e -> Lwt.return (Printexc.to_string e)))
+  in
+  Raw.settle 0.5;
+  let q1 = !T.Circuit.queued_total and b1 = Hashtbl.length T.Circuit.backlog in
+  Lwt_main.run (T.Circuit.destroy c);
+  T.Channel.close chan "done";
+  Raw.settle 0.5;
+  Gc.full_major ();
+  let q2 = !T.Circuit.queued_total and b2 = Hashtbl.length T.Circuit.backlog in
+  check "review_http_leak" (q2 = q0 && b2 = b0)
+    "http_get of a 200 KB reply with ~max:16 KB -> %s; queued_total %d -> %d bytes, backlog %d -> %d streams; after destroy+channel close: %d bytes, %d streams"
+    res q0 q1 b0 b1 q2 b2
+
+(* returning to the first guard: what happens to a stream open on the replacement guard *)
+let review_primary_return () =
+  let relays = Mock.relays ~guards:4 () in
+  let primary_up = ref false in
+  let connect ~addr ~port:_ ~rsa_id ~ed_id:_ =
+    match Array.find_opt (fun (r : T.Netdoc.relay) -> Ipaddr.V4.compare r.ip addr = 0) relays with
+    | Some r when r.rsa_id = relays.(0).rsa_id && not !primary_up -> Lwt.return (Error "unreachable")
+    | Some r ->
+        let flow, _ = Mock.mk_link () in
+        let ed = (Mock.md_of_relay r).ed_id in
+        Lwt.return (Ok (Compat.mk_chan ~rsa_id ?ed_id:ed flow))
+    | None ->
+        (* a fallback directory: the network works *)
+        let flow, _ = Mock.mk_link () in
+        Lwt.return (Ok (Compat.mk_chan ~rsa_id flow))
+  in
+  let t = Compat.mk_client ~relays ~connect () in
+  ignore (Lwt_main.run (Lwt_list.map_s (fun i -> outcome (connect_k t i)) [ 1; 2; 3 ]));
+  let rec janitor n =
+    if n = 0 then Lwt.return_unit
+    else let* () = wait 60. in T.Client.sweep t; let* () = T.Client.check_guard t in janitor (n - 1)
+  in
+  Lwt_main.run (janitor 15);
+  let g2 = t.guard.nickname in
+  let s = Lwt_main.run (connect_k t 4) in
+  let old_chan = s.T.Circuit.circ.T.Circuit.chan in
+  let st0 = st_name s in
+  primary_up := true;
+  Lwt_main.run (janitor 40);
+  let back = t.guard.nickname in
+  let st1 = st_name s in
+  (* the stream ends; once nothing is left on the old guard's channel, it goes *)
+  Lwt_main.run (T.Circuit.finish s);
+  Lwt_main.run (janitor 15);
+  let old_open = T.Channel.alive old_chan in
+  check "review_primary_return" (g2 <> relays.(0).nickname && back = relays.(0).nickname && st1 = "Open" && not old_open)
+    "replacement guard %s; a stream opened on it: %s; the first guard answers again, janitor switches to %s: the stream is now %s; stream ended, 15 min later the replacement's channel still open: %b"
+    g2 st0 back st1 old_open
+
+
+(* What one unread connection pins when the client pads its frames: the
+   stack charges a 1-byte segment 257 bytes, but the segment is a view of
+   the whole frame buffer (netback allocates total_size for every frame,
+   up to 64 KB with feature-sg). *)
+let review_padded () =
+  let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let conns = 4 and per = 150 in
+  let pad = try int_of_string (Sys.getenv "PAD") with _ -> 65535 in
+  let ports = List.init conns (fun i -> 45000 + i) in
+  List.iter (fun p -> ignore (Raw.handshake ~on_flow:never_reads t ~sport:p)) ports;
+  Raw.settle 0.2;
+  let created = ref 0 and freed = ref 0 in
+  List.iter
+    (fun p ->
+      for i = 0 to per - 1 do
+        let frame = Cstruct.create pad in
+        incr created;
+        Gc.finalise (fun _ -> incr freed) frame.Cstruct.buffer;
+        let s = Cstruct.sub frame 34 21 in
+        Cstruct.BE.set_uint16 s 0 p;
+        Cstruct.BE.set_uint16 s 2 80;
+        Cstruct.BE.set_uint32 s 4 (Int32.add (Int32.succ Raw.c0) (Int32.of_int i));
+        Cstruct.BE.set_uint32 s 8 (Int32.succ (Raw.isn t p));
+        Cstruct.set_uint8 s 12 (5 lsl 4);
+        Cstruct.set_uint8 s 13 Raw.ack;
+        Cstruct.BE.set_uint16 s 14 65535;
+        Cstruct.set_char s 20 'x';
+        Lwt.async (fun () -> Term.tcp_input t.tcp t.listening ~on_flow:never_reads ~src:Raw.cli_ip ~dst:t.dst s);
+        if i mod 25 = 24 then Raw.settle 0.01
+      done)
+    ports;
+  Raw.settle 0.5;
+  Gc.full_major ();
+  Raw.settle 0.1;
+  Gc.full_major ();
+  let pinned = !created - !freed in
+  check "review_padded" (pinned * pad <= conns * 64 * 1024)
+    "%d unread connections, %d one-byte segments each in %d-byte frames: %d frames still referenced = %.1f MB (window per connection 16 KB, charged 257 B per segment)"
+    conns per pad pinned (float_of_int (pinned * pad) /. 1048576.)
+
+
+(* the same with out-of-order segments only (held whether or not the
+   application reads): the cap is a count, 8 per connection, 1024 per stack *)
+let review_padded_ooo () =
+  let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let conns = 130 and per = 10 in
+  let pad = try int_of_string (Sys.getenv "PAD") with _ -> 65535 in
+  let ports = List.init conns (fun i -> 46000 + i) in
+  let ok = List.filter (fun p -> Raw.handshake ~on_flow:never_reads t ~sport:p) ports in
+  Raw.settle 0.2;
+  let created = ref 0 and freed = ref 0 in
+  List.iter
+    (fun p ->
+      for i = 0 to per - 1 do
+        let frame = Cstruct.create pad in
+        incr created;
+        Gc.finalise (fun _ -> incr freed) frame.Cstruct.buffer;
+        let s = Cstruct.sub frame 34 21 in
+        Cstruct.BE.set_uint16 s 0 p;
+        Cstruct.BE.set_uint16 s 2 80;
+        (* a hole at c0+1: every segment is in the future *)
+        Cstruct.BE.set_uint32 s 4 (Int32.add (Int32.add Raw.c0 3l) (Int32.of_int (2 * i)));
+        Cstruct.BE.set_uint32 s 8 (Int32.succ (Raw.isn t p));
+        Cstruct.set_uint8 s 12 (5 lsl 4);
+        Cstruct.set_uint8 s 13 Raw.ack;
+        Cstruct.BE.set_uint16 s 14 65535;
+        Cstruct.set_char s 20 'o';
+        Lwt.async (fun () -> Term.tcp_input t.tcp t.listening ~on_flow:never_reads ~src:Raw.cli_ip ~dst:t.dst s)
+      done;
+      Raw.settle 0.005)
+    ok;
+  Raw.settle 0.5;
+  Gc.full_major ();
+  Raw.settle 0.1;
+  Gc.full_major ();
+  let pinned = !created - !freed in
+  check "review_padded_ooo" (pinned * pad <= 8 lsl 20)
+    "%d connections, %d out-of-order one-byte segments each in %d-byte frames: %d frames still referenced = %.1f MB"
+    (List.length ok) per pad pinned (float_of_int (pinned * pad) /. 1048576.)
+
+
+(* one client fills the (global) name table at the allowed rate and keeps
+   its names in use by asking for them again (not rate limited): another
+   client's new name *)
+let review_automap_hog () =
+  let clock = ref 1000. in
+  let cap = 8192 in
+  let am = Term.Automap.create ~cap ~now:(fun () -> !clock) () in
+  let a = Ipaddr.V4.of_string_exn "10.137.0.20" and b = Ipaddr.V4.of_string_exn "10.137.0.21" in
+  (* A: 20 new names a second (the rate) until the table is full *)
+  let i = ref 0 in
+  while Term.Automap.length am < cap do
+    for _ = 1 to 20 do
+      if Term.Automap.map am ~client:a (Printf.sprintf "n%d.hog.example" !i) <> None then incr i
+    done;
+    clock := !clock +. 1.
+  done;
+  let filled_after = !clock -. 1000. in
+  (* for the next 30 minutes A asks for each of its names again every 50 s; B tries a new name every 10 s *)
+  let b_ok = ref 0 and b_tries = ref 0 in
+  for step = 1 to 180 do
+    clock := !clock +. 10.;
+    if step mod 5 = 0 then for k = 0 to !i - 1 do ignore (Term.Automap.map am ~client:a (Printf.sprintf "n%d.hog.example" k)) done;
+    let r = Term.Automap.map am ~client:b (Printf.sprintf "page%d.example" step) <> None in
+    if step > 10 then (incr b_tries; if r then incr b_ok)
+  done;
+  check "review_automap_hog" (!b_ok = !b_tries)
+    "client A filled the %d-entry table in %.0f s at the allowed rate and re-asks its names every 50 s; client B's new names (after the first 100 s): %d of %d answered"
+    cap filled_after !b_ok !b_tries
+
+
+(* Real guard outages, the network up throughout (fallbacks answer): the
+   first guard goes, then its replacement, which uses up the three guards;
+   both come back and the client returns to the first; then the first goes
+   again while the other two work. (Restaged after ee95b23: a dead network
+   no longer uses up guards.) *)
+let review_guard_budget () =
+  let relays = Mock.relays ~guards:4 () in
+  let down = ref [] in
+  let name_of id = match Array.find_opt (fun (r : T.Netdoc.relay) -> r.rsa_id = id) relays with Some r -> r.nickname | None -> "?" in
+  let connect ~addr ~port:_ ~rsa_id ~ed_id:_ =
+    match Array.find_opt (fun (r : T.Netdoc.relay) -> Ipaddr.V4.compare r.ip addr = 0) relays with
+    | Some r when List.mem r.rsa_id !down -> Lwt.return (Error "unreachable")
+    | Some r ->
+        let flow, _ = Mock.mk_link () in
+        let ed = (Mock.md_of_relay r).ed_id in
+        Lwt.return (Ok (Compat.mk_chan ~rsa_id ?ed_id:ed flow))
+    | None ->
+        let flow, _ = Mock.mk_link () in
+        Lwt.return (Ok (Compat.mk_chan ~rsa_id flow))
+  in
+  let t = Compat.mk_client ~relays ~connect () in
+  let g1 = relays.(0).rsa_id in
+  let k = ref 0 in
+  (* every minute a user connection attempt, then the janitor's guard step *)
+  let rec minutes n =
+    if n = 0 then Lwt.return_unit
+    else
+      let* () = wait 60. in
+      incr k;
+      let* _ = outcome (connect_k t (!k mod 50)) in
+      T.Client.sweep t;
+      let* () = T.Client.check_guard t in
+      minutes (n - 1)
+  in
+  down := [ g1 ];
+  Lwt_main.run (minutes 15);
+  let g2 = t.guard.rsa_id in
+  down := [ g1; g2 ];
+  (* its link goes too *)
+  (match t.guard_chan with Some c -> T.Channel.close c "second guard went away" | None -> ());
+  Lwt_main.run (minutes 15);
+  let g3 = t.guard.rsa_id in
+  let used = List.length t.tried_guards in
+  down := [];
+  Lwt_main.run (minutes 120);
+  let back = T.Crypto.ct_equal t.guard.rsa_id g1 in
+  down := [ g1 ];
+  (match t.guard_chan with Some c -> T.Channel.close c "first guard went away" | None -> ());
+  Lwt_main.run (minutes 30);
+  let st = T.Client.status t in
+  let after = Lwt_main.run (outcome (connect_k t 49)) in
+  check "review_guard_budget" (used = 3 && back && String.starts_with ~prefix:"ready" st && after = "ok")
+    "first guard down: now %s; that one down too: now %s (%d guards used); both back, 2 h later on the first again: %b; then the first down 30 min, the other two fine: guard %s, status %S, a connect: %s"
+    (name_of g2) (name_of g3) used back t.guard.nickname (String.sub st 0 (min 70 (String.length st))) after
+
+(* review 9: our side closes first (TIME_WAIT), the flow is aborted after
+   the close (as Io.close_within does with every Tor link), and the client
+   reuses the 4-tuple at once: the first connection's TIME_WAIT timer must
+   not take the new connection out of the stack's table *)
+let stale_abort () =
+  let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let p = 40002 in
+  let first = ref None in
+  let closer flow = first := Some flow; Term.TT.close flow in
+  if not (Raw.handshake ~on_flow:closer t ~sport:p) then failwith "handshake";
+  Raw.settle 0.1;
+  (match List.find_opt (fun (o : Raw.out) -> o.flags land Raw.fin <> 0) (Raw.outs t p) with
+   | Some f -> Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ f.seq) ~flags:(Raw.ack lor Raw.fin) ""
+   | None -> failwith "no FIN from the stack");
+  Raw.settle 0.1;
+  Option.iter Term.TT.abort !first;
+  Raw.settle 0.1;
+  (* the same 4-tuple again *)
+  Hashtbl.remove t.sent p;
+  let again = Raw.handshake ~on_flow:never_reads t ~sport:p in
+  Raw.settle 0.1;
+  let n_before = Raw.channels t in
+  (* the first connection's TIME_WAIT timer (2 s) runs out *)
+  Raw.settle 3.;
+  let n_after = Raw.channels t in
+  Raw.seg ~on_flow:never_reads t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t p)) ~flags:Raw.ack "hello";
+  Raw.settle 0.2;
+  let got = acked t p and reset = Raw.any t p (fun o -> o.flags land Raw.rst <> 0) in
+  check "stale_abort" (again && n_before = 1 && n_after = 1 && got = 5 && not reset)
+    "closed by us, aborted in TIME_WAIT, the 4-tuple reused: handshake %b, connections %d; after the old TIME_WAIT timer: %d, 5 bytes sent: %d acknowledged, reset %b"
+    again n_before n_after got reset
+
+(* review 8: a stack offering a 256 KB window (the uplink's, to the guard)
+   keeps a window's worth of out-of-order segments: one lost segment must
+   not throw away the rest of the window *)
+let ooo_scaled () =
+  let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  Term.TT.set_rx_window t.tcp 262144;
+  let p = 40003 in
+  if not (Raw.handshake ~on_flow:never_reads t ~sport:p) then failwith "handshake";
+  Raw.settle 0.1;
+  let k = 120 and n = 1400 in
+  (* the first segment is lost; the next [k] arrive *)
+  for i = 1 to k do
+    Raw.seg ~on_flow:never_reads t ~sport:p ~seq:(Int32.add (Int32.succ Raw.c0) (Int32.of_int (n * i)))
+      ~ack:(Int32.succ (Raw.isn t p)) ~flags:Raw.ack (String.make n 'o')
+  done;
+  Raw.settle 0.3;
+  Raw.seg ~on_flow:never_reads t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t p)) ~flags:Raw.ack (String.make n 'h');
+  Raw.settle 0.3;
+  let kept = (acked t p / n) - 1 in
+  check "ooo_scaled" (kept = k) "a 256 KB window, one %d-byte segment lost, the next %d arrive, then the lost one: %d of them had been kept" n k kept
+
+(* review 7: data sent along with the SOCKS request is written to the
+   stream before anything else; with the circuit's window used up, that
+   write waits. A client that leaves meanwhile frees its flow and its
+   stream slot, as one that leaves in the middle of a stream does. *)
+let socks_leftover () =
+  let flow, _r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  (* a circuit for this client, its window used up (the exit sends no SENDME) *)
+  let s0 = Lwt_main.run (T.Client.connect tor ~isolation:(Ipaddr.V4.to_string Raw.cli_ip) ~host:"example.com" ~port:80 ()) in
+  let c0 = s0.T.Circuit.circ in
+  Lwt_main.run (T.Circuit.finish s0);
+  c0.cpackage <- 0;
+  let p = 35000 in
+  if not (Raw.handshake t ~sport:p) then failwith "handshake";
+  Raw.settle 0.1;
+  Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t p)) ~flags:(Raw.ack lor Raw.psh) hello;
+  Raw.settle 0.2;
+  let req = "\005\001\000\003\011example.com\000\080" ^ "GET / HTTP/1.0\r\n\r\n" in
+  (* the request, acknowledging the 2-byte method reply *)
+  Raw.seg t ~sport:p ~seq:(Int32.add Raw.c0 4l) ~ack:(Int32.add (Raw.isn t p) 3l) ~flags:(Raw.ack lor Raw.psh) req;
+  Raw.settle 0.3;
+  let replied = Raw.any t p (fun o -> String.length o.data >= 2 && String.sub o.data 0 2 = "\005\000" && String.length o.data = 10) in
+  let held = t.ctx.n_flows and streams = T.Client.n_streams tor and same = c0.cpackage = 0 && T.Circuit.n_streams c0 = 1 in
+  (* the client goes: a reset *)
+  Raw.seg t ~sport:p ~seq:(Int32.add (Int32.add Raw.c0 4l) (Int32.of_int (String.length req))) ~ack:0l ~flags:Raw.rst "";
+  run_wait 120.;
+  check "socks_leftover" (replied && same && held = 1 && t.ctx.n_flows = 0 && T.Client.n_streams tor = 0)
+    "SOCKS request with data after it, circuit window 0 (that circuit used: %b), success reply %b: %d flow, %d stream; the client resets: 120 s later %d flows, %d streams"
+    same replied held streams t.ctx.n_flows (T.Client.n_streams tor)
+
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -781,7 +1125,12 @@ let tests =
     ("pinned_guard_kept", 100., fun () -> guard_replaced ~pinned:true ());
     ("network_down", 100., fun () -> guard_replaced ~network:false ~pinned:false ());
     ("automap_flood", 1., automap_flood); ("log_flood", 1., log_flood); ("clock_step", 1., clock_step);
-    ("torsignal", 1., torsignal) ]
+    ("torsignal", 1., torsignal);
+    (* the independent review's demonstrations (2026-12-14) *)
+    ("review_http_leak", 1., review_http_leak); ("review_padded", 1., review_padded);
+    ("review_automap_hog", 1., review_automap_hog); ("review_padded_ooo", 1., review_padded_ooo);
+    ("review_primary_return", 100., review_primary_return); ("review_guard_budget", 100., review_guard_budget);
+    ("stale_abort", 1., stale_abort); ("ooo_scaled", 1., ooo_scaled); ("socks_leftover", 20., socks_leftover) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
