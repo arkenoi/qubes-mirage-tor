@@ -564,19 +564,23 @@ let guard_down () =
 
 (* RD1: an unpinned guard unreachable for 10 minutes is replaced, and the
    first guard taken back once it answers again; a pinned one is kept *)
-let guard_replaced ~pinned () =
+let guard_replaced ?(network = true) ~pinned () =
   let relays = Mock.relays ~guards:4 () in
   let primary_up = ref false in
   let links = ref [] in
   let connect ~addr ~port:_ ~rsa_id ~ed_id:_ =
     match Array.find_opt (fun (r : T.Netdoc.relay) -> Ipaddr.V4.compare r.ip addr = 0) relays with
+    | _ when not network -> Lwt.return (Error "network unreachable")
     | Some r when r.rsa_id = relays.(0).rsa_id && not !primary_up -> Lwt.return (Error "unreachable")
     | Some r ->
         let flow, _ = Mock.mk_link () in
         let ed = (Mock.md_of_relay r).ed_id in
         links := r.nickname :: !links;
         Lwt.return (Ok (Compat.mk_chan ~rsa_id ?ed_id:ed flow))
-    | None -> ignore rsa_id; Lwt.return (Error "no such relay")
+    | None ->
+        (* a fallback directory: it answers while the network works *)
+        let flow, _ = Mock.mk_link () in
+        Lwt.return (Ok (Compat.mk_chan ~rsa_id flow))
   in
   let t = Compat.mk_client ~relays ~connect ?pin:(if pinned then Some (T.Wire.hex relays.(0).rsa_id) else None) () in
   let first = Lwt_main.run (Lwt_list.map_s (fun i -> outcome (connect_k t i)) [ 1; 2; 3 ]) in
@@ -589,8 +593,12 @@ let guard_replaced ~pinned () =
   primary_up := true;
   Lwt_main.run (janitor 40);
   let back = T.Crypto.ct_equal t.guard.rsa_id relays.(0).rsa_id in
-  let name = if pinned then "pinned_guard_kept" else "guard_replaced" in
-  if pinned then
+  let name = if not network then "network_down" else if pinned then "pinned_guard_kept" else "guard_replaced" in
+  if not network then
+    check name ((not switched) && String.starts_with ~prefix:"NOT READY (network down" (T.Client.status t))
+      "nothing answers, not even a fallback: after 15 min still the first guard: %b; status %S" (not switched)
+      (let st = T.Client.status t in String.sub st 0 (min 70 (String.length st)))
+  else if pinned then
     check name ((not switched) && not (String.starts_with ~prefix:"ready" st1))
       "pinned guard unreachable: connects %s; status %S; after 15 min still that guard: %b; a connect: %s" (tally first)
       (String.sub st1 0 (min 60 (String.length st1))) (not switched) after
@@ -769,7 +777,9 @@ let tests =
     ("dir_error_text", 1., dir_error_text); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
     ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., flow_table_full);
     ("memory_policy", 1., memory_policy); ("tx_inflight", 1., tx_inflight);
-    ("guard_replaced", 100., guard_replaced ~pinned:false); ("pinned_guard_kept", 100., guard_replaced ~pinned:true);
+    ("guard_replaced", 100., fun () -> guard_replaced ~pinned:false ());
+    ("pinned_guard_kept", 100., fun () -> guard_replaced ~pinned:true ());
+    ("network_down", 100., fun () -> guard_replaced ~network:false ~pinned:false ());
     ("automap_flood", 1., automap_flood); ("log_flood", 1., log_flood); ("clock_step", 1., clock_step);
     ("torsignal", 1., torsignal) ]
 

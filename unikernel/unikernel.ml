@@ -106,9 +106,15 @@ let start () =
   let* config = Dao.read_network_config qubesDB in
   Dao.print_network_config config;
   let* uplink = Uplink.connect config in
-  let uplink_listener = Uplink.listen uplink in
-  let net = Uplink.tor_net uplink in
+  let holder = Uplink.holder () in
+  let net = Uplink.tor_net holder in
   let tor, tor_ready = Lwt.wait () in
+  (* a netvm that restarts or changes: the uplink is rebuilt on the new one,
+     and what the Tor client had open on the old one is dropped *)
+  let on_uplink_change () =
+    match Lwt.state tor with Lwt.Return client -> Tor.Client.uplink_changed client | _ -> ()
+  in
+  let uplink_listener = Uplink.serve holder qubesDB ~on_change:on_uplink_change (config, uplink) in
   let current_tor () =
     match Lwt.state tor with
     | Lwt.Return client -> ( match Tor.Client.ready client with Ok () -> Torsignal.Connected | Error _ -> Torsignal.Disconnected)

@@ -108,6 +108,18 @@ netvm of `fw-tor`:
 
 **Upstream** (`unikernel/uplink.ml`): a static IPv4 stack on its netfront, with
 all traffic sent via the netvm (`fw-net`). TLS comes from ocaml-tls.
+mirage-net-xen's netfront never notices its backend going away, so a
+netvm that restarted used to leave the uplink dead until the unikernel was
+restarted (qubes-mirage-firewall still has this problem for a netvm that
+restarts with the same IP). Here the uplink watches its vif's backend in
+xenstore (a restarted netvm is a new domain, so a new backend path) and
+QubesDB's `/qubes-gateway` and `/qubes-ip` (another netvm, or none); on a
+change it aborts Tor's connections, takes the stack down, waits for the
+next netvm and rebuilds it, and the Tor client drops its old links.
+**Written by reading only: it needs a Xen test** (restart `fw-net`, and
+change `core-tor-u`'s netvm, while it runs). Each rebuild may leave the old
+netfront's receive pages (about 1 MB) behind: mirage-net-xen does not free
+them on disconnect.
 
 **Tor client** (`tor/`, about 1,700 lines). Nothing uses C tor's code or a C crypto
 library beyond mirage-crypto.
@@ -283,14 +295,16 @@ Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get
 - **Guards.**
   - It picks one guard (Guard + Stable + V2Dir, bandwidth-weighted) when it bootstraps, and re-resolves it against every new consensus: a guard that leaves or loses its flags is replaced.
   - A guard that cannot be reached three times in a row makes the status `NOT READY (guard unreachable ...)`, and the janitor probes it every minute. An unpinned guard unreachable for 10 minutes is replaced by another usable guard, at most three since boot (like C tor's three primary guards), and the first guard is tried again on a backoff (30 minutes to 4 hours) and taken back once it answers. (Before, an unreachable guard was never replaced, and the status kept saying `ready`.)
+  - Before replacing a guard it asks a fallback directory: if that does not answer either, the network is down, not the guard; the guard is kept, the status says `NOT READY (network down ...)`, and the question is asked again 10 minutes later. A machine offline for an hour does not walk through guards. A pinned guard is never probed this way.
   - No guard channel is opened without the guard's Ed25519 identity from its microdescriptor. At boot the fallback directory is asked for that microdescriptor inside a batch of 500, so it cannot tell which relay is the guard.
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
   - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise). A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - No prop-271 sampled or filtered guard sets, and no vanguards.
 - **Missing features.** No onion services, no IPv6 exits, no bridges or pluggable transports, no ControlPort.
-- **Uplink changes.** Changing `core-tor-u`'s netvm needs a restart. A
-  network outage does not (before the recheck's fixes, an outage during an
-  upload could leave it needing one).
+- **Uplink changes.** A restarted or changed netvm is picked up without a
+  restart (see Upstream above; not yet tested on Xen). A network outage
+  does not need a restart either (before the recheck's fixes, an outage
+  during an upload could leave it needing one).
 - **Firewall rules.** It does not enforce qvm-firewall rules. In the liteqube chain `fw-tor` (the mirage firewall) still does that, in front of it.
 
 ## Clock

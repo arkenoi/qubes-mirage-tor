@@ -1,6 +1,10 @@
 (* Uplink: netfront to our netvm (e.g. liteqube fw-net), a regular
    TCP/IP stack on it, and TLS for Tor channels. Only Tor's own
-   connections to relays ever leave through here. *)
+   connections to relays ever leave through here.
+
+   When the netvm restarts or is replaced, the stack is rebuilt on the new
+   one (serve): mirage-net-xen's netfront never notices its backend going,
+   so a restarted netvm used to leave the uplink dead until a reboot. *)
 
 open Lwt.Syntax
 
@@ -13,7 +17,22 @@ module I = Static_ipv4.Make (Eth) (A)
 module T = Tcp.Flow.Make (I)
 module Tls_t = Tls_mirage.Make (T)
 
-type t = { net : Netif.t; eth : Eth.t; arp : A.t; ip : I.t; tcp : T.t }
+type t = {
+  net : Netif.t;
+  eth : Eth.t;
+  arp : A.t;
+  ip : I.t;
+  tcp : T.t;
+  backend : string; (* xenstore path of our vif's backend, in the netvm *)
+  flows : (int, T.flow) Hashtbl.t; (* TCP connections of Tor's, aborted when the uplink goes *)
+  mutable next_flow : int;
+}
+
+let vif = "device/vif/0" (* relative to our domain's xenstore home *)
+
+let read_backend () =
+  let* xs = Xen_os.Xs.make () in
+  Xen_os.Xs.(immediate xs (fun h -> read h (vif ^ "/backend")))
 
 let connect (config : Dao.network_config) =
   let* net = Netif.connect "0" in
@@ -23,7 +42,44 @@ let connect (config : Dao.network_config) =
   let cidr = Ipaddr.V4.Prefix.make 32 config.our_ip in
   let* ip = I.connect ~cidr ~gateway:config.netvm_ip eth arp in
   let* tcp = T.connect ip in
-  Lwt.return { net; eth; arp; ip; tcp }
+  let* backend = Lwt.catch read_backend (fun _ -> Lwt.return "") in
+  Log.info (fun f -> f "uplink connected (backend %s)" backend);
+  Lwt.return { net; eth; arp; ip; tcp; backend; flows = Hashtbl.create 8; next_flow = 0 }
+
+(* Resolves once the netvm behind our vif is gone or replaced: the vif's
+   backend path changes (a restarted netvm is a new domain, so a new path,
+   even with the same IP), or the backend is no longer Connected, or either
+   is gone from xenstore. *)
+let backend_gone t =
+  let* xs = Xen_os.Xs.make () in
+  Xen_os.Xs.wait xs (fun h ->
+      Lwt.catch
+        (fun () ->
+          let* be = Xen_os.Xs.read h (vif ^ "/backend") in
+          if be <> t.backend then Lwt.return_unit
+          else
+            let* st = Xen_os.Xs.read h (be ^ "/state") in
+            match Xen_os.Device_state.of_string st with
+            | Xen_os.Device_state.Connected -> Lwt.fail Xs_protocol.Eagain
+            | _ -> Lwt.return_unit)
+        (function Xs_protocol.Enoent _ -> Lwt.return_unit | e -> Lwt.fail e))
+
+(* Resolves when QubesDB gives us another netvm (gateway) or our own
+   address changes, or they are removed (netvm set to none): as
+   qubes-mirage-firewall's uplink_wait_update. *)
+let config_changed qubesDB (config : Dao.network_config) =
+  let same db =
+    let is key v = match Qubes.DB.KeyMap.find_opt key db with Some x -> x = Ipaddr.V4.to_string v | None -> false in
+    is "/qubes-gateway" config.netvm_ip && is "/qubes-ip" config.our_ip
+  in
+  let rec aux db = let* db = Qubes.DB.after qubesDB db in if same db then aux db else Lwt.return_unit in
+  aux (Qubes.DB.bindings qubesDB)
+
+(* The uplink in use, if any: Tor's connections go through [current] at
+   the time they are made. *)
+type holder = { mutable current : t option }
+
+let holder () = { current = None }
 
 let listen t =
   let noop ~src:_ ~dst:_ _ = Lwt.return_unit in
@@ -55,7 +111,10 @@ let tls_config =
    aborted, never left open with nobody to close it. *)
 let connect_tls t ip port =
   let timed_out = ref false and tcp_flow = ref None in
-  let give_up fl e = T.abort fl; Lwt.return (Error e) in
+  let id = t.next_flow in
+  t.next_flow <- t.next_flow + 1;
+  let forget () = Hashtbl.remove t.flows id in
+  let give_up fl e = forget (); T.abort fl; Lwt.return (Error e) in
   let attempt =
     let* r = T.create_connection t.tcp (ip, port) in
     match r with
@@ -63,6 +122,7 @@ let connect_tls t ip port =
     | Ok fl when !timed_out -> give_up fl "timeout"
     | Ok fl -> (
         tcp_flow := Some fl;
+        Hashtbl.replace t.flows id fl;
         let* r = Tls_t.client_of_flow tls_config fl in
         match r with
         | Error e -> give_up fl (Fmt.str "%a" Tls_t.pp_write_error e)
@@ -84,7 +144,10 @@ let connect_tls t ip port =
               match r with Ok () -> Lwt.return_unit | Error e -> Lwt.fail_with (Fmt.str "%a" Tls_t.pp_write_error e)
             in
             Lwt.return
-              (Ok { Tor.Io.read; write; close = (fun () -> Tls_t.close tls); abort = (fun () -> T.abort fl); peer_cert_der }))
+              (Ok
+                 { Tor.Io.read; write;
+                   close = (fun () -> Lwt.finalize (fun () -> Tls_t.close tls) (fun () -> forget (); Lwt.return_unit));
+                   abort = (fun () -> forget (); T.abort fl); peer_cert_der }))
   in
   (* the timer may outlive a successful attempt (if it cannot be
      cancelled): then it does nothing *)
@@ -100,7 +163,68 @@ let connect_tls t ip port =
   in
   Lwt.pick [ attempt; deadline ]
 
-let tor_net t =
-  { Tor.Io.connect_tls = connect_tls t;
+(* Take an uplink down: every Tor connection on it aborted first (their
+   timers stop; on a shut-down netfront they would raise), then the
+   netfront, so that the next Netif.connect makes a new one. *)
+let teardown t =
+  Hashtbl.iter (fun _ fl -> T.abort fl) t.flows;
+  Hashtbl.reset t.flows;
+  (* top down, as qubes-mirage-firewall does on a netvm change: the layers'
+     timers stop before the netfront is gone *)
+  let quietly f = Lwt.catch f (fun _ -> Lwt.return_unit) in
+  let* () = quietly (fun () -> T.disconnect t.tcp) in
+  let* () = quietly (fun () -> I.disconnect t.ip) in
+  let* () = quietly (fun () -> A.disconnect t.arp) in
+  let* () = quietly (fun () -> Eth.disconnect t.eth) in
+  quietly (fun () -> Netif.disconnect t.net)
+
+(* Serve [t] until its netvm goes or changes; then take it down, wait for
+   the next netvm (QubesDB config, then a Connected backend) and serve
+   that. [on_change] runs when the uplink goes and when a new one is up.
+   Never returns. *)
+let rec serve holder qubesDB ~on_change (config, t) =
+  holder.current <- Some t;
+  let since = Mirage_mtime.elapsed_ns () in
+  let* why =
+    Lwt.catch
+      (fun () ->
+        Lwt.pick
+          [ Lwt.map (fun () -> "the netvm's network device went away") (backend_gone t);
+            Lwt.map (fun () -> "the netvm changed") (config_changed qubesDB config);
+            Lwt.map (fun () -> "the uplink listener ended") (listen t) ])
+      (fun e -> Lwt.return (Printexc.to_string e))
+  in
+  Log.warn (fun f -> f "uplink lost: %s; waiting for the netvm" why);
+  holder.current <- None;
+  on_change ();
+  let* () = teardown t in
+  (* an uplink that lasted under 10 s: no faster than one reconnect in 10 s *)
+  let* () =
+    if Int64.sub (Mirage_mtime.elapsed_ns ()) since < Duration.of_sec 10 then Mirage_sleep.ns (Duration.of_sec 10)
+    else Lwt.return_unit
+  in
+  let rec again n =
+    Lwt.catch
+      (fun () ->
+        let* config = Dao.read_network_config qubesDB in
+        let* t = connect config in
+        Lwt.return (config, t))
+      (fun e ->
+        Log.warn (fun f -> f "uplink: %s; trying again" (Printexc.to_string e));
+        let* () = Mirage_sleep.ns (Duration.of_sec (min 60 (5 * n))) in
+        again (n + 1))
+  in
+  let* next = again 1 in
+  Dao.print_network_config (fst next);
+  holder.current <- Some (snd next);
+  on_change ();
+  serve holder qubesDB ~on_change next
+
+let tor_net holder =
+  { Tor.Io.connect_tls =
+      (fun ip port ->
+        match holder.current with
+        | Some t -> connect_tls t ip port
+        | None -> Lwt.return (Error "no uplink (the netvm is down or changing)"));
     now = (fun () -> Ptime.to_float_s (Mirage_ptime.now ()));
     sleep = (fun s -> Mirage_sleep.ns (Int64.of_float (s *. 1e9))) }

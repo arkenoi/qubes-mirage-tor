@@ -48,6 +48,7 @@ type t = {
   mutable retry_primary_at : float;
   mutable primary_backoff : float;
   mutable guard_ed : string option; (* the guard's Ed25519 identity, kept while its microdescriptor changes *)
+  mutable offline : bool; (* no relay answers, not even a fallback: the network is down, not the guard *)
   connect_channel : addr:Ipaddr.V4.t -> port:int -> rsa_id:string -> ed_id:string option -> (Channel.t, string) result Lwt.t;
   pin : (string, string) result option; (* --guard: Ok fingerprint, or Error for a malformed value *)
   mutable blocked : string option; (* when set, no circuits are built, and this says why *)
@@ -249,6 +250,7 @@ let guard_channel t =
                   t.guard_chan <- Some c;
                   t.guard_failures <- 0;
                   t.guard_down_since <- 0.;
+                  t.offline <- false;
                   Lwt.return c
               | Error e ->
                   t.guard_failures <- t.guard_failures + 1;
@@ -523,7 +525,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
   let t =
     { net; cache; consensus; certs; mds = first_mds; paths = 0.; guard; primary = guard; tried_guards = [ guard.rsa_id ];
       guard_failures = 0; guard_down_since = 0.; retry_primary_at = 0.; primary_backoff = 1800.; guard_ed = None;
-      connect_channel = connect net; pin = pinned;
+      offline = false; connect_channel = connect net; pin = pinned;
       blocked; guard_chan = None; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
       building = 0; waiting = 0; open_streams = 0; slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
       md_failures = 0; md_retry_at = 0. }
@@ -559,6 +561,7 @@ let ready t =
   | Some why -> Error why
   | None ->
       if t.net.now () > t.consensus.valid_until +. live_grace then Error "the consensus is too old"
+      else if t.offline then Error "network down (no relay answers, not even a fallback directory)"
       else if t.guard_failures >= guard_down_after then
         Error (Printf.sprintf "guard unreachable (%d connections in a row failed)" t.guard_failures)
       else if md_of t t.guard = None then Error "waiting for the guard's microdescriptor"
@@ -749,7 +752,30 @@ let check_guard t =
       let* up = Lwt.catch (fun () -> let* _ = guard_channel t in Lwt.return_true) (fun _ -> Lwt.return_false) in
       if up then (Log.info (fun m -> m "guard %s answers again" (Wire.hex t.guard.rsa_id)); Lwt.return_unit)
       else if t.pin <> None || now -. t.guard_down_since < guard_retry then Lwt.return_unit
-      else if List.length t.tried_guards >= max_guards then begin
+      else
+      (* About to replace it: is it the guard, or the network? A fallback
+         directory that answers says the network works; if none does, the
+         network is down and the guard is kept (asked again 10 minutes
+         later): a laptop offline for an hour must not walk through guards.
+         C tor does not count failures against guards while it thinks the
+         network is down either. *)
+      let* net_up =
+        Lwt.catch
+          (fun () ->
+            let* () = with_fallback_circ ~connect:(fun _ -> t.connect_channel) t.net (fun _ -> Lwt.return_unit) in
+            Lwt.return_true)
+          (fun _ -> Lwt.return_false)
+      in
+      if not net_up then begin
+        if not t.offline then Log.warn (fun m -> m "no relay answers, not even a fallback directory: the network is down; keeping the guard");
+        t.offline <- true;
+        (* the guard's 10 minutes start again when the network is back *)
+        t.guard_down_since <- now;
+        Lwt.return_unit
+      end
+      else begin
+      t.offline <- false;
+      if List.length t.tried_guards >= max_guards then begin
         Log.warn (fun m -> m "all %d guards used since boot are unreachable" max_guards);
         Lwt.return_unit
       end
@@ -763,7 +789,18 @@ let check_guard t =
             switch_guard t g ~chan:None;
             t.retry_primary_at <- now +. t.primary_backoff;
             Lwt.return_unit
+      end
   end
+
+(* The uplink went away or came back (the unikernel's netvm restarted or
+   changed): links on it are dead, and failures meanwhile were not the
+   guard's. *)
+let uplink_changed t =
+  (match t.guard_chan with Some c when Channel.alive c -> Channel.close c "uplink changed" | _ -> ());
+  t.guard_chan <- None;
+  t.guard_failures <- 0;
+  t.guard_down_since <- 0.;
+  t.offline <- false
 
 (* ---------- Consensus refresh ---------- *)
 
