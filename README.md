@@ -11,7 +11,7 @@ Debian qube running C tor) in the `fw-tor` chain:
 > (see [Fingerprinting](#what-it-does-not-do--fingerprinting)). It is fit for
 > testing the integration, not for protecting anyone.
 
-## Status (2026-12-14, after the recheck's fixes)
+## Status (2026-12-14, after the recheck's fixes and their review)
 
 | what | state |
 |---|---|
@@ -21,17 +21,17 @@ Debian qube running C tor) in the `fw-tor` chain:
 | Xen/Qubes unikernel (`unikernel/`, `dist/qubes-tor.xen`) | **compiles and links; never booted** (Xen cannot run in the AppVM it was built in) |
 | liteqube integration (`liteqube/lq-mirage-tor.sh`, branch `feat/mirage-tor`) | written and syntax-checked (`bash -n`); **never run in dom0** |
 | clock measurement (`tor/timesync.ml`, `torcat time`) | works against the live network (see [Clock](#clock)); measures only, nothing sets or serves time yet; not in the Xen image |
-| security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`, see [Audit](#audit-2026-12-14) |
+| security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 
-Xen image: `unikernel/dist/qubes-tor.xen`, 15.1 MB on disk (with debug info),
-built from branch `fix/mythos-recheck` at `4cb2acd` (later commits change
-only this README, the root `dune` file and the virtio test target), with
-the patched mirage-tcpip.
-sha256 `5bd3aedbdc073f09b3ac505967affc681b72435964d9293f47bb4705a53c0cab`.
-Do not boot the earlier images: `4661c700…` (branch `fix/mythos-audit`)
-has the latches the recheck found, and `27ee5e56…` predates the first
-audit's fixes. For comparison, the qubes-mirage-firewall 0.9.5 build is
+Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
+built from branch `fix/mythos-recheck` at `0c180ca` (later commits change
+only this README), with the patched mirage-tcpip.
+sha256 `82ff8c677e256913589a61fd4f2a3ad58c7fb9d3f4796f74f8d1af138b229c61`.
+Do not boot the earlier images: `5bd3aedb…` (`4cb2acd`) has what the
+independent review of round 2 found, `4661c700…` (branch
+`fix/mythos-audit`) the latches the recheck found, and `27ee5e56…`
+predates the first audit's fixes. For comparison, the qubes-mirage-firewall 0.9.5 build is
 4.4 MB.
 
 ## What it does
@@ -66,7 +66,9 @@ netvm of `fw-tor`:
     8192. A full table evicts its least recently used entry, one per new
     name, and only one unused for longer than the answers' TTL (60 s); new
     names are limited to 20 a second (burst 300) per client address; past
-    either limit the answer is SERVFAIL. An evicted address is not handed
+    either limit the answer is SERVFAIL. A name asked for again is always
+    answered, but counts as used only within that rate, so one client
+    cannot keep the whole table in use. An evicted address is not handed
     out again for 10 minutes, so a client that still has it cached is
     refused rather than sent to another name. Every qube behind `fw-tor`
     arrives with `fw-tor`'s address, so those qubes still share mappings:
@@ -91,9 +93,12 @@ netvm of `fw-tor`:
     tor's OOM handler does the same for cells);
   - 64 pooled circuits, 4 built at once, 32 waiting to be built; a key
     whose circuits all carry streams is refused before anything is built;
-  - per connection: a 16 KB receive window, at most 8 out-of-order
-    segments (1024 in the stack) and 32 batches waiting for a reader that
-    stopped; every queued segment costs its payload plus 256 bytes.
+  - per connection: a 16 KB receive window, at most 11 out-of-order
+    segments (a window's worth; 1024 in the stack) and 32 batches waiting
+    for a reader that stopped; every queued segment costs its payload plus
+    256 bytes, and holds no more than that: each client segment is copied
+    out of the frame it came in (a client can pad a frame to 64 KB around
+    one byte).
 
   Every connection ends: a refusal at once (a reset; while Tor is not
   ready, connections are refused, not parked), a SOCKS handshake within
@@ -175,12 +180,13 @@ All of this ran on 2026-12-13 from a Qubes AppVM against the live Tor network.
    - With a forced consensus refresh after the first download, a second
      8 MB download also passed (`scripts/memrefresh.sh`).
 
-4. **`unix/regress`** (round 2, 2026-12-14) holds 34 checks built from the
+4. **`unix/regress`** (round 2, 2026-12-14) holds 45 checks built from the
    recheck's proofs of concept: the TCP stack with its timers running fast
    (`unix/regress/fastclock`), raw client segments, and a mock Tor network
    (real ntor, CREATE_FAST, EXTEND2, BEGIN, BEGIN_DIR) behind an in-memory
    guard link, with the real Channel, Circuit, Client and Term code on top.
-   The first 25 were run on the unfixed tree and all failed; all 34 pass.
+   The first 25 were run on the unfixed tree and all failed, and the 9
+   for the independent review's findings failed at `ee95b23`; all 45 pass.
    `doctest` checks the rewritten directory parsers against the old ones
    on a genuine consensus (every field of 9,965 relays, the digests and
    signatures, the 9 certificates) and keeps the audit's 24 attempts to
@@ -258,9 +264,11 @@ What the numbers say:
   user is done with it.
 - **Client-side TCP buffers are bounded per connection** by the patched
   stack: a 16 KB receive window charged per segment (a 1-byte segment
-  counts as 257 bytes), 8 out-of-order segments, 32 batches waiting for a
-  reader. Before, one connection of 1-byte segments held about 50 MB, and
-  out-of-order segments were not limited at all.
+  counts as 257 bytes), 11 out-of-order segments, 32 batches waiting for a
+  reader, each segment in a buffer of its own size. Before, one connection
+  of 1-byte segments held about 50 MB, out-of-order segments were not
+  limited at all, and (until the review of round 2) a segment kept the
+  whole frame it came in: 1024 padded out-of-order segments held 64 MB.
 - **Never call `Gc.compact`.** One call on this runtime made the heap grow
   with every byte forwarded until the VM died. That happened at 64 MB; at
   96 MB `top_heap` reached 60 MB.
@@ -294,7 +302,7 @@ Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get
   - No circuit-build-timeout learning (fixed 60 s timeouts).
 - **Guards.**
   - It picks one guard (Guard + Stable + V2Dir, bandwidth-weighted) when it bootstraps, and re-resolves it against every new consensus: a guard that leaves or loses its flags is replaced.
-  - A guard that cannot be reached three times in a row makes the status `NOT READY (guard unreachable ...)`, and the janitor probes it every minute. An unpinned guard unreachable for 10 minutes is replaced by another usable guard, at most three since boot (like C tor's three primary guards), and the first guard is tried again on a backoff (30 minutes to 4 hours) and taken back once it answers. (Before, an unreachable guard was never replaced, and the status kept saying `ready`.)
+  - A guard that cannot be reached three times in a row makes the status `NOT READY (guard unreachable ...)`, and the janitor probes it every minute. An unpinned guard unreachable for 10 minutes is replaced: by another guard used since boot that answers (in the order they were taken), else by a new usable one while fewer than three were used (like C tor's three primary guards). The first guard is tried again on a backoff (30 minutes to 4 hours) and taken back once it answers; the streams on the guard left go on, and its link is closed once nothing is left on it. (Before, an unreachable guard was never replaced, and the status kept saying `ready`; until the review of round 2, a client that had used three guards stayed on an unreachable first one, and going back to it reset every stream on the replacement.)
   - Before replacing a guard it asks a fallback directory: if that does not answer either, the network is down, not the guard; the guard is kept, the status says `NOT READY (network down ...)`, and the question is asked again 10 minutes later. A machine offline for an hour does not walk through guards. A pinned guard is never probed this way.
   - No guard channel is opened without the guard's Ed25519 identity from its microdescriptor. At boot the fallback directory is asked for that microdescriptor inside a batch of 500, so it cannot tell which relay is the guard.
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
@@ -532,6 +540,17 @@ wrong.
 - **The guard** is replaced when unreachable (unless pinned), and cannot
   choose which microdescriptors we hold or freeze the consensus: those come
   from random caches over three hops.
+- **An independent review of round 2** (3c2841e..c1cdb18, by reading and
+  with checks of its own) found nine more, all fixed with a check each:
+  segments kept as views of client frames padded to 64 KB (64 MB pinned);
+  after three guards, an unreachable first guard never left; going back
+  to the first guard reset the streams on the replacement; one client
+  keeping the whole name table in use; streams given up keeping their
+  queued data counted; a connect completed after its caller gave up left
+  open (Xen only, by reading); the SOCKS leftover write not watched; 8
+  out-of-order segments on the guard link (a loss cost the rest of the
+  window); and the stack's on_close running twice, taking a reused
+  4-tuple's new connection out of the table.
 - The rest: END reasons retried as C tor does, mutual family, the name map
   (TTL-aware eviction, rate limit, quarantine), `.local`/`.exit`/Teredo in
   the host gate, rate-limited logs, monotonic limiters, no directory text
@@ -543,8 +562,10 @@ Each fix has a check in `unix/regress` that failed on the unfixed tree
 
 - RSA signature payload checked by prefix: the same as C tor; left as is.
 - Qubes behind `fw-tor` share one address, so they share the name map and
-  every limit; one qube can use a limit up (bounded, not latched), and can
-  see its own oldest name evicted from the shared map.
+  every limit, the name rate included; one qube can use a limit up
+  (bounded, not latched: asking for names too fast gets the others
+  SERVFAIL too), and can see its own oldest name evicted from the shared
+  map.
 - A guard that withholds microdescriptors shapes the clock measurement's
   relay pool until other caches fill them in.
 - Fallback directory links are checked by RSA identity only (the fallback
