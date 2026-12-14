@@ -1,0 +1,265 @@
+(* A mock Tor network for the regression tests, after the recheck's
+   pooltest/prototest: one in-memory guard link, behind which every hop of
+   every circuit is simulated (real ntor and CREATE_FAST handshakes, relay
+   crypto, EXTEND2, BEGIN, BEGIN_DIR with a small HTTP server). The real
+   Channel, Circuit and Client code runs on top. *)
+
+open Lwt.Syntax
+module T = Tor
+module R = T.Cell.Relay
+module X = Mirage_crypto_ec.X25519
+
+(* Time for the code under test: [scale] times faster than real time, like
+   the fast mirage-sleep/mirage-mtime the TCP stack is linked with. *)
+let scale () = match Sys.getenv_opt "TIME_SCALE" with Some s -> float_of_string s | None -> 1.
+let t0 = Unix.gettimeofday ()
+let now () = t0 +. ((Unix.gettimeofday () -. t0) *. scale ())
+let sleep s = Lwt_unix.sleep (s /. scale ())
+
+(* real seconds, for the test's own waiting *)
+let real_sleep = Lwt_unix.sleep
+
+let net = { T.Io.connect_tls = (fun _ _ -> Lwt.return (Error "no network in this test")); now; sleep }
+
+let () = Mirage_crypto_rng_unix.use_default ()
+let b_secret, b_pub = X.gen_key ()
+
+let ntor_server hdata =
+  let open T.Crypto in
+  let id = String.sub hdata 0 20 and b = String.sub hdata 20 32 and x = String.sub hdata 52 32 in
+  let y, ypub = X.gen_key () in
+  let dh s p = match X.key_exchange s p with Ok v -> v | Error _ -> failwith "dh" in
+  let secret_input = String.concat "" [ dh y x; dh b_secret x; id; b; x; ypub; Ntor.protoid ] in
+  let key_seed = hmac_sha256 ~key:Ntor.t_key secret_input in
+  let verify = hmac_sha256 ~key:Ntor.t_verify secret_input in
+  let auth = hmac_sha256 ~key:Ntor.t_mac (String.concat "" [ verify; id; b; ypub; x; Ntor.protoid; "Server" ]) in
+  let k = hkdf_expand ~prk:key_seed ~info:Ntor.m_expand 72 in
+  (layer_of_keys ~df:(String.sub k 20 20) ~db:(String.sub k 0 20) ~kf:(String.sub k 56 16) ~kb:(String.sub k 40 16), ypub ^ auth)
+
+type circ = { mutable layers : T.Crypto.layer array; dirs : (int, Buffer.t) Hashtbl.t (* BEGIN_DIR streams: request so far *) }
+
+type relay = {
+  circs : (int32, circ) Hashtbl.t;
+  to_client : string -> unit;
+  mutable creates : int;
+  mutable destroys : int;
+  mutable begins : int;
+  mutable ends_from_client : int;
+  mutable data_from_client : int;
+  (* what a BEGIN gets: [`Connected], [`End reason] or [`Silent]; [n] counts BEGINs on this circuit *)
+  mutable on_begin : circ:int32 -> n:int -> [ `Connected | `End of int | `Silent ];
+  begins_per_circ : (int32, int) Hashtbl.t;
+  mutable fill : int; (* after CONNECTED: this many DATA cells of 498 bytes, 500 at once, then 50 per stream SENDME *)
+  sent_cells : (int32 * int, int) Hashtbl.t; (* (circuit, stream) -> DATA cells sent *)
+  mutable fill_end : bool; (* ... and then END *)
+  mutable last_begin : (int32 * circ * int * int) option; (* circuit id, circuit, hop, stream of the last CONNECTED *)
+  (* BEGIN_DIR: [serve ~hop path] is the HTTP response body (None: 404) *)
+  mutable serve : hop:int -> string -> string option;
+  mutable dir_requests : (int * string) list; (* (hop, path), newest first *)
+  mutable trickle : float option; (* seconds between bytes of a directory reply *)
+  mutable error_status : string; (* the status line when [serve] has nothing *)
+}
+
+let send_cell r c = r.to_client (T.Cell.encode ~circid_len:4 c)
+
+let reply r id (c : circ) ~hop (m : R.msg) =
+  let body, _ = T.Crypto.seal (Array.sub c.layers 0 (hop + 1)) hop (R.encode_plain m) in
+  send_cell r { T.Cell.circ = id; cmd = T.Cell.relay; body }
+
+let http_reply r id c ~hop sid path =
+  r.dir_requests <- (hop, path) :: r.dir_requests;
+  let resp =
+    match r.serve ~hop path with
+    | Some body -> "HTTP/1.0 200 OK\r\n\r\n" ^ body
+    | None -> r.error_status ^ "\r\n\r\n"
+  in
+  let send_data s =
+    let rec go o =
+      if o < String.length s then begin
+        let n = min R.max_data (String.length s - o) in
+        reply r id c ~hop { R.rcmd = R.data; stream = sid; data = String.sub s o n };
+        go (o + n)
+      end
+    in
+    go 0
+  in
+  match r.trickle with
+  | None ->
+      send_data resp;
+      reply r id c ~hop { R.rcmd = R.end_; stream = sid; data = "\006" }
+  | Some gap ->
+      Lwt.async (fun () ->
+          let rec go i =
+            if i >= String.length resp then Lwt.return_unit
+            else (
+              send_data (String.make 1 resp.[i]);
+              let* () = sleep gap in
+              go (i + 1))
+          in
+          go 0)
+
+(* up to [n] more DATA cells on a stream, until [r.fill] in all; then END if [fill_end] *)
+let send_fill r id ci ~hop sid n =
+  match Hashtbl.find_opt r.sent_cells (id, sid) with
+  | None -> ()
+  | Some sent ->
+      let k = min n (r.fill - sent) in
+      for _ = 1 to k do
+        reply r id ci ~hop { R.rcmd = R.data; stream = sid; data = String.make 498 'D' }
+      done;
+      Hashtbl.replace r.sent_cells (id, sid) (sent + k);
+      if sent + k >= r.fill && k > 0 || (r.fill = 0 && sent = 0) then
+        if r.fill_end then (Hashtbl.remove r.sent_cells (id, sid); reply r id ci ~hop { R.rcmd = R.end_; stream = sid; data = "\006" })
+
+let on_cell r (c : T.Cell.t) =
+  if c.cmd = T.Cell.create2 then begin
+    r.creates <- r.creates + 1;
+    let layer, rep = ntor_server (String.sub c.body 4 84) in
+    Hashtbl.replace r.circs c.circ { layers = [| layer |]; dirs = Hashtbl.create 1 };
+    send_cell r { T.Cell.circ = c.circ; cmd = T.Cell.created2; body = T.Wire.be16 64 ^ rep }
+  end
+  else if c.cmd = T.Cell.create_fast then begin
+    r.creates <- r.creates + 1;
+    let x = String.sub c.body 0 20 in
+    let y = T.Wire.random 20 in
+    let k = T.Crypto.kdf_tor (x ^ y) 92 in
+    let kh = String.sub k 0 20 and df = String.sub k 20 20 and db = String.sub k 40 20
+    and kf = String.sub k 60 16 and kb = String.sub k 76 16 in
+    Hashtbl.replace r.circs c.circ { layers = [| T.Crypto.layer_of_keys ~df:db ~db:df ~kf:kb ~kb:kf |]; dirs = Hashtbl.create 1 };
+    send_cell r { T.Cell.circ = c.circ; cmd = T.Cell.created_fast; body = y ^ kh }
+  end
+  else if c.cmd = T.Cell.destroy then (r.destroys <- r.destroys + 1; Hashtbl.remove r.circs c.circ)
+  else if c.cmd = T.Cell.relay || c.cmd = T.Cell.relay_early then
+    match Hashtbl.find_opt r.circs c.circ with
+    | None -> ()
+    | Some ci -> (
+        match T.Crypto.unseal ci.layers c.body with
+        | None -> prerr_endline "mock: unrecognised relay cell"
+        | Some (hop, plain, _) -> (
+            match R.decode_plain plain with
+            | Error _ -> ()
+            | Ok m ->
+                if m.rcmd = R.extend2 then begin
+                  let n = String.length m.data in
+                  let layer, rep = ntor_server (String.sub m.data (n - 84) 84) in
+                  reply r c.circ ci ~hop { R.rcmd = R.extended2; stream = 0; data = T.Wire.be16 64 ^ rep };
+                  ci.layers <- Array.append ci.layers [| layer |]
+                end
+                else if m.rcmd = R.begin_ then begin
+                  r.begins <- r.begins + 1;
+                  let n = 1 + Option.value ~default:0 (Hashtbl.find_opt r.begins_per_circ c.circ) in
+                  Hashtbl.replace r.begins_per_circ c.circ n;
+                  match r.on_begin ~circ:c.circ ~n with
+                  | `Silent -> ()
+                  | `End reason -> reply r c.circ ci ~hop { R.rcmd = R.end_; stream = m.stream; data = T.Wire.be8 reason }
+                  | `Connected ->
+                      reply r c.circ ci ~hop { R.rcmd = R.connected; stream = m.stream; data = "" };
+                      r.last_begin <- Some (c.circ, ci, hop, m.stream);
+                      Hashtbl.replace r.sent_cells (c.circ, m.stream) 0;
+                      send_fill r c.circ ci ~hop m.stream 500
+                end
+                else if m.rcmd = R.begin_dir then begin
+                  Hashtbl.replace ci.dirs m.stream (Buffer.create 64);
+                  reply r c.circ ci ~hop { R.rcmd = R.connected; stream = m.stream; data = "" }
+                end
+                else if m.rcmd = R.data then begin
+                  r.data_from_client <- r.data_from_client + 1;
+                  match Hashtbl.find_opt ci.dirs m.stream with
+                  | None -> ()
+                  | Some b ->
+                      Buffer.add_string b m.data;
+                      let req = Buffer.contents b in
+                      if T.Netdoc.find_after req ~from:0 "\r\n\r\n" <> None then begin
+                        Hashtbl.remove ci.dirs m.stream;
+                        let path = match String.split_on_char ' ' req with _ :: p :: _ -> p | _ -> "" in
+                        http_reply r c.circ ci ~hop m.stream path
+                      end
+                end
+                else if m.rcmd = R.sendme && m.stream <> 0 then send_fill r c.circ ci ~hop m.stream 50
+                else if m.rcmd = R.end_ then r.ends_from_client <- r.ends_from_client + 1))
+
+(* the exit ends the last stream it connected *)
+let end_last r =
+  match r.last_begin with
+  | Some (id, ci, hop, sid) -> reply r id ci ~hop { R.rcmd = R.end_; stream = sid; data = "\006" }
+  | None -> ()
+
+(* [stall]: when set, writes on the link never return (a TCP write blocked for good) *)
+let mk_link ?(stall = ref false) () =
+  let c2r, c2r_push = Lwt_stream.create () and r2c, r2c_push = Lwt_stream.create () in
+  let write s = if !stall then fst (Lwt.wait ()) else (c2r_push (Some s); Lwt.return_unit) in
+  let flow =
+    { T.Io.read = (fun () -> let* d = Lwt_stream.get r2c in let* () = Lwt.pause () in Lwt.return d);
+      write; close = (fun () -> r2c_push None; Lwt.return_unit); peer_cert_der = None }
+  in
+  let r =
+    { circs = Hashtbl.create 7; to_client = (fun s -> r2c_push (Some s)); creates = 0; destroys = 0; begins = 0;
+      ends_from_client = 0; data_from_client = 0; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
+      begins_per_circ = Hashtbl.create 7; fill = 0; sent_cells = Hashtbl.create 7; fill_end = false; last_begin = None; serve = (fun ~hop:_ _ -> None); dir_requests = [];
+      trickle = None; error_status = "HTTP/1.0 404 Not found" }
+  in
+  let buf = ref "" in
+  let rec loop () =
+    let* d = Lwt_stream.get c2r in
+    let* () = Lwt.pause () in
+    match d with
+    | None -> Lwt.return_unit
+    | Some d ->
+        buf := !buf ^ d;
+        let rec cells off =
+          match T.Cell.decode ~circid_len:4 !buf off with
+          | Some (c, off') -> on_cell r c; cells off'
+          | None -> buf := String.sub !buf off (String.length !buf - off)
+        in
+        cells 0;
+        loop ()
+  in
+  Lwt.async loop;
+  (flow, r)
+
+(* Each relay's microdescriptor text; its digest is the real SHA-256, so the
+   client keeps what the mock serves. *)
+let b64 = Base64.encode_string ~pad:false
+let md_text i = Printf.sprintf "onion-key\nntor-onion-key %s\nid ed25519 %s\np accept 1-65535\n" (b64 b_pub) (b64 (T.Crypto.sha256 (string_of_int i)))
+let md_texts : (string, string) Hashtbl.t = Hashtbl.create 64 (* digest -> text *)
+
+let relay_rec i flags =
+  let text = md_text i in
+  let digest = T.Crypto.sha256 text in
+  Hashtbl.replace md_texts digest text;
+  { T.Netdoc.nickname = Printf.sprintf "r%d" i; rsa_id = Printf.sprintf "%020d" i;
+    ip = Ipaddr.V4.of_string_exn (Printf.sprintf "%d.%d.%d.1" (10 + (i mod 200)) (i / 200) (i mod 256)); or_port = 9001;
+    dir_port = 0; flags = [ "Running"; "Valid"; "Fast" ] @ flags; bw = 1000; md_digest = digest }
+
+let md_of_relay (r : T.Netdoc.relay) =
+  match T.Netdoc.parse_microdescs (Hashtbl.find md_texts r.md_digest) with
+  | [ m ] -> m
+  | _ -> failwith "mock microdescriptor"
+
+(* guard r1 (the client's), [guards] more guards from r500, [middles]
+   middles from r2, five exits r1000-r1004 *)
+let relays ?(guards = 0) ?(middles = 5) () =
+  let gf = [ "Guard"; "Stable"; "V2Dir" ] in
+  Array.of_list
+    ((relay_rec 1 gf :: List.init guards (fun i -> relay_rec (500 + i) gf))
+    @ List.init middles (fun i -> relay_rec (2 + i) [ "V2Dir" ])
+    @ List.init 5 (fun i -> relay_rec (1000 + i) [ "Exit"; "V2Dir" ]))
+
+(* serve /tor/micro/d/<digests> from [md_texts] (what an honest cache does) *)
+let serve_mds ?(withhold = fun _ -> false) path =
+  let pre = "/tor/micro/d/" in
+  if not (T.Wire.starts_with ~prefix:pre path) then None
+  else
+    let ds = String.split_on_char '-' (String.sub path (String.length pre) (String.length path - String.length pre)) in
+    Some
+      (String.concat ""
+         (List.filter_map
+            (fun d ->
+              let d = T.Wire.b64_decode d in
+              if withhold d then None else Hashtbl.find_opt md_texts d)
+            ds))
+
+let consensus_of relays =
+  let now = now () in
+  { T.Netdoc.valid_after = now -. 60.; fresh_until = now +. 3600.; valid_until = now +. 7200.; relays; weights = [];
+    params = []; digest_sha256 = ""; digest_sha1 = ""; signatures = [] }

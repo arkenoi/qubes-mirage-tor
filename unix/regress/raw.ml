@@ -1,0 +1,91 @@
+(* A raw "attacker qube" for the terminating TCP stack: hand-made TCP
+   segments straight into Term.tcp_input, as clients.ml does with what comes
+   off the vif, and every segment the stack sends back recorded. *)
+
+let gw = Ipaddr.V4.of_string_exn "10.137.0.99"
+let cli_ip = Ipaddr.V4.of_string_exn "10.137.0.50"
+
+type out = { flags : int; seq : int32; ack : int32; win : int; data : string }
+
+let fin = 0x01 and syn = 0x02 and rst = 0x04 and psh = 0x08 and ack = 0x10
+
+type t = {
+  ctx : Term.ctx;
+  tcp : Term.TT.t;
+  listening : (int, unit) Hashtbl.t;
+  sent : (int, out list) Hashtbl.t; (* client port -> what the stack sent it, newest first *)
+  mutable dst : Ipaddr.V4.t; (* address the client dials *)
+  mutable dport : int;
+}
+
+let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) () =
+  let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
+  let tcp = Lwt_main.run (Term.TT.connect term) in
+  let ctx = Term.make_ctx ~gw ~tor ~now:Mock.now ~sleep:Mock.sleep in
+  let t = { ctx; tcp; listening = Hashtbl.create 4; sent = Hashtbl.create 64; dst; dport } in
+  term.lookup <-
+    (fun _ ->
+      Some
+        (fun fill ->
+          let buf = Cstruct.create 2048 in
+          let n = fill buf in
+          let s = Cstruct.shift buf 20 in
+          let hl = (Cstruct.get_uint8 s 12 lsr 4) * 4 in
+          let o =
+            { flags = Cstruct.get_uint8 s 13; seq = Cstruct.BE.get_uint32 s 4; ack = Cstruct.BE.get_uint32 s 8;
+              win = Cstruct.BE.get_uint16 s 14; data = Cstruct.to_string (Cstruct.sub s hl (n - 20 - hl)) }
+          in
+          let port = Cstruct.BE.get_uint16 s 2 in
+          Hashtbl.replace t.sent port (o :: Option.value ~default:[] (Hashtbl.find_opt t.sent port));
+          Lwt.return_unit));
+  t
+
+let outs t port = Option.value ~default:[] (Hashtbl.find_opt t.sent port)
+let last t port = match outs t port with o :: _ -> Some o | [] -> None
+let any t port f = List.exists f (outs t port)
+
+(* the server's ISN, from its SYN-ACK *)
+let isn t port =
+  match List.find_opt (fun o -> o.flags land syn <> 0) (outs t port) with
+  | Some o -> o.seq
+  | None -> failwith (Printf.sprintf "no SYN-ACK for port %d" port)
+
+let c0 = 1000l (* every raw client starts its sequence here *)
+
+(* one segment from the client, handled like a netback frame (its own thread) *)
+let pending = ref [] (* tcp_input threads still running, when [track] *)
+
+let seg ?(track = false) ?(on_flow : (Term.TT.flow -> unit Lwt.t) option) t ~sport ~seq ~ack:a ~flags ?(win = 65535) ?(opts = "") data =
+  let hl = 20 + String.length opts in
+  let frame = Cstruct.create (34 + hl + String.length data) in
+  let s = Cstruct.shift frame 34 in
+  Cstruct.BE.set_uint16 s 0 sport;
+  Cstruct.BE.set_uint16 s 2 t.dport;
+  Cstruct.BE.set_uint32 s 4 seq;
+  Cstruct.BE.set_uint32 s 8 a;
+  Cstruct.set_uint8 s 12 ((hl / 4) lsl 4);
+  Cstruct.set_uint8 s 13 flags;
+  Cstruct.BE.set_uint16 s 14 win;
+  Cstruct.blit_from_string opts 0 s 20 (String.length opts);
+  Cstruct.blit_from_string data 0 s hl (String.length data);
+  let on_flow = match on_flow with Some f -> f | None -> Term.on_flow t.ctx in
+  let p = Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx) t.tcp t.listening ~on_flow ~src:cli_ip ~dst:t.dst s in
+  if track then pending := p :: !pending;
+  Lwt.async (fun () -> p)
+
+let settle s = Lwt_main.run (Lwt_unix.sleep s)
+
+(* MSS 1460, window scale 3 (as Linux), so the stack may offer a scaled window *)
+let syn_opts = "\002\004\005\180\001\003\003\003"
+
+(* SYN, wait for the SYN-ACK, ACK it: true if the handshake completed *)
+let handshake ?on_flow ?(win = 65535) t ~sport =
+  seg ?on_flow t ~sport ~seq:c0 ~ack:0l ~flags:syn ~opts:syn_opts "";
+  settle 0.05;
+  match List.find_opt (fun o -> o.flags land syn <> 0) (outs t sport) with
+  | None -> false
+  | Some o ->
+      seg ?on_flow t ~sport ~seq:(Int32.succ c0) ~ack:(Int32.succ o.seq) ~flags:ack ~win "";
+      true
+
+let channels t = Term.TT.num_open_channels t.tcp

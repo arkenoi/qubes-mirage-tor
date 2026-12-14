@@ -1,0 +1,5 @@
+; mirage-sleep for the regression tests: time runs TIME_SCALE times faster
+(library
+ (name fastsleep)
+ (implements mirage-sleep)
+ (libraries lwt.unix duration))

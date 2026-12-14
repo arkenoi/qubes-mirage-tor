@@ -1,0 +1,546 @@
+(* Regression checks for the findings of the Mythos recheck of
+   fix/mythos-audit (2026-12-14), built from the recheck's proofs of concept.
+   Each check runs in its own process with its own time scale (the TCP
+   stack's timers run TIME_SCALE times faster, see fastclock/).
+
+     regress            every check
+     regress NAME ...   only these
+     regress list       the names *)
+
+open Lwt.Syntax
+module T = Tor
+module R = T.Cell.Relay
+
+let failed = ref 0
+
+let check name ok fmt =
+  Printf.ksprintf
+    (fun s ->
+      Printf.printf "%s %s: %s\n%!" (if ok then "PASS" else "FAIL") name s;
+      if not ok then incr failed)
+    fmt
+
+let outcome p = Lwt.catch (fun () -> let* _ = p in Lwt.return "ok") (fun e -> Lwt.return (Printexc.to_string e))
+
+let tally l =
+  let h = Hashtbl.create 7 in
+  List.iter (fun s -> Hashtbl.replace h s (1 + Option.value ~default:0 (Hashtbl.find_opt h s))) l;
+  String.concat "; " (Hashtbl.fold (fun k v acc -> Printf.sprintf "%d x %s" v k :: acc) h [])
+
+let count p l = List.length (List.filter p l)
+let state p = match Lwt.state p with Lwt.Return s -> s | Lwt.Fail e -> Printexc.to_string e | Lwt.Sleep -> "STILL PENDING"
+
+(* wait [secs] of the code's time *)
+let wait secs = Lwt_unix.sleep (secs /. Mock.scale ())
+let run_wait secs = Lwt_main.run (wait secs)
+
+let contains s sub =
+  let ls = String.length sub and n = String.length s in
+  let rec go i = i + ls <= n && (String.sub s i ls = sub || go (i + 1)) in
+  go 0
+
+(* ---------- the terminating TCP stack, raw segments ---------- *)
+
+let hello = "\005\001\000"
+let req = "\005\001\000\003\009localhost\000\080"
+
+(* RTV1 (and T2): SOCKS clients that advertise a zero window, or never
+   acknowledge what we send. Tor is not ready, so no Tor is involved. *)
+let socks_stuck () =
+  let t = Raw.create () in
+  let a = List.init 20 (fun i -> 30000 + i) and b = List.init 20 (fun i -> 31000 + i) in
+  List.iter (fun p -> ignore (Raw.handshake t ~sport:p)) (a @ b);
+  Raw.settle 0.2;
+  (* A: one segment: ACK, window 0, the 3-byte greeting *)
+  List.iter (fun p -> Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t p)) ~flags:(Raw.ack lor Raw.psh) ~win:0 hello) a;
+  (* B: greeting and request, never acknowledging the method reply *)
+  List.iter (fun p -> Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t p)) ~flags:(Raw.ack lor Raw.psh) hello) b;
+  Raw.settle 0.2;
+  List.iter (fun p -> Raw.seg t ~sport:p ~seq:(Int32.add Raw.c0 4l) ~ack:(Int32.succ (Raw.isn t p)) ~flags:(Raw.ack lor Raw.psh) req) b;
+  Raw.settle 0.2;
+  let held = t.ctx.n_flows in
+  run_wait (Term.socks_timeout +. 90.);
+  check "socks_stuck" (t.ctx.n_flows = 0 && Raw.channels t = 0)
+    "40 stuck SOCKS clients held %d flow slots; %.0f s later: %d flow slots, %d connections in the TCP stack" held
+    (Term.socks_timeout +. 90.) t.ctx.n_flows (Raw.channels t)
+
+let fake_ready : T.Client.t Lwt.t = Lwt.return (Obj.magic 0 : T.Client.t) (* never touched on these paths *)
+
+(* RT1: a refused connection must be reset and gone, not FIN-and-forget *)
+let refused () =
+  let t = Raw.create ~tor:fake_ready ~dst:(Ipaddr.V4.of_string_exn "10.0.0.1") ~dport:80 () in
+  ignore (Raw.handshake t ~sport:20001);
+  Raw.settle 0.3;
+  let reset = Raw.any t 20001 (fun o -> o.flags land Raw.rst <> 0) in
+  let finned = Raw.any t 20001 (fun o -> o.flags land Raw.fin <> 0) in
+  (* the client keeps the connection: data and ACKs *)
+  for i = 0 to 9 do
+    Raw.seg t ~sport:20001 ~seq:(Int32.add (Int32.succ Raw.c0) (Int32.of_int (i * 100))) ~ack:(Int32.add (Raw.isn t 20001) 2l)
+      ~flags:Raw.ack (String.make 100 'A')
+  done;
+  Raw.settle 0.3;
+  let gate = Raw.channels t in
+  (* not ready yet: the other refusal *)
+  let t2 = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  ignore (Raw.handshake t2 ~sport:20002);
+  Raw.settle 0.3;
+  let reset2 = Raw.any t2 20002 (fun o -> o.flags land Raw.rst <> 0) in
+  check "refused" (reset && reset2 && gate = 0 && Raw.channels t2 = 0)
+    "internal address: RST %b FIN %b, connections left in the stack %d; Tor not ready: RST %b, left %d" reset finned gate reset2
+    (Raw.channels t2)
+
+let never_reads _flow = fst (Lwt.wait ())
+
+let est ?(dport = 80) () =
+  let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport () in
+  if not (Raw.handshake ~on_flow:never_reads t ~sport:40000) then failwith "handshake";
+  Raw.settle 0.1;
+  t
+
+let acked t port = match Raw.last t port with Some o -> Int32.to_int (Int32.sub o.ack (Int32.succ Raw.c0)) | None -> 0
+
+(* RT1: 1-byte segments to a flow nobody reads: what the stack accepts *)
+let rx_tiny () =
+  let t = est () in
+  let n = 20000 in
+  for i = 0 to n - 1 do
+    Raw.seg ~on_flow:never_reads t ~sport:40000 ~seq:(Int32.add (Int32.succ Raw.c0) (Int32.of_int i)) ~ack:(Int32.succ (Raw.isn t 40000))
+      ~flags:Raw.ack "x";
+    if i mod 500 = 499 then Raw.settle 0.01
+  done;
+  Raw.settle 0.5;
+  let a = acked t 40000 in
+  check "rx_tiny" (a <= 1000) "%d one-byte segments to an unread flow: %d accepted (each costs ~190 bytes of memory)" n a
+
+(* RU1: out-of-order segments the stack keeps for one flow *)
+let ooo () =
+  let t = est () in
+  let k = 1000 in
+  for i = 0 to k - 1 do
+    Raw.seg ~on_flow:never_reads t ~sport:40000 ~seq:(Int32.add (Int32.add Raw.c0 2l) (Int32.of_int (10 * i)))
+      ~ack:(Int32.succ (Raw.isn t 40000)) ~flags:Raw.ack (String.make 10 'o');
+    if i mod 200 = 199 then Raw.settle 0.01
+  done;
+  Raw.settle 0.3;
+  (* fill the hole: the cumulative ACK shows how many were kept *)
+  Raw.seg ~on_flow:never_reads t ~sport:40000 ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t 40000)) ~flags:Raw.ack "h";
+  Raw.settle 0.3;
+  let kept = (acked t 40000 - 1) / 10 in
+  check "ooo" (kept <= 32) "%d out-of-order segments, then the missing byte: %d of them had been kept" k kept
+
+(* found while reading: once a flow's receive buffer is full, every further
+   valid segment (even a duplicate) parks a thread that holds its frame *)
+let rx_parked () =
+  let t = est () in
+  (* fill the receive buffer *)
+  for i = 0 to 299 do
+    Raw.seg ~on_flow:never_reads t ~sport:40000 ~seq:(Int32.add (Int32.succ Raw.c0) (Int32.of_int (i * 1400)))
+      ~ack:(Int32.succ (Raw.isn t 40000)) ~flags:Raw.ack (String.make 1400 'f')
+  done;
+  Raw.settle 0.5;
+  let a = acked t 40000 in
+  Gc.full_major ();
+  let w0 = (Gc.stat ()).live_words in
+  (* 20000 copies of the last acknowledged 1400 bytes (inside the window) *)
+  let last = Int32.add (Int32.succ Raw.c0) (Int32.of_int (a - 1400)) in
+  for i = 0 to 19999 do
+    Raw.seg ~track:true ~on_flow:never_reads t ~sport:40000 ~seq:last ~ack:(Int32.succ (Raw.isn t 40000)) ~flags:Raw.ack
+      (String.make 1400 'd');
+    if i mod 500 = 499 then Raw.settle 0.01
+  done;
+  Raw.settle 0.5;
+  Gc.full_major ();
+  let grown = ((Gc.stat ()).live_words - w0) * 8 / 1024 in
+  let parked = count (fun p -> Lwt.state p = Lwt.Sleep) !Raw.pending in
+  check "rx_parked" (parked < 100) "receive buffer full (%d bytes accepted), then 20000 duplicate segments: %d input threads parked, live heap +%d KB (frames are outside the heap)" a parked grown
+
+(* ---------- client qube <-> terminating stack, Tor through the mock ---------- *)
+
+let cut = ref false
+
+let wire deliver fill =
+  let buf = Cstruct.create 2048 in
+  let n = fill buf in
+  let pkt = Cstruct.sub buf 0 n in
+  if not !cut then (
+    match Ipv4_packet.Unmarshal.of_cstruct pkt with
+    | Error _ -> ()
+    | Ok (ip, payload) -> Lwt.async (fun () -> let* () = Lwt.pause () in deliver ~src:ip.Ipv4_packet.src ~dst:ip.dst payload));
+  Lwt.return_unit
+
+(* a client qube's stack wired to a terminating stack with [ctx] *)
+let pair ctx =
+  let srv_ip = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
+  let cli = { Term.Term_ip.gw = Raw.cli_ip; lookup = (fun _ -> None) } in
+  let* srv = Term.TT.connect srv_ip in
+  let* c = Term.TT.connect cli in
+  let listening = Hashtbl.create 4 in
+  cli.lookup <-
+    (fun _ -> Some (wire (fun ~src ~dst seg -> Term.tcp_input ~admit:(fun () -> Term.admit_syn ctx) srv listening ~on_flow:(Term.on_flow ctx) ~src ~dst seg)));
+  srv_ip.lookup <- (fun dst -> if Term.ip_eq dst Raw.cli_ip then Some (wire (fun ~src ~dst seg -> Term.TT.input c ~src ~dst seg)) else None);
+  Lwt.return (c, srv)
+
+(* a Tor client on the mock network and a terminating stack in front of it *)
+let tor_setup () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(Lwt.return tor) ~now:Mock.now ~sleep:Mock.sleep in
+  let c, _ = Lwt_main.run (pair ctx) in
+  (r, tor, ctx, c)
+
+let dial c port =
+  let* r = Term.TT.create_connection c (Ipaddr.V4.of_string_exn "93.184.216.34", port) in
+  match r with Ok f -> Lwt.return f | Error _ -> Lwt.fail_with "connect"
+
+let rec read_n f n got =
+  if got >= n then Lwt.return got
+  else
+    let* r = Term.TT.read f in
+    match r with Ok (`Data d) -> read_n f n (got + Cstruct.length d) | _ -> Lwt.return got
+
+(* RT2: the client qube vanishes in the middle of a download *)
+let vanish () =
+  let r, _, ctx, c = tor_setup () in
+  r.fill <- 500;
+  let got =
+    Lwt_main.run
+      (let* f = dial c 80 in
+       let* _ = Term.TT.write f (Cstruct.of_string "GET / HTTP/1.0\r\n\r\n") in
+       read_n f 100_000 0)
+  in
+  cut := true;
+  let held = ctx.n_flows in
+  run_wait 400.;
+  check "vanish" (ctx.n_flows = 0 && r.ends_from_client >= 1)
+    "client read %d bytes then vanished (%d flow held); 400 s later: %d flows, RELAY_END sent to the exit: %b" got held ctx.n_flows
+    (r.ends_from_client >= 1)
+
+(* T11 part 3: the exit ends the stream; the live client never reads, then writes *)
+let end_unread () =
+  let r, _, ctx, c = tor_setup () in
+  r.fill <- 2000 (* 1 MB: more than the client's TCP receive buffer *);
+  r.fill_end <- true;
+  Lwt_main.run
+    (let* f = dial c 80 in
+     let* _ = Term.TT.write f (Cstruct.of_string "GET / HTTP/1.0\r\n\r\n") in
+     let* () = wait 5. in
+     let* _ = Term.TT.write f (Cstruct.of_string "more from the client") in
+     Lwt.return_unit);
+  run_wait 600.;
+  check "end_unread" (ctx.n_flows = 0) "exit sends 1 MB and END, the live client never reads: %d flows held 600 s later" ctx.n_flows
+
+(* RT5: the client's vif goes away while it has an idle connection *)
+let drop_client () =
+  let r, _, ctx, c = tor_setup () in
+  Lwt_main.run
+    (let* f = dial c 22 in
+     let* _ = Term.TT.write f (Cstruct.of_string "SSH-2.0-x\r\n") in
+     wait 2.);
+  let before = ctx.n_flows in
+  cut := true;
+  Lwt_main.run (Term.drop_client ctx Raw.cli_ip);
+  run_wait 10.;
+  check "drop_client" (ctx.n_flows = 0 && r.ends_from_client >= 1)
+    "%d flow before; 10 s after drop_client: %d flows, RELAY_END sent: %b" before ctx.n_flows (r.ends_from_client >= 1)
+
+(* ---------- the TCP stack alone ---------- *)
+
+(* RP1 at the TCP level: writes blocked when the network goes away must
+   return once the stack gives the connection up, and the reader see EOF *)
+let tcp_outage () =
+  let drop = ref false in
+  let wire deliver fill =
+    let buf = Cstruct.create 2048 in
+    let n = fill buf in
+    if not !drop then (
+      match Ipv4_packet.Unmarshal.of_cstruct (Cstruct.sub buf 0 n) with
+      | Error _ -> ()
+      | Ok (ip, p) -> Lwt.async (fun () -> let* () = Lwt.pause () in deliver ~src:ip.Ipv4_packet.src ~dst:ip.dst p));
+    Lwt.return_unit
+  in
+  let srv_ip = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
+  let cli = { Term.Term_ip.gw = Raw.cli_ip; lookup = (fun _ -> None) } in
+  let srv = Lwt_main.run (Term.TT.connect srv_ip) and c = Lwt_main.run (Term.TT.connect cli) in
+  let listening = Hashtbl.create 4 in
+  let on_flow f = let rec go () = let* r = Term.TT.read f in match r with Ok (`Data _) -> go () | _ -> Lwt.return_unit in go () in
+  cli.lookup <- (fun _ -> Some (wire (fun ~src ~dst seg -> Term.tcp_input srv listening ~on_flow ~src ~dst seg)));
+  srv_ip.lookup <- (fun dst -> if Term.ip_eq dst Raw.cli_ip then Some (wire (fun ~src ~dst seg -> Term.TT.input c ~src ~dst seg)) else None);
+  let f =
+    Lwt_main.run
+      (let* r = Term.TT.create_connection c (Ipaddr.V4.of_string_exn "1.2.3.4", 443) in
+       match r with Ok f -> Lwt.return f | Error _ -> Lwt.fail_with "connect")
+  in
+  ignore (Lwt_main.run (Term.TT.write f (Cstruct.of_string (String.make 5000 'a'))));
+  Raw.settle 0.2;
+  drop := true;
+  let reader = Term.TT.read f in
+  let writes = List.init 200 (fun _ -> Term.TT.write f (Cstruct.of_string (String.make 514 'c'))) in
+  run_wait 400.;
+  let returned = count (fun w -> Lwt.state w <> Lwt.Sleep) writes in
+  check "tcp_outage" (returned = 200 && Lwt.state reader <> Lwt.Sleep)
+    "network gone during an upload; 400 s later: %d of 200 writes returned, reader %s" returned
+    (if Lwt.state reader = Lwt.Sleep then "still blocked" else "woken")
+
+(* ---------- the circuit pool (client.ml) on the mock network ---------- *)
+
+let connect ?(iso = "10.137.0.5/443") ?(port = 443) t = T.Client.connect t ~isolation:iso ~host:"example.com" ~port ()
+
+(* RP1: a guard-link write that never returns *)
+let stall_write () =
+  let stall = ref false in
+  let flow, _ = Mock.mk_link ~stall () in
+  let chan = Compat.mk_chan flow in
+  let t = Compat.mk_client ~chan () in
+  let first = Lwt_main.run (outcome (connect ~iso:"x/1" ~port:1 t)) in
+  stall := true;
+  let ps = List.init 40 (fun i -> outcome (connect ~iso:(Printf.sprintf "k/%d" i) ~port:(100 + i) t)) in
+  run_wait 600.;
+  (* the link is replaced by a healthy one *)
+  if T.Channel.alive chan then T.Channel.close chan "replaced";
+  let flow2, _ = Mock.mk_link () in
+  t.guard_chan <- Some (Compat.mk_chan flow2);
+  run_wait 120.;
+  let one = Lwt_main.run (Lwt.pick [ outcome (connect ~iso:"y/2" ~port:2 t); (let* () = wait 300. in Lwt.return "STILL PENDING") ]) in
+  check "stall_write" (one = "ok" && t.building = 0 && t.waiting = 0)
+    "before: %s; 40 connects during the stall: %s; after a healthy link: building=%d waiting=%d, a new connect: %s" first
+    (tally (List.map state ps)) t.building t.waiting one
+
+(* RP2: a failed link handshake whose close never returns *)
+let close_hang () =
+  let net =
+    { Mock.net with
+      T.Io.connect_tls =
+        (fun _ _ ->
+          Lwt.return
+            (Ok { T.Io.read = (fun () -> fst (Lwt.wait ())); write = (fun _ -> Lwt.return_unit);
+                  close = (fun () -> fst (Lwt.wait ())); peer_cert_der = Some "x" })) }
+  in
+  let t = Compat.mk_client ~net () in
+  let ps = List.init 10 (fun i -> outcome (connect ~iso:(Printf.sprintf "k/%d" i) ~port:(100 + i) t)) in
+  run_wait 600.;
+  check "close_hang" (not (Lwt_mutex.is_locked t.chan_lock))
+    "link handshakes time out and close() never returns; 600 s later: chan_lock held=%b, connects: %s"
+    (Lwt_mutex.is_locked t.chan_lock) (tally (List.map state ps))
+
+(* RP3: streams the exit has ENDed, with 250 KB queued, never read *)
+let ended_uncounted () =
+  let flow, r = Mock.mk_link () in
+  r.fill <- 500;
+  r.fill_end <- true;
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let held = ref [] in
+  let rs =
+    Lwt_main.run
+      (Lwt_list.map_s
+         (fun _ ->
+           Lwt.catch
+             (fun () -> let* s = connect t in let* () = Lwt.pause () in held := s :: !held; Lwt.return "ok")
+             (fun e -> Lwt.return (Printexc.to_string e)))
+         (List.init 512 Fun.id))
+  in
+  Raw.settle 0.5;
+  let queued = List.fold_left (fun a (s : T.Circuit.stream) -> a + Queue.fold (fun n d -> n + String.length d) 0 s.data) 0 !held in
+  check "ended_uncounted" (queued <= 16 lsl 20)
+    "512 connections, each answered with 250 KB and END, none read: %s; %d MB queued" (tally rs) (queued lsr 20)
+
+(* RP4/RT3: connections that arrive while their circuit is being built *)
+let cap_during_build () =
+  let flow, _ = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let rs = Lwt_main.run (Lwt.all (List.init 400 (fun _ -> outcome (connect t)))) in
+  check "cap_during_build" (count (( = ) "ok") rs <= T.Client.max_streams)
+    "400 concurrent connects on an empty pool: %s (max_streams %d)" (tally rs) T.Client.max_streams
+
+(* RP5: the guard link dies; the streams' holders notice; new connects work *)
+let dead_streams () =
+  let flow, _ = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let t = Compat.mk_client ~chan () in
+  let holders =
+    Lwt_main.run
+      (Lwt_list.map_s
+         (fun _ ->
+           let* s = connect t in
+           (* like a splice: read until the stream fails, then let go *)
+           let rec rd () = let* d = T.Circuit.read s in match d with Some _ -> rd () | None -> Lwt.return_unit in
+           Lwt.return (Lwt.catch rd (fun _ -> T.Circuit.close s)))
+         (List.init T.Client.max_streams Fun.id))
+  in
+  T.Channel.close chan "link lost";
+  let flow2, _ = Mock.mk_link () in
+  t.guard_chan <- Some (Compat.mk_chan flow2);
+  Raw.settle 0.2;
+  let one = Lwt_main.run (outcome (connect ~iso:"b/80" ~port:80 t)) in
+  check "dead_streams" (one = "ok") "%d streams held by readers, the link dies (holders done: %d), a new connect: %s"
+    T.Client.max_streams (count (fun p -> Lwt.state p <> Lwt.Sleep) holders) one
+
+(* T6/P5: with every circuit carrying a stream, a new key must be refused
+   before a circuit is built for it *)
+let room_before_build () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let held = Lwt_main.run (Lwt_list.map_s (fun i -> outcome (connect ~iso:(Printf.sprintf "10.137.0.5:1:%d:0:" i) t)) (List.init T.Client.max_circuits Fun.id)) in
+  let c0 = r.creates in
+  let v = Lwt_main.run (outcome (connect ~iso:"victim/80" ~port:80 t)) in
+  check "room_before_build" (r.creates = c0)
+    "%d keys held (%s); a new key: %s; circuits built for it and thrown away: %d" T.Client.max_circuits (tally held) v (r.creates - c0)
+
+(* RP6: a DATA writer cancelled while queued on the channel lock *)
+let cancelled_writer () =
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  r.serve <- (fun ~hop:_ _ -> Some "");
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  let s = Lwt_main.run (T.Circuit.begin_dir c) in
+  Lwt_main.run (Lwt_mutex.lock chan.wlock);
+  let w = T.Circuit.write s "hello" in
+  Lwt.cancel w;
+  Lwt_mutex.unlock chan.wlock;
+  Raw.settle 0.1;
+  check "cancelled_writer" (s.package = T.Circuit.stream_window && c.cpackage = T.Circuit.circ_window)
+    "write cancelled on the lock: stream window %d/%d, circuit window %d/%d" s.package T.Circuit.stream_window c.cpackage
+    T.Circuit.circ_window
+
+(* D-P12: END reasons C tor retries on another circuit *)
+let end_reasons () =
+  let results =
+    List.map
+      (fun (reason, name) ->
+        let flow, r = Mock.mk_link () in
+        let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+        (* the first circuit's exit refuses; the next one connects *)
+        let first = ref None in
+        r.on_begin <- (fun ~circ ~n:_ -> if !first = None || !first = Some circ then (first := Some circ; `End reason) else `Connected);
+        (name, Lwt_main.run (outcome (connect ~port:443 t))))
+      [ (1, "MISC"); (2, "RESOLVEFAILED"); (4, "EXITPOLICY"); (7, "TIMEOUT"); (8, "NOROUTE"); (9, "HIBERNATING"); (11, "RESOURCELIMIT") ]
+  in
+  check "end_reasons" (List.for_all (fun (_, o) -> o = "ok") results) "%s"
+    (String.concat ", " (List.map (fun (n, o) -> n ^ ": " ^ o) results))
+
+(* ---------- directory documents ---------- *)
+
+let top_heap_mb () = float_of_int ((Gc.quick_stat ()).top_heap_words * 8) /. 1048576.
+
+let heap_growth f =
+  Gc.full_major ();
+  let h0 = top_heap_mb () in
+  let r = try ignore (f ()); "returned" with Failure m -> "Failure: " ^ m | e -> Printexc.to_string e in
+  (top_heap_mb () -. h0, r)
+
+(* RU2/RD2: a consensus reply of newlines, through what the client does
+   before any signature is checked *)
+let dir_newlines () =
+  let doc = "network-status-version 3 microdesc\n" ^ String.make (2 lsl 20) '\n' ^ "\ndirectory-signature " in
+  let grown, r = heap_growth (fun () -> T.Netdoc.parse_consensus doc) in
+  check "dir_newlines" (grown < 16.) "2 MB of newlines as a consensus: heap +%.0f MB (%s)" grown r
+
+let dir_md_newlines () =
+  let doc = "onion-key\n" ^ String.make (2 lsl 20) '\n' in
+  let grown, r = heap_growth (fun () -> T.Netdoc.parse_microdescs doc) in
+  check "dir_md_newlines" (grown < 16.) "2 MB of newlines as microdescriptors: heap +%.0f MB (%s)" grown r
+
+(* RD3: certificate replies are parsed in quadratic time *)
+let dir_certs_time () =
+  let k = "dir-key-certificate-version" in
+  let n = 100_000 in
+  let doc = String.concat "" (List.init (n / 2 / String.length k) (fun _ -> k)) ^ String.make (n / 2) '\n' ^ "\ndir-key-certification\n" in
+  let t0 = Unix.gettimeofday () in
+  ignore (try T.Netdoc.parse_authority_certs doc with _ -> []);
+  let dt = Unix.gettimeofday () -. t0 in
+  check "dir_certs_time" (dt < 0.5) "a crafted 100 KB certificate reply took %.2f s to parse" dt
+
+(* RD6: a directory's error reply must not reach our status text *)
+let dir_error_text () =
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  let evil = "guard=" ^ String.make 40 'A' in
+  r.serve <- (fun ~hop:_ _ -> None);
+  r.error_status <- "HTTP/1.0 503 " ^ evil;
+  let msg =
+    Lwt_main.run
+      (Lwt.catch
+         (fun () -> let* _ = T.Client.http_get c "/tor/status-vote/current/consensus-microdesc" in Lwt.return "no error")
+         (fun e -> Lwt.return (Printexc.to_string e)))
+  in
+  check "dir_error_text" (not (contains msg "guard=")) "a 503 reply whose reason phrase is %S becomes the error %S" evil msg
+
+(* RDV1: a guard that trickles every microdescriptor batch *)
+let dir_trickle () =
+  let flow, r = Mock.mk_link () in
+  let relays = Mock.relays ~middles:1200 () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) ~relays ~have:(fun _ -> false) () in
+  r.serve <- (fun ~hop:_ p -> Mock.serve_mds p);
+  r.trickle <- Some 29.;
+  let t0 = Mock.now () in
+  Lwt_main.run (T.Client.update_mds t);
+  let took = Mock.now () -. t0 in
+  check "dir_trickle" (took < 200.) "3 batches, each trickled one byte every 29 s: the round took %.0f s" took
+
+(* RD5: ready without the guard's own microdescriptor *)
+let guard_md () =
+  let flow, _ = Mock.mk_link () in
+  let relays = Mock.relays ~guards:4 () in
+  let g = relays.(0) in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) ~relays ~have:(fun r -> r.rsa_id <> g.rsa_id) () in
+  let st = T.Client.status t in
+  check "guard_md" (not (String.starts_with ~prefix:"ready" st)) "the guard's microdescriptor is missing; status: %s" st
+
+(* RD1: an unreachable guard *)
+let guard_down () =
+  let t = Compat.mk_client () in
+  let rs = Lwt_main.run (Lwt_list.map_s (fun i -> outcome (connect ~iso:(Printf.sprintf "k/%d" i) ~port:(100 + i) t)) [ 1; 2; 3 ]) in
+  let st = T.Client.status t in
+  check "guard_down" (not (String.starts_with ~prefix:"ready" st)) "three connects fail (%s); status: %s" (tally rs) st
+
+(* RD4/D-P2: the guard withholds two exits' microdescriptors *)
+let md_withheld () =
+  let flow, r = Mock.mk_link () in
+  let relays = Mock.relays ~middles:20 () in
+  let hidden (x : T.Netdoc.relay) = x.nickname = "r1004" in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) ~relays ~have:(fun x -> not (hidden x)) () in
+  (* the guard (hop 0) withholds them; other directory caches serve them *)
+  r.serve <-
+    (fun ~hop p -> if hop = 0 then Mock.serve_mds ~withhold:(fun d -> Array.exists (fun x -> hidden x && x.T.Netdoc.md_digest = d) relays) p else Mock.serve_mds p);
+  let st0 = T.Client.status t in
+  Lwt_main.run (T.Client.ensure_mds t);
+  Raw.settle 0.3;
+  let have = Array.for_all (fun (x : T.Netdoc.relay) -> Hashtbl.mem t.mds x.md_digest) relays in
+  check "md_withheld" have "one of five exits withheld by the guard (status before: %s); after the janitor's fetch, all held: %b"
+    (String.sub st0 0 (min 40 (String.length st0))) have
+
+(* ---------- driver ---------- *)
+
+let tests =
+  [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
+    ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 30., end_unread); ("drop_client", 5., drop_client);
+    ("tcp_outage", 20., tcp_outage); ("stall_write", 100., stall_write); ("close_hang", 100., close_hang);
+    ("ended_uncounted", 1., ended_uncounted); ("cap_during_build", 1., cap_during_build); ("dead_streams", 1., dead_streams);
+    ("room_before_build", 1., room_before_build); ("cancelled_writer", 1., cancelled_writer); ("end_reasons", 1., end_reasons);
+    ("dir_newlines", 1., dir_newlines); ("dir_md_newlines", 1., dir_md_newlines); ("dir_certs_time", 1., dir_certs_time);
+    ("dir_error_text", 1., dir_error_text); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
+    ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld) ]
+
+let () =
+  Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
+  match Array.to_list Sys.argv with
+  | [ _; "list" ] -> List.iter (fun (n, _, _) -> print_endline n) tests
+  | [ _; name ] when Sys.getenv_opt "REGRESS_CHILD" = Some "1" ->
+      let _, scale, f = List.find (fun (n, _, _) -> n = name) tests in
+      Unix.putenv "TIME_SCALE" (string_of_float scale);
+      (try f () with e -> check name false "exception %s" (Printexc.to_string e));
+      exit (if !failed > 0 then 1 else 0)
+  | _ :: names ->
+      let names = if names = [] then List.map (fun (n, _, _) -> n) tests else names in
+      Unix.putenv "REGRESS_CHILD" "1";
+      let bad =
+        List.filter
+          (fun n ->
+            let pid = Unix.create_process Sys.executable_name [| Sys.executable_name; n |] Unix.stdin Unix.stdout Unix.stderr in
+            match snd (Unix.waitpid [] pid) with Unix.WEXITED 0 -> false | _ -> true)
+          names
+      in
+      Printf.printf "%d of %d checks failed%s\n" (List.length bad) (List.length names)
+        (if bad = [] then "" else ": " ^ String.concat " " bad);
+      exit (if bad = [] then 0 else 1)
+  | [] -> ()

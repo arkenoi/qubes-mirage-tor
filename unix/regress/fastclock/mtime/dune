@@ -1,0 +1,5 @@
+; mirage-mtime for the regression tests: the monotonic clock runs TIME_SCALE times faster
+(library
+ (name fastmtime)
+ (implements mirage-mtime)
+ (libraries mtime.clock.os))
