@@ -1,10 +1,17 @@
-# Regenerate the packed Tor client before every build. This file is included
-# before the generated rules, so keep "all" the default goal and make the
-# generated "build" (a double-colon rule) run after this one.
+# Regenerate the packed Tor client and patch mirage-tcpip before every
+# build. This file is included before the generated rules, so keep "all"
+# the default goal and make the generated "build" (a double-colon rule) run
+# after this one.
 .DEFAULT_GOAL := all
 
-build:: tor.ml
+build:: tor.ml tcpip-patched
 	@:
 
 tor.ml: $(wildcard ../tor/*.ml) ../scripts/pack-tor.sh
 	../scripts/pack-tor.sh tor.ml
+
+# `make pull` fetches mirage-tcpip unpatched; see ../patches/.
+.PHONY: tcpip-patched
+tcpip-patched:
+	@if [ -d duniverse/mirage-tcpip ]; then ../scripts/patch-tcpip.sh duniverse/mirage-tcpip; \
+	else echo "no duniverse/mirage-tcpip: run make pull first" >&2; exit 1; fi

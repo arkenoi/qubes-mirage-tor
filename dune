@@ -1,1 +1,5 @@
-(dirs tor unix)
+(dirs tor unix vendor)
+
+; vendor/mirage-tcpip: mirage-tcpip 9.0.1 with patches/mirage-tcpip-9.0.1.patch
+; applied (scripts/vendor-tcpip.sh); it shadows the installed tcpip.
+(vendored_dirs vendor)
