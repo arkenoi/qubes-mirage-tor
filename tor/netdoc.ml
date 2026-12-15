@@ -346,6 +346,7 @@ type microdesc = {
   ntor_key : string; (* 32 bytes *)
   ed_id : string option;
   policy : [ `Accept of portrange list | `Reject of portrange list ];
+  policy6 : [ `Accept of portrange list | `Reject of portrange list ]; (* "p6"; none: no IPv6 exit *)
   family : string list; (* "family": $FINGERPRINTs and nicknames *)
   family_ids : string list; (* "family-ids": shared family keys, e.g. "ed25519:..." *)
 }
@@ -358,9 +359,15 @@ let parse_ports s =
       | None -> let n = int_of_string p in (n, n))
     (String.split_on_char ',' s)
 
-let policy_allows md port =
+let allows policy port =
   let inr = List.exists (fun (a, b) -> port >= a && port <= b) in
-  match md.policy with `Accept l -> inr l | `Reject l -> not (inr l)
+  match policy with `Accept l -> inr l | `Reject l -> not (inr l)
+
+let policy_allows md port = allows md.policy port
+
+(* the exit connects to IPv6 addresses on [port] (C tor's check before it
+   tells an exit that IPv6 is fine) *)
+let policy6_allows md port = allows md.policy6 port
 
 (* Split concatenated microdescriptors: each begins with a line
    "onion-key". A slice is parsed only if its SHA-256 is [wanted] (a digest
@@ -375,18 +382,21 @@ let parse_microdescs ?(wanted = fun _ -> true) text =
   let parse a b =
     let t = String.sub text a (b - a) in
     try
-      let ntor = ref "" and ed = ref None and pol = ref (`Reject [ (1, 65535) ]) and fam = ref [] and fids = ref [] in
+      let ntor = ref "" and ed = ref None and pol = ref (`Reject [ (1, 65535) ]) and pol6 = ref (`Reject [ (1, 65535) ]) in
+      let fam = ref [] and fids = ref [] in
       iter_lines t (fun l ->
           match words l with
           | [ "ntor-onion-key"; k ] -> ntor := Wire.b64_decode k
           | [ "id"; "ed25519"; k ] -> ed := Some (Wire.b64_decode k)
           | [ "p"; "accept"; ps ] -> pol := `Accept (parse_ports ps)
           | [ "p"; "reject"; ps ] -> pol := `Reject (parse_ports ps)
+          | [ "p6"; "accept"; ps ] -> pol6 := `Accept (parse_ports ps)
+          | [ "p6"; "reject"; ps ] -> pol6 := `Reject (parse_ports ps)
           | "family" :: f -> fam := f
           | "family-ids" :: ids -> fids := ids
           | _ -> ());
       if String.length !ntor <> 32 then None
-      else Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; family = !fam; family_ids = !fids }
+      else Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; policy6 = !pol6; family = !fam; family_ids = !fids }
     with _ -> None
   in
   let rec go from acc =

@@ -479,6 +479,8 @@ type ctx = {
   mutable next_flow : int;
   syn : bucket;
   client_syn : (Ipaddr.V4.t, bucket) Hashtbl.t; (* each client's share of [syn] *)
+  client_gen : (Ipaddr.V4.t, int) Hashtbl.t; (* which attachment of a qube this address is now: see [client_id] *)
+  mutable next_gen : int;
   mutable log_window : float;
   mutable log_count : int;
   mutable suppressed : int;
@@ -489,6 +491,7 @@ let make_ctx ?(max_flows = max_flows) ?(memory = fun () -> `Ok) ?mono ~gw ~tor ~
   { gw; tor; automap = Automap.create ~now:mono (); now; mono; sleep; n_streams = 0; n_flows = 0; max_flows; memory;
     flows = Hashtbl.create 64; client_flows = Hashtbl.create 7; next_flow = 0;
     syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = mono () }; client_syn = Hashtbl.create 7;
+    client_gen = Hashtbl.create 7; next_gen = 1;
     log_window = mono (); log_count = 0; suppressed = 0 }
 
 let max_flows_per_client ctx = ctx.max_flows / client_share
@@ -565,10 +568,25 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
     (fun () -> Lwt.catch body (fun _ -> TT.abort flow; Lwt.return_unit))
     (fun () -> untrack ctx r; Lwt.return_unit)
 
+(* A client is a qube attached here, by its address, and by which
+   attachment it is: a qube that comes later with the same address (Qubes
+   hands out a deleted qube's address again) is another client, so it never
+   gets the circuits or the shares of the one before. [new_client] is
+   called when a client's vif comes; until then (and in tests) an address
+   is attachment 0. *)
+let new_client ctx ip =
+  Hashtbl.replace ctx.client_gen ip ctx.next_gen;
+  ctx.next_gen <- ctx.next_gen + 1
+
+(* The client's name in isolation keys and as Tor.Client's owner *)
+let client_id ctx ip =
+  Printf.sprintf "%s#%d" (Ipaddr.V4.to_string ip) (Option.value ~default:0 (Hashtbl.find_opt ctx.client_gen ip))
+
 (* A client that is gone takes its flows with it: each is aborted, which
    ends its splice and so its Tor stream (RELAY_END). *)
 let drop_client ctx ip =
   Hashtbl.remove ctx.client_syn ip;
+  Hashtbl.remove ctx.client_gen ip;
   Automap.forget_client ctx.automap ip;
   Hashtbl.fold (fun _ r acc -> if ip_eq r.cli ip then r :: acc else acc) ctx.flows []
   |> List.iter (fun r -> r.abort ());
@@ -673,7 +691,7 @@ let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener 
           let* r =
             Lwt.catch
               (fun () ->
-                let client = Ipaddr.V4.to_string cli_ip in
+                let client = client_id ctx cli_ip in
                 Lwt.map Result.ok
                   (Tor.Client.connect tor ~owner:client
                      ~keepalive:(listener.Socks.keep_alive && Socks.has_credentials auth)
@@ -761,7 +779,7 @@ let on_flow ctx flow =
                 Lwt.return_unit
             | Ok host -> (
                 (* torrc parity: TransPort ... IsolateClientAddr IsolateDestPort *)
-                let client = Ipaddr.V4.to_string cli_ip in
+                let client = client_id ctx cli_ip in
                 let isolation = Printf.sprintf "%s/%d" client dst_port in
                 let* r =
                   Lwt.catch

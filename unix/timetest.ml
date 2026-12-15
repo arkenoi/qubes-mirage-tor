@@ -43,7 +43,7 @@ let () =
   check "only slow samples: no verdict" (v.median = None && v.offset = None);
   let md ?(family = []) ?(ids = []) () =
     { Tor.Netdoc.digest = ""; ntor_key = String.make 32 'k'; ed_id = None; policy = `Reject [ (1, 65535) ];
-      family; family_ids = ids }
+      policy6 = `Reject [ (1, 65535) ]; family; family_ids = ids }
   in
   let ra = { relay with rsa_id = String.make 20 'a' } and rb = { relay with rsa_id = String.make 20 'b' } in
   let rel = Tor.Client.related in

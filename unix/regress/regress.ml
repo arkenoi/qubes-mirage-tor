@@ -734,18 +734,27 @@ let keepalive () =
     "streams at 0, 400 and 800 s: with keep-alive, one circuit: %b; without: the same at 400 s %b, a new one at 800 s %b"
     (k0 == k1 && k1 == k2) (p0 == p1) (p2 != p1)
 
-(* the BEGIN cell carries the flags only when they are set *)
+(* the BEGIN cell carries the flags only when they are set, and the IPv6
+   ones only to an exit whose IPv6 policy allows the port, as C tor *)
+let exits_take_ipv6 (t : T.Client.t) v6 =
+  let p = if v6 then `Accept [ (1, 65535) ] else `Reject [ (1, 65535) ] in
+  Hashtbl.filter_map_inplace (fun _ (md : T.Netdoc.microdesc) -> Some { md with policy6 = p }) t.mds
+
 let begin_flags () =
   let flow, r = Mock.mk_link () in
   let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
-  let body flags =
-    let s = Lwt_main.run (T.Client.connect t ~flags ~isolation:"x" ~host:"example.com" ~port:443 ()) in
+  let body key flags =
+    let s = Lwt_main.run (T.Client.connect t ~flags ~isolation:key ~host:"example.com" ~port:443 ()) in
     Lwt_main.run (T.Circuit.finish s);
-    List.hd r.begin_data
+    snd (List.hd r.begin_data)
   in
-  let none = body 0 and v6 = body 5 in
-  check "begin_flags" (none = "example.com:443\000" && v6 = "example.com:443\000\000\000\000\005")
-    "BEGIN without flags: %S; with IPv6 okay and preferred: %S" none v6
+  exits_take_ipv6 t true;
+  let none = body "a" 0 and v6 = body "b" 5 in
+  exits_take_ipv6 t false;
+  let v4_exit = body "c" 5 in
+  check "begin_flags" (none = "example.com:443\000" && v6 = "example.com:443\000\000\000\000\005" && v4_exit = "example.com:443\000")
+    "BEGIN without flags: %S; with IPv6 okay and preferred, to an exit that takes IPv6: %S; the same to an exit that does not: %S"
+    none v6 v4_exit
 
 (* the SOCKS ports: at our address and at Whonix's gateway address; any
    other port there, or another address, is not SOCKS *)
@@ -758,7 +767,9 @@ let socks_ports () =
   let r =
     [ "us:9050", served Raw.gw 9050; "us:9150", served Raw.gw 9150; "us:9189", served Raw.gw 9189;
       "10.152.152.10:9100", served Socks.whonix_gateway 9100; "10.152.152.10:9050", served Socks.whonix_gateway 9050 ]
-  and not_socks = [ "us:9999", served Raw.gw 9999; "us:9112", served Raw.gw 9112; "10.137.0.77:9150", served other 9150 ] in
+  and not_socks =
+    [ "us:9999", served Raw.gw 9999; "us:9112", served Raw.gw 9112; "10.137.0.77:9150", served other 9150;
+      "10.152.152.10:9999", served Socks.whonix_gateway 9999 ] in
   check "socks_ports" (List.for_all snd r && not (List.exists snd not_socks))
     "SOCKS method reply at %s; none at %s" (String.concat " " (List.map (fun (k, v) -> Printf.sprintf "%s=%b" k v) r))
     (String.concat " " (List.map (fun (k, v) -> Printf.sprintf "%s=%b" k v) not_socks))
@@ -1229,7 +1240,7 @@ let socks_leftover () =
   let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
   let t = Raw.create ~tor:(Lwt.return tor) () in
   (* a circuit for this client, its window used up (the exit sends no SENDME) *)
-  let iso = Socks.isolation (Option.get (Socks.listener Socks.port)) ~client:(Ipaddr.V4.to_string Raw.cli_ip) ~auth:"" ~host:"example.com" ~dport:80 in
+  let iso = Socks.isolation (Option.get (Socks.listener Socks.port)) ~client:(Term.client_id t.ctx Raw.cli_ip) ~auth:"" ~host:"example.com" ~dport:80 in
   let s0 = Lwt_main.run (T.Client.connect tor ~isolation:iso ~host:"example.com" ~port:80 ()) in
   let c0 = s0.T.Circuit.circ in
   Lwt_main.run (T.Circuit.finish s0);
@@ -1253,6 +1264,143 @@ let socks_leftover () =
     same replied held streams t.ctx.n_flows (T.Client.n_streams tor)
 
 
+
+(* U1: one qube's unread streams past its share of the queued-data total
+   are dropped before another qube's paused stream *)
+let queue_share () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 500;
+  let conn owner i = T.Client.connect t ~owner ~isolation:(Printf.sprintf "%s/%d" owner i) ~host:"example.com" ~port:443 () in
+  let v = Lwt_main.run (conn "victim" 0) in
+  run_wait 2.;
+  let st s = match s.T.Circuit.state with `Failed w -> "FAILED: " ^ w | `Open -> "open" | `Opening -> "opening" | `Eof _ -> "eof" in
+  let before = st v and vq = v.T.Circuit.queued in
+  let a = Lwt_main.run (Lwt_list.map_s (fun i -> conn "attacker" (i / 2)) (List.init 40 Fun.id)) in
+  run_wait 2.;
+  let dropped = count (fun s -> match s.T.Circuit.state with `Failed _ -> true | _ -> false) a in
+  check "queue_share" (st v = "open" && dropped > 0 && !T.Circuit.queued_total <= !T.Circuit.max_queued)
+    "a paused stream of one qube (%s, %d bytes queued); another qube opens 40 streams and reads none: the first is %s, %d of the 40 dropped; %d bytes queued in all"
+    before vq (st v) dropped !T.Circuit.queued_total
+
+(* U2: one qube's queued builds hold at most its share of the build slots *)
+let slot_share () =
+  let flow, _ = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let conn owner i = T.Client.connect t ~owner ~isolation:(Printf.sprintf "%s/%d" owner i) ~host:"example.com" ~port:443 () in
+  let a = List.init 16 (fun i -> outcome (conn "a" i)) in
+  let a_slots = T.Client.count t.client_building "a" in
+  let done_at_b = ref (-1) in
+  let b = outcome (conn "b" 0) in
+  Lwt.on_success b (fun _ -> done_at_b := count (fun p -> Lwt.state p <> Lwt.Sleep) a);
+  let b = Lwt_main.run b in
+  let a = Lwt_main.run (Lwt.all a) in
+  check "slot_share" (a_slots <= T.Client.max_building_per_client && b = "ok" && !done_at_b < 4 && List.for_all (( = ) "ok") a)
+    "one qube queues 16 builds and holds %d build slots (its share: %d); another qube's build then: %s, when %d of the 16 had finished; the 16: %s"
+    a_slots T.Client.max_building_per_client b !done_at_b (tally a)
+
+(* U3: a qube that comes with a departed qube's address is a new client *)
+let client_gen () =
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(fst (Lwt.wait ())) ~now:Mock.now ~sleep:Mock.sleep () in
+  let ip = Raw.cli_ip in
+  let unknown = Term.client_id ctx ip in
+  Term.new_client ctx ip;
+  let first = Term.client_id ctx ip in
+  Lwt_main.run (Term.drop_client ctx ip);
+  Term.new_client ctx ip;
+  let second = Term.client_id ctx ip in
+  check "client_gen" (unknown <> first && first <> second && second <> unknown)
+    "one address: before it attaches %s, attached %s, gone and attached again %s" unknown first second
+
+(* a client at its circuit share makes room from its own idle circuits only *)
+let circuit_share_evict () =
+  let flow, _ = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let use owner i =
+    Lwt_main.run
+      (let* s = T.Client.connect t ~owner ~isolation:(Printf.sprintf "%s/%d" owner i) ~host:"example.com" ~port:443 () in
+       T.Circuit.finish s)
+  in
+  use "b" 0;
+  List.iter (use "a") (List.init T.Client.max_circuits_per_client Fun.id);
+  use "a" 999;
+  let a = fst (T.Client.owned t "a") and b = fst (T.Client.owned t "b") in
+  check "circuit_share_evict" (a = T.Client.max_circuits_per_client && b = 1)
+    "a qube with %d idle circuits (its share) takes a new key: it has %d after; another qube's idle circuit: %d left"
+    T.Client.max_circuits_per_client a b
+
+(* U6: the whole path. SOCKS connects through the terminating stack, the
+   port's listener, its isolation, its flags and the client as owner. *)
+let socks_via (t : Raw.t) ~sport ?auth ~host ~port () =
+  if not (Raw.handshake t ~sport) then false
+  else begin
+    let isn = Raw.isn t sport in
+    let sent = ref 1 in
+    let received () =
+      List.fold_left (fun a (o : Raw.out) -> max a (Int32.to_int (Int32.sub o.seq isn) - 1 + String.length o.data)) 0 (Raw.outs t sport)
+    in
+    let send d =
+      Raw.seg t ~sport ~seq:(Int32.add Raw.c0 (Int32.of_int !sent)) ~ack:(Int32.add isn (Int32.of_int (1 + received ())))
+        ~flags:(Raw.ack lor Raw.psh) d;
+      sent := !sent + String.length d
+    in
+    (* the server's bytes the exchange has had so far: an answer may come
+       within the same scheduler step as the segment that asks for it *)
+    let got = ref 0 in
+    let expect n =
+      got := !got + n;
+      let rec loop k = if received () < !got && k > 0 then (Raw.settle 0.05; loop (k - 1)) in
+      loop 100
+    in
+    send (if auth = None then "\005\001\000" else "\005\001\002");
+    expect 2;
+    (match auth with
+     | Some (u, p) ->
+         send (Printf.sprintf "\001%c%s%c%s" (Char.chr (String.length u)) u (Char.chr (String.length p)) p);
+         expect 2
+     | None -> ());
+    let r0 = !got in
+    send (Printf.sprintf "\005\001\000\003%c%s%c%c" (Char.chr (String.length host)) host (Char.chr (port lsr 8)) (Char.chr (port land 255)));
+    expect 10;
+    received () >= r0 + 10
+    && Raw.any t sport (fun o -> String.length o.data >= 2 && String.sub o.data 0 2 = "\005\000" && Int32.to_int (Int32.sub o.seq isn) - 1 = r0)
+  end
+
+let socks_wiring () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  exits_take_ipv6 tor true;
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  let n = ref 0 in
+  let via ?auth dport host =
+    t.dport <- dport;
+    incr n;
+    let ok = socks_via t ~sport:(39000 + !n) ?auth ~host ~port:443 () in
+    Raw.settle 0.2;
+    (ok, List.hd r.begin_data)
+  in
+  let c1 = via 9100 "a.example" and c2 = via 9100 "b.example" in
+  let c3 = via 9101 "a.example" and c4 = via 9101 "b.example" in
+  let c5 = via ~auth:("u", "p") 9150 "a.example" and c6 = via 9050 "a.example" in
+  let all = [ c1; c2; c3; c4; c5; c6 ] in
+  let circ (_, (c, _)) = c and body (_, (_, b)) = b in
+  let flags c = let b = body c in let i = String.index b '\000' in String.sub b (i + 1) (String.length b - i - 1) in
+  let owner = Term.client_id t.ctx Raw.cli_ip in
+  let keys = Hashtbl.fold (fun k _ acc -> k :: acc) tor.pool [] in
+  let rules =
+    [ "every connect answered", List.for_all fst all;
+      "9100: both destinations on one circuit", circ c1 = circ c2;
+      "9101: one circuit per destination", circ c3 <> circ c4;
+      "ports never share", List.length (List.sort_uniq compare [ circ c1; circ c3; circ c4; circ c5; circ c6 ]) = 5;
+      "flags: 9100 IPv6 okay, 9150 also preferred, 9050 none",
+        flags c1 = "\000\000\000\001" && flags c5 = "\000\000\000\005" && flags c6 = "";
+      "the client is the owner", T.Client.count tor.client_streams owner = 6;
+      "keys carry the client", keys <> [] && List.for_all (fun k -> String.starts_with ~prefix:(owner ^ " socks") k) keys ]
+  in
+  let bad = List.filter (fun (_, ok) -> not ok) rules in
+  check "socks_wiring" (bad = []) "%d rules; broken: %s (owner %s; keys %s)" (List.length rules)
+    (String.concat ", " (List.map fst bad)) owner (String.concat " | " (List.map String.escaped keys))
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -1268,7 +1416,8 @@ let tests =
     ("memory_policy", 1., memory_policy); ("client_share_flows", 1., client_share_flows); ("syn_share", 1., syn_share);
     ("stream_share", 1., stream_share); ("circuit_share", 1., circuit_share); ("build_share", 1., build_share);
     ("keepalive", 100., keepalive); ("begin_flags", 1., begin_flags); ("socks_ports", 1., socks_ports);
-    ("socks_keys", 1., socks_keys); ("tx_inflight", 1., tx_inflight);
+    ("socks_keys", 1., socks_keys); ("queue_share", 1., queue_share); ("slot_share", 1., slot_share);
+    ("client_gen", 1., client_gen); ("circuit_share_evict", 1., circuit_share_evict); ("socks_wiring", 1., socks_wiring); ("tx_inflight", 1., tx_inflight);
     ("guard_replaced", 100., fun () -> guard_replaced ~pinned:false ());
     ("pinned_guard_kept", 100., fun () -> guard_replaced ~pinned:true ());
     ("network_down", 100., fun () -> guard_replaced ~network:false ~pinned:false ());

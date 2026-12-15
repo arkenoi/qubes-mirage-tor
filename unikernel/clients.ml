@@ -126,6 +126,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
   else begin
     let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip } in
     t.clients <- Ipaddr.V4.Map.add ip client t.clients;
+    Term.new_client t.ctx ip;
     added := Some client;
     Log.info (fun f -> f "client %s connected" client.name);
     (* one bad frame must not end the listener or the VM *)

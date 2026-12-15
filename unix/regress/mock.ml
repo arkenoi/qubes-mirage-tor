@@ -44,7 +44,7 @@ type relay = {
   mutable creates : int;
   mutable destroys : int;
   mutable begins : int;
-  mutable begin_data : string list; (* BEGIN cells' bodies, newest first *)
+  mutable begin_data : (int32 * string) list; (* BEGIN cells: circuit id and body, newest first *)
   mutable ends_from_client : int;
   mutable data_from_client : int;
   (* what a BEGIN gets: [`Connected], [`End reason] or [`Silent]; [n] counts BEGINs on this circuit *)
@@ -148,7 +148,7 @@ let on_cell r (c : T.Cell.t) =
                 end
                 else if m.rcmd = R.begin_ then begin
                   r.begins <- r.begins + 1;
-                  r.begin_data <- m.data :: r.begin_data;
+                  r.begin_data <- (c.circ, m.data) :: r.begin_data;
                   let n = 1 + Option.value ~default:0 (Hashtbl.find_opt r.begins_per_circ c.circ) in
                   Hashtbl.replace r.begins_per_circ c.circ n;
                   match r.on_begin ~circ:c.circ ~n with

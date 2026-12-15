@@ -33,6 +33,7 @@ type stream = {
   mutable queued : int; (* bytes in [data] *)
   mutable since : float; (* when its reader last took data, or data began to wait *)
   mutable on_done : (unit -> unit) option; (* run once, when the stream is closed or read to its end *)
+  owner : string; (* the client it is for, "" if none was named: see [queued_by] *)
 }
 
 and t = {
@@ -70,6 +71,19 @@ let alive t = t.dead = None && Channel.alive t.chan
    drops the circuits with the oldest queued cells. *)
 let max_queued = ref (8 lsl 20)
 let queued_total = ref 0
+
+(* A named client (Client.connect's owner, a qube) holds at most a
+   [client_share]th of [max_queued] before it gives first: past the total,
+   the streams of a client over its share are dropped before anyone else's.
+   Client's shares of streams and circuits use the same divisor. *)
+let client_share = 2
+let queued_by : (string, int) Hashtbl.t = Hashtbl.create 7 (* bytes queued per named owner *)
+
+let owner_add s n =
+  if s.owner <> "" then begin
+    let v = n + Option.value ~default:0 (Hashtbl.find_opt queued_by s.owner) in
+    if v <= 0 then Hashtbl.remove queued_by s.owner else Hashtbl.replace queued_by s.owner v
+  end
 let backlog : (int, stream) Hashtbl.t = Hashtbl.create 64 (* streams holding data, by uid *)
 let next_uid = ref 0
 
@@ -77,6 +91,7 @@ let queue_push s d now =
   if s.queued = 0 then (s.since <- now; Hashtbl.replace backlog s.uid s);
   Queue.push d s.data;
   s.queued <- s.queued + String.length d;
+  owner_add s (String.length d);
   queued_total := !queued_total + String.length d
 
 let queue_take s now =
@@ -84,12 +99,14 @@ let queue_take s now =
   | None -> None
   | Some d ->
       s.queued <- s.queued - String.length d;
+      owner_add s (- String.length d);
       queued_total := !queued_total - String.length d;
       if s.queued = 0 then Hashtbl.remove backlog s.uid else s.since <- now;
       Some d
 
 let queue_clear s =
   queued_total := !queued_total - s.queued;
+  owner_add s (- s.queued);
   s.queued <- 0;
   Queue.clear s.data;
   Hashtbl.remove backlog s.uid
@@ -169,11 +186,19 @@ let drop s why =
   Lwt_condition.broadcast t.ccond ()
 
 (* Bring the total down to [target] bytes, dropping the streams whose
-   readers have waited longest. *)
+   readers have waited longest: those of the owner holding the most, while
+   it holds more than its share; then anyone's. *)
 let shed_to target =
+  let share = !max_queued / client_share in
   let rec go () =
     if !queued_total > target then
-      match Hashtbl.fold (fun _ s acc -> match acc with Some v when v.since <= s.since -> acc | _ -> Some s) backlog None with
+      let hog = Hashtbl.fold (fun o n acc -> match acc with Some (_, m) when m >= n -> acc | _ -> Some (o, n)) queued_by None in
+      let first = match hog with Some (o, n) when n > share -> (fun s -> s.owner = o) | _ -> fun _ -> true in
+      let oldest =
+        Hashtbl.fold (fun _ s acc -> if not (first s) then acc else match acc with Some v when v.since <= s.since -> acc | _ -> Some s)
+          backlog None
+      in
+      match oldest with
       | Some s ->
           Log.warn (fun m -> m "%s: stream dropped: its reader stalled the longest (%d KB queued in all)" s.circ.name (!queued_total / 1024));
           drop s "dropped: memory for queued data is full";
@@ -372,7 +397,7 @@ let extend t ~ip ~port ~rsa_id ?ed_id ~ntor_key () =
 
 (* Ids go up from a random start and wrap, skipping ids in use, so a closed
    stream's id comes back only after the other 65534 have been used. *)
-let new_stream t kind =
+let new_stream ?(owner = "") t kind =
   let rec pick n =
     if n = 0 then failwith "no free stream ids"
     else
@@ -384,7 +409,7 @@ let new_stream t kind =
   incr next_uid;
   let s =
     { sid; uid = !next_uid; circ = t; kind; data = Queue.create (); cond = Lwt_condition.create (); deliver = stream_window;
-      package = stream_window; state = `Opening; reply = None; queued = 0; since = 0.; on_done = None }
+      package = stream_window; state = `Opening; reply = None; queued = 0; since = 0.; on_done = None; owner }
   in
   Hashtbl.replace t.streams sid s;
   s
@@ -417,8 +442,8 @@ let finish s =
   release s;
   Lwt.return_unit
 
-let open_with t kind rcmd data =
-  let s = new_stream t kind in
+let open_with ?owner t kind rcmd data =
+  let s = new_stream ?owner t kind in
   Lwt.catch
     (fun () ->
       let* () = send_relay t ~hop:(last t) { R.rcmd; stream = s.sid; data } in
@@ -441,12 +466,13 @@ let host_ok h =
   && (if h.[0] = '[' then n > 2 && h.[n - 1] = ']' && String.for_all v6_char (String.sub h 1 (n - 2))
       else String.for_all name_char h)
 
-(* [flags]: the BEGIN cell's FLAGS (tor-spec 6.2), sent only when not 0 *)
-let connect ?(flags = 0) t ~host ~port =
+(* [flags]: the BEGIN cell's FLAGS (tor-spec 6.2), sent only when not 0;
+   [owner]: the client the stream is for (see [queued_by]) *)
+let connect ?(flags = 0) ?owner t ~host ~port =
   if not (host_ok host) || port < 1 || port > 65535 then Lwt.fail (Stream_error "invalid host or port")
   else
     let addrport = Printf.sprintf "%s:%d\000" (String.lowercase_ascii host) port in
-    open_with t `Connect R.begin_ (if flags = 0 then addrport else addrport ^ Wire.be32 flags)
+    open_with ?owner t `Connect R.begin_ (if flags = 0 then addrport else addrport ^ Wire.be32 flags)
 
 let begin_dir t = open_with t `Dir R.begin_dir ""
 

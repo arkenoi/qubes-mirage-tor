@@ -32,10 +32,11 @@ let max_waiting = 32 (* circuits queued or being built *)
    the circuits waiting to be built, so that one qube cannot take them all
    from the others. Qubes behind one firewall arrive with its address and
    are one client. *)
-let client_share = 2
+let client_share = Circuit.client_share
 let max_streams_per_client = max_streams / client_share
 let max_circuits_per_client = max_circuits / client_share
 let max_waiting_per_client = max_waiting / client_share
+let max_building_per_client = max_building / client_share
 let live_grace = 86400. (* a consensus is used until valid-until + 24 h, as in C tor *)
 let md_batch = 500 (* microdescriptors per request; C tor's limit over BEGIN_DIR *)
 let md_round_deadline = 600. (* one round of microdescriptor fetches *)
@@ -73,6 +74,7 @@ type t = {
   mutable open_streams : int; (* stream slots taken, see connect *)
   client_streams : (string, int) Hashtbl.t; (* the same, per named client *)
   client_waiting : (string, int) Hashtbl.t; (* circuits queued or being built, per named client *)
+  client_building : (string, int) Hashtbl.t; (* build slots held, per named client *)
   slot : unit Lwt_condition.t;
   max_dirtiness : float;
   mutable refresh_failures : int;
@@ -547,6 +549,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       offline = false; connect_channel = connect net; pin = pinned;
       blocked; guard_chan = None; retired = []; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
       building = 0; waiting = 0; open_streams = 0; client_streams = Hashtbl.create 7; client_waiting = Hashtbl.create 7;
+      client_building = Hashtbl.create 7;
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
       md_failures = 0; md_retry_at = 0. }
   in
@@ -995,13 +998,22 @@ let make_room ?(owner = "") t =
   in
   own_room && (n_circuits t < max_circuits || (ignore (drop_oldest_idle t (fun _ -> true)); n_circuits t < max_circuits))
 
-let rec acquire_slot t =
-  if t.building < max_building then (t.building <- t.building + 1; Lwt.return_unit)
-  else let* () = Lwt_condition.wait t.slot in acquire_slot t
+(* A build slot: one of [max_building], and for a named owner one of its
+   share, so that one client's queued builds cannot hold every slot while
+   another client's build waits. A freed slot wakes every waiter: the first
+   that may take it does. *)
+let rec acquire_slot ?(owner = "") t =
+  if t.building < max_building && (owner = "" || count t.client_building owner < max_building_per_client) then begin
+    t.building <- t.building + 1;
+    if owner <> "" then bump t.client_building owner 1;
+    Lwt.return_unit
+  end
+  else let* () = Lwt_condition.wait t.slot in acquire_slot ~owner t
 
-let release_slot t =
+let release_slot ?(owner = "") t =
   t.building <- t.building - 1;
-  Lwt_condition.signal t.slot ()
+  if owner <> "" then bump t.client_building owner (-1);
+  Lwt_condition.broadcast t.slot ()
 
 let build_with_retries t ~port =
   let rec retry n =
@@ -1050,11 +1062,12 @@ let circuit_for ?(owner = "") t ~isolation ~port =
                       (fun () ->
                         Lwt.catch
                           (fun () ->
-                            let* () = acquire_slot t in
+                            (* the wait for a slot is bounded too: whoever waits gets an answer *)
+                            let* () = Io.with_timeout t.net build_deadline (acquire_slot ~owner t) in
                             let* p =
                               Lwt.finalize
                                 (fun () -> Io.with_timeout t.net build_deadline (build_with_retries t ~port))
-                                (fun () -> release_slot t; Lwt.return_unit)
+                                (fun () -> release_slot ~owner t; Lwt.return_unit)
                             in
                             p.owner <- owner;
                             if make_room ~owner t then begin
@@ -1116,7 +1129,10 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
     let rec go n =
       let* p = circuit_for ~owner t ~isolation ~port in
       if keepalive then p.dirty_at <- Float.max p.dirty_at (t.net.now ());
-      Lwt.catch (fun () -> Circuit.connect ~flags p.circ ~host ~port)
+      (* as C tor's connection_ap_get_begincell_flags: IPv6 is offered (and
+         preferred) only to an exit whose IPv6 policy allows the port *)
+      let flags = if flags land 1 <> 0 && not (Netdoc.policy6_allows p.exit_md port) then flags land lnot 5 else flags in
+      Lwt.catch (fun () -> Circuit.connect ~flags ~owner p.circ ~host ~port)
         (fun e ->
           match e with
           | Circuit.Circuit_closed _ when n > 1 -> go (n - 1)
