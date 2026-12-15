@@ -3,7 +3,8 @@
 # Debian core-tor and the qubes-mirage-tor unikernel, without touching core-tor.
 #
 #   lq-mirage-tor.sh install BUILD_QUBE PATH/TO/qubes-tor.xen SHA256|--no-hash
-#   lq-mirage-tor.sh switch       # fw-tor -> core-tor-u
+#   lq-mirage-tor.sh switch       # fw-tor -> core-tor-u (only a liteqube with fw-tor:
+#                                 #   without it, attach qubes to core-tor-u directly)
 #   lq-mirage-tor.sh status       # qrexec liteqube.TorStatus
 #   lq-mirage-tor.sh pin-guard    # persist the current guard via kernelopts
 #   lq-mirage-tor.sh rollback     # fw-tor -> core-tor
@@ -21,6 +22,13 @@ MEM=${LQ_MIRAGE_TOR_MEM:-96}
 LABEL=${LQ_LABEL:-gray}
 
 die() { echo "lq-mirage-tor: $*" >&2; exit 1; }
+
+# switch and rollback move fw-tor. liteqube creates it only with USE_FW_TOR; without it,
+# each torified qube is attached to a Tor qube itself.
+need_fw_tor() {
+    qvm-check --quiet "${FW_TOR}" 2>/dev/null ||
+        die "there is no ${FW_TOR}: torified qubes are attached to the Tor qube directly; move one with: qvm-prefs <qube> netvm ${1}"
+}
 
 # The unikernel sends dom0 the Tor status notices core-tor sends
 # (liteqube.SignalTor+N, shown by liteqube's dom0 handler and widget). Its
@@ -88,6 +96,7 @@ cmd_install() {
 
 cmd_switch() {
     qvm-check --quiet "${VM}" || die "${VM} does not exist; run install first"
+    need_fw_tor "${VM}"
     qvm-shutdown --quiet --wait --force "${FW_TOR}" || true
     qvm-start --quiet --skip-if-running "${VM}"
     qvm-prefs --quiet --set "${FW_TOR}" netvm "${VM}"
@@ -119,6 +128,7 @@ cmd_pin_guard() {
 }
 
 cmd_rollback() {
+    need_fw_tor "${OLD}"
     qvm-shutdown --quiet --wait --force "${FW_TOR}" || true
     qvm-start --quiet --skip-if-running "${OLD}"
     qvm-prefs --quiet --set "${FW_TOR}" netvm "${OLD}"

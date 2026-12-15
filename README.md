@@ -539,8 +539,9 @@ building.
     bash lq-mirage-tor.sh pin-guard   # keep the guard across restarts (only while status says ready)
     bash lq-mirage-tor.sh rollback    # fw-tor back on core-tor
 
-The script tries the unikernel behind `fw-tor`. To give a qube circuits of
-its own, attach it directly: `qvm-prefs <qube> netvm core-tor-u`.
+The script tries the unikernel behind `fw-tor`; without `fw-tor`, `switch`
+and `rollback` stop and say so. To give a qube circuits of its own, attach
+it directly: `qvm-prefs <qube> netvm core-tor-u`.
 
 The `install` step needs the image's sha256 (from `sha256sum` in the build
 qube; `--no-hash` installs unchecked) and:
