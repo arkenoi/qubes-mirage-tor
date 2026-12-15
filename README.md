@@ -2,16 +2,20 @@
 
 A Tor client written in OCaml, packaged as a MirageOS unikernel that runs as
 a Qubes **netvm**. It is meant to replace liteqube's `core-tor` (a 256 MB
-Debian qube running C tor) in the `fw-tor` chain:
+Debian qube running C tor) as the netvm of torified qubes:
 
-    torified AppVMs -> fw-tor (mirage firewall) -> core-tor-u (this) -> fw-net -> sys-net
+    torified AppVMs -> core-tor-u (this) -> fw-net -> sys-net
+
+Each qube attached to it directly gets its own circuits. Qubes that may
+share circuits can go through a firewall in front of it (`fw-tor`); see
+[Isolation](#isolation-each-qube-or-a-shared-firewall) for what that trades.
 
 > **EXPERIMENTAL. Do not rely on it for anonymity.** It is a from-scratch
 > client that no one has reviewed. Its traffic is distinguishable from C tor's
 > (see [Fingerprinting](#what-it-does-not-do--fingerprinting)). It is fit for
 > testing the integration, not for protecting anyone.
 
-## Status (2026-12-14, after the recheck's fixes and their review)
+## Status (2026-12-15: per-qube limits and Whonix's SOCKS ports added)
 
 | what | state |
 |---|---|
@@ -23,11 +27,14 @@ Debian qube running C tor) in the `fw-tor` chain:
 | clock measurement (`tor/timesync.ml`, `torcat time`) | works against the live network (see [Clock](#clock)); measures only, nothing sets or serves time yet; not in the Xen image |
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
+| per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); **not audited** |
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
-built from branch `fix/mythos-recheck` at `0c180ca` (later commits change
-only this README), with the patched mirage-tcpip.
-sha256 `82ff8c677e256913589a61fd4f2a3ad58c7fb9d3f4796f74f8d1af138b229c61`.
+built from branch `feat/per-qube-isolation` at `b783f76` (later commits
+change only this README), with the patched mirage-tcpip.
+sha256 `aacdada7bdbd55b5707eee00ba2f448342687eda5376859beeda8981e300f9b8`.
+The previous image, release v0.1.0 (`82ff8c67…`, built from `0c180ca`), has
+every limit as a total over all qubes and SOCKS on 9050 only.
 Do not boot the earlier images: `5bd3aedb…` (`4cb2acd`) has what the
 independent review of round 2 found, `4661c700…` (branch
 `fix/mythos-audit`) the latches the recheck found, and `27ee5e56…`
@@ -37,17 +44,18 @@ predates the first audit's fixes. For comparison, the qubes-mirage-firewall 0.9.
 ## What it does
 
 **For downstream qubes** (`unikernel/clients.ml`, `unikernel/term.ml`), it is the
-netvm of `fw-tor`:
+netvm of the torified qubes:
 
 - **TCP to any address and port** is terminated locally. A mirage-tcpip stack
   runs over a fake IP layer that answers as whatever address the client dialled.
   Each connection becomes a Tor stream (`RELAY_BEGIN host:port`).
   - Streams are isolated per (client IP, destination port), like liteqube's
     `TransPort ... IsolateClientAddr IsolateDestPort`.
-  - In liteqube's chain the only client is `fw-tor`, which NATs every
-    torified qube behind its own address. So isolation is in effect per
-    destination port across all those qubes. That is the same as `core-tor`
-    today, which also sees only `fw-tor`.
+  - A qube attached directly is a client of its own, so its streams never
+    share a circuit with another qube's. Qubes behind a firewall (`fw-tor`)
+    arrive with the firewall's address, so among them isolation is per
+    destination port only. See
+    [Isolation](#isolation-each-qube-or-a-shared-firewall).
   - Destinations that are private, loopback, link-local, CGNAT, multicast,
     reserved or documentation addresses are refused locally and never sent to
     an exit (C tor's default `ClientRejectInternalAddresses`). One check runs
@@ -70,29 +78,45 @@ netvm of `fw-tor`:
     answered, but counts as used only within that rate, so one client
     cannot keep the whole table in use. An evicted address is not handed
     out again for 10 minutes, so a client that still has it cached is
-    refused rather than sent to another name. Every qube behind `fw-tor`
-    arrives with `fw-tor`'s address, so those qubes still share mappings:
-    one of them can still learn that its own oldest name was evicted.
+    refused rather than sent to another name. Qubes behind a firewall
+    arrive with its address, so they share mappings. Every client's
+    mappings are in the one table: a qube can learn that its own oldest
+    name was evicted, which tells it that some client asked for new names.
   - Names must be letters, digits, `-` and `_`; anything else (NUL, `:`)
     gets NXDOMAIN. AAAA gets NODATA. `.onion` gets NXDOMAIN.
-- **SOCKS5 on `<own IP>:9050`** supports CONNECT with domain, IPv4 or IPv6
-  addresses, and user/password isolation (`IsolateSOCKSAuth`). This keeps
-  liteqube's existing users working: the dom0 `dnf` proxy and Tor Browser.
-  `.onion` hosts are refused, never sent to an exit.
-- **Limits**, totals over all clients (every qube behind `fw-tor` arrives
-  with one address, so one qube can use them all; they are bounded, not
-  fair):
-  - 20 new connections a second (burst 100); none while memory is short;
-  - 512 open connections; a full table makes room by resetting a SOCKS
-    handshake older than a second;
-  - 128 Tor streams, each counted from the connect until its user is done
-    with it (closed, or read to its end), so a stream holding data for a
-    reader still counts;
-  - 8 MB of data queued in Tor streams for readers that do not take it;
-    above that the streams whose readers waited longest are dropped (C
-    tor's OOM handler does the same for cells);
-  - 64 pooled circuits, 4 built at once, 32 waiting to be built; a key
-    whose circuits all carry streams is refused before anything is built;
+- **SOCKS5** supports CONNECT with domain, IPv4 or IPv6 addresses, and
+  user/password isolation (`IsolateSOCKSAuth`). It answers on the ports
+  liteqube's `core-tor` serves (`unikernel/socks.ml`), at its own address
+  and at Whonix's gateway address `10.152.152.10`:
+  - 9050, for liteqube's existing users: the dom0 `dnf` proxy and Tor
+    Browser in an AppVM;
+  - Whonix's 59 per-application ports (9100 to 9189), with their torrc
+    flags: `IsolateDestAddr`, `IsolateDestPort`, `IPv6Traffic` and
+    `PreferIPv6` (the BEGIN cell's flags), and `KeepAliveIsolateSOCKSAuth`
+    on 9150, Tor Browser's port.
+
+  As in C tor, streams from different ports never share a circuit. Not
+  served: Whonix's 40 HTTP CONNECT ports (`HTTPTunnelPort`) and the
+  control port. `.onion` hosts are refused, never sent to an exit.
+- **Limits**, totals over all clients. Each client gets at most half of
+  each, so one qube cannot take them all from the others (two together
+  still can). A client is a qube attached directly, or a firewall with
+  every qube behind it.
+  - 20 new connections a second (burst 100), 10 (burst 50) per client;
+    none while memory is short;
+  - 512 open connections, 256 per client; a full table, or a client at
+    its share, makes room by resetting a SOCKS handshake older than a
+    second (the client's own, if it is at its share);
+  - 128 Tor streams, 64 per client, each counted from the connect until its
+    user is done with it (closed, or read to its end), so a stream holding
+    data for a reader still counts;
+  - 8 MB of data queued in Tor streams for readers that do not take it, a
+    total only; above that the streams whose readers waited longest are
+    dropped (C tor's OOM handler does the same for cells);
+  - 64 pooled circuits, 32 per client; 4 built at once; 32 waiting to be
+    built, 16 per client. A key whose circuits all carry streams is
+    refused before anything is built, and so is a client whose circuits
+    all do;
   - per connection: a 16 KB receive window, at most 11 out-of-order
     segments (a window's worth; 1024 in the stack) and 32 batches waiting
     for a reader that stopped; every queued segment costs its payload plus
@@ -138,6 +162,37 @@ library beyond mirage-crypto.
 | `channel` | TLS link; VERSIONS, CERTS, NETINFO handshake (30 s); a cell write that does not complete in 60 s tears the link down; circuit ID allocation; demultiplexing |
 | `circuit` | CREATE2 (ntor) and EXTEND2 in RELAY_EARLY; streams; SENDME v1 required (authenticated, from the last hop; the consensus sets `sendme_accept_min_version=1`); BEGIN, BEGIN_DIR, RESOLVE |
 | `client` | bootstrap from fallback directories; consensus refresh (newer only, with backoff) from a random cache over three hops; all microdescriptors fetched in bulk before paths are chosen, no circuits below 60% of usable paths, and every missing one requested again from random caches over three hops; guard choice, re-resolved with every consensus, replaced when unreachable (see Guards); bandwidth-weighted path selection (distinct /16, mutual family, exit policy); a circuit pool keyed by isolation key with 10-minute dirtiness and the limits above, builds bounded to 180 s; a janitor that destroys idle expired circuits, probes the guard and fetches missing microdescriptors |
+
+## Isolation: each qube, or a shared firewall
+
+The unikernel tells clients apart by their address. A qube attached to it
+directly is a client of its own. A firewall in front of it (liteqube's
+`fw-tor`, a mirage firewall) NATs every qube behind it to its own address,
+so the unikernel sees all of those qubes as one client.
+
+| | attached directly | behind a firewall |
+|---|---|---|
+| circuits | its own | shared with every qube behind the firewall, per destination port: two of them opening port 443 within 10 minutes can share a circuit, and its exit can link them |
+| SOCKS streams | isolated by port and credentials | the same: the port and the credentials travel inside the connection |
+| DNS mappings, name rate, limits | its own share | one share for all of them |
+| qvm-firewall rules | not applied: the unikernel has none | applied by the firewall |
+| a compromised qube | talks to the unikernel's netback, Ethernet and IP layers | talks to the firewall's; the unikernel sees only the TCP and DNS the firewall passes |
+| a compromised unikernel | is the backend of the qube's network device, and can open connections to it | reaches the qube only through the firewall, with replies to the qube's own connections |
+
+A firewall cannot shield what it has to pass: every connection the qubes
+open, which the unikernel terminates (transparent or SOCKS), and DNS.
+What it would drop, the unikernel already drops itself (other protocols,
+spoofed sources, IP options, fragments), and the unikernel never forwards
+between clients, since it refuses private destinations. What a firewall
+adds is the last row, which only matters once the unikernel is
+compromised, and by then anonymity is gone anyway: it sees every
+destination and can send traffic around Tor. NAT adds nothing to that
+shield; a stateful firewall without NAT would give the same, but
+mirage-firewall always NATs. What NAT does is hide which qube a
+connection comes from, and that is what joins their circuits.
+
+So attach qubes that must not be linked directly, and put behind a
+firewall only qubes that may share circuits and want its rules.
 
 ## Evidence
 
@@ -308,12 +363,12 @@ Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
   - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise). A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - No prop-271 sampled or filtered guard sets, and no vanguards.
-- **Missing features.** No onion services, no IPv6 exits, no bridges or pluggable transports, no ControlPort.
+- **Missing features.** No onion services, no bridges or pluggable transports, no ControlPort, no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
 - **Uplink changes.** A restarted or changed netvm is picked up without a
   restart (see Upstream above; not yet tested on Xen). A network outage
   does not need a restart either (before the recheck's fixes, an outage
   during an upload could leave it needing one).
-- **Firewall rules.** It does not enforce qvm-firewall rules. In the liteqube chain `fw-tor` (the mirage firewall) still does that, in front of it.
+- **Firewall rules.** It does not enforce qvm-firewall rules. They apply only to qubes behind a firewall in front of it, such as liteqube's `fw-tor` (see [Isolation](#isolation-each-qube-or-a-shared-firewall)).
 
 ## Clock
 
@@ -406,15 +461,16 @@ onion client, and control-port answers for `status/bootstrap-phase`,
 
 | core-tor duty today | used by | unikernel |
 |---|---|---|
-| TransPort 9040 + DNSPort (redirected), `VirtualAddrNetwork 10.192.0.0/10` | every qube behind `fw-tor` | **yes** (same isolation, same virtual range) |
+| TransPort 9040 + DNSPort (redirected), `VirtualAddrNetwork 10.192.0.0/10` | every torified qube, attached directly or behind `fw-tor` | **yes** (same isolation, same virtual range) |
 | SocksPort `<ip>:9050 IsolateClientAddr IsolateSOCKSAuth` | dom0 `dnf.conf proxy=socks5h://…:9050`, Tor Browser in an AppVM | **yes**; the branch points dnf at the unikernel's IP |
+| Whonix's per-application ports at `10.152.152.10` and core-tor's address: 59 SocksPorts, 40 HTTPTunnelPorts | Whonix workstations | **SOCKS yes**, the same ports and isolation flags; **HTTP CONNECT no**. Workstations also need the control port and onion services (sdwdate), so they stay on `core-tor` |
 | `clockvm`, plus htpdate over onion time servers after bootstrap (`liteqube-tor-monitor`) | dom0 time | **not yet**: the measurement exists (see [Clock](#clock)); answering `qubes.GetDate` comes next |
 | `liteqube.TorSetAP` (per-access-point bridges, called by sys-net on interface up) | sys-net | **no** (no bridges or PT). sys-net will still start `core-tor` through this call |
 | `liteqube.SignalTor+N` bootstrap notices to dom0 | dom0 notifications and the awesome widget | **yes**, the same calls and rule as core-tor's `liteqube-tor-monitor` (connecting at boot, 100 when ready, 200 when not); `liteqube.TorMonitor` sends the state again; `lq-mirage-tor.sh install` adds the dom0 policy line. Untested on Xen. Details: `qvm-run --service core-tor-u liteqube.TorStatus` |
 | ControlPort 9051 (Tor Browser launcher settings in the README) | Tor Browser | **no** |
 
-So the prototype can take over the **data path** (`fw-tor`'s netvm and the SOCKS
-users) while `core-tor` remains for the clock and bridges. Nothing routes
+So the prototype can take over the **data path** (the torified qubes' netvm and
+the SOCKS users) while `core-tor` remains for the clock and bridges. Nothing routes
 through `core-tor` anymore, but it still starts when sys-net or clock sync
 calls it. Retiring it completely needs an answer for time sync.
 
@@ -483,6 +539,9 @@ building.
     bash lq-mirage-tor.sh pin-guard   # keep the guard across restarts (only while status says ready)
     bash lq-mirage-tor.sh rollback    # fw-tor back on core-tor
 
+The script tries the unikernel behind `fw-tor`. To give a qube circuits of
+its own, attach it directly: `qvm-prefs <qube> netvm core-tor-u`.
+
 The `install` step needs the image's sha256 (from `sha256sum` in the build
 qube; `--no-hash` installs unchecked) and:
 - adds `/etc/qubes/policy.d/39-liteqube-mirage-tor.policy` with one line,
@@ -495,20 +554,23 @@ To move dom0 `dnf` onto the unikernel by hand, change `proxy=` in
 
 **Releases.** Each [release](https://github.com/arkenoi/qubes-mirage-tor/releases)
 carries the Xen image as `qubes-tor.xen`, with its sha256 in the release
-notes. Release v0.1.0 is the image above (built from 0c180ca, the code this
-README describes; sha256
+notes. Release v0.1.0 has the previous image (built from 0c180ca; sha256
 `82ff8c677e256913589a61fd4f2a3ad58c7fb9d3f4796f74f8d1af138b229c61`), marked as a pre-release because
-it has never booted. The `install` step above takes a downloaded image as well
-as one from a build qube.
+it has never booted: its limits are totals over all qubes, and it serves SOCKS
+on 9050 only. The image above is not released yet. The `install` step above
+takes a downloaded image as well as one from a build qube.
 
-**In liteqube.** liteqube's `main` has it, off by default and never run:
+**In liteqube.** liteqube has it, off by default and never run:
 `2.Network/install.sh` with `USE_MIRAGE_TOR="True"`
 - downloads `qubes-tor.xen` of the release named by `MIRAGE_TOR_RELEASE` (through
   `core-update`, as it downloads mirage-firewall) when `files/qubes-tor.xen` is
   missing, and accepts only the build `MIRAGE_TOR_SHA256` pins;
 - installs the kernel dir (`default.tor-mirage/`), creates `core-tor-u` the way the
-  mirage-firewall block creates its qubes, sets it as `fw-tor`'s netvm, adds its
-  `liteqube.SignalTor` rule, and points dom0 dnf's SOCKS proxy at it.
+  mirage-firewall block creates its qubes, makes it the netvm of `core-update`
+  (and of `fw-tor`, which liteqube creates only with `USE_FW_TOR="True"`, or
+  keeps from an earlier install), adds its `liteqube.SignalTor` rule, and points
+  dom0 dnf's SOCKS proxy at it. Torified qubes attach to it directly, each with
+  circuits of its own (see [Isolation](#isolation-each-qube-or-a-shared-firewall)).
 
 liteqube's `upgrade.sh` replaces an installed image with the pinned release's,
 downloaded the same way. A new release here needs `MIRAGE_TOR_RELEASE` and
@@ -575,11 +637,16 @@ Each fix has a check in `unix/regress` that failed on the unfixed tree
 (see [Evidence](#evidence)). What remains:
 
 - RSA signature payload checked by prefix: the same as C tor; left as is.
-- Qubes behind `fw-tor` share one address, so they share the name map and
-  every limit, the name rate included; one qube can use a limit up
+- Qubes behind a firewall share its address, so they share their
+  circuits (per destination port), their mappings and one share of every
+  limit, the name rate included: one of them can use that share up
   (bounded, not latched: asking for names too fast gets the others
-  SERVFAIL too), and can see its own oldest name evicted from the shared
-  map.
+  SERVFAIL too). Qubes attached directly each have their own share, but a
+  share is half of a limit, so two qubes together can still use a limit
+  up, and the 8 MB of queued stream data is a total only. All mappings are
+  in one table: a qube can see its own oldest name evicted.
+- Each qube attached directly adds a netback (its rings and receive
+  pages) to the unikernel's memory. Not measured yet.
 - A guard that withholds microdescriptors shapes the clock measurement's
   relay pool until other caches fill them in.
 - Fallback directory links are checked by RSA identity only (the fallback
