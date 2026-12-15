@@ -491,14 +491,28 @@ qube; `--no-hash` installs unchecked) and:
 - creates `core-tor-u`: PVH, 96 MB, `provides_network`, netvm `fw-net`, `no-default-kernelopts`, `skip-update`.
 
 To move dom0 `dnf` onto the unikernel by hand, change `proxy=` in
-`/etc/dnf/dnf.conf` to `core-tor-u`'s IP. The branch below does this itself.
+`/etc/dnf/dnf.conf` to `core-tor-u`'s IP. liteqube's installer does this itself.
 
-**liteqube branch.** Branch `feat/mirage-tor` of
-<https://github.com/arkenoi/liteqube>, based on `main` (local worktree:
-`~/devel/liteqube-mirage-tor`). It is off by default and has never been run. It adds the following to
-`2.Network/install.sh`:
-- `USE_MIRAGE_TOR="False"` and `MIRAGE_TOR_IMAGE=./files/qubes-tor.xen`;
-- a block that installs the kernel dir (`default.tor-mirage/`), creates `core-tor-u` the way the mirage-firewall block creates its qubes, sets it as `fw-tor`'s netvm, and points dom0 dnf's SOCKS proxy at it.
+**Releases.** Each [release](https://github.com/arkenoi/qubes-mirage-tor/releases)
+carries the Xen image as `qubes-tor.xen`, with its sha256 in the release
+notes. Release v0.1.0 is the image above (built from 0c180ca, the code this
+README describes; sha256
+`82ff8c677e256913589a61fd4f2a3ad58c7fb9d3f4796f74f8d1af138b229c61`), marked as a pre-release because
+it has never booted. The `install` step above takes a downloaded image as well
+as one from a build qube.
+
+**In liteqube.** liteqube's `main` has it, off by default and never run:
+`2.Network/install.sh` with `USE_MIRAGE_TOR="True"`
+- downloads `qubes-tor.xen` of the release named by `MIRAGE_TOR_RELEASE` (through
+  `core-update`, as it downloads mirage-firewall) when `files/qubes-tor.xen` is
+  missing, and accepts only the build `MIRAGE_TOR_SHA256` pins;
+- installs the kernel dir (`default.tor-mirage/`), creates `core-tor-u` the way the
+  mirage-firewall block creates its qubes, sets it as `fw-tor`'s netvm, adds its
+  `liteqube.SignalTor` rule, and points dom0 dnf's SOCKS proxy at it.
+
+liteqube's `upgrade.sh` replaces an installed image with the pinned release's,
+downloaded the same way. A new release here needs `MIRAGE_TOR_RELEASE` and
+`MIRAGE_TOR_SHA256` changed in liteqube, which keeps the two in step.
 
 ## Audit (2026-12-14)
 
