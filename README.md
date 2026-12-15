@@ -92,16 +92,23 @@ netvm of the torified qubes:
     Browser in an AppVM;
   - Whonix's 59 per-application ports (9100 to 9189), with their torrc
     flags: `IsolateDestAddr`, `IsolateDestPort`, `IPv6Traffic` and
-    `PreferIPv6` (the BEGIN cell's flags), and `KeepAliveIsolateSOCKSAuth`
-    on 9150, Tor Browser's port.
+    `PreferIPv6`, and `KeepAliveIsolateSOCKSAuth` on 9150, Tor Browser's
+    port. As in C tor, the BEGIN cell says IPv6 is fine (and preferred)
+    only to an exit whose IPv6 policy (`p6`) allows the port.
 
   As in C tor, streams from different ports never share a circuit. Not
   served: Whonix's 40 HTTP CONNECT ports (`HTTPTunnelPort`) and the
-  control port. `.onion` hosts are refused, never sent to an exit.
+  control port. `.onion` hosts are refused, never sent to an exit. At
+  `10.152.152.10` a port that is not a SOCKS port is refused like any
+  private address.
 - **Limits**, totals over all clients. Each client gets at most half of
   each, so one qube cannot take them all from the others (two together
   still can). A client is a qube attached directly, or a firewall with
-  every qube behind it.
+  every qube behind it. A qube that comes later with the same address (Qubes
+  hands out a deleted qube's address again) is a new client: it never gets
+  the circuits of the one before. Without a share: the DNS name table (see
+  above: one table, a rate per client) and the TCP stack's out-of-order
+  total (below).
   - 20 new connections a second (burst 100), 10 (burst 50) per client;
     none while memory is short;
   - 512 open connections, 256 per client; a full table, or a client at
@@ -110,15 +117,18 @@ netvm of the torified qubes:
   - 128 Tor streams, 64 per client, each counted from the connect until its
     user is done with it (closed, or read to its end), so a stream holding
     data for a reader still counts;
-  - 8 MB of data queued in Tor streams for readers that do not take it, a
-    total only; above that the streams whose readers waited longest are
-    dropped (C tor's OOM handler does the same for cells);
-  - 64 pooled circuits, 32 per client; 4 built at once; 32 waiting to be
-    built, 16 per client. A key whose circuits all carry streams is
-    refused before anything is built, and so is a client whose circuits
-    all do;
+  - 8 MB of data queued in Tor streams for readers that do not take it;
+    above that the streams whose readers waited longest are dropped (C
+    tor's OOM handler does the same for cells), first those of a client
+    that holds more than 4 MB;
+  - 64 pooled circuits, 32 per client; 4 built at once, 2 per client, and
+    a build waits at most 3 minutes for a slot; 32 waiting to be built, 16
+    per client. A key whose circuits all carry streams is refused before
+    anything is built, and so is a client whose circuits all do;
   - per connection: a 16 KB receive window, at most 11 out-of-order
-    segments (a window's worth; 1024 in the stack) and 32 batches waiting
+    segments (a window's worth; 1024 in the stack, with no share per
+    client: one qube can fill it, and then other qubes' out-of-order
+    segments are dropped and sent again) and 32 batches waiting
     for a reader that stopped; every queued segment costs its payload plus
     256 bytes, and holds no more than that: each client segment is copied
     out of the frame it came in (a client can pad a frame to 64 KB around
@@ -173,8 +183,9 @@ so the unikernel sees all of those qubes as one client.
 | | attached directly | behind a firewall |
 |---|---|---|
 | circuits | its own | shared with every qube behind the firewall, per destination port: two of them opening port 443 within 10 minutes can share a circuit, and its exit can link them |
-| SOCKS streams | isolated by port and credentials | the same: the port and the credentials travel inside the connection |
-| DNS mappings, name rate, limits | its own share | one share for all of them |
+| SOCKS streams | isolated by qube, port and credentials | by port and credentials only: qubes with no credentials, or the same ones, share circuits whatever the destination port |
+| DNS names | its own names and name rate, in one table with the other clients' | one set of names and one name rate for all of them |
+| limits | its own share | one share for all of them |
 | qvm-firewall rules | not applied: the unikernel has none | applied by the firewall |
 | a compromised qube | talks to the unikernel's netback, Ethernet and IP layers | talks to the firewall's; the unikernel sees only the TCP and DNS the firewall passes |
 | a compromised unikernel | is the backend of the qube's network device, and can open connections to it | reaches the qube only through the firewall, with replies to the qube's own connections |
@@ -644,8 +655,10 @@ Each fix has a check in `unix/regress` that failed on the unfixed tree
   (bounded, not latched: asking for names too fast gets the others
   SERVFAIL too). Qubes attached directly each have their own share, but a
   share is half of a limit, so two qubes together can still use a limit
-  up, and the 8 MB of queued stream data is a total only. All mappings are
-  in one table: a qube can see its own oldest name evicted.
+  up. The TCP stack's out-of-order total (1024 segments) has no share:
+  one qube can fill it and slow the others' recovery from a lost segment.
+  All mappings are in one table: a qube can see its own oldest name
+  evicted.
 - Each qube attached directly adds a netback (its rings and receive
   pages) to the unikernel's memory. Not measured yet.
 - A guard that withholds microdescriptors shapes the clock measurement's

@@ -102,9 +102,11 @@ cmd_switch() {
     qvm-prefs --quiet --set "${FW_TOR}" netvm "${VM}"
     qvm-start --quiet --skip-if-running "${FW_TOR}"
     qvm-shutdown --quiet --wait "${OLD}" || true
-    local ip; ip=$(qvm-prefs "${VM}" ip)
+    local ip old_state; ip=$(qvm-prefs "${VM}" ip)
+    # qubes attached to ${OLD} directly (Whonix workstations) keep it running
+    if qvm-check --quiet --running "${OLD}" 2>/dev/null; then old_state="still runs: qubes attached to it directly need it"; else old_state="is shut down"; fi
     cat <<EOT
-fw-tor now uses ${VM} (${ip}). ${OLD} is shut down but kept for rollback.
+fw-tor now uses ${VM} (${ip}). ${OLD} ${old_state}; it is kept for rollback.
 Watch it boot:    sudo xl console ${VM}    (or /var/log/xen/console/guest-${VM}.log)
 Still pointing at ${OLD}'s SOCKS port -- update by hand if you rely on them:
   dom0 /etc/dnf/dnf.conf        proxy=socks5h://<${OLD} ip>:9050  ->  ${ip}:9050
