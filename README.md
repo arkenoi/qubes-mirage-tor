@@ -27,14 +27,16 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | clock measurement (`tor/timesync.ml`, `torcat time`) | works against the live network (see [Clock](#clock)); measures only, nothing sets or serves time yet; not in the Xen image |
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
-| per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); **not audited** |
+| per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
-built from branch `feat/per-qube-isolation` at `b783f76` (later commits
-change only this README), with the patched mirage-tcpip.
-sha256 `aacdada7bdbd55b5707eee00ba2f448342687eda5376859beeda8981e300f9b8`.
-The previous image, release v0.1.0 (`82ff8c67…`, built from `0c180ca`), has
-every limit as a total over all qubes and SOCKS on 9050 only.
+built from `637c1de` (later commits change only this README and
+`liteqube/lq-mirage-tor.sh`, neither of which is in the image), with the
+patched mirage-tcpip. sha256
+`f76c36516aea00773c4790f98bd10e18e837352f28ef8b6b0966d923b5fdbe1c`. It is
+release v0.2.0. The previous image, release v0.1.0 (`82ff8c67…`, built
+from `0c180ca`), has every limit as a total over all qubes and SOCKS on
+9050 only.
 Do not boot the earlier images: `5bd3aedb…` (`4cb2acd`) has what the
 independent review of round 2 found, `4661c700…` (branch
 `fix/mythos-audit`) the latches the recheck found, and `27ee5e56…`
@@ -566,10 +568,11 @@ To move dom0 `dnf` onto the unikernel by hand, change `proxy=` in
 
 **Releases.** Each [release](https://github.com/arkenoi/qubes-mirage-tor/releases)
 carries the Xen image as `qubes-tor.xen`, with its sha256 in the release
-notes. Release v0.1.0 has the previous image (built from 0c180ca; sha256
-`82ff8c677e256913589a61fd4f2a3ad58c7fb9d3f4796f74f8d1af138b229c61`), marked as a pre-release because
-it has never booted: its limits are totals over all qubes, and it serves SOCKS
-on 9050 only. The image above is not released yet. The `install` step above
+notes. Release v0.2.0 is the image above. Release v0.1.0 has the previous
+one (built from 0c180ca; sha256
+`82ff8c677e256913589a61fd4f2a3ad58c7fb9d3f4796f74f8d1af138b229c61`): its limits
+are totals over all qubes, and it serves SOCKS on 9050 only. Both are marked
+as pre-releases because they have never booted. The `install` step above
 takes a downloaded image as well as one from a build qube.
 
 **In liteqube.** liteqube has it, off by default and never run:
