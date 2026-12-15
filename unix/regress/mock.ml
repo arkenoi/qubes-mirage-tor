@@ -44,6 +44,7 @@ type relay = {
   mutable creates : int;
   mutable destroys : int;
   mutable begins : int;
+  mutable begin_data : string list; (* BEGIN cells' bodies, newest first *)
   mutable ends_from_client : int;
   mutable data_from_client : int;
   (* what a BEGIN gets: [`Connected], [`End reason] or [`Silent]; [n] counts BEGINs on this circuit *)
@@ -147,6 +148,7 @@ let on_cell r (c : T.Cell.t) =
                 end
                 else if m.rcmd = R.begin_ then begin
                   r.begins <- r.begins + 1;
+                  r.begin_data <- m.data :: r.begin_data;
                   let n = 1 + Option.value ~default:0 (Hashtbl.find_opt r.begins_per_circ c.circ) in
                   Hashtbl.replace r.begins_per_circ c.circ n;
                   match r.on_begin ~circ:c.circ ~n with
@@ -194,7 +196,7 @@ let mk_link ?(stall = ref false) () =
       peer_cert_der = None }
   in
   let r =
-    { circs = Hashtbl.create 7; to_client = (fun s -> r2c_push (Some s)); creates = 0; destroys = 0; begins = 0;
+    { circs = Hashtbl.create 7; to_client = (fun s -> r2c_push (Some s)); creates = 0; destroys = 0; begins = 0; begin_data = [];
       ends_from_client = 0; data_from_client = 0; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
       begins_per_circ = Hashtbl.create 7; fill = 0; sent_cells = Hashtbl.create 7; fill_end = false; last_begin = None; serve = (fun ~hop:_ _ -> None); dir_requests = [];
       trickle = None; error_status = "HTTP/1.0 404 Not found" }

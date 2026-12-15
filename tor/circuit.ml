@@ -441,9 +441,12 @@ let host_ok h =
   && (if h.[0] = '[' then n > 2 && h.[n - 1] = ']' && String.for_all v6_char (String.sub h 1 (n - 2))
       else String.for_all name_char h)
 
-let connect t ~host ~port =
+(* [flags]: the BEGIN cell's FLAGS (tor-spec 6.2), sent only when not 0 *)
+let connect ?(flags = 0) t ~host ~port =
   if not (host_ok host) || port < 1 || port > 65535 then Lwt.fail (Stream_error "invalid host or port")
-  else open_with t `Connect R.begin_ (Printf.sprintf "%s:%d\000" (String.lowercase_ascii host) port)
+  else
+    let addrport = Printf.sprintf "%s:%d\000" (String.lowercase_ascii host) port in
+    open_with t `Connect R.begin_ (if flags = 0 then addrport else addrport ^ Wire.be32 flags)
 
 let begin_dir t = open_with t `Dir R.begin_dir ""
 

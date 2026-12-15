@@ -1,11 +1,73 @@
 (* SOCKS5 (RFC 1928/1929, CONNECT only) on <our IP>:9050, for liteqube's
    existing users of core-tor's SocksPort (dom0 dnf proxy=socks5h://,
-   apt-transport-tor in core-update). The SOCKS username:password, if any,
-   is appended to the isolation key (IsolateSOCKSAuth). *)
+   apt-transport-tor in core-update), and on Whonix's per-application ports
+   (see [listeners]). The SOCKS username:password, if any, is part of the
+   isolation key (IsolateSOCKSAuth). *)
 
 open Lwt.Syntax
 
 let port = 9050
+
+(* Whonix workstations reach their gateway's SOCKS ports at this address;
+   liteqube's core-tor answers there too. *)
+let whonix_gateway = Ipaddr.V4.of_string_exn "10.152.152.10"
+
+(* The SOCKS ports, as liteqube's core-tor serves them: 9050 (SocksPort
+   <ip>:9050 IsolateClientAddr IsolateSOCKSAuth) and Whonix's per-application
+   ports, from liteqube's 2.Network/default.torify/debian-core/etc/tor/
+   whonix-workstation-ports. As in C tor, streams that come in on different
+   ports never share a circuit, and every port isolates by client address
+   and by SOCKS credentials; a port can isolate by destination too. *)
+type listener = {
+  lport : int;
+  dest_addr : bool; (* IsolateDestAddr *)
+  dest_port : bool; (* IsolateDestPort *)
+  keep_alive : bool; (* KeepAliveIsolateSOCKSAuth *)
+  ipv6 : bool; (* IPv6Traffic: the exit may connect to IPv6 addresses *)
+  prefer_ipv6 : bool; (* PreferIPv6 *)
+}
+
+(* port, flags: a IsolateDestAddr, p IsolateDestPort, k KeepAliveIsolateSOCKSAuth,
+   6 IPv6Traffic, P PreferIPv6. 9150 also has ExtendedErrors, which only
+   concerns onion services: this client refuses them. *)
+let whonix_ports =
+  [ 9100, "6"; 9101, "6ap"; 9102, "6ap"; 9103, "6ap"; 9104, "6"; 9105, "6ap";
+    9106, "6ap"; 9107, "6ap"; 9108, "6ap"; 9109, "6ap"; 9110, "6ap"; 9111, "6";
+    9114, "6ap"; 9115, "6ap"; 9117, "6ap"; 9118, "6ap"; 9122, "6"; 9123, "6";
+    9124, "6"; 9125, "6"; 9150, "6Pk"; 9152, "6"; 9153, "6"; 9154, "6";
+    9155, "6"; 9156, "6"; 9157, "6"; 9158, "6"; 9159, "6"; 9160, "6a";
+    9161, "6a"; 9162, "6a"; 9163, "6a"; 9164, "6a"; 9165, "6a"; 9166, "6a";
+    9167, "6a"; 9168, "6a"; 9169, "6a"; 9170, "6p"; 9171, "6p"; 9172, "6p";
+    9173, "6p"; 9174, "6p"; 9175, "6p"; 9176, "6p"; 9177, "6p"; 9178, "6p";
+    9179, "6p"; 9180, "6ap"; 9181, "6ap"; 9182, "6ap"; 9183, "6ap"; 9184, "6ap";
+    9185, "6ap"; 9186, "6ap"; 9187, "6ap"; 9188, "6ap"; 9189, "6ap" ]
+
+let listeners =
+  let make (lport, f) =
+    let has c = String.contains f c in
+    { lport; dest_addr = has 'a'; dest_port = has 'p'; keep_alive = has 'k'; ipv6 = has '6'; prefer_ipv6 = has 'P' }
+  in
+  List.map make ((port, "") :: whonix_ports)
+
+let listener p = List.find_opt (fun l -> l.lport = p) listeners
+
+(* the BEGIN cell's flags for a stream from [l] (tor-spec 6.2) *)
+let begin_flags l = (if l.ipv6 then 1 else 0) lor if l.prefer_ipv6 then 4 else 0
+
+(* [auth], as handshake returns it, carries credentials: not none, and not
+   both empty (C tor keeps circuits alive only for those) *)
+let has_credentials auth = auth <> "" && auth <> ":0::0:"
+
+(* The isolation key of a stream from [l]: the client, the port, the
+   credentials (length-prefixed by handshake), and the destination where
+   the port asks for it. Every part has its own tag or length, and the port
+   decides which parts there are, so two streams get the same key only if
+   C tor would put them on one circuit. *)
+let isolation l ~client ~auth ~host ~dport =
+  String.concat ""
+    [ client; " socks"; string_of_int l.lport; auth;
+      (if l.dest_addr then Printf.sprintf " addr%d:%s" (String.length host) host else "");
+      (if l.dest_port then Printf.sprintf " port%d" dport else "") ]
 
 (* Minimal buffered reader over any read function returning Cstruct chunks. *)
 type reader = { read : unit -> Cstruct.t option Lwt.t; mutable buf : string }

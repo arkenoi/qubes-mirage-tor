@@ -55,7 +55,7 @@ let c0 = 1000l (* every raw client starts its sequence here *)
 (* one segment from the client, handled like a netback frame (its own thread) *)
 let pending = ref [] (* tcp_input threads still running, when [track] *)
 
-let seg ?(track = false) ?(on_flow : (Term.TT.flow -> unit Lwt.t) option) t ~sport ~seq ~ack:a ~flags ?(win = 65535) ?(opts = "") data =
+let seg ?(track = false) ?(cli = cli_ip) ?(on_flow : (Term.TT.flow -> unit Lwt.t) option) t ~sport ~seq ~ack:a ~flags ?(win = 65535) ?(opts = "") data =
   let hl = 20 + String.length opts in
   let frame = Cstruct.create (34 + hl + String.length data) in
   let s = Cstruct.shift frame 34 in
@@ -69,7 +69,7 @@ let seg ?(track = false) ?(on_flow : (Term.TT.flow -> unit Lwt.t) option) t ~spo
   Cstruct.blit_from_string opts 0 s 20 (String.length opts);
   Cstruct.blit_from_string data 0 s hl (String.length data);
   let on_flow = match on_flow with Some f -> f | None -> Term.on_flow t.ctx in
-  let p = Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx) t.tcp t.listening ~on_flow ~src:cli_ip ~dst:t.dst s in
+  let p = Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx ~cli) t.tcp t.listening ~on_flow ~src:cli ~dst:t.dst s in
   if track then pending := p :: !pending;
   Lwt.async (fun () -> p)
 
@@ -79,13 +79,13 @@ let settle s = Lwt_main.run (Lwt_unix.sleep s)
 let syn_opts = "\002\004\005\180\001\003\003\003"
 
 (* SYN, wait for the SYN-ACK, ACK it: true if the handshake completed *)
-let handshake ?on_flow ?(win = 65535) t ~sport =
-  seg ?on_flow t ~sport ~seq:c0 ~ack:0l ~flags:syn ~opts:syn_opts "";
+let handshake ?cli ?on_flow ?(win = 65535) t ~sport =
+  seg ?cli ?on_flow t ~sport ~seq:c0 ~ack:0l ~flags:syn ~opts:syn_opts "";
   settle 0.05;
   match List.find_opt (fun o -> o.flags land syn <> 0) (outs t sport) with
   | None -> false
   | Some o ->
-      seg ?on_flow t ~sport ~seq:(Int32.succ c0) ~ack:(Int32.succ o.seq) ~flags:ack ~win "";
+      seg ?cli ?on_flow t ~sport ~seq:(Int32.succ c0) ~ack:(Int32.succ o.seq) ~flags:ack ~win "";
       true
 
 let channels t = Term.TT.num_open_channels t.tcp

@@ -8,7 +8,12 @@
        name to a virtual address (10.192.0.0/10); the hostname is later
        handed to the exit in RELAY_BEGIN, so no DNS leaves except via Tor.
    Plus SOCKS5 on <our IP>:9050 (Socks), for liteqube's existing users of
-   core-tor's SocksPort.
+   core-tor's SocksPort, and on Whonix's per-application SOCKS ports, at
+   our IP and at Whonix's gateway address 10.152.152.10, each port with
+   core-tor's isolation flags (Socks.listeners).
+   Each client has its share of every limit (Term, Tor.Client): a qube
+   attached here directly is one client; qubes behind a firewall share its
+   address, and so its circuits and its share.
    Everything else (UDP, ICMP, IPv6, fragments, spoofed sources) is dropped:
    fail closed. *)
 
@@ -54,7 +59,7 @@ let status t =
     t.ctx.n_streams t.ctx.n_flows (Term.Automap.length t.ctx.automap)
 
 let tcp_input t ~src ~dst seg =
-  Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx) t.tcp t.listening ~on_flow:(Term.on_flow t.ctx) ~src ~dst seg
+  Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx ~cli:src) t.tcp t.listening ~on_flow:(Term.on_flow t.ctx) ~src ~dst seg
 
 let udp_input t client (ip : Ipv4_packet.t) seg =
   match Udp_packet.Unmarshal.of_cstruct seg with

@@ -176,7 +176,7 @@ let pair ctx =
   let* c = Term.TT.connect cli in
   let listening = Hashtbl.create 4 in
   cli.lookup <-
-    (fun _ -> Some (wire (fun ~src ~dst seg -> Term.tcp_input ~admit:(fun () -> Term.admit_syn ctx) srv listening ~on_flow:(Term.on_flow ctx) ~src ~dst seg)));
+    (fun _ -> Some (wire (fun ~src ~dst seg -> Term.tcp_input ~admit:(fun () -> Term.admit_syn ctx ~cli:src) srv listening ~on_flow:(Term.on_flow ctx) ~src ~dst seg)));
   srv_ip.lookup <- (fun dst -> if Term.ip_eq dst Raw.cli_ip then Some (wire (fun ~src ~dst seg -> Term.TT.input c ~src ~dst seg)) else None);
   Lwt.return (c, srv)
 
@@ -625,22 +625,166 @@ let md_withheld () =
 
 
 (* RT10/RTV1 at the table: with every slot taken by SOCKS handshakes that
-   do not finish, a new connection still gets in *)
+   do not finish, a new connection still gets in. Each qube holds at most
+   its share of the table, so two qubes fill it here. *)
+let polite t ~cli ~sport =
+  let ok = Raw.handshake ~cli t ~sport in
+  Raw.settle 0.1;
+  Raw.seg ~cli t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t sport)) ~flags:(Raw.ack lor Raw.psh) hello;
+  Raw.settle 0.3;
+  ok && Raw.any t sport (fun o -> o.data = "\005\000")
+
+let qube n = Ipaddr.V4.of_string_exn (Printf.sprintf "10.137.0.%d" n)
+
 let flow_table_full () =
   let t = Raw.create ~max_flows:8 () in
-  List.iter (fun i -> ignore (Raw.handshake t ~sport:(32000 + i))) (List.init 8 Fun.id);
+  List.iter (fun i -> ignore (Raw.handshake t ~sport:(32000 + i))) (List.init 4 Fun.id);
+  List.iter (fun i -> ignore (Raw.handshake ~cli:(qube 51) t ~sport:(32100 + i))) (List.init 4 Fun.id);
   Raw.settle 0.2;
   let full = t.ctx.n_flows in
   run_wait 2.;
-  (* a polite SOCKS client now *)
-  let ok = Raw.handshake t ~sport:33000 in
-  Raw.settle 0.1;
-  Raw.seg t ~sport:33000 ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t 33000)) ~flags:(Raw.ack lor Raw.psh) hello;
-  Raw.settle 0.3;
-  let answered = Raw.any t 33000 (fun o -> o.data = "\005\000") in
-  check "flow_table_full" (full = 8 && ok && answered && t.ctx.n_flows <= 8)
-    "8 of 8 slots held by stalled SOCKS handshakes; a new SOCKS client: handshake %b, method reply %b; slots %d" ok answered
-    t.ctx.n_flows
+  (* polite SOCKS clients now: from one of the stalling qubes, and from a third *)
+  let own = polite t ~cli:Raw.cli_ip ~sport:33000 in
+  let third = polite t ~cli:(qube 52) ~sport:33001 in
+  check "flow_table_full" (full = 8 && own && third && t.ctx.n_flows <= 8)
+    "8 of 8 slots held by two qubes' stalled SOCKS handshakes; a new SOCKS client from one of them: answered %b; from a third qube: answered %b; slots %d"
+    own third t.ctx.n_flows
+
+(* per-qube shares: a qube that tries to take the whole table keeps only
+   its share, and another qube gets in at once (no handshake is stale yet,
+   so nothing else would make room) *)
+let client_share_flows () =
+  let t = Raw.create ~max_flows:8 () in
+  List.iter (fun i -> ignore (Raw.handshake t ~sport:(37000 + i))) (List.init 10 Fun.id);
+  Raw.settle 0.2;
+  let held = Term.flows_of t.ctx Raw.cli_ip in
+  let other = polite t ~cli:(qube 51) ~sport:38000 in
+  check "client_share_flows" (held = 8 / Term.client_share && other)
+    "one qube opened 10 SOCKS connections and stalled: it holds %d of 8 slots; another qube at once: answered %b" held other
+
+(* per-qube shares of the rate of new connections *)
+let syn_share () =
+  let mono = ref 0. in
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(fst (Lwt.wait ())) ~now:(fun () -> !mono) ~mono:(fun () -> !mono) ~sleep:Mock.sleep () in
+  let a = count Fun.id (List.init 200 (fun _ -> Term.admit_syn ctx ~cli:Raw.cli_ip)) in
+  let b = Term.admit_syn ctx ~cli:(qube 51) in
+  let share = int_of_float (Term.syn_burst /. float_of_int Term.client_share) in
+  check "syn_share" (a = share && b) "200 SYNs at once from one qube: %d admitted (its share of the burst: %d); another qube's SYN then: admitted %b" a share b
+
+(* per-qube shares of the streams, the circuits and the builds *)
+let stream_share () =
+  let flow, _ = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let conn owner = T.Client.connect t ~owner ~isolation:(owner ^ "/443") ~host:"example.com" ~port:443 () in
+  let a = Lwt_main.run (Lwt_list.map_s (fun _ -> outcome (conn "a")) (List.init (T.Client.max_streams_per_client + 5) Fun.id)) in
+  let b = Lwt_main.run (outcome (conn "b")) in
+  check "stream_share" (count (( = ) "ok") a = T.Client.max_streams_per_client && b = "ok")
+    "one qube asks for %d streams and keeps them: %s; another qube then: %s" (T.Client.max_streams_per_client + 5) (tally a) b
+
+let circuit_share () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let conn owner i = T.Client.connect t ~owner ~isolation:(Printf.sprintf "%s/%d" owner i) ~host:"example.com" ~port:443 () in
+  let held = Lwt_main.run (Lwt_list.map_s (fun i -> outcome (conn "a" i)) (List.init T.Client.max_circuits_per_client Fun.id)) in
+  let c0 = r.creates in
+  let a = Lwt_main.run (outcome (conn "a" 999)) in
+  let built = r.creates - c0 in
+  let b = Lwt_main.run (outcome (conn "b" 0)) in
+  check "circuit_share" (count (( = ) "ok") held = T.Client.max_circuits_per_client && contains a "for this client" && built = 0 && b = "ok")
+    "one qube holds %d keys, each with a stream (%s); a new key of its own: %s (circuits built for it: %d); another qube's key: %s"
+    T.Client.max_circuits_per_client (tally held) a built b
+
+let build_share () =
+  let flow, _ = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let conn owner i = T.Client.connect t ~owner ~isolation:(Printf.sprintf "%s/%d" owner i) ~host:"example.com" ~port:443 () in
+  (* one qube asks for 40 new circuits at once, then another for one *)
+  let a = List.init 40 (fun i -> outcome (conn "a" i)) in
+  let b = outcome (conn "b" 0) in
+  let a = Lwt_main.run (Lwt.all a) and b = Lwt_main.run b in
+  let waiting = count (fun s -> contains s "waiting to be built for this client") a in
+  check "build_share" (waiting = 40 - T.Client.max_waiting_per_client && b = "ok")
+    "one qube asks for 40 new circuits at once: %s; another qube then: %s" (tally a) b
+
+(* KeepAliveIsolateSOCKSAuth: a key whose streams keep coming within
+   max_dirtiness of each other keeps its circuit; without it, a stream
+   after max_dirtiness gets a new circuit *)
+let keepalive () =
+  let flow, _ = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let use ~keepalive iso =
+    let* s = T.Client.connect t ~keepalive ~isolation:iso ~host:"example.com" ~port:443 () in
+    let c = s.T.Circuit.circ in
+    let* () = T.Circuit.finish s in
+    Lwt.return c
+  in
+  let k0, p0, k1, p1, k2, p2 =
+    Lwt_main.run
+      (let* k0 = use ~keepalive:true "k" in
+       let* p0 = use ~keepalive:false "p" in
+       let* () = wait 400. in
+       let* k1 = use ~keepalive:true "k" in
+       let* p1 = use ~keepalive:false "p" in
+       let* () = wait 400. in
+       let* k2 = use ~keepalive:true "k" in
+       let* p2 = use ~keepalive:false "p" in
+       Lwt.return (k0, p0, k1, p1, k2, p2))
+  in
+  check "keepalive" (k0 == k1 && k1 == k2 && p0 == p1 && p2 != p1)
+    "streams at 0, 400 and 800 s: with keep-alive, one circuit: %b; without: the same at 400 s %b, a new one at 800 s %b"
+    (k0 == k1 && k1 == k2) (p0 == p1) (p2 != p1)
+
+(* the BEGIN cell carries the flags only when they are set *)
+let begin_flags () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let body flags =
+    let s = Lwt_main.run (T.Client.connect t ~flags ~isolation:"x" ~host:"example.com" ~port:443 ()) in
+    Lwt_main.run (T.Circuit.finish s);
+    List.hd r.begin_data
+  in
+  let none = body 0 and v6 = body 5 in
+  check "begin_flags" (none = "example.com:443\000" && v6 = "example.com:443\000\000\000\000\005")
+    "BEGIN without flags: %S; with IPv6 okay and preferred: %S" none v6
+
+(* the SOCKS ports: at our address and at Whonix's gateway address; any
+   other port there, or another address, is not SOCKS *)
+let socks_ports () =
+  let served dst dport =
+    let t = Raw.create ~dst ~dport () in
+    polite t ~cli:Raw.cli_ip ~sport:36000
+  in
+  let other = Ipaddr.V4.of_string_exn "10.137.0.77" in
+  let r =
+    [ "us:9050", served Raw.gw 9050; "us:9150", served Raw.gw 9150; "us:9189", served Raw.gw 9189;
+      "10.152.152.10:9100", served Socks.whonix_gateway 9100; "10.152.152.10:9050", served Socks.whonix_gateway 9050 ]
+  and not_socks = [ "us:9999", served Raw.gw 9999; "us:9112", served Raw.gw 9112; "10.137.0.77:9150", served other 9150 ] in
+  check "socks_ports" (List.for_all snd r && not (List.exists snd not_socks))
+    "SOCKS method reply at %s; none at %s" (String.concat " " (List.map (fun (k, v) -> Printf.sprintf "%s=%b" k v) r))
+    (String.concat " " (List.map (fun (k, v) -> Printf.sprintf "%s=%b" k v) not_socks))
+
+(* the isolation keys of the SOCKS ports: as core-tor's torrc *)
+let socks_keys () =
+  let l p = Option.get (Socks.listener p) in
+  let k ?(client = "10.137.0.5") ?(auth = "") p host dport = Socks.isolation (l p) ~client ~auth ~host ~dport in
+  let rules =
+    [ "ports never share", k 9050 "a.com" 443 <> k 9100 "a.com" 443 && k 9100 "a.com" 443 <> k 9104 "a.com" 443;
+      "9050: client and credentials only", k 9050 "a.com" 443 = k 9050 "b.com" 80;
+      "9100: no destination", k 9100 "a.com" 443 = k 9100 "b.com" 80;
+      "9101: address and port", k 9101 "a.com" 443 <> k 9101 "b.com" 443 && k 9101 "a.com" 443 <> k 9101 "a.com" 80;
+      "9160: address only", k 9160 "a.com" 443 = k 9160 "a.com" 80 && k 9160 "a.com" 443 <> k 9160 "b.com" 443;
+      "9170: port only", k 9170 "a.com" 443 = k 9170 "b.com" 443 && k 9170 "a.com" 443 <> k 9170 "a.com" 80;
+      "credentials", k ~auth:":1:a:1:b" 9150 "x" 1 <> k ~auth:":1:a:1:c" 9150 "x" 1;
+      "clients", k ~client:"10.137.0.6" 9050 "a" 1 <> k 9050 "a" 1;
+      "not a transparent key", k 9050 "a" 443 <> "10.137.0.5/443";
+      "flags", Socks.begin_flags (l 9050) = 0 && Socks.begin_flags (l 9100) = 1 && Socks.begin_flags (l 9150) = 5;
+      "keep-alive on 9150 only", List.for_all (fun x -> x.Socks.keep_alive = (x.Socks.lport = 9150)) Socks.listeners;
+      "keep-alive needs credentials", Socks.has_credentials ":1:a:0:" && not (Socks.has_credentials "" || Socks.has_credentials ":0::0:");
+      "60 ports", List.length Socks.listeners = 60 ]
+  in
+  let bad = List.filter (fun (_, ok) -> not ok) rules in
+  check "socks_keys" (bad = []) "%d rules; broken: %s" (List.length rules) (String.concat ", " (List.map fst bad))
+
 
 (* U2: short of memory, new connections are refused but the packets of
    existing ones get through (so they can end and free what they hold) *)
@@ -739,10 +883,10 @@ let log_flood () =
 let clock_step () =
   let wall = ref 1_000_000. and mono = ref 0. in
   let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(fst (Lwt.wait ())) ~now:(fun () -> !wall) ~mono:(fun () -> !mono) ~sleep:Mock.sleep () in
-  for _ = 1 to 50 do ignore (Term.admit_syn ctx) done;
+  for _ = 1 to 50 do ignore (Term.admit_syn ctx ~cli:Raw.cli_ip) done;
   wall := !wall -. 3600.;
   mono := !mono +. 1.;
-  let ok = Term.admit_syn ctx in
+  let ok = Term.admit_syn ctx ~cli:Raw.cli_ip in
   check "clock_step" ok "the wall clock stepped back an hour: a new connection admitted %b" ok
 
 
@@ -1085,7 +1229,8 @@ let socks_leftover () =
   let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
   let t = Raw.create ~tor:(Lwt.return tor) () in
   (* a circuit for this client, its window used up (the exit sends no SENDME) *)
-  let s0 = Lwt_main.run (T.Client.connect tor ~isolation:(Ipaddr.V4.to_string Raw.cli_ip) ~host:"example.com" ~port:80 ()) in
+  let iso = Socks.isolation (Option.get (Socks.listener Socks.port)) ~client:(Ipaddr.V4.to_string Raw.cli_ip) ~auth:"" ~host:"example.com" ~dport:80 in
+  let s0 = Lwt_main.run (T.Client.connect tor ~isolation:iso ~host:"example.com" ~port:80 ()) in
   let c0 = s0.T.Circuit.circ in
   Lwt_main.run (T.Circuit.finish s0);
   c0.cpackage <- 0;
@@ -1120,7 +1265,10 @@ let tests =
     ("dir_newlines", 1., dir_newlines); ("dir_md_newlines", 1., dir_md_newlines); ("dir_certs_time", 1., dir_certs_time);
     ("dir_error_text", 1., dir_error_text); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
     ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., flow_table_full);
-    ("memory_policy", 1., memory_policy); ("tx_inflight", 1., tx_inflight);
+    ("memory_policy", 1., memory_policy); ("client_share_flows", 1., client_share_flows); ("syn_share", 1., syn_share);
+    ("stream_share", 1., stream_share); ("circuit_share", 1., circuit_share); ("build_share", 1., build_share);
+    ("keepalive", 100., keepalive); ("begin_flags", 1., begin_flags); ("socks_ports", 1., socks_ports);
+    ("socks_keys", 1., socks_keys); ("tx_inflight", 1., tx_inflight);
     ("guard_replaced", 100., fun () -> guard_replaced ~pinned:false ());
     ("pinned_guard_kept", 100., fun () -> guard_replaced ~pinned:true ());
     ("network_down", 100., fun () -> guard_replaced ~network:false ~pinned:false ());
