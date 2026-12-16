@@ -532,20 +532,21 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   signature or two signing-key extensions is refused; `onion-key` and
   `enc-key` take further arguments (C's token rule `GE(2)`, last ntor
   onion-key, exactly one enc-key); no descriptor rollback (above). Pinned
-  in `unix/hstest`, as `C:` (56 checks), C tor's known answers and test
-  fixtures: the values its tests assert (time periods and their starts,
-  the period-1234 blinding parameter, blinded key and subcredential, the
-  SRV choice at both 00:00 boundaries and in the reachability scenarios,
-  the SR run start, the disaster SRV, `hs_index` and `hsdir_index`), and
-  its fixtures with what C's parsing rules give for them (the auth-key,
-  enc-key and signing-key certs with their expiry boundaries and a
-  trailing byte; `HS_DESC_BAD_SIG` from `test_hs_descriptor.inc`, refused
-  as shipped, and with its stray space removed a C-tor-signed outer
-  descriptor that parses, with its negatives). As `derived:` (53
-  checks), rules read in C's source that no C test asserts (parameter
-  clamping, the ring's order on several rings, the intro-point key rules,
-  the revision floor). Still not covered, all of it
-  about malformed service-signed content or test networks: the
+  in `unix/hstest`, as `C:` (36 checks), C tor's known answers, the
+  values its tests assert (time periods and their starts, the period-1234
+  blinding parameter, blinded key and subcredential, the SRV choice at
+  both 00:00 boundaries and in the reachability scenarios, the SR run
+  start, the disaster SRV, `hs_index` and `hsdir_index`, and
+  `HS_DESC_BAD_SIG` refused as shipped). As `C fixture:` (20 checks), C
+  tor's test fixtures with what C's parsing rules give for them, which no
+  C test asserts (the auth-key, enc-key and signing-key certs with their
+  expiry boundaries and a trailing byte; `HS_DESC_BAD_SIG` from
+  `test_hs_descriptor.inc` copied intact, and with its stray space removed
+  a C-tor-signed outer descriptor that parses, with its negatives). As
+  `derived:` (53 checks), rules read in C's source that no C test
+  asserts (parameter clamping, the ring's order on several rings, the
+  intro-point key rules, the revision floor). Still not covered, all of
+  it about malformed service-signed content or test networks: the
   `enc-key-cert` is not verified; C's token tables (descriptor-lifetime,
   create2-formats, pow-params, a trailing `signature`) are not enforced;
   INTRODUCE_ACK extensions are not parsed (a bare `00 00` is taken as
@@ -560,8 +561,9 @@ Evidence, 2026-12-16, from this AppVM:
                                    hashlib, Tor's ed25519 blinding vectors, Tor's address vector,
                                    the torsion check, the spec's time-period example, the SRV
                                    choice, the ring, hs-ntor against a service side from the spec
-                                   and Tor's hs_ntor_ref.py; C tor's known answers (56) and model
-                                   checks derived from its source (53); each of the five fixes
+                                   and Tor's hs_ntor_ref.py; C tor's known answers (36), its
+                                   fixtures checked by its rules (20) and model checks derived
+                                   from its source (53); each of the five fixes
                                    above, reverted alone, fails at least one of them
     torcat hsdesc <torproject.org's onion>   8 introduction points, decrypted
     torcat hsdesc <DuckDuckGo's onion>       10 introduction points, single onion service
