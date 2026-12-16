@@ -1346,7 +1346,12 @@ let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
                (match floor with Some f -> f | None -> 0L))
       in
       let* r = Lwt.catch (fun () -> Lwt.map Result.ok (fetch ~accept)) (fun e -> Lwt.return (Error e)) in
-      match (r, entry) with
+      (* compared with the cache as it is now, at the store, as C tor: another
+         fetch for the same key may have stored a newer one meanwhile *)
+      let entry = Hashtbl.find_opt tbl key in
+      let floor = match entry with Some e when e.hd_tp = tp -> Some e.hd_desc.Hs.revision | _ -> None in
+      let usable = match entry with Some e when e.hd_tp = tp && not e.hd_failed -> Some e | _ -> None in
+      match (r, usable) with
       | Ok (d, b), _ when hs_revision_ok ~floor d.Hs.revision ->
           if (not (Hashtbl.mem tbl key)) && Hashtbl.length tbl >= max_hs_descs then begin
             match Hashtbl.fold (fun k e acc -> match acc with Some (_, a) when a <= e.hd_at -> acc | _ -> Some (k, e.hd_at)) tbl None with
@@ -1355,11 +1360,12 @@ let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
           end;
           Hashtbl.replace tbl key { hd_tp = tp; hd_desc = d; hd_blinded = b; hd_at = now; hd_failed = false };
           Lwt.return (d, b, false)
-      | Ok _, _ -> Lwt.fail_with "the HSDir's descriptor is older than the cached one"
-      | Error _, Some e when (not fresh) && (not e.hd_failed) && e.hd_tp = tp ->
+      | Ok _, Some e -> Lwt.return (e.hd_desc, e.hd_blinded, true)
+      | Ok _, None -> Lwt.fail_with "the HSDir's descriptor is older than the cached one"
+      | Error _, Some e ->
           Hashtbl.replace tbl key { e with hd_at = now };
           Lwt.return (e.hd_desc, e.hd_blinded, true)
-      | Error e, _ -> Lwt.fail e)
+      | Error e, None -> Lwt.fail e)
 
 (* A rendezvous with the cached descriptor at [key] failed *)
 let hs_descriptor_failed tbl key =

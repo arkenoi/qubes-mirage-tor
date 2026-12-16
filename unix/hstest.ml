@@ -918,6 +918,21 @@ let () =
    d_ "cache: an hour later only older on offer: the cached one is kept"
      (get ~now:(1400. +. 3601.) [ 50L ] = Some (101L, true));
    d_ "cache: the next period has no floor" (get ~tp:{ tp with num = 101 } ~now:5100. [ 5L ] = Some (5L, false));
+   (* two fetches for one key at once: the slower one's older answer does
+      not overwrite what the faster one stored meanwhile *)
+   (let racing ~accept:_ =
+      Hashtbl.replace tbl "k2"
+        { Tor.Client.hd_tp = tp; hd_desc = desc 101L; hd_blinded = "blinded"; hd_at = 6000.; hd_failed = false };
+      Lwt.return (desc 100L, "blinded")
+    in
+    let got =
+      Lwt_main.run
+        (Lwt.map
+           (fun ((d : Tor.Hs.descriptor), _, cached) -> (d.revision, cached))
+           (Tor.Client.hs_cached_descriptor ~now:6000. ~tp ~fresh:false ~fetch:racing tbl "k2"))
+    in
+    d_ "cache: compared at the store: a newer one stored during the fetch stays"
+      (got = (101L, true) && (Hashtbl.find tbl "k2").Tor.Client.hd_desc.revision = 101L));
    d_ "cache: revisions compare unsigned"
      (Tor.Client.hs_revision_ok ~floor:(Some Int64.min_int) 1L = false
      && Tor.Client.hs_revision_ok ~floor:(Some 1L) Int64.min_int
