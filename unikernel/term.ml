@@ -390,9 +390,14 @@ let connect_stack term =
    buffer of the frame's size, which a client can pad up to 64 KB
    (feature-sg) around a one-byte segment. So the segment gets a buffer of
    its own size first: what the stack holds is then what it charges
-   (payload + 256 bytes). *)
+   (payload + 256 bytes).
+   A segment longer than the link (Term_ip.mtu) is dropped: our netback
+   never offers GSO, so no honest client sends one, but feature-sg lets
+   any client put up to 64 KB in a frame. *)
+let max_segment = Term_ip.mtu () ~dst:Ipaddr.V4.any
+
 let tcp_input ?(admit = fun () -> true) tcp listening ~on_flow ~src ~dst seg =
-  if Cstruct.length seg >= 14 then begin
+  if Cstruct.length seg >= 14 && Cstruct.length seg <= max_segment then begin
     let seg = Cstruct.sub_copy seg 0 (Cstruct.length seg) in
     let port = Cstruct.BE.get_uint16 seg 2 in
     let flags = Cstruct.get_uint8 seg 13 in
