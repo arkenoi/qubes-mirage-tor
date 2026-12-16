@@ -117,12 +117,17 @@ let drop t why =
 
 let dropped t = Hashtbl.fold (fun why n acc -> Printf.sprintf "%d %s" n why :: acc) t.dropped [] |> String.concat ", "
 
+(* Each frame gets a thread of its own, as mirage-net-xen 2.1.6 gave it:
+   2.1.9's listen waits for the callback before it reads the next frame,
+   and a segment for a connection whose reader is behind waits in the TCP
+   stack, which would stall the whole uplink. *)
 let listen t =
   let noop ~src:_ ~dst:_ _ = Lwt.return_unit in
   let link = Netif.mtu t.net + Ethernet.Packet.sizeof_ethernet in
   let* r =
     Netif.listen t.net ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
         (* one bad frame is logged, never fatal *)
+        Lwt.async (fun () ->
         Lwt.catch
           (fun () ->
             match Frames.check frame with
@@ -138,7 +143,8 @@ let listen t =
                   ~ipv4:(I.input t.ip ~tcp:(T.input t.tcp) ~udp:noop ~default:(fun ~proto:_ -> noop))
                   ~ipv6:(fun _ -> Lwt.return_unit)
                   frame)
-          (fun e -> Log.warn (fun f -> f "uplink frame: %s" (Printexc.to_string e)); Lwt.return_unit))
+          (fun e -> Log.warn (fun f -> f "uplink frame: %s" (Printexc.to_string e)); Lwt.return_unit));
+        Lwt.return_unit)
   in
   match r with
   | Ok () -> Lwt.return_unit

@@ -31,9 +31,22 @@ let ip_eq a b = Ipaddr.V4.compare a b = 0
    and nothing here would need it: we terminate TCP, and our stack sends at
    most one MSS a segment). feature-sg stays on, so a client can still put
    up to 64 KB in one frame: [on_frame] drops any frame longer than the
-   link's, which no honest client sends without GSO. *)
+   link's, which no honest client sends without GSO.
+   Two more differences from 2.1.6:
+   - Netback.mtu is no longer 1500: 2.1.9 reads it from the client's own
+     frontend directory in xenstore, which the client can write. So the
+     link is 1500 bytes here, whatever it says (Term_ip.mtu assumes that
+     too), and every write asks for its size: Ethernet.write would
+     otherwise take the client's number for its buffer.
+   - 2.1.9's listen waits for each frame's callback before it reads the
+     next, where 2.1.6 started each one in a thread of its own. A segment
+     of a connection nobody reads waits in the TCP stack (Segment.input
+     hands it to the receive thread), so waiting here would stall every
+     other connection of that client: each frame gets its thread again. *)
 module Netback = Netif.Make (Xenstore.Make (Xen_os.Xs))
 module ClientEth = Ethernet.Make (Netback)
+
+let link_mtu = 1500
 
 type client = {
   ip : Ipaddr.V4.t;
@@ -45,7 +58,7 @@ type client = {
 let send_ipv4 client fill =
   Lwt.catch
     (fun () ->
-      let* r = ClientEth.write client.eth client.mac `IPv4 fill in
+      let* r = ClientEth.write client.eth client.mac `IPv4 ~size:link_mtu fill in
       match r with
       | Ok () -> Lwt.return_unit
       | Error e -> Log.warn (fun f -> f "%s: write: %a" client.name ClientEth.pp_error e); Lwt.return_unit)
@@ -104,7 +117,7 @@ let arp_input client payload =
       in
       Lwt.catch
         (fun () ->
-          let* _ = ClientEth.write client.eth client.mac `ARP (fun b -> Arp_packet.encode_into reply b; Arp_packet.size) in
+          let* _ = ClientEth.write client.eth client.mac `ARP ~size:Arp_packet.size (fun b -> Arp_packet.encode_into reply b; Arp_packet.size) in
           Lwt.return_unit)
         (fun _ -> Lwt.return_unit)
   | Ok _ -> Lwt.return_unit
@@ -137,7 +150,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
     added := Some client;
     Log.info (fun f -> f "client %s connected" client.name);
     (* one bad frame must not end the listener or the VM *)
-    let max_frame = Netback.mtu backend + Ethernet.Packet.sizeof_ethernet and oversized = ref false in
+    let max_frame = link_mtu + Ethernet.Packet.sizeof_ethernet and oversized = ref false in
     let on_frame frame =
       Lwt.catch
         (fun () ->
@@ -166,7 +179,11 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
       Some
         (Lwt.catch
            (fun () ->
-             let* _ = Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet on_frame in
+             let* _ =
+               Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
+                   Lwt.async (fun () -> on_frame frame);
+                   Lwt.return_unit)
+             in
              Lwt.return_unit)
            (function
              | Lwt.Canceled -> Lwt.return_unit
