@@ -15,7 +15,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 > (see [Fingerprinting](#what-it-does-not-do--fingerprinting)). It is fit for
 > testing the integration, not for protecting anyone.
 
-## Status (2026-12-15: per-qube limits and Whonix's SOCKS ports added)
+## Status (2026-12-16: onion services, client side, on branch `feat/onion-client`)
 
 | what | state |
 |---|---|
@@ -28,6 +28,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
+| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); 70 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
 built from `637c1de` (later commits change only this README and
@@ -85,7 +86,9 @@ netvm of the torified qubes:
     mappings are in the one table: a qube can learn that its own oldest
     name was evicted, which tells it that some client asked for new names.
   - Names must be letters, digits, `-` and `_`; anything else (NUL, `:`)
-    gets NXDOMAIN. AAAA gets NODATA. `.onion` gets NXDOMAIN.
+    gets NXDOMAIN. AAAA gets NODATA. A v3 `.onion` name is mapped like any
+    name and the connection goes to the onion service; any other `.onion`
+    name (v2, a bad checksum) gets NXDOMAIN.
 - **SOCKS5** supports CONNECT with domain, IPv4 or IPv6 addresses, and
   user/password isolation (`IsolateSOCKSAuth`). It answers on the ports
   liteqube's `core-tor` serves (`unikernel/socks.ml`), at its own address
@@ -100,7 +103,8 @@ netvm of the torified qubes:
 
   As in C tor, streams from different ports never share a circuit. Not
   served: Whonix's 40 HTTP CONNECT ports (`HTTPTunnelPort`) and the
-  control port. `.onion` hosts are refused, never sent to an exit. At
+  control port. A v3 `.onion` host goes to its onion service, never to an
+  exit; other `.onion` hosts are refused. At
   `10.152.152.10` a port that is not a SOCKS port is refused like any
   private address.
 - **Limits**, totals over all clients. Each client gets at most half of
@@ -223,7 +227,7 @@ All of this ran on 2026-12-13 from a Qubes AppVM against the live Tor network.
    TCP stack is wired to the tor-qube side, and every packet's IPv4 and TCP
    checksums are checked:
 
-       PASS dns automap (example.com -> 10.219.154.55, AAAA NODATA, .onion NXDOMAIN)
+       PASS dns automap (example.com -> 10.219.154.55, AAAA NODATA, v3 .onion mapped, others NXDOMAIN)
        PASS dns reply packet (IPv4 + UDP checksums valid, from the queried address, id echoed)
        PASS tcp termination (any dst ip:port answered as itself, 300 KB + 50 KB echoed intact)
        PASS unmapped virtual and internal addresses (RFC1918, loopback, link-local, CGNAT; SOCKS too) refused without touching Tor
@@ -376,7 +380,7 @@ Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
   - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise). A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - No prop-271 sampled or filtered guard sets, and no vanguards.
-- **Missing features.** No onion services, no bridges or pluggable transports, no ControlPort, no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
+- **Missing features.** No onion service hosting (the client side works), no client authorization or proof of work for onion services, no bridges or pluggable transports, no ControlPort, no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
 - **Uplink changes.** A restarted or changed netvm is picked up without a
   restart (see Upstream above; not yet tested on Xen). A network outage
   does not need a restart either (before the recheck's fixes, an outage
@@ -466,9 +470,53 @@ Live results from this AppVM, whose clock is not NTP-synced:
    consensus-window failure.
 5. Finding out whether the monotonic clock stops while the host is suspended.
 
-Whonix workstations' sdwdate would still have no time source. It needs an
-onion client, and control-port answers for `status/bootstrap-phase`,
+Whonix workstations' sdwdate would still have no time source. Its onion
+time sources are reachable now (see [Onion services](#onion-services)), but
+it also needs control-port answers for `status/bootstrap-phase`,
 `consensus/valid-after` and `consensus/valid-until`.
+
+## Onion services
+
+Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
+
+- `tor/hs.ml`: onion addresses (version, checksum, and no torsion
+  component, as C tor), key blinding (`tor/keccak.ml` adds SHAKE-256),
+  time periods and the shared random value from the consensus, the HSDir
+  hash ring as C tor builds it, the descriptor (its signing key certified
+  by the blinded key, its signature, then both encryption layers, each MAC
+  checked first), and the hs-ntor handshake. Where rend-spec-v3 and C tor
+  differ (the INTRODUCE1 MAC starts at `LEGACY_KEY_ID`, and the cell is
+  padded to 246 bytes), C tor's `hs_cell.c` is followed.
+- `tor/client.ml`: the descriptor from a responsible HSDir over a four-hop
+  circuit; a rendezvous circuit whose last hop is the rendezvous point;
+  INTRODUCE1 through each introduction point over its own four-hop circuit
+  until one acknowledges; RENDEZVOUS2; then a hop to the service with
+  SHA3-256 digests and AES-256, and BEGIN `:port`. Descriptors are cached
+  for the time period (an hour at most, 64 services); a joined circuit is
+  reused for the same isolation key and service while it is younger than
+  10 minutes, as exit circuits are; setups for one key are shared, hold a
+  build slot, and count against the client's share.
+- `.onion` never reaches an exit: `Client.connect` sends a v3 address to
+  the service and fails without falling back, and `Circuit.connect` and
+  `Circuit.resolve` refuse any `.onion` name.
+- Not supported: client authorization (a service that needs it fails with
+  a message saying so), proof of work (a service under attack that demands
+  it may not answer), onion service hosting, SOCKS ExtendedErrors.
+
+Evidence, 2026-12-16, from this AppVM:
+
+    unix/hstest                    70 offline checks: SHAKE-256 and SHA3-256 against Python's
+                                   hashlib, Tor's ed25519 blinding vectors, Tor's address vector,
+                                   the torsion check, the spec's time-period example, the SRV
+                                   choice, the ring, hs-ntor against a service side from the spec
+    torcat hsdesc <torproject.org's onion>   8 introduction points, decrypted
+    torcat hsdesc <DuckDuckGo's onion>       10 introduction points, single onion service
+    torcat onion <torproject.org's onion> 80 /                       HTTP 200, 25,724 bytes, all of Content-Length
+    torcat onion ... /static/fonts/fontawesome/css/all.min.css      96,518 bytes intact (past an
+                                   authenticated SENDME from the SHA3-256 digest)
+    termtest live                  through unikernel/term.ml: transparent (DNS-mapped onion
+                                   name, port 80) and SOCKS by name, the second SOCKS connection
+                                   on the same joined circuit
 
 ## liteqube: core-tor duties
 
@@ -476,7 +524,7 @@ onion client, and control-port answers for `status/bootstrap-phase`,
 |---|---|---|
 | TransPort 9040 + DNSPort (redirected), `VirtualAddrNetwork 10.192.0.0/10` | every torified qube, attached directly or behind `fw-tor` | **yes** (same isolation, same virtual range) |
 | SocksPort `<ip>:9050 IsolateClientAddr IsolateSOCKSAuth` | dom0 `dnf.conf proxy=socks5h://…:9050`, Tor Browser in an AppVM | **yes**; the branch points dnf at the unikernel's IP |
-| Whonix's per-application ports at `10.152.152.10` and core-tor's address: 59 SocksPorts, 40 HTTPTunnelPorts | Whonix workstations | **SOCKS yes**, the same ports and isolation flags; **HTTP CONNECT no**. Workstations also need the control port and onion services (sdwdate), so they stay on `core-tor` |
+| Whonix's per-application ports at `10.152.152.10` and core-tor's address: 59 SocksPorts, 40 HTTPTunnelPorts | Whonix workstations | **SOCKS yes**, the same ports and isolation flags; **HTTP CONNECT no**. Onion services yes (client side). Workstations also need the control port (sdwdate), so they stay on `core-tor` |
 | `clockvm`, plus htpdate over onion time servers after bootstrap (`liteqube-tor-monitor`) | dom0 time | **not yet**: the measurement exists (see [Clock](#clock)); answering `qubes.GetDate` comes next |
 | `liteqube.TorSetAP` (per-access-point bridges, called by sys-net on interface up) | sys-net | **no** (no bridges or PT). sys-net will still start `core-tor` through this call |
 | `liteqube.SignalTor+N` bootstrap notices to dom0 | dom0 notifications and the awesome widget | **yes**, the same calls and rule as core-tor's `liteqube-tor-monitor` (connecting at boot, 100 when ready, 200 when not); `liteqube.TorMonitor` sends the state again; `lq-mirage-tor.sh install` adds the dom0 policy line. Untested on Xen. Details: `qvm-run --service core-tor-u liteqube.TorStatus` |
@@ -497,11 +545,12 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     . scripts/env.sh
     scripts/vendor-tcpip.sh          # vendor/mirage-tcpip: tcpip 9.0.1 + patches/, used instead of the installed one
 
-    dune build ./unix/torcat.exe ./unix/termtest.exe ./unix/timetest.exe ./unix/doctest.exe ./unix/regress/regress.exe
+    dune build ./unix/torcat.exe ./unix/termtest.exe ./unix/timetest.exe ./unix/doctest.exe ./unix/hstest.exe ./unix/regress/regress.exe
     ./_build/default/unix/termtest.exe          # offline tests
     ./_build/default/unix/termtest.exe live     # + live Tor network
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
+    ./_build/default/unix/hstest.exe            # offline checks of the onion-service client
     ./_build/default/unix/regress/regress.exe   # the audit's regression checks (about 2 minutes)
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:

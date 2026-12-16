@@ -54,8 +54,9 @@ let onion addr port path =
   match Tor.Hs.parse_address addr with
   | Error e -> prerr_endline e; exit 2
   | Ok pubkey ->
+      ignore pubkey;
       let* c = client () in
-      let* s = Tor.Client.connect_onion c ~pubkey ~port () in
+      let* s = Tor.Client.connect c ~host:addr ~port () in
       let* () =
         Tor.Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: torcat\r\n\r\n" path addr)
       in

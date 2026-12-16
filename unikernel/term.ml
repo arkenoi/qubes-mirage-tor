@@ -276,8 +276,10 @@ let acceptable_host host =
               (* mDNS and LAN names, refused as C tor does: they would tell an exit about the local network *)
               Error "local name"
             else if name = "exit" || String.ends_with ~suffix:".exit" name then Error ".exit names are not supported"
-            else if name = "onion" || String.ends_with ~suffix:".onion" name then
-              Error "onion services are not supported (not sent to an exit)"
+            else if Tor.Hs.is_onion name then
+              (* a v3 onion address goes to its service (Tor.Client.connect),
+                 never to an exit; anything else ending in .onion is refused *)
+              match Tor.Hs.parse_address name with Ok _ -> Ok name | Error why -> Error why
             else Ok name)
 
 (* For callers that only need the yes/no. *)
@@ -326,8 +328,9 @@ let dns_answer automap ~client query =
           let nxdomain () = reply (`Rcode_error (Dns.Rcode.NXDomain, Dns.Opcode.Query, None)) in
           (match clean_name (Domain_name.to_string name) with
           | None -> nxdomain () (* NUL, ':' and the like: no mapping *)
-          | Some sname when sname = "onion" || String.ends_with ~suffix:".onion" sname ->
-              (* onion services are not implemented in this prototype *)
+          | Some sname when Tor.Hs.is_onion sname && Result.is_error (Tor.Hs.parse_address sname) ->
+              (* not a v3 onion address: no mapping. A valid one is mapped like
+                 any name; the connection to it goes to the service. *)
               nxdomain ()
           | Some sname -> (
               match qtype with

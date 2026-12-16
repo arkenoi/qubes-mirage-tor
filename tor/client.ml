@@ -80,6 +80,12 @@ type t = {
   mutable refresh_failures : int;
   mutable md_failures : int; (* consecutive rounds that left too few microdescriptors *)
   mutable md_retry_at : float;
+  (* onion services: descriptors by service key (time period, descriptor,
+     blinded key, fetched at); joined rendezvous circuits by isolation key
+     and service (circuit, first used at, owner); setups under way *)
+  hs_descs : (string, int * Hs.descriptor * string * float) Hashtbl.t;
+  hs_circs : (string, Circuit.t * float * string) Hashtbl.t;
+  hs_inflight : (string, Circuit.t Lwt.t) Hashtbl.t;
 }
 
 let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
@@ -551,7 +557,8 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       building = 0; waiting = 0; open_streams = 0; client_streams = Hashtbl.create 7; client_waiting = Hashtbl.create 7;
       client_building = Hashtbl.create 7;
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
-      md_failures = 0; md_retry_at = 0. }
+      md_failures = 0; md_retry_at = 0.; hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
+      hs_inflight = Hashtbl.create 7 }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
   Lwt.return t
@@ -1111,59 +1118,6 @@ let retry_reasons =
    credentials) keeps the circuit taking new streams for max_dirtiness
    after this one, as C tor's link_apconn_to_circ does. [flags] go in the
    BEGIN cell (tor-spec 6.2: 1 IPv6 okay, 4 IPv6 preferred). *)
-let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") ~host ~port () =
-  if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
-  else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
-    Lwt.fail_with "too many open streams for this client"
-  else begin
-    t.open_streams <- t.open_streams + 1;
-    if owner <> "" then bump t.client_streams owner 1;
-    let released = ref false in
-    let release () =
-      if not !released then begin
-        released := true;
-        t.open_streams <- t.open_streams - 1;
-        if owner <> "" then bump t.client_streams owner (-1)
-      end
-    in
-    let rec go n =
-      let* p = circuit_for ~owner t ~isolation ~port in
-      if keepalive then p.dirty_at <- Float.max p.dirty_at (t.net.now ());
-      (* as C tor's connection_ap_get_begincell_flags: IPv6 is offered (and
-         preferred) only to an exit whose IPv6 policy allows the port *)
-      let flags = if flags land 1 <> 0 && not (Netdoc.policy6_allows p.exit_md port) then flags land lnot 5 else flags in
-      Lwt.catch (fun () -> Circuit.connect ~flags ~owner p.circ ~host ~port)
-        (fun e ->
-          match e with
-          | Circuit.Circuit_closed _ when n > 1 -> go (n - 1)
-          | Circuit.Stream_error r when n > 1 && List.mem r retry_reasons ->
-              (* not this circuit again for this port: the retry gets another exit *)
-              p.refused <- port :: p.refused;
-              go (n - 1)
-          | e -> Lwt.fail e)
-    in
-    Lwt.catch
-      (fun () ->
-        let* s = go 3 in
-        s.Circuit.on_done <- Some release;
-        Lwt.return s)
-      (fun e -> release (); Lwt.fail e)
-  end
-
-let resolve t ?(isolation = "") host =
-  let rec go n =
-    let* p = circuit_for t ~isolation ~port:443 in
-    Lwt.catch (fun () -> Circuit.resolve p.circ host)
-      (fun e ->
-        match e with
-        | Circuit.Circuit_closed _ when n > 1 -> go (n - 1)
-        | Circuit.Stream_error r when n > 1 && List.mem r retry_reasons && r <> "END RESOLVEFAILED" ->
-            p.refused <- 443 :: p.refused;
-            go (n - 1)
-        | e -> Lwt.fail e)
-  in
-  go 3
-
 (* ---------- Onion services v3 (rend-spec-v3), client side ---------- *)
 
 (* guard -> m1 -> m2, all three ours: m2 is a rendezvous point, or the
@@ -1258,21 +1212,20 @@ let fetch_hs_descriptor t ~pubkey =
       in
       if dirs = [] then Lwt.fail_with "no HSDirs known" else go [] (shuffle dirs)
 
-(* A stream to [port] on the onion service with identity key [pubkey]:
-   its descriptor; a rendezvous circuit (an internal circuit, its last hop
-   the rendezvous point) with a fresh cookie; INTRODUCE1 through the
-   introduction points in random order, each over its own circuit, until
-   one acknowledges; then RENDEZVOUS2 completes hs-ntor, the hop to the
-   service is added, and the stream is opened on that circuit. Every wait
-   has a deadline. Stage 2: one rendezvous circuit per stream, nothing
-   cached, no client authorization, no proof of work. *)
-let connect_onion t ?(owner = "") ~pubkey ~port () =
-  let* desc, blinded = fetch_hs_descriptor t ~pubkey in
-  if desc.Hs.intro_points = [] then Lwt.fail_with "the service publishes no introduction points"
+(* A joined rendezvous circuit to the onion service with identity key
+   [pubkey] and its descriptor: an internal circuit whose last hop is the
+   rendezvous point, ESTABLISH_RENDEZVOUS with a fresh cookie; INTRODUCE1
+   through the introduction points in random order, each over its own
+   internal circuit extended to it, until one acknowledges; RENDEZVOUS2
+   completes hs-ntor and the hop to the service is added. Every wait has a
+   deadline; on failure every circuit built here is destroyed. No client
+   authorization, no proof of work. *)
+let hs_rendezvous t ~pubkey ~(desc : Hs.descriptor) ~blinded =
+  if desc.intro_points = [] then Lwt.fail_with "the service publishes no introduction points"
   else
     let subcred = Hs.subcredential ~pubkey ~blinded in
     let* rcirc, rp, rp_md = internal_circuit t in
-    let release_rend = ref true in
+    let joined = ref false in
     Lwt.finalize
       (fun () ->
         let cookie = Wire.random 20 in
@@ -1281,7 +1234,6 @@ let connect_onion t ?(owner = "") ~pubkey ~port () =
           Circuit.control_exchange rcirc ~hop:rp_hop ~rcmd:Cell.Relay.establish_rendezvous ~data:cookie
             ~expect:[ Cell.Relay.rendezvous_established ] ~deadline:30.
         in
-        Log.info (fun m -> m "rendezvous point %s ready" rp.nickname);
         let rend2 = Circuit.await_control rcirc ~hop:rp_hop ~expect:[ Cell.Relay.rendezvous2 ] in
         let rp_lspecs = Hs.lspecs_of ~ip:rp.ip ~port:rp.or_port ~rsa_id:rp.rsa_id ~ed_id:rp_md.ed_id in
         let try_intro (ip : Hs.intro_point) =
@@ -1325,10 +1277,193 @@ let connect_onion t ?(owner = "") ~pubkey ~port () =
         | Error e -> Lwt.fail_with e
         | Ok layer ->
             Circuit.add_hop rcirc layer;
-            Log.info (fun m -> m "rendezvous with the service through %s" rp.nickname);
-            let* s = Circuit.connect_onion ~owner rcirc ~port in
-            (* the circuit lives as long as the stream *)
-            release_rend := false;
-            s.Circuit.on_done <- Some (fun () -> Lwt.async (fun () -> Circuit.destroy rcirc));
-            Lwt.return s)
-      (fun () -> if !release_rend then Circuit.destroy rcirc else Lwt.return_unit)
+            joined := true;
+            Log.info (fun m -> m "rendezvous with an onion service through %s" rp.nickname);
+            Lwt.return rcirc)
+      (fun () -> if !joined then Lwt.return_unit else Circuit.destroy rcirc)
+
+(* Descriptors are kept for the time period, an hour at most, and for 64
+   services at most: a joined circuit needs one only to be built. *)
+let hs_desc_ttl = 3600.
+let max_hs_descs = 64
+
+let hs_descriptor ?(fresh = false) t ~pubkey =
+  let tp = Hs.current_period t.consensus in
+  match Hashtbl.find_opt t.hs_descs pubkey with
+  | Some (num, d, b, at) when (not fresh) && num = tp.num && t.net.now () -. at < hs_desc_ttl -> Lwt.return (d, b, true)
+  | _ ->
+      let* d, b = fetch_hs_descriptor t ~pubkey in
+      if Hashtbl.length t.hs_descs >= max_hs_descs then begin
+        match Hashtbl.fold (fun k (_, _, _, at) acc -> match acc with Some (_, a) when a <= at -> acc | _ -> Some (k, at)) t.hs_descs None with
+        | Some (k, _) -> Hashtbl.remove t.hs_descs k
+        | None -> ()
+      end;
+      Hashtbl.replace t.hs_descs pubkey (tp.num, d, b, t.net.now ());
+      Lwt.return (d, b, false)
+
+(* A joined circuit for [pubkey]: with a cached descriptor first, and if
+   that fails, once more with a fresh one (the service may have moved its
+   introduction points). *)
+let hs_join t ~pubkey =
+  let* d, b, cached = hs_descriptor t ~pubkey in
+  let hint (d : Hs.descriptor) e =
+    if not d.pow then e
+    else
+      match e with
+      | Failure m -> Failure (m ^ " (the service publishes proof-of-work parameters: when busy it may demand proof of work, which is not supported)")
+      | e -> e
+  in
+  let hs_rendezvous t ~pubkey ~desc ~blinded =
+    Lwt.catch (fun () -> hs_rendezvous t ~pubkey ~desc ~blinded) (fun e -> Lwt.fail (hint desc e))
+  in
+  Lwt.catch
+    (fun () -> hs_rendezvous t ~pubkey ~desc:d ~blinded:b)
+    (fun e ->
+      Hashtbl.remove t.hs_descs pubkey;
+      if not cached then Lwt.fail e
+      else
+        let* d, b, _ = hs_descriptor ~fresh:true t ~pubkey in
+        hs_rendezvous t ~pubkey ~desc:d ~blinded:b)
+
+let max_hs_circuits = 32 (* joined rendezvous circuits held *)
+let max_hs_circuits_per_client = max_hs_circuits / Circuit.client_share / 2
+
+(* Dead joined circuits go; one past max_dirtiness goes once its streams
+   have. *)
+let hs_prune t =
+  let now = t.net.now () in
+  Hashtbl.filter_map_inplace
+    (fun _ ((c, first, _) as v) ->
+      if not (Circuit.alive c) then None
+      else if Circuit.n_streams c = 0 && now -. first >= t.max_dirtiness then (Lwt.async (fun () -> Circuit.destroy c); None)
+      else Some v)
+    t.hs_circs
+
+(* A joined circuit for [isolation] and [pubkey], as circuit_for for exit
+   circuits: one in use and not dirtier than max_dirtiness is shared; a
+   setup under way for the same key is waited for; at most [max_waiting]
+   (and the owner's share) wait, a setup holds one build slot, and the
+   joined circuits held are capped, for each owner too. *)
+let hs_circuit_for ?(owner = "") t ~isolation ~pubkey =
+  match ready t with
+  | Error why -> Lwt.fail_with why
+  | Ok () -> (
+      hs_prune t;
+      let key = isolation ^ "\000onion\000" ^ pubkey in
+      match Hashtbl.find_opt t.hs_circs key with
+      | Some (c, first, _) when Circuit.alive c && t.net.now () -. first < t.max_dirtiness -> Lwt.return c
+      | _ -> (
+          match Hashtbl.find_opt t.hs_inflight key with
+          | Some pending -> pending
+          | None ->
+              let held_by o = Hashtbl.fold (fun _ (_, _, o') acc -> if o' = o then acc + 1 else acc) t.hs_circs 0 in
+              if t.waiting >= max_waiting then Lwt.fail_with "too many circuits waiting to be built"
+              else if owner <> "" && count t.client_waiting owner >= max_waiting_per_client then
+                Lwt.fail_with "too many circuits waiting to be built for this client"
+              else if Hashtbl.length t.hs_circs >= max_hs_circuits then Lwt.fail_with "too many onion-service circuits"
+              else if owner <> "" && held_by owner >= max_hs_circuits_per_client then
+                Lwt.fail_with "too many onion-service circuits for this client"
+              else begin
+                let result, u = Lwt.wait () in
+                Hashtbl.replace t.hs_inflight key result;
+                t.waiting <- t.waiting + 1;
+                if owner <> "" then bump t.client_waiting owner 1;
+                Lwt.async (fun () ->
+                    Lwt.finalize
+                      (fun () ->
+                        Lwt.catch
+                          (fun () ->
+                            let* () = Io.with_timeout t.net build_deadline (acquire_slot ~owner t) in
+                            let* c =
+                              Lwt.finalize
+                                (fun () -> Io.with_timeout t.net build_deadline (hs_join t ~pubkey))
+                                (fun () -> release_slot ~owner t; Lwt.return_unit)
+                            in
+                            (match Hashtbl.find_opt t.hs_circs key with
+                             | Some (old, _, _) when old != c && Circuit.n_streams old = 0 -> Lwt.async (fun () -> Circuit.destroy old)
+                             | _ -> ());
+                            Hashtbl.replace t.hs_circs key (c, t.net.now (), owner);
+                            Lwt.wakeup_later u c;
+                            Lwt.return_unit)
+                          (fun e -> Lwt.wakeup_later_exn u e; Lwt.return_unit))
+                      (fun () ->
+                        t.waiting <- t.waiting - 1;
+                        if owner <> "" then bump t.client_waiting owner (-1);
+                        Hashtbl.remove t.hs_inflight key;
+                        Lwt.return_unit));
+                result
+              end))
+
+(* A stream to [port] on an onion service; a joined circuit that died
+   meanwhile is replaced once. Never anything through an exit. *)
+let onion_stream t ~owner ~isolation ~pubkey ~port =
+  let rec go n =
+    let* circ = hs_circuit_for ~owner t ~isolation ~pubkey in
+    Lwt.catch
+      (fun () -> Circuit.connect_onion ~owner circ ~port)
+      (function Circuit.Circuit_closed _ when n > 1 -> go (n - 1) | e -> Lwt.fail e)
+  in
+  go 2
+
+let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") ~host ~port () =
+  if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
+  else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
+    Lwt.fail_with "too many open streams for this client"
+  else begin
+    t.open_streams <- t.open_streams + 1;
+    if owner <> "" then bump t.client_streams owner 1;
+    let released = ref false in
+    let release () =
+      if not !released then begin
+        released := true;
+        t.open_streams <- t.open_streams - 1;
+        if owner <> "" then bump t.client_streams owner (-1)
+      end
+    in
+    let rec go n =
+      let* p = circuit_for ~owner t ~isolation ~port in
+      if keepalive then p.dirty_at <- Float.max p.dirty_at (t.net.now ());
+      (* as C tor's connection_ap_get_begincell_flags: IPv6 is offered (and
+         preferred) only to an exit whose IPv6 policy allows the port *)
+      let flags = if flags land 1 <> 0 && not (Netdoc.policy6_allows p.exit_md port) then flags land lnot 5 else flags in
+      Lwt.catch (fun () -> Circuit.connect ~flags ~owner p.circ ~host ~port)
+        (fun e ->
+          match e with
+          | Circuit.Circuit_closed _ when n > 1 -> go (n - 1)
+          | Circuit.Stream_error r when n > 1 && List.mem r retry_reasons ->
+              (* not this circuit again for this port: the retry gets another exit *)
+              p.refused <- port :: p.refused;
+              go (n - 1)
+          | e -> Lwt.fail e)
+    in
+    (* .onion never goes to an exit: its own path, no fallback *)
+    let open_stream () =
+      if Hs.is_onion host then
+        match Hs.parse_address host with
+        | Error e -> Lwt.fail (Circuit.Stream_error e)
+        | Ok pubkey -> onion_stream t ~owner ~isolation ~pubkey ~port
+      else go 3
+    in
+    Lwt.catch
+      (fun () ->
+        let* s = open_stream () in
+        s.Circuit.on_done <- Some release;
+        Lwt.return s)
+      (fun e -> release (); Lwt.fail e)
+  end
+
+let resolve t ?(isolation = "") host =
+  if Hs.is_onion host then Lwt.fail (Circuit.Stream_error "onion names are not resolved")
+  else
+  let rec go n =
+    let* p = circuit_for t ~isolation ~port:443 in
+    Lwt.catch (fun () -> Circuit.resolve p.circ host)
+      (fun e ->
+        match e with
+        | Circuit.Circuit_closed _ when n > 1 -> go (n - 1)
+        | Circuit.Stream_error r when n > 1 && List.mem r retry_reasons && r <> "END RESOLVEFAILED" ->
+            p.refused <- 443 :: p.refused;
+            go (n - 1)
+        | e -> Lwt.fail e)
+  in
+  go 3

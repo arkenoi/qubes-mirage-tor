@@ -243,4 +243,12 @@ let () =
                  (match Tor.Cell.Relay.decode_plain p with Ok m -> m.rcmd = 2 && m.stream = 7 && m.data = "hello" | Error _ -> false)
            | _ -> fail "end-to-end hop: a cell from the service decrypts and authenticates"));
        check "RENDEZVOUS2 with a wrong AUTH refused" (Result.is_error (Tor.Hs.rendezvous2 st (y ^ String.make 32 '\000'))));
+  (* .onion never into BEGIN or RESOLVE at an exit *)
+  List.iter
+    (fun h -> check (Printf.sprintf "BEGIN/RESOLVE refuse %S" h) (Tor.Circuit.onion_name h))
+    [ "onion"; "x.onion"; "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.ONION."; "a.b.onion" ];
+  List.iter
+    (fun h -> check (Printf.sprintf "BEGIN/RESOLVE allow %S" h) (not (Tor.Circuit.onion_name h)))
+    [ "example.com"; "onion.example"; "notonion"; "x.onionx" ];
+  check "Hs.is_onion agrees" (Tor.Hs.is_onion "X.Onion." && not (Tor.Hs.is_onion "onion.example"));
   if !failures > 0 then (Printf.printf "%d FAILED\n" !failures; exit 1) else print_endline "all passed"

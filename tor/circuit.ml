@@ -514,8 +514,16 @@ let host_ok h =
 
 (* [flags]: the BEGIN cell's FLAGS (tor-spec 6.2), sent only when not 0;
    [owner]: the client the stream is for (see [queued_by]) *)
+(* An onion address never goes into BEGIN or RESOLVE at an exit: the exit
+   would learn it. Client.connect sends .onion to the service instead. *)
+let onion_name h =
+  let h = String.lowercase_ascii h in
+  let h = if String.ends_with ~suffix:"." h then String.sub h 0 (String.length h - 1) else h in
+  h = "onion" || String.ends_with ~suffix:".onion" h
+
 let connect ?(flags = 0) ?owner t ~host ~port =
-  if not (host_ok host) || port < 1 || port > 65535 then Lwt.fail (Stream_error "invalid host or port")
+  if onion_name host then Lwt.fail (Stream_error "onion names are never sent to an exit")
+  else if not (host_ok host) || port < 1 || port > 65535 then Lwt.fail (Stream_error "invalid host or port")
   else
     let addrport = Printf.sprintf "%s:%d\000" (String.lowercase_ascii host) port in
     open_with ?owner t `Connect R.begin_ (if flags = 0 then addrport else addrport ^ Wire.be32 flags)
@@ -529,7 +537,8 @@ let connect_onion ?owner t ~port =
 let begin_dir t = open_with t `Dir R.begin_dir ""
 
 let resolve t host =
-  if not (host_ok host) then Lwt.fail (Stream_error "invalid host")
+  if onion_name host then Lwt.fail (Stream_error "onion names are never sent to an exit")
+  else if not (host_ok host) then Lwt.fail (Stream_error "invalid host")
   else
   let* s = open_with t `Resolve R.resolve (String.lowercase_ascii host ^ "\000") in
   let body = Option.value ~default:"" s.reply in

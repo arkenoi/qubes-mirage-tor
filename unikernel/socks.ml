@@ -28,8 +28,9 @@ type listener = {
 }
 
 (* port, flags: a IsolateDestAddr, p IsolateDestPort, k KeepAliveIsolateSOCKSAuth,
-   6 IPv6Traffic, P PreferIPv6. 9150 also has ExtendedErrors, which only
-   concerns onion services: this client refuses them. *)
+   6 IPv6Traffic, P PreferIPv6. 9150 also has ExtendedErrors, the onion
+   service error codes: not sent here, a failed onion connection gets the
+   general failure reply. *)
 let whonix_ports =
   [ 9100, "6"; 9101, "6ap"; 9102, "6ap"; 9103, "6ap"; 9104, "6"; 9105, "6ap";
     9106, "6ap"; 9107, "6ap"; 9108, "6ap"; 9109, "6ap"; 9110, "6ap"; 9111, "6";
