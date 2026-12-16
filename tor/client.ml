@@ -1257,3 +1257,78 @@ let fetch_hs_descriptor t ~pubkey =
                 go ((d.nickname ^ ": " ^ e) :: errs) rest)
       in
       if dirs = [] then Lwt.fail_with "no HSDirs known" else go [] (shuffle dirs)
+
+(* A stream to [port] on the onion service with identity key [pubkey]:
+   its descriptor; a rendezvous circuit (an internal circuit, its last hop
+   the rendezvous point) with a fresh cookie; INTRODUCE1 through the
+   introduction points in random order, each over its own circuit, until
+   one acknowledges; then RENDEZVOUS2 completes hs-ntor, the hop to the
+   service is added, and the stream is opened on that circuit. Every wait
+   has a deadline. Stage 2: one rendezvous circuit per stream, nothing
+   cached, no client authorization, no proof of work. *)
+let connect_onion t ?(owner = "") ~pubkey ~port () =
+  let* desc, blinded = fetch_hs_descriptor t ~pubkey in
+  if desc.Hs.intro_points = [] then Lwt.fail_with "the service publishes no introduction points"
+  else
+    let subcred = Hs.subcredential ~pubkey ~blinded in
+    let* rcirc, rp, rp_md = internal_circuit t in
+    let release_rend = ref true in
+    Lwt.finalize
+      (fun () ->
+        let cookie = Wire.random 20 in
+        let rp_hop = Circuit.last rcirc in
+        let* _ =
+          Circuit.control_exchange rcirc ~hop:rp_hop ~rcmd:Cell.Relay.establish_rendezvous ~data:cookie
+            ~expect:[ Cell.Relay.rendezvous_established ] ~deadline:30.
+        in
+        Log.info (fun m -> m "rendezvous point %s ready" rp.nickname);
+        let rend2 = Circuit.await_control rcirc ~hop:rp_hop ~expect:[ Cell.Relay.rendezvous2 ] in
+        let rp_lspecs = Hs.lspecs_of ~ip:rp.ip ~port:rp.or_port ~rsa_id:rp.rsa_id ~ed_id:rp_md.ed_id in
+        let try_intro (ip : Hs.intro_point) =
+          Lwt.catch
+            (fun () ->
+              let* icirc, _, _ = internal_circuit ~avoid:[ (fun (x : Netdoc.relay) -> x.rsa_id = ip.rsa_id) ] t in
+              Lwt.finalize
+                (fun () ->
+                  let* icirc = Circuit.extend_lspecs icirc ~lspecs:ip.lspecs ~rsa_id:ip.rsa_id ~ntor_key:ip.onion_key in
+                  match Hs.introduce1 ~subcred ip ~cookie ~rp_onion_key:rp_md.ntor_key ~rp_lspecs () with
+                  | Error e -> Lwt.return (Error e)
+                  | Ok (st, body) ->
+                      let* ack =
+                        Circuit.control_exchange icirc ~hop:(Circuit.last icirc) ~rcmd:Cell.Relay.introduce1 ~data:body
+                          ~expect:[ Cell.Relay.introduce_ack ] ~deadline:30.
+                      in
+                      let status = if String.length ack.data >= 2 then Wire.u16 ack.data 0 else -1 in
+                      if status = 0 then Lwt.return (Ok st)
+                      else Lwt.return (Error (Printf.sprintf "INTRODUCE_ACK status %d" status)))
+                (fun () -> Circuit.destroy icirc))
+            (fun e -> Lwt.return (Error (Printexc.to_string e)))
+        in
+        let rec introduce errs = function
+          | [] -> Lwt.fail_with ("no introduction point took the request (" ^ String.concat "; " (List.rev errs) ^ ")")
+          | (ip : Hs.intro_point) :: rest -> (
+              let* r = try_intro ip in
+              match r with
+              | Ok st -> Lwt.return st
+              | Error e ->
+                  let who = Ipaddr.V4.to_string ip.ip in
+                  Log.info (fun m -> m "introduction point %s: %s" who e);
+                  introduce ((who ^ ": " ^ e) :: errs) rest)
+        in
+        let* st = introduce [] (shuffle desc.intro_points) in
+        let* m =
+          Lwt.catch
+            (fun () -> Io.with_timeout t.net 60. rend2)
+            (fun e -> Lwt.fail_with ("no RENDEZVOUS2: " ^ (match e with Io.Timeout -> "timeout" | e -> Printexc.to_string e)))
+        in
+        match Hs.rendezvous2 st m.data with
+        | Error e -> Lwt.fail_with e
+        | Ok layer ->
+            Circuit.add_hop rcirc layer;
+            Log.info (fun m -> m "rendezvous with the service through %s" rp.nickname);
+            let* s = Circuit.connect_onion ~owner rcirc ~port in
+            (* the circuit lives as long as the stream *)
+            release_rend := false;
+            s.Circuit.on_done <- Some (fun () -> Lwt.async (fun () -> Circuit.destroy rcirc));
+            Lwt.return s)
+      (fun () -> if !release_rend then Circuit.destroy rcirc else Lwt.return_unit)

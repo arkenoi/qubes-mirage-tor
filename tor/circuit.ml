@@ -46,6 +46,8 @@ and t = {
      is dropped or kills the circuit, so nothing queues up. *)
   mutable handshake : Cell.t Lwt.u option;
   mutable extending : (int * R.msg Lwt.u) option;
+  (* an onion-service reply awaited: the commands accepted, from which hop *)
+  mutable control : (int list * int * R.msg Lwt.u) option;
   streams : (int, stream) Hashtbl.t;
   mutable dead : string option;
   mutable cdeliver : int;
@@ -128,6 +130,7 @@ let kill ?(destroy = true) t reason =
     Lwt_condition.broadcast t.ccond ();
     (match t.handshake with Some u -> t.handshake <- None; Lwt.wakeup_later_exn u (Circuit_closed reason) | None -> ());
     (match t.extending with Some (_, u) -> t.extending <- None; Lwt.wakeup_later_exn u (Circuit_closed reason) | None -> ());
+    (match t.control with Some (_, _, u) -> t.control <- None; Lwt.wakeup_later_exn u (Circuit_closed reason) | None -> ());
     if destroy && Channel.alive t.chan then
       Lwt.async (fun () ->
           Lwt.catch (fun () -> Channel.send t.chan { Cell.circ = t.id; cmd = Cell.destroy; body = "\000" })
@@ -291,6 +294,10 @@ let on_relay t body =
               match t.extending with
               | Some (from, u) when from = hop -> t.extending <- None; Lwt.wakeup_later u m
               | _ -> kill t "unexpected EXTENDED2"
+            else if List.mem m.rcmd R.hs_replies then
+              match t.control with
+              | Some (cmds, from, u) when from = hop && List.mem m.rcmd cmds -> t.control <- None; Lwt.wakeup_later u m
+              | _ -> kill t (Printf.sprintf "unexpected onion-service reply (relay command %d)" m.rcmd)
             else (* DROP and commands we do not use: dropped, nothing kept *)
               Log.debug (fun f -> f "%s: dropped relay command %d on stream 0" t.name m.rcmd)
           end
@@ -317,7 +324,7 @@ let handler t c = try handle t c with e -> kill t ("bad cell: " ^ Printexc.to_st
 
 let make net chan name =
   let t =
-    { net; chan; id = Channel.alloc_circ_id chan; layers = [||]; handshake = None; extending = None;
+    { net; chan; id = Channel.alloc_circ_id chan; layers = [||]; handshake = None; extending = None; control = None;
       streams = Hashtbl.create 7; dead = None; cdeliver = circ_window; cpackage = circ_window;
       ccond = Lwt_condition.create (); sent_digests = Queue.create (); data_sent = 0; early_left = 8;
       next_sid = 1 + Wire.random_int 0xffff; created_at = net.Io.now (); name }
@@ -392,6 +399,45 @@ let extend t ~ip ~port ~rsa_id ?ed_id ~ntor_key () =
       let* () = send_relay ~early:true t ~hop:(last t) { R.rcmd = R.extend2; stream = 0; data } in
       let* m = wait_or_die t reply in
       finish t (fun () -> Crypto.Ntor.finish st (Wire.sub m.data 2 (Wire.u16 m.data 0))))
+
+(* EXTEND2 to a hop given as link specifiers, sent as they were published
+   (an introduction point, from its service's descriptor): [lspecs] is
+   NSPEC followed by the specifiers. *)
+let extend_lspecs t ~lspecs ~rsa_id ~ntor_key =
+  let st, hdata = ntor_hdata ~rsa_id ~ntor_key in
+  let data = String.concat "" [ lspecs; Wire.be16 2; Wire.be16 (String.length hdata); hdata ] in
+  let reply, u = Lwt.wait () in
+  t.extending <- Some (last t, u);
+  step t (fun () ->
+      let* () = send_relay ~early:true t ~hop:(last t) { R.rcmd = R.extend2; stream = 0; data } in
+      let* m = wait_or_die t reply in
+      finish t (fun () -> Crypto.Ntor.finish st (Wire.sub m.data 2 (Wire.u16 m.data 0))))
+
+(* ---- Onion services: control cells and the hop to the service ---- *)
+
+(* The next onion-service reply from [hop], one of [expect]: anything else
+   on stream 0 kills the circuit (on_relay). Registered before the request
+   that causes it is sent. *)
+let await_control t ~hop ~expect =
+  let p, u = Lwt.wait () in
+  t.control <- Some (expect, hop, u);
+  p
+
+(* Send [rcmd] with [data] to [hop] and wait for one of [expect] from it,
+   at most [deadline] seconds; the circuit dies otherwise. *)
+let control_exchange t ~hop ~rcmd ~data ~expect ~deadline =
+  let reply = await_control t ~hop ~expect in
+  step t (fun () ->
+      let* () = send_relay t ~hop { R.rcmd; stream = 0; data } in
+      Lwt.catch
+        (fun () -> Io.with_timeout t.net deadline reply)
+        (function
+          | Io.Timeout -> kill t "no onion-service reply in time"; Lwt.fail (Circuit_closed "timeout")
+          | e -> Lwt.fail e))
+
+(* The hop to the service, after RENDEZVOUS2: last, beyond the rendezvous
+   point, which only relays its cells. *)
+let add_hop t layer = t.layers <- Array.append t.layers [| layer |]
 
 (* ---- Streams ---- *)
 
@@ -473,6 +519,12 @@ let connect ?(flags = 0) ?owner t ~host ~port =
   else
     let addrport = Printf.sprintf "%s:%d\000" (String.lowercase_ascii host) port in
     open_with ?owner t `Connect R.begin_ (if flags = 0 then addrport else addrport ^ Wire.be32 flags)
+
+(* A stream to [port] on the onion service at the end of a joined
+   rendezvous circuit: BEGIN with an empty address (":port"), as C tor *)
+let connect_onion ?owner t ~port =
+  if port < 1 || port > 65535 then Lwt.fail (Stream_error "invalid port")
+  else open_with ?owner t `Connect R.begin_ (Printf.sprintf ":%d\000" port)
 
 let begin_dir t = open_with t `Dir R.begin_dir ""
 

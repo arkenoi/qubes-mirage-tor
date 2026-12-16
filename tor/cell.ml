@@ -91,6 +91,14 @@ module Relay = struct
   let extend2 = 14
   let extended2 = 15
 
+  (* onion services (rend-spec-v3 0.5), the client's side *)
+  let establish_rendezvous = 33
+  let introduce1 = 34
+  let rendezvous2 = 37
+  let rendezvous_established = 39
+  let introduce_ack = 40
+  let hs_replies = [ rendezvous2; rendezvous_established; introduce_ack ]
+
   let max_data = body_len - 11 (* 498 *)
 
   type msg = { rcmd : int; stream : int; data : string }

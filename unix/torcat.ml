@@ -2,6 +2,7 @@
      torcat fetch HOST PORT [PATH]  - plain HTTP GET through Tor
      torcat resolve HOST            - RELAY_RESOLVE
      torcat hsdesc ADDR.onion       - fetch, check and decrypt an onion service's descriptor
+     torcat onion ADDR.onion PORT [PATH] - plain HTTP GET from an onion service
      torcat socks [PORT]            - SOCKS5 proxy on 127.0.0.1 (IsolateSOCKSAuth)
      torcat time [N]                - this machine's clock against the Date: of N relays
      torcat time-of RELAY...        - the same, from relays given by nickname, IP or fingerprint
@@ -46,6 +47,21 @@ let hsdesc addr =
           Printf.printf "  %s:%d %s%s\n" (Ipaddr.V4.to_string ip.ip) ip.port (Tor.Wire.hex ip.rsa_id)
             (if ip.ed_id = None then "" else " (ed25519)"))
         desc.intro_points;
+      Lwt.return_unit
+
+(* Stage 2: a GET over an onion service *)
+let onion addr port path =
+  match Tor.Hs.parse_address addr with
+  | Error e -> prerr_endline e; exit 2
+  | Ok pubkey ->
+      let* c = client () in
+      let* s = Tor.Client.connect_onion c ~pubkey ~port () in
+      let* () =
+        Tor.Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: torcat\r\n\r\n" path addr)
+      in
+      let* body = read_all s in
+      print_string body;
+      print_newline ();
       Lwt.return_unit
 
 let resolve host =
@@ -258,6 +274,8 @@ let () =
     | [ "fetch"; host; port; path ] -> fetch host (int_of_string port) path
     | [ "resolve"; host ] -> resolve host
     | [ "hsdesc"; addr ] -> hsdesc addr
+    | [ "onion"; addr; port ] -> onion addr (int_of_string port) "/"
+    | [ "onion"; addr; port; path ] -> onion addr (int_of_string port) path
     | [ "mem"; n ] -> mem (int_of_string n)
     | [ "socks" ] -> let* c = client () in socks c 9150
     | [ "socks"; p ] -> let* c = client () in socks c (int_of_string p)
