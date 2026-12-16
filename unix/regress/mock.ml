@@ -265,4 +265,4 @@ let serve_mds ?(withhold = fun _ -> false) path =
 let consensus_of relays =
   let now = now () in
   { T.Netdoc.valid_after = now -. 60.; fresh_until = now +. 3600.; valid_until = now +. 7200.; relays; weights = [];
-    params = []; digest_sha256 = ""; digest_sha1 = ""; signatures = [] }
+    params = []; srv_previous = None; srv_current = None; digest_sha256 = ""; digest_sha1 = ""; signatures = [] }

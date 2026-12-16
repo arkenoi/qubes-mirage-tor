@@ -82,6 +82,8 @@ type consensus = {
   relays : relay array;
   weights : (string * int) list;
   params : (string * int) list;
+  srv_previous : string option; (* shared random values, 32 bytes (rend-spec-v3 2.3) *)
+  srv_current : string option;
   digest_sha256 : string; (* of the signed portion *)
   digest_sha1 : string;
   signatures : signature list;
@@ -170,6 +172,8 @@ let split_consensus text =
 let parse_body sg =
   let va = ref 0. and fu = ref 0. and vu = ref 0. in
   let relays = ref [] and n = ref 0 and weights = ref [] and params = ref [] in
+  let srv_prev = ref None and srv_cur = ref None in
+  let srv v = match Base64.decode v with Ok d when String.length d = 32 -> Some d | _ -> None in
   let cur = ref None in
   let push () =
     match !cur with
@@ -186,6 +190,8 @@ let parse_body sg =
       | "fresh-until" :: d :: t :: _ -> fu := parse_time d t
       | "valid-until" :: d :: t :: _ -> vu := parse_time d t
       | "params" :: ws -> params := kv_list ws
+      | [ "shared-rand-previous-value"; _; v ] -> srv_prev := srv v
+      | [ "shared-rand-current-value"; _; v ] -> srv_cur := srv v
       | "bandwidth-weights" :: ws -> weights := kv_list ws
       | [ "r"; nick; id; _date; _time; ip; orp; dirp ] ->
           push ();
@@ -203,7 +209,8 @@ let parse_body sg =
       | _ -> ());
   push ();
   { valid_after = !va; fresh_until = !fu; valid_until = !vu; relays = Array.of_list (List.rev !relays);
-    weights = !weights; params = !params; digest_sha256 = sg.s_digest_sha256; digest_sha1 = sg.s_digest_sha1;
+    weights = !weights; params = !params; srv_previous = !srv_prev; srv_current = !srv_cur;
+    digest_sha256 = sg.s_digest_sha256; digest_sha1 = sg.s_digest_sha1;
     signatures = sg.s_signatures }
 
 (* Everything, without checking anything: for tests and for a consensus
