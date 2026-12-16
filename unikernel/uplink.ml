@@ -26,6 +26,8 @@ type t = {
   backend : string; (* xenstore path of our vif's backend, in the netvm *)
   flows : (int, T.flow) Hashtbl.t; (* TCP connections of Tor's, aborted when the uplink goes *)
   mutable next_flow : int;
+  mutable big_seen : bool; (* a frame longer than the link has come (logged once) *)
+  dropped : (string, int) Hashtbl.t; (* frames Frames.check dropped, by reason *)
 }
 
 let vif = "device/vif/0" (* relative to our domain's xenstore home *)
@@ -33,6 +35,27 @@ let vif = "device/vif/0" (* relative to our domain's xenstore home *)
 let read_backend () =
   let* xs = Xen_os.Xs.make () in
   Xen_os.Xs.(immediate xs (fun h -> read h (vif ^ "/backend")))
+
+(* What the two ends advertised, for one log line per uplink. Receiving
+   aggregated frames needs our feature-gso-tcpv4 (mirage-net-xen 2.1.9
+   always offers it, with feature-sg); the backend's own feature-gso-tcpv4
+   is about what it accepts from us, which we never send (2.1.9's frontend
+   does not aggregate). With no feature-no-csum-offload from us, a Linux
+   backend may hand us TCP with a blank checksum (see frames.ml). *)
+let negotiated net backend =
+  let* xs = Xen_os.Xs.make () in
+  Xen_os.Xs.(
+    immediate xs (fun h ->
+        let get path = Lwt.catch (fun () -> read h path) (fun _ -> Lwt.return "-") in
+        let* our_sg = get (vif ^ "/feature-sg") in
+        let* our_gso = get (vif ^ "/feature-gso-tcpv4") in
+        let* our_nocsum = get (vif ^ "/feature-no-csum-offload") in
+        let* be_sg = get (backend ^ "/feature-sg") in
+        let* be_gso = get (backend ^ "/feature-gso-tcpv4") in
+        Lwt.return
+          (Printf.sprintf
+             "uplink netfront: mtu %d; we offer feature-sg=%s feature-gso-tcpv4=%s feature-no-csum-offload=%s; backend feature-sg=%s feature-gso-tcpv4=%s; RX flags (csum_blank, data_validated, gso_size) are not passed up by mirage-net-xen 2.1.9: IPv4 header checksums verified here, TCP checksums not"
+             (Netif.mtu net) our_sg our_gso our_nocsum be_sg be_gso)))
 
 let connect (config : Dao.network_config) =
   let* net = Netif.connect "0" in
@@ -44,7 +67,11 @@ let connect (config : Dao.network_config) =
   let* tcp = T.connect ip in
   let* backend = Lwt.catch read_backend (fun _ -> Lwt.return "") in
   Log.info (fun f -> f "uplink connected (backend %s)" backend);
-  Lwt.return { net; eth; arp; ip; tcp; backend; flows = Hashtbl.create 8; next_flow = 0 }
+  let* line = Lwt.catch (fun () -> negotiated net backend) (fun e -> Lwt.return ("uplink netfront: " ^ Printexc.to_string e)) in
+  Log.info (fun f -> f "%s" line);
+  Lwt.return
+    { net; eth; arp; ip; tcp; backend; flows = Hashtbl.create 8; next_flow = 0; big_seen = false;
+      dropped = Hashtbl.create 4 }
 
 (* Resolves once the netvm behind our vif is gone or replaced: the vif's
    backend path changes (a restarted netvm is a new domain, so a new path,
@@ -81,17 +108,36 @@ type holder = { mutable current : t option }
 
 let holder () = { current = None }
 
+(* Frames Frames.check dropped: the first of each reason is logged, the
+   rest only counted (the count is logged when the uplink goes). *)
+let drop t why =
+  let n = Option.value ~default:0 (Hashtbl.find_opt t.dropped why) in
+  Hashtbl.replace t.dropped why (n + 1);
+  if n = 0 then Log.warn (fun f -> f "uplink frame dropped: %s (logged once; further ones are counted)" why)
+
+let dropped t = Hashtbl.fold (fun why n acc -> Printf.sprintf "%d %s" n why :: acc) t.dropped [] |> String.concat ", "
+
 let listen t =
   let noop ~src:_ ~dst:_ _ = Lwt.return_unit in
+  let link = Netif.mtu t.net + Ethernet.Packet.sizeof_ethernet in
   let* r =
     Netif.listen t.net ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
         (* one bad frame is logged, never fatal *)
         Lwt.catch
           (fun () ->
-            Eth.input t.eth ~arpv4:(A.input t.arp)
-              ~ipv4:(I.input t.ip ~tcp:(T.input t.tcp) ~udp:noop ~default:(fun ~proto:_ -> noop))
-              ~ipv6:(fun _ -> Lwt.return_unit)
-              frame)
+            match Frames.check frame with
+            | Frames.Drop why -> drop t why; Lwt.return_unit
+            | Frames.Pass frame ->
+                if Cstruct.length frame > link && not t.big_seen then begin
+                  t.big_seen <- true;
+                  Log.info (fun f ->
+                      f "first frame longer than the link (%d) from the netvm: %s" link
+                        (Frames.describe ~mtu:(Netif.mtu t.net) frame))
+                end;
+                Eth.input t.eth ~arpv4:(A.input t.arp)
+                  ~ipv4:(I.input t.ip ~tcp:(T.input t.tcp) ~udp:noop ~default:(fun ~proto:_ -> noop))
+                  ~ipv6:(fun _ -> Lwt.return_unit)
+                  frame)
           (fun e -> Log.warn (fun f -> f "uplink frame: %s" (Printexc.to_string e)); Lwt.return_unit))
   in
   match r with
@@ -205,7 +251,9 @@ let rec serve holder qubesDB ~on_change (config, t) =
             Lwt.map (fun () -> "the uplink listener ended") (listen t) ])
       (fun e -> Lwt.return (Printexc.to_string e))
   in
-  Log.warn (fun f -> f "uplink lost: %s; waiting for the netvm" why);
+  Log.warn (fun f ->
+      f "uplink lost: %s; waiting for the netvm%s" why
+        (if Hashtbl.length t.dropped = 0 then "" else " (frames dropped on it: " ^ dropped t ^ ")"));
   holder.current <- None;
   on_change ();
   let* () = teardown t in

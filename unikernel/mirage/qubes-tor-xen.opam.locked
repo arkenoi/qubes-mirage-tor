@@ -1,0 +1,970 @@
+opam-version: "2.0"
+synopsis: "opam-monorepo generated lockfile"
+maintainer: "opam-monorepo"
+depends: [
+  "angstrom" {= "0.16.1"}
+  "arp" {= "4.0.0" & ?vendor}
+  "asn1-combinators" {= "0.3.2" & ?vendor}
+  "astring" {= "0.8.5+dune"}
+  "base-bigarray" {= "base"}
+  "base-bytes" {= "base+dune" & ?vendor}
+  "base-domains" {= "base"}
+  "base-effects" {= "base"}
+  "base-nnp" {= "base"}
+  "base-threads" {= "base"}
+  "base-unix" {= "base"}
+  "base64" {= "3.5.2" & ?vendor}
+  "bheap" {= "2.0.0" & ?vendor}
+  "bigstringaf" {= "0.10.0"}
+  "bos" {= "0.2.1+dune"}
+  "cmdliner" {= "1.3.0+dune" & ?vendor}
+  "cmdliner-stdlib" {= "1.0.1" & ?vendor}
+  "conf-git" {= "1.1"}
+  "conf-gmp" {= "5"}
+  "conf-gmp-powm-sec" {= "4"}
+  "conf-libseccomp" {= "1"}
+  "conf-m4" {= "1"}
+  "conf-pkg-config" {= "4"}
+  "cppo" {= "1.8.0" & ?vendor}
+  "csexp" {= "1.5.2" & ?vendor}
+  "cstruct" {= "6.2.0" & ?vendor}
+  "cstruct-lwt" {= "6.2.0" & ?vendor}
+  "digestif" {= "1.3.0" & ?vendor}
+  "dns" {= "10.2.1" & ?vendor}
+  "domain-name" {= "0.4.1" & ?vendor}
+  "dune" {= "3.20.2"}
+  "dune-configurator" {= "3.20.2" & ?vendor}
+  "duration" {= "0.2.1" & ?vendor}
+  "emile" {= "1.1"}
+  "eqaf" {= "0.10" & ?vendor}
+  "ethernet" {= "3.2.0" & ?vendor}
+  "findlib" {= "1.9.5+dune" & ?vendor}
+  "fmt" {= "0.11.0+dune" & ?vendor}
+  "fpath" {= "0.7.3+dune"}
+  "gmap" {= "0.3.0" & ?vendor}
+  "gmp" {= "6.3.0" & ?vendor}
+  "io-page" {= "3.0.0" & ?vendor}
+  "ipaddr" {= "5.6.1" & ?vendor}
+  "ipaddr-cstruct" {= "5.6.1" & ?vendor}
+  "kdf" {= "1.0.0" & ?vendor}
+  "logs" {= "0.7.0+dune2" & ?vendor}
+  "lru" {= "0.3.1" & ?vendor}
+  "lwt" {= "5.9.2" & ?vendor}
+  "lwt-dllist" {= "1.1.0" & ?vendor}
+  "macaddr" {= "5.6.1" & ?vendor}
+  "macaddr-cstruct" {= "5.6.1" & ?vendor}
+  "metrics" {= "0.5.0" & ?vendor}
+  "metrics-lwt" {= "0.5.0" & ?vendor}
+  "mirage" {= "4.10.1"}
+  "mirage-bootvar" {= "1.0.1" & ?vendor}
+  "mirage-crypto" {= "2.0.2" & ?vendor}
+  "mirage-crypto-ec" {= "2.0.2" & ?vendor}
+  "mirage-crypto-pk" {= "2.0.2" & ?vendor}
+  "mirage-crypto-rng" {= "2.0.2" & ?vendor}
+  "mirage-crypto-rng-mirage" {= "2.0.2" & ?vendor}
+  "mirage-flow" {= "5.0.0" & ?vendor}
+  "mirage-kv" {= "6.1.1" & ?vendor}
+  "mirage-logs" {= "3.0.0" & ?vendor}
+  "mirage-mtime" {= "5.2.0" & ?vendor}
+  "mirage-net" {= "4.0.0" & ?vendor}
+  "mirage-net-xen" {= "2.1.9" & ?vendor}
+  "mirage-ptime" {= "5.1.0" & ?vendor}
+  "mirage-qubes" {= "2.1.0" & ?vendor}
+  "mirage-runtime" {= "4.10.1" & ?vendor}
+  "mirage-sleep" {= "4.1.0" & ?vendor}
+  "mirage-xen" {= "9.0.1" & ?vendor}
+  "mtime" {= "2.0.0+dune" & ?vendor}
+  "ocaml" {= "5.3.0"}
+  "ocaml-base-compiler" {= "5.3.0"}
+  "ocaml-compiler" {= "5.3.0"}
+  "ocaml-config" {= "3"}
+  "ocaml-options-vanilla" {= "1"}
+  "ocaml-solo5" {= "1.1.0"}
+  "ocaml-src" {= "5.3.0"}
+  "ocaml-syntax-shims" {= "1.0.0"}
+  "ocamlbuild" {= "0.16.1"}
+  "ocamlfind" {= "1.9.5+dune" & ?vendor}
+  "ocplib-endian" {= "1.2" & ?vendor}
+  "ohex" {= "0.2.0" & ?vendor}
+  "opam-monorepo" {= "0.4.3"}
+  "optint" {= "0.3.0" & ?vendor}
+  "ounit2" {= "2.2.7" & ?vendor}
+  "pecu" {= "0.7"}
+  "psq" {= "0.2.1" & ?vendor}
+  "ptime" {= "1.2.0+dune" & ?vendor}
+  "randomconv" {= "0.2.0" & ?vendor}
+  "result" {= "1.5"}
+  "rresult" {= "0.7.0+dune"}
+  "seq" {= "base+dune" & ?vendor}
+  "shared-memory-ring" {= "3.2.1" & ?vendor}
+  "shared-memory-ring-lwt" {= "3.2.1" & ?vendor}
+  "solo5" {= "0.9.3"}
+  "stdlib-shims" {= "0.3.0" & ?vendor}
+  "stringext" {= "1.6.0"}
+  "tcpip" {= "9.0.1" & ?vendor}
+  "tls" {= "2.0.3" & ?vendor}
+  "tls-mirage" {= "2.0.3" & ?vendor}
+  "topkg" {= "1.1.0"}
+  "uri" {= "4.4.0"}
+  "uutf" {= "1.0.4"}
+  "vchan" {= "6.0.2" & ?vendor}
+  "vchan-xen" {= "6.0.2" & ?vendor}
+  "x509" {= "1.0.6" & ?vendor}
+  "xenstore" {= "2.4.0" & ?vendor}
+  "xenstore_transport" {= "1.5.0" & ?vendor}
+  "zarith" {= "1.13+dune+mirage" & ?vendor}
+]
+depexts: [
+  ["git"] {os = "cygwin"}
+  ["git"] {os = "freebsd"}
+  ["git"] {os-distribution = "centos"}
+  ["git"] {os-distribution = "nixos"}
+  ["git"] {os-distribution = "ol"}
+  ["git"] {os-family = "alpine"}
+  ["git"] {os-family = "arch"}
+  ["git"] {os-family = "debian"}
+  ["git"] {os-family = "fedora"}
+  ["git"] {os-family = "ubuntu"}
+  ["git"] {os-family = "suse" | os-family = "opensuse"}
+  ["gmp"] {os = "freebsd"}
+  ["gmp"] {os = "openbsd"}
+  ["gmp"] {os-distribution = "arch"}
+  ["gmp"] {os-distribution = "nixos"}
+  ["gmp"] {os = "macos" & os-distribution = "homebrew"}
+  ["gmp"] {os = "win32" & os-distribution = "cygwinports"}
+  ["gmp"] {os-distribution = "macports" & os = "macos"}
+  ["gmp" "gmp-devel"] {os-distribution = "centos"}
+  ["gmp" "gmp-devel"] {os-distribution = "ol"}
+  ["gmp" "gmp-devel"] {os-family = "fedora" | os-family = "fedora"}
+  ["gmp-dev"] {os-distribution = "alpine"}
+  ["gmp-devel"] {os-family = "suse" | os-family = "opensuse"}
+  ["kernel-headers"] {os-distribution = "fedora"}
+  ["kernel-headers"] {os-distribution = "rhel"}
+  ["libgmp-dev"] {os-family = "debian"}
+  ["libgmp-dev"] {os-family = "ubuntu"}
+  ["libgmp-devel"] {os-family = "altlinux"}
+  ["libseccomp"] {os-distribution = "nixos"}
+  ["libseccomp"] {os-family = "arch"}
+  ["libseccomp-dev"] {os-family = "alpine"}
+  ["libseccomp-dev"] {os-family = "debian"}
+  ["libseccomp-dev"] {os-family = "ubuntu"}
+  ["libseccomp-devel"] {os-distribution = "centos"}
+  ["libseccomp-devel"] {os-distribution = "rhel"}
+  ["libseccomp-devel"] {os-family = "fedora"}
+  ["libseccomp-devel"] {os-distribution = "ol" & os-version >= "8"}
+  ["libseccomp-devel"] {os-family = "suse" | os-family = "opensuse"}
+  ["linux-headers"] {os-distribution = "alpine"}
+  ["linux-libc-dev"] {os-family = "debian"}
+  ["m4"] {os-distribution = "alpine"}
+  ["m4"] {os-distribution = "arch"}
+  ["m4"] {os-distribution = "centos"}
+  ["m4"] {os-distribution = "cygwin"}
+  ["m4"] {os-distribution = "nixos"}
+  ["m4"] {os-distribution = "ol"}
+  ["m4"] {os-distribution = "rhel"}
+  ["m4"] {os-family = "debian"}
+  ["m4"] {os-family = "fedora"}
+  ["m4"] {os-family = "ubuntu"}
+  ["m4"] {os-family = "suse" | os-family = "opensuse"}
+  ["pkg-config"] {os-distribution = "nixos"}
+  ["pkg-config"] {os-family = "debian" | os-family = "ubuntu"}
+  ["pkgconf"] {os = "freebsd"}
+  ["pkgconf"] {os-distribution = "alpine"}
+  ["pkgconf"] {os-distribution = "arch"}
+  ["pkgconf"] {os-distribution = "cygwin"}
+  ["pkgconf"] {os = "macos" & os-distribution = "homebrew"}
+  ["pkgconf-pkg-config"] {os-distribution = "mageia"}
+  ["pkgconf-pkg-config"] {os-family = "fedora"}
+  ["pkgconf-pkg-config"] {os-distribution = "centos" & os-version >= "8"}
+  ["pkgconf-pkg-config"] {os-distribution = "ol" & os-version >= "8"}
+  ["pkgconf-pkg-config"] {os-distribution = "rhel" & os-version >= "8"}
+  ["pkgconfig"] {os = "macos" & os-distribution = "macports"}
+  ["pkgconfig"] {os-distribution = "centos" & os-version <= "7"}
+  ["pkgconfig"] {os-distribution = "ol" & os-version <= "7"}
+  ["pkgconfig"] {os-distribution = "rhel" & os-version <= "7"}
+  ["system:git"] {os = "win32" & os-distribution = "cygwinports"}
+  ["system:pkgconf"] {os = "win32" & os-distribution = "cygwinports"}
+  ["xz"] {os = "macos" & os-distribution = "homebrew"}
+]
+pin-depends: [
+  [
+    "arp.4.0.0"
+    "https://github.com/mirage/arp/releases/download/v4.0.0/arp-4.0.0.tbz"
+  ]
+  [
+    "asn1-combinators.0.3.2"
+    "https://github.com/mirleft/ocaml-asn1-combinators/releases/download/v0.3.2/asn1-combinators-0.3.2.tbz"
+  ]
+  [
+    "base-bytes.base+dune"
+    "https://github.com/kit-ty-kate/bytes/archive/v0.1.0.tar.gz"
+  ]
+  [
+    "base64.3.5.2"
+    "https://github.com/mirage/ocaml-base64/releases/download/v3.5.2/base64-3.5.2.tbz"
+  ]
+  [
+    "bheap.2.0.0"
+    "https://github.com/backtracking/bheap/releases/download/2.0.0/bheap-2.0.0.tbz"
+  ]
+  [
+    "cmdliner.1.3.0+dune"
+    "https://github.com/dune-universe/cmdliner/releases/download/v1.3.0%2Bdune/cmdliner-1.3.0.dune.tbz"
+  ]
+  [
+    "cmdliner-stdlib.1.0.1"
+    "https://github.com/mirage/cmdliner-stdlib/releases/download/1.0.1/cmdliner-stdlib-1.0.1.tbz"
+  ]
+  [
+    "cppo.1.8.0"
+    "https://github.com/ocaml-community/cppo/archive/v1.8.0.tar.gz"
+  ]
+  [
+    "csexp.1.5.2"
+    "https://github.com/ocaml-dune/csexp/releases/download/1.5.2/csexp-1.5.2.tbz"
+  ]
+  [
+    "cstruct.6.2.0"
+    "https://github.com/mirage/ocaml-cstruct/releases/download/v6.2.0/cstruct-6.2.0.tbz"
+  ]
+  [
+    "cstruct-lwt.6.2.0"
+    "https://github.com/mirage/ocaml-cstruct/releases/download/v6.2.0/cstruct-6.2.0.tbz"
+  ]
+  [
+    "digestif.1.3.0"
+    "https://github.com/mirage/digestif/releases/download/v1.3.0/digestif-1.3.0.tbz"
+  ]
+  [
+    "dns.10.2.1"
+    "https://github.com/mirage/ocaml-dns/releases/download/v10.2.1/dns-10.2.1.tbz"
+  ]
+  [
+    "domain-name.0.4.1"
+    "https://github.com/hannesm/domain-name/releases/download/v0.4.1/domain-name-0.4.1.tbz"
+  ]
+  [
+    "dune-configurator.3.20.2"
+    "https://github.com/ocaml/dune/releases/download/3.20.2/dune-3.20.2.tbz"
+  ]
+  [
+    "duration.0.2.1"
+    "https://github.com/hannesm/duration/releases/download/v0.2.1/duration-0.2.1.tbz"
+  ]
+  [
+    "eqaf.0.10"
+    "https://github.com/mirage/eqaf/releases/download/v0.10/eqaf-0.10.tbz"
+  ]
+  [
+    "ethernet.3.2.0"
+    "https://github.com/mirage/ethernet/releases/download/v3.2.0/ethernet-3.2.0.tbz"
+  ]
+  [
+    "findlib.1.9.5+dune"
+    "https://github.com/dune-universe/lib-findlib/releases/download/1.9.5%2Bdune/findlib-1.9.5.dune.tbz"
+  ]
+  [
+    "fmt.0.11.0+dune"
+    "https://github.com/dune-universe/fmt/releases/download/v0.11.0%2Bdune/fmt-0.11.0.dune.tbz"
+  ]
+  [
+    "gmap.0.3.0"
+    "https://github.com/hannesm/gmap/releases/download/0.3.0/gmap-0.3.0.tbz"
+  ]
+  [
+    "gmp.6.3.0"
+    "https://github.com/mirage/ocaml-gmp/releases/download/6.3.0/gmp-6.3.0.tbz"
+  ]
+  [
+    "io-page.3.0.0"
+    "https://github.com/mirage/io-page/releases/download/v3.0.0/io-page-3.0.0.tbz"
+  ]
+  [
+    "ipaddr.5.6.1"
+    "https://github.com/mirage/ocaml-ipaddr/releases/download/v5.6.1/ipaddr-5.6.1.tbz"
+  ]
+  [
+    "ipaddr-cstruct.5.6.1"
+    "https://github.com/mirage/ocaml-ipaddr/releases/download/v5.6.1/ipaddr-5.6.1.tbz"
+  ]
+  [
+    "kdf.1.0.0"
+    "https://github.com/robur-coop/kdf/releases/download/v1.0.0/kdf-1.0.0.tbz"
+  ]
+  [
+    "logs.0.7.0+dune2"
+    "https://github.com/dune-universe/logs/releases/download/v0.7.0%2Bdune2/logs-0.7.0.dune2.tbz"
+  ]
+  [
+    "lru.0.3.1"
+    "https://github.com/pqwy/lru/releases/download/v0.3.1/lru-0.3.1.tbz"
+  ]
+  [
+    "lwt.5.9.2"
+    "https://github.com/ocsigen/lwt/archive/refs/tags/5.9.2.tar.gz"
+  ]
+  [
+    "lwt-dllist.1.1.0"
+    "https://github.com/mirage/lwt-dllist/releases/download/v1.1.0/lwt-dllist-1.1.0.tbz"
+  ]
+  [
+    "macaddr.5.6.1"
+    "https://github.com/mirage/ocaml-ipaddr/releases/download/v5.6.1/ipaddr-5.6.1.tbz"
+  ]
+  [
+    "macaddr-cstruct.5.6.1"
+    "https://github.com/mirage/ocaml-ipaddr/releases/download/v5.6.1/ipaddr-5.6.1.tbz"
+  ]
+  [
+    "metrics.0.5.0"
+    "https://github.com/mirage/metrics/releases/download/v0.5.0/metrics-0.5.0.tbz"
+  ]
+  [
+    "metrics-lwt.0.5.0"
+    "https://github.com/mirage/metrics/releases/download/v0.5.0/metrics-0.5.0.tbz"
+  ]
+  [
+    "mirage-bootvar.1.0.1"
+    "https://github.com/mirage/mirage-bootvar/releases/download/v1.0.1/mirage-bootvar-1.0.1.tbz"
+  ]
+  [
+    "mirage-crypto.2.0.2"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+  ]
+  [
+    "mirage-crypto-ec.2.0.2"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+  ]
+  [
+    "mirage-crypto-pk.2.0.2"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+  ]
+  [
+    "mirage-crypto-rng.2.0.2"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+  ]
+  [
+    "mirage-crypto-rng-mirage.2.0.2"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+  ]
+  [
+    "mirage-flow.5.0.0"
+    "https://github.com/mirage/mirage-flow/releases/download/v5.0.0/mirage-flow-5.0.0.tbz"
+  ]
+  [
+    "mirage-kv.6.1.1"
+    "https://github.com/mirage/mirage-kv/releases/download/v6.1.1/mirage-kv-6.1.1.tbz"
+  ]
+  [
+    "mirage-logs.3.0.0"
+    "https://github.com/mirage/mirage-logs/releases/download/v3.0.0/mirage-logs-3.0.0.tbz"
+  ]
+  [
+    "mirage-mtime.5.2.0"
+    "https://github.com/mirage/mirage-mtime/releases/download/v5.2.0/mirage-mtime-5.2.0.tbz"
+  ]
+  [
+    "mirage-net.4.0.0"
+    "https://github.com/mirage/mirage-net/releases/download/v4.0.0/mirage-net-v4.0.0.tbz"
+  ]
+  [
+    "mirage-net-xen.2.1.9"
+    "https://github.com/mirage/mirage-net-xen/releases/download/v2.1.9/mirage-net-xen-2.1.9.tbz"
+  ]
+  [
+    "mirage-ptime.5.1.0"
+    "https://github.com/mirage/mirage-ptime/releases/download/v5.1.0/mirage-ptime-5.1.0.tbz"
+  ]
+  [
+    "mirage-qubes.2.1.0"
+    "git+https://github.com/mirage/mirage-qubes.git#9196ab92f6d7cf9bf981d9afe6d32323eb0f8d15"
+  ]
+  [
+    "mirage-runtime.4.10.1"
+    "https://github.com/mirage/mirage/releases/download/v4.10.1/mirage-4.10.1.tbz"
+  ]
+  [
+    "mirage-sleep.4.1.0"
+    "https://github.com/mirage/mirage-sleep/releases/download/v4.1.0/mirage-sleep-4.1.0.tbz"
+  ]
+  [
+    "mirage-xen.9.0.1"
+    "https://github.com/mirage/mirage-xen/releases/download/v9.0.1/mirage-xen-9.0.1.tbz"
+  ]
+  [
+    "mtime.2.0.0+dune"
+    "https://github.com/dune-universe/mtime/releases/download/2.0.0%2Bdune/mtime-2.0.0.dune.tbz"
+  ]
+  [
+    "ocamlfind.1.9.5+dune"
+    "https://github.com/dune-universe/lib-findlib/releases/download/1.9.5%2Bdune/findlib-1.9.5.dune.tbz"
+  ]
+  [
+    "ocplib-endian.1.2"
+    "https://github.com/OCamlPro/ocplib-endian/archive/refs/tags/1.2.tar.gz"
+  ]
+  [
+    "ohex.0.2.0"
+    "https://github.com/ocaml/opam-source-archives/raw/main/ohex-0.2.0.tar.gz"
+  ]
+  [
+    "optint.0.3.0"
+    "https://github.com/mirage/optint/releases/download/v0.3.0/optint-0.3.0.tbz"
+  ]
+  [
+    "ounit2.2.2.7"
+    "https://github.com/gildor478/ounit/releases/download/v2.2.7/ounit-2.2.7.tbz"
+  ]
+  [
+    "psq.0.2.1"
+    "https://github.com/pqwy/psq/releases/download/v0.2.1/psq-0.2.1.tbz"
+  ]
+  [
+    "ptime.1.2.0+dune"
+    "https://github.com/dune-universe/ptime/releases/download/v1.2.0%2Bdune/ptime-1.2.0.dune.tbz"
+  ]
+  [
+    "randomconv.0.2.0"
+    "https://github.com/hannesm/randomconv/releases/download/v0.2.0/randomconv-0.2.0.tbz"
+  ]
+  ["seq.base+dune" "https://github.com/c-cube/seq/archive/0.2.2.tar.gz"]
+  [
+    "shared-memory-ring.3.2.1"
+    "https://github.com/mirage/shared-memory-ring/releases/download/v3.2.1/shared-memory-ring-3.2.1.tbz"
+  ]
+  [
+    "shared-memory-ring-lwt.3.2.1"
+    "https://github.com/mirage/shared-memory-ring/releases/download/v3.2.1/shared-memory-ring-3.2.1.tbz"
+  ]
+  [
+    "stdlib-shims.0.3.0"
+    "https://github.com/ocaml/stdlib-shims/releases/download/0.3.0/stdlib-shims-0.3.0.tbz"
+  ]
+  [
+    "tcpip.9.0.1"
+    "https://github.com/mirage/mirage-tcpip/releases/download/v9.0.1/tcpip-9.0.1.tbz"
+  ]
+  [
+    "tls.2.0.3"
+    "https://github.com/mirleft/ocaml-tls/releases/download/v2.0.3/tls-2.0.3.tbz"
+  ]
+  [
+    "tls-mirage.2.0.3"
+    "https://github.com/mirleft/ocaml-tls/releases/download/v2.0.3/tls-2.0.3.tbz"
+  ]
+  [
+    "vchan.6.0.2"
+    "https://github.com/mirage/ocaml-vchan/releases/download/v6.0.2/vchan-6.0.2.tbz"
+  ]
+  [
+    "vchan-xen.6.0.2"
+    "https://github.com/mirage/ocaml-vchan/releases/download/v6.0.2/vchan-6.0.2.tbz"
+  ]
+  [
+    "x509.1.0.6"
+    "https://github.com/mirleft/ocaml-x509/releases/download/v1.0.6/x509-1.0.6.tbz"
+  ]
+  [
+    "xenstore.2.4.0"
+    "https://github.com/mirage/ocaml-xenstore/releases/download/2.4.0/xenstore-2.4.0.tbz"
+  ]
+  [
+    "xenstore_transport.1.5.0"
+    "https://github.com/xapi-project/ocaml-xenstore-clients/releases/download/v1.5.0/xenstore-tool-1.5.0.tbz"
+  ]
+  [
+    "zarith.1.13+dune+mirage"
+    "https://github.com/mirage/Zarith/releases/download/1.13%2Bdune%2Bmirage/zarith-1.13.dune.mirage.tbz"
+  ]
+]
+x-opam-monorepo-cli-args: [
+  "--require-cross-compile"
+  "--build-only"
+  "qubes-tor-xen"
+  "-l"
+  "mirage/qubes-tor-xen.opam.locked"
+  "--ocaml-version"
+  "5.3.0"
+]
+x-opam-monorepo-duniverse-dirs: [
+  [
+    "https://github.com/OCamlPro/ocplib-endian/archive/refs/tags/1.2.tar.gz"
+    "ocplib-endian"
+    [
+      "md5=8d5492eeb7c6815ade72a7415ea30949"
+      "sha512=2e70be5f3d6e377485c60664a0e235c3b9b24a8d6b6a03895d092c6e40d53810bfe1f292ee69e5181ce6daa8a582bfe3d59f3af889f417134f658812be5b8b85"
+    ]
+  ]
+  [
+    "https://github.com/backtracking/bheap/releases/download/2.0.0/bheap-2.0.0.tbz"
+    "bheap"
+    [
+      "sha256=5f43d7b237bc87b07097f60eae2b32de64e644158308da338bf1512014bdf636"
+      "sha512=90dcf2b3856b25f8ec7204d3596b64dfc264e9158ea84e8c2f15e3980c45ef888b7a969e613f31a626aebc4c5963a09b4fd3c3b95beba7d3159ff42080193841"
+    ]
+  ]
+  [
+    "https://github.com/c-cube/seq/archive/0.2.2.tar.gz"
+    "seq"
+    [
+      "md5=9033e02283aa3bde9f97f24e632902e3"
+      "sha512=cab0eb4cb6d9788b7cbd7acbefefc15689d706c97ff7f75dd97faf3c21e466af4d0ff110541a24729db587e7172b1a30a3c2967e17ec2e49cbd923360052c07c"
+    ]
+  ]
+  [
+    "https://github.com/dune-universe/cmdliner/releases/download/v1.3.0%2Bdune/cmdliner-1.3.0.dune.tbz"
+    "cmdliner"
+    [
+      "sha256=0a27faaefde77c3954b4f0254105831df79cb9b2c930406aacae402b44796e53"
+      "sha512=e11d7341dc708318e04f3e9c69c680c24309a550170392c2105f9eefee2b448014145ace29bb0dc2df6fc31473a679e51fc86fe4f834f7db3e53da665233bfa5"
+    ]
+  ]
+  [
+    "https://github.com/dune-universe/fmt/releases/download/v0.11.0%2Bdune/fmt-0.11.0.dune.tbz"
+    "fmt"
+    [
+      "sha256=1df182f0851793f2a250ac6d957d188eb5c37d658a7bfd29a6498bce022fec30"
+      "sha512=d1a91b65752977f2492abf39f43d121559d50da822e6c1f3b641240e203db45dca6b1e2bc6c4adbf39d59e81ad80d61963ac7ce17ac7ba8317e433967a99d00f"
+    ]
+  ]
+  [
+    "https://github.com/dune-universe/lib-findlib/releases/download/1.9.5%2Bdune/findlib-1.9.5.dune.tbz"
+    "lib-findlib"
+    [
+      "sha256=5242e5a0cfb2af52d6b596767513d80d2a3588608b366c759f9df0841736a228"
+      "sha512=1b39aedd0cbf623acb9abca88e65e5114f44524f3443f45def184663da76db515e791bee625282a69d20d88e7bc7d4522dbd142e551e09bd7a4cf99d1eabfe95"
+    ]
+  ]
+  [
+    "https://github.com/dune-universe/logs/releases/download/v0.7.0%2Bdune2/logs-0.7.0.dune2.tbz"
+    "logs"
+    [
+      "sha256=ae2f76b6bb42122371041d389d0d4348346a79b38ffbb7c20d08e85df2fedf76"
+      "sha512=4c1fdc23c5f9709d50fa1ee518e2ec4cf1a35fb1cedf466bcc849ae47c113b317db2bf95c788d48faacb67952d942d4b378904e3c37e71ef7babb56e2f11ce8b"
+    ]
+  ]
+  [
+    "https://github.com/dune-universe/mtime/releases/download/2.0.0%2Bdune/mtime-2.0.0.dune.tbz"
+    "mtime"
+    [
+      "sha256=7dd6d0ba21acd07c2c76d6519a58c09e420af0fba57cfd8dd8ce08535db03a54"
+      "sha512=75942aaad6e25d97b11e0038effc3bed980d336435bffbaecb67368e83299b17d77db92a79d9a010f5961fc8ede7ae346fa91182e6c002f964ce9e0944b6a9ac"
+    ]
+  ]
+  [
+    "https://github.com/dune-universe/ptime/releases/download/v1.2.0%2Bdune/ptime-1.2.0.dune.tbz"
+    "ptime"
+    [
+      "sha256=594296fccd06b94e09378356613b0dd3917218882b7d21cc0bb9c35c17b3c6ec"
+      "sha512=2cbe42776cb4f41908c5ec1dd8b7bb1dac9ad49713c4a8ffc24b2315f64e6c0ffd643a8934ee61cc3c91b568aa6e0f857a4f5da9a39f3f8bdaeba4dc909d251a"
+    ]
+  ]
+  [
+    "https://github.com/gildor478/ounit/releases/download/v2.2.7/ounit-2.2.7.tbz"
+    "ounit"
+    [
+      "sha256=90f6e63bd1240a51d8b9b2f722059bd79ce00b5276bdd6238b8f5c613c0e7388"
+      "sha512=53463e5b1b5a40f424e19f5f6a86338a544079600d1fd121ffc1a6fcaa239630194018faf91ccf360ba40b1b2a8b01cf491935e014c68d2947f6e027a2f0a0f9"
+    ]
+  ]
+  [
+    "https://github.com/hannesm/domain-name/releases/download/v0.4.1/domain-name-0.4.1.tbz"
+    "domain-name"
+    [
+      "sha256=1dba32f35a7cd5cc8187d21e2cc21a0b667a645447a0eefe57afe3ca25bc4566"
+      "sha512=6846998704d11a63756035ad6226cc4708c7c29b2327ca7ca279a174b8c1c403962801019cc5a0ce27474bb3c382ce878c19fd85f694fab4360f4969341f0656"
+    ]
+  ]
+  [
+    "https://github.com/hannesm/duration/releases/download/v0.2.1/duration-0.2.1.tbz"
+    "duration"
+    [
+      "sha256=c738c1f38cfb99820c121cd3ddf819de4b2228f0d50eacbd1cc3ce99e7c71e2b"
+      "sha512=0de9e15c7d6188872ddd9994f08616c4a1822e4ac92724efa2c312fbb2fc44cd7cbe4b36bcf66a8451d510c1fc95de481760afbcacb8f83e183262595dcf5f0c"
+    ]
+  ]
+  [
+    "https://github.com/hannesm/gmap/releases/download/0.3.0/gmap-0.3.0.tbz"
+    "gmap"
+    [
+      "sha256=04dd9e6226ac8f8fb4ccb6021048702e34a482fb9c1d240d3852829529507c1c"
+      "sha512=71616981f5a15d6b2a47e18702083e52e81f6547076085b1489f676f50b0cc47c7c2c4fa19cb581e2878dc3d4f7133d0c50d8b51a8390be0e6e30318907d81d3"
+    ]
+  ]
+  [
+    "https://github.com/hannesm/randomconv/releases/download/v0.2.0/randomconv-0.2.0.tbz"
+    "randomconv"
+    [
+      "sha256=b3171edf07e341a4468f92ffc21e2a8863b82ed5c36f7477cc98daf05d5b63ea"
+      "sha512=376c36da6b67ed1d817ea13fbbc3490f356f0890f9e009a55d12946c6811611ea9bd31aec733dd961de7209effa23649505f61d1ed3fc18af225ca4ec9131c38"
+    ]
+  ]
+  [
+    "https://github.com/kit-ty-kate/bytes/archive/v0.1.0.tar.gz"
+    "bytes"
+    [
+      "sha256=795b9bf545841714aaf0e517b62834a589937f65ad815ed4589ea56fa614d238"
+    ]
+  ]
+  [
+    "https://github.com/mirage/Zarith/releases/download/1.13%2Bdune%2Bmirage/zarith-1.13.dune.mirage.tbz"
+    "Zarith"
+    [
+      "sha256=ed1926f678d1bacf66270d7b3f76587b1dc3ef63f12012e221dea5377c32219c"
+      "sha512=948d6ee41dca29be7a9912d3732b2ff9a039e4fc1b8a5679cab53e6e93228f9016b1802ef7dd210e713f975616eff48a692c5a17f29840e7675c576dfb4d7514"
+    ]
+  ]
+  [
+    "https://github.com/mirage/arp/releases/download/v4.0.0/arp-4.0.0.tbz"
+    "arp"
+    [
+      "sha256=0b6061ff637066a0891227429e487044ca16dc0b1b42dbf074587d2222640da5"
+      "sha512=101e54c5de0c49ee91f07d4fbf381938689b5391d287609e3a0e98f2d8dc99b5801cfa0bb91da399c47e89305ba924b29801dbe1defb566f768cfbde96bbccc0"
+    ]
+  ]
+  [
+    "https://github.com/mirage/cmdliner-stdlib/releases/download/1.0.1/cmdliner-stdlib-1.0.1.tbz"
+    "cmdliner-stdlib"
+    [
+      "sha256=19b5b963c21b6fe98d2f62e404e53611c3bcc7baf538efd01f598ef928257aae"
+      "sha512=bfb47467967e662e22163de0714642eb3a4cec05c85e0d76b0a5eebe75e2d3b1a3273432b58e1e4ab078026597182dd9d517832405bf00ef02d7751d0b3c9ece"
+    ]
+  ]
+  [
+    "https://github.com/mirage/digestif/releases/download/v1.3.0/digestif-1.3.0.tbz"
+    "digestif"
+    [
+      "sha256=9a6cdcb332539c87f4723fc3bd73626b2675a7b1161fdf0fed309186ce18f427"
+      "sha512=986d98eeb79f75ff69842a7ed4b93b4ff3795df7c09d455ca0c41408d67415a6743253a96c7e0de653dc62db95cb1fd29b1c654472fa11259cddde65dd5dd352"
+    ]
+  ]
+  [
+    "https://github.com/mirage/eqaf/releases/download/v0.10/eqaf-0.10.tbz"
+    "eqaf"
+    [
+      "sha256=67d1369c57c4d2d14a10d02632d45e355224abeb98aec08979c0bae5843092ee"
+      "sha512=7f75b5d5667e3605f8d95e2d6fda40953129033e6a342ee2c98ee4135c2428e1db87547971868605ab989374757c47c21c5397d4c3da578952d716826a156979"
+    ]
+  ]
+  [
+    "https://github.com/mirage/ethernet/releases/download/v3.2.0/ethernet-3.2.0.tbz"
+    "ethernet"
+    [
+      "sha256=4c1da70214221d9d4393a9ffde2e3db3d1ca347f76c8d525df197de21072ac09"
+      "sha512=33bc592ca642b7b4cefbdb473ce21da80a4517d2ecf7b40614a19f5edaf309f5cae3f30b5e069ee3bb363ad778d72920c448679f086a2a1813b1db1b0cd8ddc3"
+    ]
+  ]
+  [
+    "https://github.com/mirage/io-page/releases/download/v3.0.0/io-page-3.0.0.tbz"
+    "io-page"
+    [
+      "sha256=0e36ca74d9056ba6108090cb98bb2ebf2af079be3f4cdbea022820723ff786ee"
+      "sha512=777e5cf4cb82bfc21d026ea2a44a2c30f388a2daa570ad30a396d498b7e4845c0b887402fc002560e2bf17dd49ee7c9839675a3c587e6104f395997eef3c9667"
+    ]
+  ]
+  [
+    "https://github.com/mirage/lwt-dllist/releases/download/v1.1.0/lwt-dllist-1.1.0.tbz"
+    "lwt-dllist"
+    [
+      "sha256=b0200651e37eaa24f027177bc01e266db43da48aa18146973d1d18336c325d69"
+      "sha512=0a34795203d1d6601285b631ac5016beece436ffe49eb2896fdf730913b66b0dc6192fdad6bd3d5cc3ad22a19627a9d6198189597ecd520af44b0b3db5e81f00"
+    ]
+  ]
+  [
+    "https://github.com/mirage/metrics/releases/download/v0.5.0/metrics-0.5.0.tbz"
+    "metrics"
+    [
+      "sha256=df356380909d06461bcd097ef6063ca9f3c51365f476a797c03664b53c05715d"
+      "sha512=06e0aef8ba7a09a350cbf7219822c01047afcc9cd2870ca153040e1232d2b8560882ae6823e7797f061fa0b34da750d88365c8817cd025715b2e891320d77c19"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-bootvar/releases/download/v1.0.1/mirage-bootvar-1.0.1.tbz"
+    "mirage-bootvar"
+    [
+      "sha256=12e5efb6dda76a9dc1ee363b9d831e9cea9a98b4d0aeec8527c2b6b5167806ad"
+      "sha512=306decf2278ca021c71934c9a99036d7b958698a3fe5b618fa7618e0b89d9e8ea901db0e2ff0ac31bf1a939a22105a9bf6240649b2e63ce6230e75dbf75c3449"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+    "mirage-crypto"
+    [
+      "sha256=739a9d39f34027fbc93557f87c5cac4190a52bddadff72f212faa803d6215874"
+      "sha512=6b72c77026d91d3a8695012f229c54f8131c873955c1ac2177a5f4b26b38d6ff71627fdc264530556830d38e098fe8d9a8fc1504659b75a18c2bf565bb4d896f"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-flow/releases/download/v5.0.0/mirage-flow-5.0.0.tbz"
+    "mirage-flow"
+    [
+      "sha256=37ca79cae0ed9b270b87712edcb397a5dec4ab39357b28107e00daa6c8553323"
+      "sha512=3cf9ebd09ce6e29f9f99a00bf47d2962ccd0e6627b0cdb407538c491480102211bde863d342624cdd4bdb2e1b198b8bf5b2109f881e8113210468ad5b5aa8632"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-kv/releases/download/v6.1.1/mirage-kv-6.1.1.tbz"
+    "mirage-kv"
+    [
+      "sha256=7cd5cd95a0e96f9cd4036ad3c22e61d63e2fe0b426a2fc46f809babbed60b8f4"
+      "sha512=b62a726a6ff81251219cea678b97eb8ab552cb9184afc17871c0a42d370020cb837c6c269f8fb36c3398340c21f52077d84dac3d34baeefd8f3d2dc7e99842ae"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-logs/releases/download/v3.0.0/mirage-logs-3.0.0.tbz"
+    "mirage-logs"
+    [
+      "sha256=a6db7dfc3afd87e5b78fff52007a56bca6672207ae067e68c63ef69318926750"
+      "sha512=dd97fcb18913e80cc7acd2a54968a9fe863dccae80dd42ad8e232924371c4e22c7dcbdbc92c33107ebfa12ba1d83caefb08a4ccfff49e082b0b25c94d58adb8d"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-mtime/releases/download/v5.2.0/mirage-mtime-5.2.0.tbz"
+    "mirage-mtime"
+    [
+      "sha256=91a04352a405d5215e724bbce624675fd8e2d7c4e36d3225cf806546e44089bf"
+      "sha512=5ffc9570c2d939d3deee1ca0b12ba49c9332ec141bf847edd7c4c8fbe274bf1f4a4ac5b74a7acdb30d1cbf81783bd71b66e83cfa7af1a7e80a1406edafcec110"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-net-xen/releases/download/v2.1.9/mirage-net-xen-2.1.9.tbz"
+    "mirage-net-xen"
+    [
+      "sha256=6b4c30535e4e1b6e7868d2c709316379136deabba146e1a700ff73dd2c283a71"
+      "sha512=18739a6dde1dba2192030883b2a8c4d27db2667155dfb01c98a802dfb273d96e6f51df9d8310638d2aeac8d65d6433b9810bd936d620aa994731b323c8210ff8"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-net/releases/download/v4.0.0/mirage-net-v4.0.0.tbz"
+    "mirage-net"
+    [
+      "sha256=668effd187b81a0ab32450870c15dbb89ff911397ff338a8951807e250e194ce"
+      "sha512=52064dc704ebd0d305fd234b6d89fc313d5a80016d8875ef93212a1962ad8b1f332f7b0338244afbb2d2f207a28d476e7d7639be9dc607d95145afee7fccc483"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-ptime/releases/download/v5.1.0/mirage-ptime-5.1.0.tbz"
+    "mirage-ptime"
+    [
+      "sha256=e9b3db31365e1a895130c3789e6adcf996771ea8e7016b63e15ecbe1f38a29f6"
+      "sha512=276a61bfcf7a025a3a6269b52f85ed158f9600385e1c2c2cf21d74985924bb013e703b804e7b15b7249708ef0cdee3c7c0da3cdf20b858a2b1d0da65829ed113"
+    ]
+  ]
+  [
+    "git+https://github.com/mirage/mirage-qubes.git#9196ab92f6d7cf9bf981d9afe6d32323eb0f8d15"
+    "mirage-qubes"
+  ]
+  [
+    "https://github.com/mirage/mirage-sleep/releases/download/v4.1.0/mirage-sleep-4.1.0.tbz"
+    "mirage-sleep"
+    [
+      "sha256=0a81e5e0b8066c00ed0ef59bdead2ef1a321da31d3f46bede3bbe4d0fce9d9bb"
+      "sha512=30b163bb6bf12d6e14463a286d1eafdc983ef7c687628147b0c42eea042ac490465934cd1bfd7ef6814a8bbcc9cacc9d536c858c2604d3d2ac0ed3fcf97c734d"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-tcpip/releases/download/v9.0.1/tcpip-9.0.1.tbz"
+    "mirage-tcpip"
+    [
+      "sha256=fac07ce986811cf5e3d71373d92b631cc30fbef548d6da21b0917212dcf90b03"
+      "sha512=01de13f560d58b1524c39619e4e4cb6ebbf069155eb43d0f264aa12b00e0cc8c39792719e3ca46585dd596b692b8e1e3f8c132f005ed9e2d77747c0c158bf4d9"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage-xen/releases/download/v9.0.1/mirage-xen-9.0.1.tbz"
+    "mirage-xen"
+    [
+      "sha256=f60d042e0f003c8b9f50821e04f859b36f02eca27f361830a5f7150082f333e3"
+      "sha512=9673f54480bf35ef1b9f11c0f71db6a5a522ce1f6a7acfa862f98253d5574ca8d0d1ea1917286cf7d899a490a8a2d7935e0cb5fda8b6c196f477da610ea7ffe4"
+    ]
+  ]
+  [
+    "https://github.com/mirage/mirage/releases/download/v4.10.1/mirage-4.10.1.tbz"
+    "mirage"
+    [
+      "sha256=1155b5e9a585d3b44dfdd72777d94a7222b0f88a1737593bfb1f09954b6fb914"
+      "sha512=c59a0051f1037d7dd5bb81dfc8a265117b533383d0b285e0c2101b44d2ca8bcab40c432ce696a5b44397216e78ac59863f1ab6c5fb33bb338ca18d7ef359500f"
+    ]
+  ]
+  [
+    "https://github.com/mirage/ocaml-base64/releases/download/v3.5.2/base64-3.5.2.tbz"
+    "ocaml-base64"
+    [
+      "sha256=b3f5ce301aa72c7032ef90be2332d72ff3962922c00ee2aec6bcade187a2f59b"
+      "sha512=82148a1fefec9493aaeac032c8d46b9548369d7fd90a57865e009a32c8a0eef950f0f8dbb52b74bb46880a590a0b49f2daa7ab4857233734aee8e383f5a164ec"
+    ]
+  ]
+  [
+    "https://github.com/mirage/ocaml-cstruct/releases/download/v6.2.0/cstruct-6.2.0.tbz"
+    "ocaml-cstruct"
+    [
+      "sha256=9a78073392580e8349148fa3ab4b1b2e989dc9d30d07401b04c96b7c60f03e62"
+      "sha512=8d33fe6b3707a3994d0225cd33cadde0bb2ca834ef01096e3df33a08e4a8c6d02ebccddf558a73988b8a5595b65fdc10de61efbf872c6c9e55c719c7e19c463d"
+    ]
+  ]
+  [
+    "https://github.com/mirage/ocaml-dns/releases/download/v10.2.1/dns-10.2.1.tbz"
+    "ocaml-dns"
+    [
+      "sha256=b488cf4c514fd57d4a2cb29b99d4234ae6845eff0d5e79b1059f779f7342478a"
+      "sha512=85a7607aee53e5e8a585938c2ab2405a702a1cafbadb609261f27bc7657af8f852d79e9fa014ff79fb1d143e2a77eb7e9c675cdef17b8e9a231295fdb8ce7d79"
+    ]
+  ]
+  [
+    "https://github.com/mirage/ocaml-gmp/releases/download/6.3.0/gmp-6.3.0.tbz"
+    "ocaml-gmp"
+    [
+      "sha256=eaa668ebbe1319673ad385b52a9a35d7ee31a8ad67f7677461893e373aeb4b95"
+      "sha512=f604c08ff981ac9d67fecde26c652422b66dbd14ed87de40c0db03da87e05ef4c18f041f2bd636f183328ff9e8e823c18f7e32a105a6c7dd21fb16325b5e9037"
+    ]
+  ]
+  [
+    "https://github.com/mirage/ocaml-ipaddr/releases/download/v5.6.1/ipaddr-5.6.1.tbz"
+    "ocaml-ipaddr"
+    [
+      "sha256=1e617df8abd45843c823e9be75267d27426cb578661cf25622d50b25ae14a319"
+      "sha512=09c37f963d27f697ee17b83f26364002cc2e60516c2199f78cd20663aaf293a1ce4380d728641b4c9b79066dc814c8f9293722a567ce6898261c4e98b34d80c2"
+    ]
+  ]
+  [
+    "https://github.com/mirage/ocaml-vchan/releases/download/v6.0.2/vchan-6.0.2.tbz"
+    "ocaml-vchan"
+    [
+      "sha256=7e48b5da5ad6b88c1e197fef483da06cc5fda9a3382ad8620d92de25859c5fe5"
+      "sha512=b2f107bf7384908e786dc45f1c5c3796662ea01032fe6639047151d5b3b30e46e82d4f6592548ee085fc1409f93986ff75e446812206122ffdd12da8f82b6e44"
+    ]
+  ]
+  [
+    "https://github.com/mirage/ocaml-xenstore/releases/download/2.4.0/xenstore-2.4.0.tbz"
+    "ocaml-xenstore"
+    [
+      "sha256=11b63bb2a5a8bc487d36f36ecb195b2a2135aa13ab401cbc73da67505c08faa4"
+      "sha512=b921aa4265503677f4984007efee6865461a18031dc49583be040781307cc6cbfcd84bc11e9ebc0a23e9b0cf281bd94528c475624bc30471ad8ff70607e0732f"
+    ]
+  ]
+  [
+    "https://github.com/mirage/optint/releases/download/v0.3.0/optint-0.3.0.tbz"
+    "optint"
+    [
+      "sha256=295cff2c134b0385b13ba81d5005d9f841ba40d4a502aed10c997f239ef1147b"
+      "sha512=15ec97a076584e8ea28c589f1db3b9a0dd6fd5a7950528a1d136761cc13bca0e6e7bf6e0f87c73578a37393c213a7a0f3e7beaabd924e176459b29af52b8dd11"
+    ]
+  ]
+  [
+    "https://github.com/mirage/shared-memory-ring/releases/download/v3.2.1/shared-memory-ring-3.2.1.tbz"
+    "shared-memory-ring"
+    [
+      "sha256=a92767b6c3d0a34ffc2656cea0ee8d018b686bce87272e7258752c5a2fcf1833"
+      "sha512=190be12ded34e209d13608a609d9f3c9e657644cac4cdc829f475444efe69fcad9da0a4e2dbd503a682b196cc14b311e60cce3fbc68cdaf4fb15524a4252e7f1"
+    ]
+  ]
+  [
+    "https://github.com/mirleft/ocaml-asn1-combinators/releases/download/v0.3.2/asn1-combinators-0.3.2.tbz"
+    "ocaml-asn1-combinators"
+    [
+      "sha256=2b26985f6e2722073dcd9f84355bd6757e12643b5a48e30b3c07ff7cfb0d8a7f"
+      "sha512=8ca5a9dfa080cd2e6c3ef05a232e90916df921b09e8445728c6b46438d39056ccb8cd61325f3858490f032a17620a0de17f9d910fd8f0cabe961b02bc76a2eca"
+    ]
+  ]
+  [
+    "https://github.com/mirleft/ocaml-tls/releases/download/v2.0.3/tls-2.0.3.tbz"
+    "ocaml-tls"
+    [
+      "sha256=d7159ba745f3da2e73844353f020fdbc767393882b47565f8b61b941c351c3d7"
+      "sha512=fc136c13bd4c8ff1e69250809c63495299d6e00a58252ed2dd76bd704f7b95f8baa45bde3c5f0f27152767f9986fa3ba183f28d68d336dbf25a25482bd8b44b7"
+    ]
+  ]
+  [
+    "https://github.com/mirleft/ocaml-x509/releases/download/v1.0.6/x509-1.0.6.tbz"
+    "ocaml-x509"
+    [
+      "sha256=fc816ae2c65e8b42fa60d90a507b2140495e28d095ad37b27e4c268ae3c00d6c"
+      "sha512=3ca30aa78366cbb0599cce69a7bbfeaf857cc885f1367f3cf62d4236a55b40172478b73bda70c38b658dcfe9e407326f8db0a260cb36b568e3063c6eb75e0bd7"
+    ]
+  ]
+  [
+    "https://github.com/ocaml-community/cppo/archive/v1.8.0.tar.gz"
+    "cppo"
+    [
+      "md5=a197cb393b84f6b30e0ff55080ac429b"
+      "sha512=3840725b767a0300bdc48f11d26d798bdcae0a764ed6798df3a08dfc8cc76fe124b14a19d47c9b5ea8e229d68b0311510afce77c0e4d9131fbda5116dc2689a2"
+    ]
+  ]
+  [
+    "https://github.com/ocaml-dune/csexp/releases/download/1.5.2/csexp-1.5.2.tbz"
+    "csexp"
+    [
+      "sha256=1a14dd04bb4379a41990248550628c77913a9c07f3c35c1370b6960e697787ff"
+      "sha512=be281018bcfc20d4db14894ef51c4b836d6338d2fdfe22e63d46f405f8dea7349e16f1c0ecd65f73d4c85a2a80e618cdbb8c9dafcbb9f229f04f1adca5b1973c"
+    ]
+  ]
+  [
+    "https://github.com/ocaml/dune/releases/download/3.20.2/dune-3.20.2.tbz"
+    "dune_"
+    [
+      "sha256=b1a86b2d60bdb4a8b9bb6861bdf2f9f28a6e7cb5d833ce81afecceb9ef9ca549"
+      "sha512=ed14df9163e487d4ae7d0a2427eaab7823ef1f0ef2d93f0b783e6f163bbd5b44ba73f055d60b84e76f476fe11d38e794013628a1da776d9ec13cca9666e7b7ff"
+    ]
+  ]
+  [
+    "https://github.com/ocaml/opam-source-archives/raw/main/ohex-0.2.0.tar.gz"
+    "ohex"
+    [
+      "md5=77f2cbe75b9efd528a2b3478a8d4f3d4"
+      "sha512=af72a9699f81878cc7d247a92a28332a8e34f247ad6bd477f8c7ae7f2970b73c4750a31eedf8eeb43ca8d19ae3c4c4f8a9d5421a40b73eb1f1711f44b14ff3e6"
+    ]
+  ]
+  [
+    "https://github.com/ocaml/stdlib-shims/releases/download/0.3.0/stdlib-shims-0.3.0.tbz"
+    "stdlib-shims"
+    [
+      "sha256=babf72d3917b86f707885f0c5528e36c63fccb698f4b46cf2bab5c7ccdd6d84a"
+      "sha512=1151d7edc8923516e9a36995a3f8938d323aaade759ad349ed15d6d8501db61ffbe63277e97c4d86149cf371306ac23df0f581ec7e02611f58335126e1870980"
+    ]
+  ]
+  [
+    "https://github.com/ocsigen/lwt/archive/refs/tags/5.9.2.tar.gz"
+    "lwt"
+    [
+      "md5=9687c14532a90af1098b646bde219a70"
+      "sha512=44ad793741a3ba52dfc07a190790d6e3207f146c42a4e1e11adc76f9d7fc9bee93d7fe18376882bb27e7e7e286be5807498884367b172a4ebc067028fa0c824c"
+    ]
+  ]
+  [
+    "https://github.com/pqwy/lru/releases/download/v0.3.1/lru-0.3.1.tbz"
+    "lru"
+    [
+      "sha256=6cbe23d27a7d5b244f869c0b88140d47f70f413a6462ef35c0009325d4b236fd"
+      "sha512=81144e258d6e488d4677ade91132401b6f8871c72aadf2f1c190c4dee918c71c5df10c4e690c5bf1ab0f364d87989d44aec3695310a3477f6473eb17c1261734"
+    ]
+  ]
+  [
+    "https://github.com/pqwy/psq/releases/download/v0.2.1/psq-0.2.1.tbz"
+    "psq"
+    [
+      "sha256=42005f533eabe74b1799ee32b8905654cd66a22bed4af2bd266b28d8462cd344"
+      "sha512=8a8dfe20dc77e1cf38a7b1a7fc76f815c71a4ffe04627151b855feaba8f1ae742594739d1b7a45580b5b24a2cd99b58516f6b5c8d858aa314201f4a6422101ee"
+    ]
+  ]
+  [
+    "https://github.com/robur-coop/kdf/releases/download/v1.0.0/kdf-1.0.0.tbz"
+    "kdf"
+    [
+      "sha256=d161582b0efe66d958dd6b8c9c21068e9f6454ce218377d6cf87823dec62e0ce"
+      "sha512=8c518494a7c2e030c079a22fc0d27e4dccd1b2d6edb8fcd2ee7121cdd3d56ff416a37876b6bb13b8be015922c3487536038373bfa0934a165055c1cb5dd3c2e1"
+    ]
+  ]
+  [
+    "https://github.com/xapi-project/ocaml-xenstore-clients/releases/download/v1.5.0/xenstore-tool-1.5.0.tbz"
+    "ocaml-xenstore-clients"
+    [
+      "sha256=3e1b1d830ff982c5392910ea83bdee6d7aefa50e5c2a947a24d3beeb10c0e45f"
+      "sha512=435bb1de5a638c25d7e050cb12284379a0e9de4f8818f673a4b6d228d21b8d8103ab8bde76f598104a6c67b15b31c6b2a54e07caf4a0629538178fc6fc1abe4f"
+    ]
+  ]
+]
+x-opam-monorepo-opam-provided: [
+  "mirage" "ocaml-solo5" "opam-monorepo" "solo5"
+]
+x-opam-monorepo-root-packages: ["qubes-tor-xen"]
+x-opam-monorepo-version: "0.3"

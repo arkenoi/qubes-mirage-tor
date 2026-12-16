@@ -25,7 +25,14 @@ module Log = (val Logs.src_log src : Logs.LOG)
 
 let ip_eq a b = Ipaddr.V4.compare a b = 0
 
-module Netback = Backend.Make (Xenstore.Make (Xen_os.Xs))
+(* mirage-net-xen 2.1.9: one Netif for both ends of a channel; this is
+   its backend end (make_backend). It never invites a client to send
+   aggregated frames (feature-gso-tcpv4=0 is hard-coded in make_backend,
+   and nothing here would need it: we terminate TCP, and our stack sends at
+   most one MSS a segment). feature-sg stays on, so a client can still put
+   up to 64 KB in one frame: [on_frame] drops any frame longer than the
+   link's, which no honest client sends without GSO. *)
+module Netback = Netif.Make (Xenstore.Make (Xen_os.Xs))
 module ClientEth = Ethernet.Make (Netback)
 
 type client = {
@@ -120,7 +127,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
            end;
            Log.info (fun f -> f "client %s gone" client.name)
        | None -> ()));
-  let* backend = Netback.make ~domid:vif.domid ~device_id:vif.device_id in
+  let* backend = Netback.make_backend ~domid:vif.domid ~device_id:vif.device_id in
   let* eth = ClientEth.connect backend in
   if !gone then Lwt.return_unit
   else begin
@@ -130,9 +137,22 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
     added := Some client;
     Log.info (fun f -> f "client %s connected" client.name);
     (* one bad frame must not end the listener or the VM *)
+    let max_frame = Netback.mtu backend + Ethernet.Packet.sizeof_ethernet and oversized = ref false in
     let on_frame frame =
       Lwt.catch
         (fun () ->
+          if Cstruct.length frame > max_frame then begin
+            (* we never offer GSO: a frame longer than the link is not
+               from an honest client *)
+            if not !oversized then begin
+              oversized := true;
+              Log.warn (fun f ->
+                  f "%s: a %d-byte frame, longer than the link's %d: dropped (and every other such frame, unlogged)"
+                    client.name (Cstruct.length frame) max_frame)
+            end;
+            Lwt.return_unit
+          end
+          else
           match Ethernet.Packet.of_cstruct frame with
           | Error _ -> Lwt.return_unit
           | Ok (eth, payload) -> (
