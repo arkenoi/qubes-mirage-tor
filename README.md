@@ -15,7 +15,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 > (see [Fingerprinting](#what-it-does-not-do--fingerprinting)). It is fit for
 > testing the integration, not for protecting anyone.
 
-## Status (2026-12-15: per-qube limits and Whonix's SOCKS ports added)
+## Status (2026-12-17: GSO on the uplink, mirage-net-xen 2.1.9)
 
 | what | state |
 |---|---|
@@ -28,6 +28,12 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
+| GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9, the TCP stack bounded for 64 KB segments | the stack tested on unix (`unix/regress`, `gso_*`); the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
+
+Test image of branch `feat/gso` (not a release): built from `ddbdb7a`
+(mirage-net-xen 2.1.9, mirage-xen 9.0.1), 15,286,440 bytes, sha256
+`41b6c5972372941eb699298a4c9bd1e9cb7b7feec0b0d21a156ac474dccf3ef8`.
+Never booted.
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
 built from `637c1de` (later commits change only this README and
@@ -128,13 +134,15 @@ netvm of the torified qubes:
     per client. A key whose circuits all carry streams is refused before
     anything is built, and so is a client whose circuits all do;
   - per connection: a 16 KB receive window, at most 11 out-of-order
-    segments (a window's worth; 1024 in the stack, with no share per
+    segments and a window's worth of their bytes (1024 segments and 2 MB
+    in the stack, with no share per
     client: one qube can fill it, and then other qubes' out-of-order
     segments are dropped and sent again) and 32 batches waiting
     for a reader that stopped; every queued segment costs its payload plus
     256 bytes, and holds no more than that: each client segment is copied
     out of the frame it came in (a client can pad a frame to 64 KB around
-    one byte).
+    one byte). A segment is cut at the window's right edge. A client frame
+    longer than 1514 bytes is dropped: we never offer GSO to clients.
 
   Every connection ends: a refusal at once (a reset; while Tor is not
   ready, connections are refused, not parked), a SOCKS handshake within
@@ -160,7 +168,8 @@ next netvm and rebuilds it, and the Tor client drops its old links.
 **Written by reading only: it needs a Xen test** (restart `fw-net`, and
 change `core-tor-u`'s netvm, while it runs). Each rebuild may leave the old
 netfront's receive pages (about 1 MB) behind: mirage-net-xen does not free
-them on disconnect.
+them on disconnect. The netfront accepts aggregated TCP frames of up to
+64 KB (GSO, see [GSO](#gso-aggregated-frames-on-the-uplink)).
 
 **Tor client** (`tor/`, about 1,700 lines). Nothing uses C tor's code or a C crypto
 library beyond mirage-crypto.
@@ -174,6 +183,103 @@ library beyond mirage-crypto.
 | `channel` | TLS link; VERSIONS, CERTS, NETINFO handshake (30 s); a cell write that does not complete in 60 s tears the link down; circuit ID allocation; demultiplexing |
 | `circuit` | CREATE2 (ntor) and EXTEND2 in RELAY_EARLY; streams; SENDME v1 required (authenticated, from the last hop; the consensus sets `sendme_accept_min_version=1`); BEGIN, BEGIN_DIR, RESOLVE |
 | `client` | bootstrap from fallback directories; consensus refresh (newer only, with backoff) from a random cache over three hops; all microdescriptors fetched in bulk before paths are chosen, no circuits below 60% of usable paths, and every missing one requested again from random caches over three hops; guard choice, re-resolved with every consensus, replaced when unreachable (see Guards); bandwidth-weighted path selection (distinct /16, mutual family, exit policy); a circuit pool keyed by isolation key with 10-minute dirtiness and the limits above, builds bounded to 180 s; a janitor that destroys idle expired circuits, probes the guard and fetches missing microdescriptors |
+
+## GSO: aggregated frames on the uplink
+
+**Why.** `fw-net` (the mirage firewall, on a mirage-net-xen 2.1.8 with
+GSO) takes aggregated TCP from `core-net` (Linux GRO) and hands it on in
+frames of up to 64 KB. v0.2.0 (mirage-net-xen 2.1.6) did not advertise
+`feature-gso-tcpv4`, and for such a frontend fw-net wrote empty frames:
+core-tor-u's bulk downloads never arrived (`[ipv4] error buffer sent to
+IPv4 parser had size < 20` at TCP backoff intervals, `fallback directory
+failed: Timeout`). The fix is ours, not the firewall's.
+
+**The library.** mirage-net-xen **2.1.9** (2026-10-28), the release
+tarball (`config.ml` pins it, and mirage-xen 9.0.1, which it needs for
+grant copies; the lock, `unikernel/mirage/qubes-tor-xen.opam.locked`,
+records both with the sha256/sha512 that opam-repository publishes). Its
+netfront advertises `feature-sg` and `feature-gso-tcpv4`, posts 256 receive
+pages, reads the extra-info slot that follows the first response of an
+aggregated frame (`NETRXF_extra_info`, GSO type and size) and assembles
+the frame from its slots (`NETRXF_more_data`); the page behind the
+extra-info slot is returned by ring position. That is what both peers
+write:
+- fw-net's backend (2.1.8 + 4 backend commits): first response
+  `extra_info|more_data`, then the GSO descriptor (`gso_size` = MTU less
+  the frame's own IPv4 and TCP headers), then one response per 4 KB
+  page; no checksum flags. Its NAT recomputes every TCP checksum.
+- a Linux netback (`drivers/net/xen-netback/rx.c`): the same layout, a
+  GSO descriptor only for a frontend with `feature-gso-tcpv4`, slots
+  filled to 4 KB, and `NETRXF_csum_blank|NETRXF_data_validated` for
+  `CHECKSUM_PARTIAL` (GRO'd) segments, `NETRXF_data_validated` for
+  verified ones. We do not write `feature-no-csum-offload`: Linux drops
+  TSO from a device without checksum offload (`net/core/dev.c`), and
+  there would be no GSO.
+
+**What the uplink does with a frame** (`unikernel/frames.ml`, tested by
+`gso_frames`): drops one longer than an IPv4 packet (65,549 bytes: the
+library does not cap the slots of a frame), verifies the IPv4 header
+checksum (complete from both peers; mirage-tcpip checks none), and copies
+an IPv4 packet out of a frame padded past it, so that a queued segment
+does not pin the frame. It does **not** verify TCP checksums, and nothing
+did before: mirage-tcpip 9.0.1 never does on input, and 2.1.9 passes no
+receive flags up, so a Linux netvm's blank checksum (GRO) cannot be told
+from a wrong one. Linux's netfront trusts the same flags (and treats any
+GSO frame as `CHECKSUM_PARTIAL`). Nothing between the netvm and us can
+corrupt a frame (a grant copy), the netvm could forge any checksum, and
+everything on the uplink is TLS to a relay: a segment corrupted before
+the netvm, one no NIC and no GRO checked, costs the TLS connection, not
+its data. What we send carries complete checksums (2.1.9 marks it
+`data_validated`).
+
+**Logs.** Once per uplink: what both ends advertised (`uplink netfront:
+mtu ..., we offer feature-sg=1 feature-gso-tcpv4=1
+feature-no-csum-offload=-; backend ...`), and the first frame longer than
+the link, with its IPv4 length and TCP payload (2.1.9 does not pass
+`gso_size` up, so the line estimates segments from our MSS). The first
+frame dropped for each reason; the counts when the uplink goes.
+
+**Clients.** 2.1.9 merged the backend into `Netif` (`Netif.Make(...)
+.make_backend`). It never offers clients GSO (`feature-gso-tcpv4=0` is
+hard-coded) and we do not need it: we terminate their TCP and our stack
+sends one MSS a segment. `feature-sg` stays on, so a client could still
+send 64 KB in one frame: frames longer than 1514 bytes and TCP segments
+longer than the link are dropped. Client checksums are not verified
+either (as before): a Linux client sends its TCP with blank checksums,
+and a client can make any checksum right. Two library changes needed
+handling: 2.1.9's `listen` waits for each frame's callback (2.1.6 started
+a thread per frame; one unread connection would have stalled all of a
+client's, or the uplink), so each frame gets its thread again; and the
+backend's MTU comes from the client's own xenstore directory, so the
+client link is fixed at 1500 bytes and every write gives its size.
+
+**The TCP stack with large segments** (`patches/mirage-tcpip-9.0.1.patch`,
+`unix/regress` `gso_*`, 16,384, 32,768 and 65,495-byte segments, the
+uplink's 256 KB window and the client side's 16 KB). mirage-tcpip checks
+only a segment's first byte against the window, and the out-of-order caps
+were counts. On b3a8bd6, a 64 KB segment into a 16 KB window was taken
+whole; an unread connection held 191 KB of frames; 40 connections with 8
+out-of-order 64 KB segments each held 20 MB (the 1024-segment cap allowed
+64 MB); a retransmission aggregated with new data was dropped whole. Now a
+segment is cut at the window's right edge and what we already have is cut
+from its front (what is left is copied, so it no longer pins its frame),
+and out-of-order data is charged in bytes, payload + 256: a window's
+worth (plus overheads) per connection, 2 MB per stack, besides the counts.
+The rest holds as it was: the receive buffer is charged per byte
+(+256 per segment) against the window, 32 parked batches cannot exceed
+the window once segments are cut at its edge, and the 8 MB budget, the
+memory policy and the flow and stream limits count streams, cells and
+connections, not segments.
+
+**Memory** (computed, not measured): the netfront's 256 receive pages
+(1 MB, as in 2.1.6); each frame is assembled into one buffer of its size,
+up to 64 KB, held only as long as the stack keeps its segments; per
+uplink connection (one guard link, a few during bootstrap) at most about
+a 256 KB receive buffer, a window of parked batches and a window of
+out-of-order data; 2 MB of out-of-order data per stack; each client vif
+two scratch pages (8 KB) and its mapped rings. Against the 54.6 MB peak
+measured under QEMU (which has no Xen netfront), the worst case adds a
+few MB; 96 MB stands. A Xen measurement is still to do.
 
 ## Isolation: each qube, or a shared firewall
 
@@ -508,13 +614,20 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
 
     cd unikernel                                # Xen/Qubes image
     mirage configure -t xen --extra-repos=opam-overlays:https://github.com/dune-universe/opam-overlays.git#3320932b74afc1d049ceeaf60dfe501d664bb143,mirage-overlays:https://github.com/dune-universe/mirage-opam-overlays.git#797cb363df3ff763c43c8fbec5cd44de2878757e
-    make lock && opam install --no-depexts -y ./mirage/qubes-tor-xen.opam --deps-only && make pull
+    git checkout mirage/qubes-tor-xen.opam.locked   # the committed lock (configure leaves it; touch it if older)
+    opam install --no-depexts -y ./mirage/qubes-tor-xen.opam --deps-only
+    opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r .
     make                                        # -> dist/qubes-tor.xen (Makefile.user repacks tor/*.ml into tor.ml
                                                 #    and patches duniverse/mirage-tcpip first)
 
 `config.ml` pins mirage-qubes 2.1.0 to a commit, since the pinned
-opam-repository stops at 2.0.0; `make lock` picks the pin up, and the lock
-then differs from the 2.0.0 one in that package only. 2.0.0's calls from
+opam-repository stops at 2.0.0, and mirage-net-xen 2.1.9 and mirage-xen
+9.0.1 to their release tarballs (it stops at 2.1.6 and 9.0.0). The lock is
+committed: `unikernel/mirage/qubes-tor-xen.opam.locked`, with the sha256
+and sha512 of every tarball. Pull from it directly as above: `make pull`
+remakes the lock when the `.opam` is newer (it is, after `mirage
+configure`), and that runs `opam repo add`. `make lock` should give the
+same lock through the pins; it has not been run with them. 2.0.0's calls from
 the unikernel to dom0 were broken (the protocol-3 request carried the
 request id as the service name, and the reply raised an exception). 2.1.0
 speaks qrexec protocol 4 only: Qubes 4.3; on an older dom0 the qrexec
@@ -658,7 +771,7 @@ Each fix has a check in `unix/regress` that failed on the unfixed tree
   (bounded, not latched: asking for names too fast gets the others
   SERVFAIL too). Qubes attached directly each have their own share, but a
   share is half of a limit, so two qubes together can still use a limit
-  up. The TCP stack's out-of-order total (1024 segments) has no share:
+  up. The TCP stack's out-of-order total (1024 segments, 2 MB) has no share:
   one qube can fill it and slow the others' recovery from a lost segment.
   All mappings are in one table: a qube can see its own oldest name
   evicted.
@@ -685,7 +798,7 @@ Nothing here has run on Xen yet.
     unix/regress/        the audit's regression checks: mock Tor network, raw TCP client, fast clocks
     patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it)
     vendor/mirage-tcpip  patched tcpip for the unix harness (scripts/vendor-tcpip.sh; not in git)
-    unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, clients, term, socks, command;
+    unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, frames (uplink frame checks), clients, term, socks, command;
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
     unikernel-virtio/    test unikernel: Tor + SOCKS over a solo5 virtio stack (QEMU); logs [mem] every 15 s
                          and forces a consensus refresh 25 s after bootstrap (test hook)
