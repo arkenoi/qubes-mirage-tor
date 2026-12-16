@@ -389,7 +389,7 @@ let key32 k =
    hs_desc_intro_point_v3_token_table): "onion-key" T1N and "enc-key" T1,
    both GE(2), so further arguments are accepted. Of the onion keys the last
    "ntor" one is used and a bad "ntor" key drops the introduction point
-   (decode_intro_onion_key); the one enc-key must be "ntor". *)
+   (set_intro_point_onion_key); the one enc-key must be "ntor". *)
 let onion_key_of (its : item list) =
   if its = [] || List.exists (fun i -> List.length i.args < 2) its then None
   else List.fold_left (fun acc i -> match i.args with "ntor" :: k :: _ -> Some (key32 k) | _ -> acc) None its
