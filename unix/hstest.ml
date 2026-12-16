@@ -3,9 +3,11 @@
    (scratch script, stdlib only); blinded keys from Tor's
    src/test/ed25519_vectors.inc; the address from Tor's hs_build_address.py.
    hs-ntor is checked against the service side written from rend-spec-v3.
-   Then two groups from a cross-check against C tor: "C:" known answers
-   that C tor's own unit tests assert, and "derived:" model checks of rules
-   read in C tor's source that no C test asserts (both recomputed from C
+   Then three groups from a cross-check against C tor: "C:" known answers
+   that C tor's own unit tests assert; "C fixture:" C tor's test fixtures
+   (certs, HS_DESC_BAD_SIG) with expectations that come from C's parsing
+   rules, not from a C assertion; and "derived:" model checks of rules
+   read in C tor's source that no C test asserts (all recomputed from C
    tor's formulas by a stdlib Python script before they were pinned).
    The live check is torcat hsdesc / onion. *)
 
@@ -581,8 +583,9 @@ let () =
   check "Hs.is_onion agrees" (Tor.Hs.is_onion "X.Onion." && not (Tor.Hs.is_onion "onion.example"));
   (* ==== C tor known answers: values asserted by C tor's unit tests
      (src/test/test_hs_common.c, test_shared_random.c,
-     test_hs_descriptor.c and its .inc), each recomputed from C tor's
-     formulas by a stdlib Python script before it was pinned ==== *)
+     test_hs_descriptor.c), each recomputed from C tor's formulas by a
+     stdlib Python script before it was pinned. The "C fixture:" checks
+     further down are not of this kind ==== *)
   let cons ?(vi = 3600.) ?(params = []) ?prev ?cur va =
     { (cons ~params ?prev ?cur va) with Tor.Netdoc.fresh_until = va +. vi }
   in
@@ -643,9 +646,17 @@ let () =
    c_ "hsdir_index (node-idx)"
      (Tor.Hs.relay_index ~ed_id:(String.make 32 '\x42') ~srv:(String.make 32 '\x43') tp
      = unhex "db475361014a09965e7e5e4d4a25b8f8d4b8f16cb1d8a7e95eed50249cc1a2d5"));
-  (* test_hs_descriptor.c fixtures: auth-key (type 9), enc-key-cert (type
-     11), descriptor-signing-key-cert (type 8): fields, signature, expiry
-     at valid_until (C: expired when now > valid_until) *)
+  (* ==== C tor fixtures, expectations from C's parsing rules: the inputs
+     are C tor's test data (test_hs_descriptor.c, test_hs_descriptor.inc),
+     but C's tests assert none of these results (they use the certs only
+     inside invalid intro points, signed by a random key, and the
+     signing-key cert only in a template every instance of which fails);
+     what is expected comes from C's source (torcert.c, hs_descriptor.c),
+     recomputed by a stdlib Python script with its own ed25519 ==== *)
+  let f_ name b = check ("C fixture: " ^ name) b in
+  (* auth-key (type 9), enc-key-cert (type 11),
+     descriptor-signing-key-cert (type 8): fields, signature, expiry at
+     valid_until (torcert.c: expired when now > valid_until) *)
   let b64 = Tor.Hs.b64 in
   let auth_key_b64 =
     "AQkACOhAAQW8ltYZMIWpyrfyE/b4Iyi8CNybCwYs6ADk7XfBaxsFAQAgBAD3/BE4XojGE/N2bW/wgnS9r2qlrkydGyuCKIGayYx3haZ39LD4ZTmSMRxwmplMAqzG/XNP0Kkpg4p2/VnLFJRdU1SMFo1lgQ4P0bqw7Tgx200fulZ4KUM5z5V7m+a/mgY="
@@ -656,16 +667,16 @@ let () =
   List.iter
     (fun (name, cert_b64, typ, exp_h, certified, signed_with) ->
       match Tor.Certs.parse_ed (b64 cert_b64) with
-      | exception e -> fail (Printf.sprintf "C: %s cert parses (%s)" name (Printexc.to_string e))
+      | exception e -> fail (Printf.sprintf "C fixture: %s cert parses (%s)" name (Printexc.to_string e))
       | c ->
           let key = unhex signed_with and until = float_of_int (exp_h * 3600) in
-          c_ (Printf.sprintf "%s cert: type %d, expires hour %d, keys" name typ exp_h)
+          f_ (Printf.sprintf "%s cert: type %d, expires hour %d, keys" name typ exp_h)
             (c.cert_type = typ && c.expires_h = exp_h && c.certified = unhex certified && c.signed_with = Some key
            && String.length c.signed_part = 76);
-          c_ (Printf.sprintf "%s cert: good at its valid_until" name) (Tor.Certs.check_ed ~now:until ~key c = Ok ());
-          c_ (Printf.sprintf "%s cert: expired one second later" name)
+          f_ (Printf.sprintf "%s cert: good at its valid_until" name) (Tor.Certs.check_ed ~now:until ~key c = Ok ());
+          f_ (Printf.sprintf "%s cert: expired one second later" name)
             (Tor.Certs.check_ed ~now:(until +. 1.) ~key c = Error "ed cert expired");
-          c_ (Printf.sprintf "%s cert: another key refused" name)
+          f_ (Printf.sprintf "%s cert: another key refused" name)
             (Tor.Certs.check_ed ~now:(until -. 3600.) ~key:(unhex certified) c = Error "ed cert: bad signature"))
     [ ("auth-key", auth_key_b64, 9, 583744, "05bc96d6193085a9cab7f213f6f82328bc08dc9b0b062ce800e4ed77c16b1b05",
        "f7fc11385e88c613f3766d6ff08274bdaf6aa5ae4c9d1b2b8228819ac98c7785");
@@ -677,14 +688,16 @@ let () =
        "548379909b206be1bbb92c2af9df05046d6d845ee8b4d426d4814ee97e8f4bbc") ];
   (* the auth-key fixture with one byte appended: tor_cert_parse (torcert.c)
      refuses it, the length parsed must be the whole *)
-  c_ "auth-key cert with a trailing byte refused (torcert.c)"
+  f_ "auth-key cert with a trailing byte refused (torcert.c)"
     (match Tor.Certs.parse_ed (b64 auth_key_b64 ^ "\000") with exception Failure _ -> true | _ -> false);
   (* HS_DESC_BAD_SIG (test_hs_descriptor.inc), as shipped and with the one
      space before "signature" removed: then a descriptor C tor signed *)
-  c_ "HS_DESC_BAD_SIG copied intact (14104 bytes, SHA3-256)"
+  f_ "HS_DESC_BAD_SIG copied intact (14104 bytes, SHA3-256)"
     (String.length hs_desc_bad_sig = 14104
     && hex (sha3 hs_desc_bad_sig) = "64276aaaddef78d52e8fb42dbc75096323166248cddd8bcada4f168eea63feaf");
   let blinded = unhex "f5f225039db9146e59d4bd31f38a9ab86dcafa68fc85541e363eda1b838c6bf2" in
+  (* the one C assertion on it (test_decode_bad_signature): as shipped,
+     HS_DESC_DECODE_PLAINTEXT_ERROR *)
   c_ "HS_DESC_BAD_SIG as shipped refused (Malformed signature line)"
     (Result.is_error (Tor.Hs.parse_outer ~now:1502661599. ~blinded hs_desc_bad_sig));
   let fixed =
@@ -694,11 +707,11 @@ let () =
         String.sub hs_desc_bad_sig 0 j ^ String.sub hs_desc_bad_sig (j + 1) (String.length hs_desc_bad_sig - j - 1)
     | None -> ""
   in
-  c_ "HS_DESC_BAD_SIG fixed: 14103 bytes, SHA3-256"
+  f_ "HS_DESC_BAD_SIG fixed: 14103 bytes, SHA3-256"
     (hex (sha3 fixed) = "6b2fd66ad0226719d127befe13cf9de4392d656fc0bececb5b502c2e7c24a5a7");
   List.iter
     (fun now ->
-      c_ (Printf.sprintf "HS_DESC_BAD_SIG fixed: parse_outer at %.0f, signing key, revision 42, superencrypted" now)
+      f_ (Printf.sprintf "HS_DESC_BAD_SIG fixed: parse_outer at %.0f, signing key, revision 42, superencrypted" now)
         (match Tor.Hs.parse_outer ~now ~blinded fixed with
         | Ok o ->
             o.signing_key = unhex "0a0f5d19c21843b122ea7701c8d05dbf27a4d894166d90bfb03a24a93f2be12e"
@@ -707,9 +720,9 @@ let () =
             && hex (sha3 o.superencrypted) = "cb6d96e8c818b1675f25536bed0f507210e6897c15aed170231a1108f04805ee"
         | Error _ -> false))
     [ 1502661599.; 1502661600. ];
-  c_ "HS_DESC_BAD_SIG fixed: the signing cert expired one second later"
+  f_ "HS_DESC_BAD_SIG fixed: the signing cert expired one second later"
     (Tor.Hs.parse_outer ~now:1502661601. ~blinded fixed = Error "ed cert expired");
-  c_ "HS_DESC_BAD_SIG fixed: another blinded key refused"
+  f_ "HS_DESC_BAD_SIG fixed: another blinded key refused"
     (Tor.Hs.parse_outer ~now:1502661599. ~blinded:(String.make 32 '\x42') fixed
     = Error "signing key not certified by the blinded key");
   (let edited =
@@ -717,7 +730,7 @@ let () =
      | Some i -> String.sub fixed 0 (i - 3) ^ "43\n" ^ String.sub fixed i (String.length fixed - i)
      | None -> fixed
    in
-   c_ "HS_DESC_BAD_SIG fixed, revision-counter 42 -> 43: bad signature"
+   f_ "HS_DESC_BAD_SIG fixed, revision-counter 42 -> 43: bad signature"
      (edited <> fixed && Tor.Hs.parse_outer ~now:1502661599. ~blinded edited = Error "bad descriptor signature"));
 
   (* ==== model checks derived from the C source: no C tor test asserts
