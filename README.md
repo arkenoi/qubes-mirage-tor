@@ -28,7 +28,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
-| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); 80 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
+| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests, 5 differences fixed; 243 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
 built from `637c1de` (later commits change only this README and
@@ -493,12 +493,17 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   until one acknowledges; RENDEZVOUS2; then a hop to the service with
   SHA3-256 digests and AES-256, and BEGIN `:port`. Descriptors are cached
   per client (a shared cache would let one qube time another's visits) for
-  the time period, an hour at most, 64 in all; a joined circuit is reused
-  for the same isolation key and service while it is younger than 10
-  minutes, as exit circuits are, and every joined circuit stays tracked
-  (and counted) until the janitor destroys it once its streams are done;
-  setups for one key are shared, hold a build slot, and count against the
-  client's share.
+  the time period, an hour at most, 64 in all. As in C tor's cache, a
+  descriptor is never replaced by one with a lower revision counter for the
+  same time period: after a failed rendezvous the retry takes a descriptor
+  from an HSDir only if its revision is at least the failed one's (each
+  HSDir is asked once), and a refetch after the hour that finds nothing as
+  new keeps the cached descriptor. A joined circuit is reused for the
+  same isolation key and service while it is younger than 10 minutes, as
+  exit circuits are, and every joined circuit stays tracked (and counted)
+  until the janitor destroys it once its streams are done; setups for one
+  key are shared, hold a build slot, and count against the client's
+  share.
 - `.onion` never reaches an exit: `Client.connect` sends a v3 address to
   the service and fails without falling back, and `Circuit.connect` and
   `Circuit.resolve` refuse any `.onion` name.
@@ -513,14 +518,48 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   previous one from 00:00 to 12:00 UTC, the current one after (checked
   offline in `unix/hstest`).
 - The time-period length parameter is `hsdir_interval`, as C tor reads it
-  (`hs_common.c`); rend-spec-v3's text says `hsdir-interval`.
+  (`hs_common.c`); rend-spec-v3's text says `hsdir-interval`. Its bounds
+  are C tor's, 5 to 14400 minutes (the spec text says at least 30), and
+  out-of-range consensus parameters are clamped to them, as C tor does;
+  values that are not base-10 int32 are ignored (C tor rejects such a
+  consensus).
+- Cross-checked against C tor (its `src/feature/hs`, `shared_random_client.c`,
+  `networkstatus.c`, `torcert.c`, `hs_cache.c` and their unit tests; C tor
+  is what services and HSDirs run). Fixed after it: parameter clamping
+  and the `hsdir_interval` minimum; the next time period's start with the
+  rotation offset in seconds (it differed only for voting intervals that
+  are not a multiple of 5 s); an Ed25519 cert with bytes after its
+  signature or two signing-key extensions is refused; `onion-key` and
+  `enc-key` take further arguments (C's token rule `GE(2)`, last ntor
+  onion-key, exactly one enc-key); no descriptor rollback (above). Pinned
+  in `unix/hstest`, as `C:` (56 checks) the values C tor's tests assert:
+  time periods and their starts, the period-1234 blinded key and
+  subcredential, the SRV choice at both 00:00 boundaries and in the
+  reachability scenarios, the SR run start, the disaster SRV, `hs_index`
+  and `hsdir_index`, the cert fixtures, and `HS_DESC_BAD_SIG` from
+  `test_hs_descriptor.inc` (refused as shipped; with its stray space
+  removed, a C-tor-signed outer descriptor that parses, and its negatives).
+  As `derived:` (52 checks), rules read in C's source that no C test
+  asserts (parameter clamping, the ring's order on several rings, the
+  intro-point key rules, the revision floor). Still not covered, all of it
+  about malformed service-signed content or test networks: the
+  `enc-key-cert` is not verified; C's token tables (descriptor-lifetime,
+  create2-formats, pow-params, a trailing `signature`) are not enforced;
+  INTRODUCE_ACK extensions are not parsed (a bare `00 00` is taken as
+  success); link specifiers are not as strict (first IPv4, known types of
+  the wrong length, private addresses); the descriptor size cap is 64 KB
+  with headers, not the consensus's `HSV3MaxDescriptorSize` (50,000 by
+  default); TestingTorNetwork's short time periods are not modelled.
 
 Evidence, 2026-12-16, from this AppVM:
 
-    unix/hstest                    80 offline checks: SHAKE-256 and SHA3-256 against Python's
+    unix/hstest                    243 offline checks: SHAKE-256 and SHA3-256 against Python's
                                    hashlib, Tor's ed25519 blinding vectors, Tor's address vector,
                                    the torsion check, the spec's time-period example, the SRV
                                    choice, the ring, hs-ntor against a service side from the spec
+                                   and Tor's hs_ntor_ref.py; C tor's known answers (56) and model
+                                   checks derived from its source (52); each of the five fixes
+                                   above, reverted alone, fails at least one of them
     torcat hsdesc <torproject.org's onion>   8 introduction points, decrypted
     torcat hsdesc <DuckDuckGo's onion>       10 introduction points, single onion service
     torcat onion <torproject.org's onion> 80 /                       HTTP 200, 25,724 bytes, all of Content-Length
@@ -532,6 +571,9 @@ Evidence, 2026-12-16, from this AppVM:
     termtest live                  through unikernel/term.ml: transparent (DNS-mapped onion
                                    name, port 80) and SOCKS by name, the second SOCKS connection
                                    on the same joined circuit
+    after the C tor cross-check fixes (5ddedc3), 21:20 UTC: both hsdesc and the onion GET
+                                   again (8 and 10 introduction points; HTTP 200, 25,724
+                                   bytes); the guard's CERTS cell still validates
 
 ## liteqube: core-tor duties
 
