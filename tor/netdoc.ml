@@ -101,6 +101,27 @@ let kv_list ws =
       | None -> None)
     ws
 
+(* A consensus parameter's value as C tor reads it: tor_parse_long(v, 10,
+   INT32_MIN, INT32_MAX), an optional sign and decimal digits only (OCaml's
+   int_of_string would also take 0x.., 0o.., 0b.. and 1_000). C tor rejects
+   a consensus with such a value (ns_parse.c); here it is only dropped. *)
+let int32_dec s =
+  let n = String.length s in
+  let i = if n > 0 && (s.[0] = '+' || s.[0] = '-') then 1 else 0 in
+  if n = i || n - i > 10 || not (String.for_all (fun c -> c >= '0' && c <= '9') (String.sub s i (n - i))) then None
+  else
+    let v = int_of_string (String.sub s i (n - i)) in
+    let v = if s.[0] = '-' then -v else v in
+    if v < -0x8000_0000 || v > 0x7fff_ffff then None else Some v
+
+let param_list ws =
+  List.filter_map
+    (fun w ->
+      match String.index_opt w '=' with
+      | Some i -> Option.map (fun v -> (String.sub w 0 i, v)) (int32_dec (String.sub w (i + 1) (String.length w - i - 1)))
+      | None -> None)
+    ws
+
 (* What a consensus is before its signatures are checked: where the signed
    span ends, its digests, and the signatures (the only content allowed
    after the span). Nothing of the body is parsed until the signatures are
@@ -189,7 +210,7 @@ let parse_body sg =
       | "valid-after" :: d :: t :: _ -> va := parse_time d t
       | "fresh-until" :: d :: t :: _ -> fu := parse_time d t
       | "valid-until" :: d :: t :: _ -> vu := parse_time d t
-      | "params" :: ws -> params := kv_list ws
+      | "params" :: ws -> params := param_list ws
       | [ "shared-rand-previous-value"; _; v ] -> srv_prev := srv v
       | [ "shared-rand-current-value"; _; v ] -> srv_cur := srv v
       | "bandwidth-weights" :: ws -> weights := kv_list ws

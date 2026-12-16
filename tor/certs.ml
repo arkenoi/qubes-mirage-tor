@@ -28,12 +28,18 @@ let parse_ed s =
     let typ = Wire.u8 s (!o + 2) and flags = Wire.u8 s (!o + 3) in
     let data = Wire.sub s (!o + 4) len in
     (match typ with
-     | 4 -> if len <> 32 then failwith "ed cert: bad ext 4" else signed_with := Some data
+     | 4 ->
+         if len <> 32 then failwith "ed cert: bad ext 4"
+         else if !signed_with <> None then failwith "ed cert: two signing-key extensions"
+         else signed_with := Some data
      | _ -> if flags land 1 <> 0 then failwith "ed cert: unknown critical extension");
     o := !o + 4 + len
   done;
   let signed_part = Wire.sub s 0 !o in
   let signature = Wire.sub s !o 64 in
+  (* the cert is the whole of [s], as C tor's tor_cert_parse (torcert.c):
+     nothing may follow the signature *)
+  if !o + 64 <> String.length s then failwith "ed cert: trailing bytes";
   { cert_type; expires_h; certified; signed_with = !signed_with; signed_part; signature }
 
 let check_ed ~now ~key c =

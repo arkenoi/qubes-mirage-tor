@@ -170,29 +170,42 @@ let voting_interval (c : Netdoc.consensus) =
   let v = c.fresh_until -. c.valid_after in
   if v > 0. then v else 3600.
 
+(* A consensus parameter as C tor's networkstatus_get_param: the default
+   when absent, else clamped to [min, max] (networkstatus.c
+   get_net_param_from_list). Netdoc keeps only values that are base-10
+   int32, as tor_parse_long. *)
 let param (c : Netdoc.consensus) name ~default ~min ~max =
-  match List.assoc_opt name c.params with Some v when v >= min && v <= max -> v | _ -> default
+  match List.assoc_opt name c.params with None -> default | Some v -> if v < min then min else if v > max then max else v
 
-(* "hsdir_interval" as C tor reads it (hs_common.c get_time_period_length);
-   rend-spec-v3's text says "hsdir-interval" *)
-let period_length c = param c "hsdir_interval" ~default:1440 ~min:30 ~max:14400
+(* "hsdir_interval" as C tor reads it (hs_common.c get_time_period_length,
+   bounds HS_TIME_PERIOD_LENGTH_MIN/MAX of hs_common.h); rend-spec-v3's text
+   says "hsdir-interval" and a minimum of 30 *)
+let period_length c = param c "hsdir_interval" ~default:1440 ~min:5 ~max:14400
 
-(* minutes since the epoch, less a rotation offset of 12 voting intervals *)
-let offset_min c = int_of_float (12. *. voting_interval c) / 60
-let period_of c t = ((int_of_float t / 60) - offset_min c) / period_length c
+(* The rotation offset is 12 voting intervals (sr_state_get_phase_duration):
+   in whole minutes for the period number (hs_get_time_period_num), in
+   seconds for the start of the next period
+   (hs_get_start_time_of_next_time_period). *)
+let offset_s c = int_of_float (12. *. voting_interval c)
+let period_of c t = ((int_of_float t / 60) - (offset_s c / 60)) / period_length c
 let current_period (c : Netdoc.consensus) = { num = period_of c c.valid_after; length = period_length c }
+let next_period_start c t = float_of_int (((period_of c t + 1) * period_length c * 60) + offset_s c)
+
+(* The start of the current SR protocol run (24 voting intervals), from the
+   consensus's valid-after (sr_state_get_start_time_of_current_protocol_run) *)
+let srv_run_start (c : Netdoc.consensus) =
+  let vi = voting_interval c in
+  let slot = int_of_float (c.valid_after /. vi) mod 24 in
+  c.valid_after -. (float_of_int slot *. vi)
 
 (* The SRV for fetching (2.2.4.1, as C tor's node_set_hsdir_index): from a
    new time period until the next SRV the current SRV, from a new SRV until
    the next time period the previous one; the disaster SRV when it is
    missing (2.3.1). *)
 let srv_for_fetch (c : Netdoc.consensus) (tp : period) =
-  let vi = voting_interval c in
   let va = c.valid_after in
-  let slot = int_of_float (va /. vi) mod 24 in
-  let srv_start = va -. (float_of_int slot *. vi) in
-  let next_tp = period_of c srv_start + 1 in
-  let tp_start = float_of_int (((next_tp * tp.length) + offset_min c) * 60) in
+  let srv_start = srv_run_start c in
+  let tp_start = next_period_start c srv_start in
   let srv = if va >= srv_start && va < tp_start then c.srv_previous else c.srv_current in
   match srv with
   | Some v -> v
@@ -341,6 +354,7 @@ type descriptor = {
   intro_points : intro_point list;
   single_onion : bool;
   pow : bool; (* proof-of-work parameters published: the service may want PoW when busy *)
+  revision : int64; (* revision-counter, unsigned *)
 }
 
 (* Link specifiers (tor-spec 5.1.2): an IPv4 address and an RSA identity
@@ -363,7 +377,25 @@ let parse_lspecs raw =
   | Some (ip, port), Some rsa_id -> (ip, port, rsa_id, !ed)
   | _ -> failwith "link specifiers without an IPv4 address or RSA identity"
 
-let ntor_key args = match args with [ "ntor"; k ] -> Some (b64 k) | _ -> None
+(* A curve25519 key as curve25519_public_from_base64: 43 characters, or 44
+   with the padding, for 32 bytes *)
+let key32 k =
+  let n = String.length k in
+  if not (n = 43 || (n = 44 && k.[43] = '=')) then failwith "bad ntor key";
+  let v = b64 k in
+  if String.length v <> 32 then failwith "bad ntor key" else v
+
+(* The intro point's keys as C tor's token table (hs_descriptor.c
+   hs_desc_intro_point_v3_token_table): "onion-key" T1N and "enc-key" T1,
+   both GE(2), so further arguments are accepted. Of the onion keys the last
+   "ntor" one is used and a bad "ntor" key drops the introduction point
+   (decode_intro_onion_key); the one enc-key must be "ntor". *)
+let onion_key_of (its : item list) =
+  if its = [] || List.exists (fun i -> List.length i.args < 2) its then None
+  else List.fold_left (fun acc i -> match i.args with "ntor" :: k :: _ -> Some (key32 k) | _ -> acc) None its
+
+let enc_key_of (its : item list) =
+  match its with [ { args = "ntor" :: k :: _; _ } ] -> Some (key32 k) | _ -> None
 
 (* The second layer's plaintext: the introduction points. *)
 let parse_inner ~now ~signing_key text =
@@ -384,8 +416,8 @@ let parse_inner ~now ~signing_key text =
           let lspecs = b64 ls in
           let ip, port, rsa_id, ed_id = parse_lspecs lspecs in
           let find kw = List.filter (fun i -> i.kw = kw) rest in
-          let onion_key = List.find_map (fun i -> ntor_key i.args) (find "onion-key") in
-          let enc_key = List.find_map (fun i -> ntor_key i.args) (find "enc-key") in
+          let onion_key = onion_key_of (find "onion-key") in
+          let enc_key = enc_key_of (find "enc-key") in
           let auth_key =
             match find "auth-key" with
             | [ { obj = Some ("ED25519 CERT", b); _ } ] ->
@@ -404,7 +436,7 @@ let parse_inner ~now ~signing_key text =
     if List.length gs > 20 then Error "more than 20 introduction points"
     else
       let ips = List.filter_map (fun g -> try intro g with Failure _ | Invalid_argument _ -> None) gs in
-      Ok { intro_points = ips; single_onion; pow }
+      Ok { intro_points = ips; single_onion; pow; revision = 0L }
   with Failure m | Invalid_argument m -> Error m
 
 (* A whole descriptor for the service with identity [pubkey]: outer
@@ -429,6 +461,7 @@ let decrypt_descriptor ~now ~pubkey ~blinded text =
     |> Result.map_error (fun _ -> "the service requires client authorization (not supported)")
   in
   parse_inner ~now ~signing_key:o.signing_key (strip_nul l2)
+  |> Result.map (fun d -> { d with revision = Bytes.get_int64_be (Bytes.unsafe_of_string o.revision) 0 })
 
 (* ---- Introduction and rendezvous (rend-spec-v3 3.2, 3.3, 4) ---- *)
 

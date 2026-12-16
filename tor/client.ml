@@ -21,6 +21,15 @@ type pooled = {
   mutable dirty_at : float; (* new streams go on it for max_dirtiness after this *)
 }
 
+(* A cached onion-service descriptor *)
+type hs_desc = {
+  hd_tp : Hs.period; (* fetched for *)
+  hd_desc : Hs.descriptor;
+  hd_blinded : string;
+  hd_at : float; (* fetched, or confirmed the newest, at *)
+  hd_failed : bool; (* a rendezvous with it failed: not used again, but its revision stays the floor *)
+}
+
 (* Limits for a 96 MB unikernel, totals over all clients. *)
 let max_circuits = 64 (* pooled exit circuits *)
 let max_streams = 128 (* exit streams held by their users, from the connect until they are done with them *)
@@ -80,11 +89,10 @@ type t = {
   mutable refresh_failures : int;
   mutable md_failures : int; (* consecutive rounds that left too few microdescriptors *)
   mutable md_retry_at : float;
-  (* onion services: descriptors by owner and service key (time period,
-     descriptor, blinded key, fetched at); joined rendezvous circuits by
-     isolation key and service (circuit, first used at, owner), every one
-     tracked until destroyed; setups under way *)
-  hs_descs : (string, int * Hs.descriptor * string * float) Hashtbl.t; (* by owner and service key *)
+  (* onion services: descriptors by owner and service key; joined
+     rendezvous circuits by isolation key and service (circuit, first used
+     at, owner), every one tracked until destroyed; setups under way *)
+  hs_descs : (string, hs_desc) Hashtbl.t; (* by owner and service key *)
   hs_circs : (string, (Circuit.t * float * string) list) Hashtbl.t;
   hs_inflight : (string, Circuit.t Lwt.t) Hashtbl.t;
 }
@@ -1198,8 +1206,9 @@ let shuffle l =
 
 (* The descriptor of the service with identity key [pubkey]: from the HSDirs
    responsible for it in this time period, in random order, each over a
-   fresh circuit. Returns the descriptor and the blinded key. *)
-let fetch_hs_descriptor t ~pubkey =
+   fresh circuit. Returns the descriptor and the blinded key. A descriptor
+   [accept] refuses counts as that HSDir's failure. *)
+let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) t ~pubkey =
   let c = t.consensus in
   let tp = Hs.current_period c in
   match Hs.blind_public ~param:(Hs.blind_param ~pubkey ~period:tp.num ~length:tp.length) pubkey with
@@ -1218,7 +1227,9 @@ let fetch_hs_descriptor t ~pubkey =
               Lwt.catch
                 (fun () ->
                   let* text = with_circuit_to t d (fun circ -> http_get ~max:Hs.max_descriptor ~deadline:60. circ path) in
-                  Lwt.return (Hs.decrypt_descriptor ~now:(t.net.now ()) ~pubkey ~blinded text))
+                  Lwt.return
+                    (Result.bind (Hs.decrypt_descriptor ~now:(t.net.now ()) ~pubkey ~blinded text) (fun d ->
+                         Result.map (fun () -> d) (accept d))))
                 (fun e -> Lwt.return (Error (Printexc.to_string e)))
             in
             match r with
@@ -1301,31 +1312,69 @@ let hs_rendezvous t ~pubkey ~(desc : Hs.descriptor) ~blinded =
             Lwt.return rcirc)
       (fun () -> if !joined then Lwt.return_unit else Circuit.destroy rcirc)
 
-(* Descriptors are kept for the time period, an hour at most, and for 64
-   services at most: a joined circuit needs one only to be built. *)
+(* Descriptors are kept for the time period, an hour at most before they
+   are fetched again, and for 64 services at most: a joined circuit needs
+   one only to be built. *)
 let hs_desc_ttl = 3600.
 let max_hs_descs = 64
 
+(* As C tor's client cache (hs_cache.c cache_store_as_client): a fetched
+   descriptor never replaces a cached one of the same time period whose
+   revision counter (unsigned) is higher; an equal one does. *)
+let hs_revision_ok ~(floor : int64 option) (rev : int64) =
+  match floor with None -> true | Some f -> Int64.unsigned_compare rev f >= 0
+
+(* The descriptor cache [tbl] at [key], for time period [tp]: a cached
+   descriptor while it is fresh and has not failed, otherwise one from
+   [fetch], which must refuse (as that HSDir's failure) a revision below the
+   cached one's. When a refetch of a good cached descriptor finds nothing
+   as new, the cached one stays in use, as C tor would never have dropped
+   it. Returns the descriptor, the blinded key, and whether it came from
+   the cache. *)
+let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
+  let entry = Hashtbl.find_opt tbl key in
+  match entry with
+  | Some e when (not fresh) && (not e.hd_failed) && e.hd_tp = tp && now -. e.hd_at < hs_desc_ttl ->
+      Lwt.return (e.hd_desc, e.hd_blinded, true)
+  | _ -> (
+      let floor = match entry with Some e when e.hd_tp = tp -> Some e.hd_desc.Hs.revision | _ -> None in
+      let accept (d : Hs.descriptor) =
+        if hs_revision_ok ~floor d.revision then Ok ()
+        else
+          Error
+            (Printf.sprintf "revision %Lu older than the cached %Lu" d.revision
+               (match floor with Some f -> f | None -> 0L))
+      in
+      let* r = Lwt.catch (fun () -> Lwt.map Result.ok (fetch ~accept)) (fun e -> Lwt.return (Error e)) in
+      match (r, entry) with
+      | Ok (d, b), _ when hs_revision_ok ~floor d.Hs.revision ->
+          if (not (Hashtbl.mem tbl key)) && Hashtbl.length tbl >= max_hs_descs then begin
+            match Hashtbl.fold (fun k e acc -> match acc with Some (_, a) when a <= e.hd_at -> acc | _ -> Some (k, e.hd_at)) tbl None with
+            | Some (k, _) -> Hashtbl.remove tbl k
+            | None -> ()
+          end;
+          Hashtbl.replace tbl key { hd_tp = tp; hd_desc = d; hd_blinded = b; hd_at = now; hd_failed = false };
+          Lwt.return (d, b, false)
+      | Ok _, _ -> Lwt.fail_with "the HSDir's descriptor is older than the cached one"
+      | Error _, Some e when (not fresh) && (not e.hd_failed) && e.hd_tp = tp ->
+          Hashtbl.replace tbl key { e with hd_at = now };
+          Lwt.return (e.hd_desc, e.hd_blinded, true)
+      | Error e, _ -> Lwt.fail e)
+
+(* A rendezvous with the cached descriptor at [key] failed *)
+let hs_descriptor_failed tbl key =
+  match Hashtbl.find_opt tbl key with Some e -> Hashtbl.replace tbl key { e with hd_failed = true } | None -> ()
+
 let hs_descriptor ?(fresh = false) t ~owner ~pubkey =
-  let tp = Hs.current_period t.consensus in
   (* per client: a shared cache would let one qube time whether another
      visited a service lately *)
-  let key = owner ^ "\000" ^ pubkey in
-  match Hashtbl.find_opt t.hs_descs key with
-  | Some (num, d, b, at) when (not fresh) && num = tp.num && t.net.now () -. at < hs_desc_ttl -> Lwt.return (d, b, true)
-  | _ ->
-      let* d, b = fetch_hs_descriptor t ~pubkey in
-      if Hashtbl.length t.hs_descs >= max_hs_descs then begin
-        match Hashtbl.fold (fun k (_, _, _, at) acc -> match acc with Some (_, a) when a <= at -> acc | _ -> Some (k, at)) t.hs_descs None with
-        | Some (k, _) -> Hashtbl.remove t.hs_descs k
-        | None -> ()
-      end;
-      Hashtbl.replace t.hs_descs key (tp.num, d, b, t.net.now ());
-      Lwt.return (d, b, false)
+  hs_cached_descriptor ~now:(t.net.now ()) ~tp:(Hs.current_period t.consensus) ~fresh
+    ~fetch:(fun ~accept -> fetch_hs_descriptor ~accept t ~pubkey)
+    t.hs_descs (owner ^ "\000" ^ pubkey)
 
 (* A joined circuit for [pubkey]: with a cached descriptor first, and if
    that fails, once more with a fresh one (the service may have moved its
-   introduction points). *)
+   introduction points), never older than the one that failed. *)
 let hs_join t ~owner ~pubkey =
   let* d, b, cached = hs_descriptor t ~owner ~pubkey in
   let hint (d : Hs.descriptor) e =
@@ -1341,7 +1390,7 @@ let hs_join t ~owner ~pubkey =
   Lwt.catch
     (fun () -> hs_rendezvous t ~pubkey ~desc:d ~blinded:b)
     (fun e ->
-      Hashtbl.remove t.hs_descs (owner ^ "\000" ^ pubkey);
+      hs_descriptor_failed t.hs_descs (owner ^ "\000" ^ pubkey);
       if not cached then Lwt.fail e
       else
         let* d, b, _ = hs_descriptor ~fresh:true t ~owner ~pubkey in
