@@ -81,6 +81,32 @@ let ed25519_blinded_public_keys = [
 "952a908a4a9e0e5176a2549f8f328955aca6817a9fdc59e3acec5dec50838108";
 ]
 
+(* From Tor's own reference code (src/test/hs_ntor_ref.py and
+   ed25519_exts_ref.py), run from an isolated copy by a scratch driver. *)
+(* hs-ntor, from Tor's hs_ntor_ref.py: x, b, y, auth, subcred ->
+   X, B, Y, ENC_KEY, MAC_KEY, NTOR_KEY_SEED, AUTH_INPUT_MAC, K (spec 4.2.1) *)
+let ref_hs_ntor = [
+  [| "b70a14ee1e15d7aa94bd810ec06f4cb77a346e8f33aef6bfeae3d7c4442d7a93"; "c02c0b965e023abee808f2b548d8d5193a8b5229be6f3121a6f16e2d41a449b3"; "ea29aff4f763a1dbbe46bc514fcb1b30a3242b07a477117fc79e2e476c94e449"; "d9082bdcf7eaf584e640203ff313a74a401cab4bc2167979eedc76a0019c0334"; "e584a6fd9fe5dc8fe063bdb3c8769304325fe69992d4fd283d8480c08f69b6ee"; "2a6b4a3f95b90e80c19dccaa67eef51c2af14f596530c83b63d32a340752fe52"; "01345d0ffd181de081e30174e2fea974a46e5b94f4981b106c87c5a0a02fd738"; "e1bafd0074754d54336de3208882f0852188bdfc5a5f42f8ba434f1e30e94921"; "36401fbab90b88e6c608996d67328625091b521f5dbedc113fa9841da7080c80"; "8c90afe1000c27f830fb3cc3e15cd034ceabf271774df4fc9b6ac9711ad965e0"; "6bb6fd1c815dff5f3505b7beea275868c209674a1724742cb4ed055516363273"; "8bce5e74b219126cab33242514a77ccdd5a3863b1a2c69ffabe1c294910471c1"; "c4a1b8e3c5838c77b8b74661725174300ff1f6ff2915970ace504a6ff8aa1c8681be1c9f6f53b975c77e3252aa8ab5ec6f3e2e45fc889c9d0643a80599bb0cbd66f2bb1c8965eb8d2c347ccee89fa51d5aabb6b997d4081c5227b5d87d6defb909b95c358b8bdd9a9914b00701e2ff0734cc3727f081d97b8b2d9c3caa3c4ba6" |];
+  [| "ec31682fde561917952ff78a7a8adeffd0febc372dd26871916c46c630381b45"; "7dc96f776c8423e57a2785489a3f9c43fb6e756876d6ad9a9cac4aa4e72ec193"; "03e0769b10886aef0ff2170851dd67d41755c87037c4319d9901e7fdf518c485"; "31a433abae24092df8636e752d03f0dc1d08b5e292549b68eb5f64755f38903c"; "05be3f32a1587aa0343e151e049296866562165f99544ca0fa004650c82620c9"; "ac03e66525a682611fdae5c05330ccb5952f4ef2e9d371935c9b9d891de2c812"; "6da4e1cf7847f7ce3f49b36012075ecec0d3625c582ecd4cdedebddbe6733f7d"; "c6ff3504b97c066d42739b243639f8e1d0ca6cb34f03226ef49ae6c47a59b450"; "e65bb6164390c15723099630e6c38eecc015aaad33fc9b105e04df81b5625f99"; "55ae694e30ccdc3de408d30c11beacfaafc878453cbe1e820e5f772992889f79"; "16fc086f28da44daffe28b764f9a4d70395e5f2dd40c4c2426a916e1859d9739"; "3e6be7a7a6881be2a8dbf7d62ad42b606cbb7c0d8c68c12993354402e2dc0b46"; "4bc1315c2d6f8f3b582c0d3ba5a896c5652376afd0596c13d61379d60bd8bed845e8fb09bec2af5b15353dfd2ef707cfd5a1696af12adf9b69f7bcfe8fbb3cf4695529b9a148b268c7a2fc2623a828236d1d188b9fac0c2ec2ad2a0e8fef387785399043f565f4b2fc63e9ead19d0d91f70e80a5321277a4beeddc68bba532be" |];
+  [| "844ecc08164e2eab27634a9adee1afa6599e589570e719784e080ce747fc0e45"; "4814d92093ac8a0f4a2163ab87dee509ba306a58f5888be0edcb2fcd0712028b"; "ad4063bd788deb6e33c38277838197a09aea6c4c94ead7fb948da1f6bac447ee"; "fc388d408870ee24f94c508409d87bebd187a8ce3e9ad639354156af4b8d16ca"; "eec7df652b2bc9c83353c1cb1f70ea5bb61b6aadf97061714b397d4e35b632b2"; "669dbf265d91f2647738318268c367d46064b06b487ffdf2d265ca333efe234c"; "83b3fc1946683f437521f588d2a62108483f1e34769c7acff658d2ac9f5a4c55"; "9ee8a07cf490cd0fae6488d3258a3b6f9eaeaaa4d15d232c6146871afec4100a"; "61416b9e7ed350a45b8869e3dd8ed0697d218071a0114ddd68b34829a2ae85a5"; "81d4d9c0e02ad14f90b44959447c3c6c5b0df3d3dc9924a88936c35b40583914"; "d4de59d3f1cc881f8b50d262574e1d4c82dad68a7b8e56ec9c2475a55604df45"; "c06775f17dc705e99b5c713a9e8ee1ae156f155d723e4fddd00755cf14628f98"; "4a906f6abf64cf9e5ccbae8d2fe541747be5ecbd2205357481a019e990b0dc84391c3c822ab6aa874fbeed63fcbf7d360c484133b109a046899e26b681e672098eb2b23e22189fbf8562e000b91eafcf6d965dbdc704ab315660df03e7256e6f28c45c04e15f31f66b785524fe832597b1cf602bcfab49807f43ab5316f60a8f" |];
+  [| "844b69c4d54cc264bc2dadb6bb70f53bc123beafc0f58d81ed8cd4a07c24a5a7"; "76a8277347f52530e1cf979175a178980b3a180d176165c985d85f7e142f1eed"; "ab67eec2395b9f39493bac6d9b3fb81c7c4ba7fbd7f0c73bd84e7970352d3553"; "3952012832ae9ba95ebca37178e7b485c6c54084fe9e330fe2f686d55ff9bdba"; "1b68bedb9e2e87e9203f4e66a6bd58b77f2be87e4ebe61ffecb2e0417c3e584d"; "f0f0389a64150669af8e36c84489aead0ab576c3ed3472b3c42b061ab9e6de65"; "8d7c6fd76bfa2cc979d9d27bebe831dd317529397366ce3c5c6286e0a37deb53"; "05a3832ff595b2b0597d5b6bbf5146baa777ff0f9984c2fc1901de316d9fb81b"; "b3e88897b8523fd8f1d53b8f1ad5b1654f5e41640cd3b83097854c12ee7e07ad"; "5c836c7b6f1aad5b7cd4fc7617d7f9e8337a846645633746cea8c8310aa2fbe5"; "03d9c6c6154759fe2e744917fe40716296dcd6261c9f61a5bb34b9c81f789b2d"; "b733c14789d24f39f2a1c92e1eb6ad1360a59053e971455ac282c96075982b2e"; "20c7565663d651d5689a8d2101169948b10acb2a0b1a2a71ab4b1fe7b1681b9d48912e6ed484d2b373d46001f292d96e873d9869e8a27d9585749d4c6ef8a14cf5e614745adf899b31980e848ca1de64e5167f77589b58015cd6e67ac338edfdcaf01bdd77cc10518af3394474301e28cbc4aa7244c5ba4de15b37e62832714c" |];
+  [| "7985b0c8b858e77f57c6d403b315ade04d2485d6ec2d09694256eadd20db6f27"; "486bacc5c2d8a71a73d51bf8e522deaa264ec2628dca2955da1e9b8e00f21943"; "e5df1183e5b2c7c124b6d1a6ffa927374f32849477b0f6e47601feecdeb7ef85"; "111f5358c15e99853e33c2d2209d739a3c06f05d1fddfaaa4afb50a27dbce151"; "10577baa0a73f5514ae005dc8208479f5450c76eca99b9c3b2c2bada73e2fb1b"; "fad3167b179c7a13ef85224364c8d303192bff65cd755e97e09ac6f4b55c6e4f"; "85dcd0fd1e6909290b8f1494710e91eb8f8c9791eb2fbeaa72ad6370286f680a"; "5e1086f45aa3defb19946c59aecf5cabed44868531e6f94d7ddbf69e4966d058"; "74e0b601e9e6ee3716b8ab317ec7ce550f421330ad7604d6a8254a02b826138b"; "512571a7586106115279d7309a250347a79a021021aa683c5eed9ec5b3f564f5"; "3a1406861f54aeb6202fc8092dc719c3384d49eaa883458c9758837a7b9c1905"; "a9f26f3ebbaead74676c918c0a60392a6e915aeb417c02b3af0f73d22626188e"; "d4a70eba13478aa6033eaf65999d56f662cfd7fe374d08a3fcaf9462d284cba799ac6f3484c777bc2d44ab7a7ae0278bd85e1121803438842abf7ab925cb9a8d6148913ff9d238c61cfdbcfec053dfcc45d6e4d7d623f6c70f121fab29fd1fdc2b638ddb9671bd6ae1edfe80e336b25f7f0c6c39ee4d11f8c1c2528feea0a47e" |];
+  [| "29f2394eb92d0ded9247b8d7188ebddae3e13c71ebcf939302619b29604486b0"; "3c5661974942379614b943d0593e4a5e3f85900ab3fb4ce064725c15ccb93a01"; "c1084b5865d0b5ac17a37b858a1d96a8cc29b152ff7111b5f830b7476e496428"; "a8439d7e379ad673a6aa09b0f79b8298190b8da44235daf9749fe08c73055a4f"; "3bec15be6cbf69892198e7723b0d7738d4f65e9c9de4a26318cfb5a99c7d4872"; "c9aa951eb8afa2b3908dfc71497b0ec6138af75bacc7bf215f1808b9c062dd5c"; "d8366669a587950efab4b549a3392ce37a3c5f196274c7924fbde92e9da20352"; "9b3b14364abe2905fef2a9ab5f8fe67b491d7d55065d2be5dfcdf1b8d7fc7060"; "181f036df8a4ce15735e6431a7cd15cd5efa28c4ba7af4a5c83c5be1653c40c4"; "21d83a82ef6ac5933212b53e996db74378c8b80a13d576181b7902c7c923b217"; "9d7af1e12e5dbcc68204fa361cb1ebe9b6e53dd9be53e915931cfa02d9504321"; "66acc6f7616bb56e2c8ec926c9fb41a1d63e56ffb65f598aa0c534ce54d7217f"; "41afc78ead4fdca0d07b043880b2b4c2c0a818e1d715bf021fcb8ba1f75315f39be06e5a5e3c2e94c0646bbccf53c8c4b01724127f585140f4e92907bf263a928bd62d71902a0f77a1c865a0a1381844ebb23b7923516c3cbc3705fa09772a3bfb92c6c64f40917622456d336d2e987c9f6a6e8020ddf930006ba4cdba06e947" |];
+]
+(* blinded keys from Tor's ed25519_exts_ref.blindPK: pubkey, period, length, blinded, subcredential *)
+let ref_blind = [
+  ("c2247870536a192d142d056abefca68d6193158e7c1a59c1654c954eccaff894", 19000, 1440, "04bba927018415796a8932f1cbb0ad8c82fb22cbee37ae8d1d44605b07f7bf4f", "26ed3480dcc761284fb84da84cb6df3680637cc408349c7fd3769aacb8e22394");
+  ("c2247870536a192d142d056abefca68d6193158e7c1a59c1654c954eccaff894", 20448, 1440, "ff1a7689d781183af07ee32f83cfbabab9f42729ec9154a17eda862f8d900569", "0553c75626a217a191151c53528f6a8e21eac3cfd5867261d2c2736bb3401f0d");
+  ("c2247870536a192d142d056abefca68d6193158e7c1a59c1654c954eccaff894", 123456, 30, "0fe48ffdaeff7ca5b0572335f9aa32bd06f0d944ec47f2818b1ef3d7141250b9", "c810e0713f8e27f1a9d7a3b60f23b9c44fe5bfebe72246858fb927a67bde18a9");
+  ("1519a3b15816a1aafab0b213892026ebf5c0dc232c58b21088d88cb90e9b940d", 19000, 1440, "283a8585ca7b975dc897b791455d563a51408ac560e3100d0d6cf5583d9caebb", "c1012ee6c804653fd7fef6c2b52710393ed51aade5e4d653761bf6285393ab31");
+  ("1519a3b15816a1aafab0b213892026ebf5c0dc232c58b21088d88cb90e9b940d", 20448, 1440, "1be8d28439667cbcf00492654a512cb13ee60d6a8d76274fe905225391cf8874", "dd4f7745ded95d67e85b4d23a99f1d43953148a80b8faa7604e0124c4c01a6e8");
+  ("1519a3b15816a1aafab0b213892026ebf5c0dc232c58b21088d88cb90e9b940d", 123456, 30, "cda749b09ac1f9c4058fdf498594b44547e68121e4602411ce9dff79a22c2968", "bf56e3f2537e4323435ac452789fd49b656b3fb77ab030346113acd518b7f20b");
+  ("081faa81992e360ea22c06af1aba096e7a73f1c665bc8b3e4e531c46455fd1dd", 19000, 1440, "6cf6f111278936c34b35ae6c880d92f6a32014d23d3d3ebc97bc4177e789695f", "d56336a02e107ffc03d69051a9e43348d8c1e6e82d72cbfa4ad501b8118722ec");
+  ("081faa81992e360ea22c06af1aba096e7a73f1c665bc8b3e4e531c46455fd1dd", 20448, 1440, "57f2ad5f346b3e58671cb81666a85dc7131aece34dfe547bb6578fcc75219902", "7311cf8a7a66a95b596ab2a485ad2b50e02c531824240ae8ba6f7f8fd42cf51d");
+  ("081faa81992e360ea22c06af1aba096e7a73f1c665bc8b3e4e531c46455fd1dd", 123456, 30, "37b2e332bbb3742b4e925f8bd424a155752a6f59d6c3408f35dcb89c7bfc8ec3", "2da01c24a705f056d6802bf7b61c71e562b2bd4fc9f65aaeb0995c9ed19d1e87");
+]
+
+
 (* ---- checks ---- *)
 
 let failures = ref 0
@@ -245,6 +271,62 @@ let () =
                  (match Tor.Cell.Relay.decode_plain p with Ok m -> m.rcmd = 2 && m.stream = 7 && m.data = "hello" | Error _ -> false)
            | _ -> fail "end-to-end hop: a cell from the service decrypts and authenticates"));
        check "RENDEZVOUS2 with a wrong AUTH refused" (Result.is_error (Tor.Hs.rendezvous2 st (y ^ String.make 32 '\000'))));
+  (* Tor's reference code: hs-ntor, the client against the reference's
+     client and service; then key blinding for time periods *)
+  List.iteri
+    (fun i v ->
+      let g j = unhex v.(j) in
+      let x = g 0 and auth = g 3 and subcred = g 4 and xpub = g 5 and b = g 6 and y = g 7 in
+      let enc = g 8 and mac_key = g 9 and seed = g 10 and auth_mac = g 11 and k = g 12 in
+      let name s = Printf.sprintf "Tor's hs_ntor_ref.py, set %d: %s" i s in
+      (match Tor.Hs.test_intro_keys ~x ~auth ~b ~subcred with
+      | Ok (xp, e, m) -> check (name "X, ENC_KEY, MAC_KEY") (xp = xpub && e = enc && m = mac_key)
+      | Error e -> fail (name e));
+      (match Tor.Hs.test_rend ~x ~auth ~b ~y with
+      | Ok (sd, am) -> check (name "NTOR_KEY_SEED, AUTH_INPUT_MAC") (sd = seed && am = auth_mac)
+      | Error e -> fail (name e));
+      let ip =
+        { Tor.Hs.lspecs = ""; ip = Ipaddr.V4.localhost; port = 1; rsa_id = String.make 20 'r'; ed_id = None;
+          onion_key = String.make 32 'o'; auth_key = auth; enc_key = b }
+      in
+      let rp_lspecs = Tor.Hs.lspecs_of ~ip:Ipaddr.V4.localhost ~port:9001 ~rsa_id:(String.make 20 'i') ~ed_id:None in
+      match Tor.Hs.introduce1 ~x ~subcred ip ~cookie:(String.make 20 'c') ~rp_onion_key:(String.make 32 'k') ~rp_lspecs () with
+      | Error e -> fail (name e)
+      | Ok (st, cell) -> (
+          let n = String.length cell in
+          check (name "INTRODUCE1 carries the reference's X") (String.sub cell 56 32 = xpub);
+          check (name "INTRODUCE1 MAC under the reference's MAC_KEY") (Tor.Hs.mac ~key:mac_key (String.sub cell 0 (n - 32)) = String.sub cell (n - 32) 32);
+          (let module C = Mirage_crypto.AES.CTR in
+           let plain =
+             C.decrypt ~key:(C.of_secret enc) ~ctr:(C.ctr_of_octets (String.make 16 '\000')) (String.sub cell 88 (n - 88 - 32))
+           in
+           check (name "INTRODUCE1 decrypts under the reference's ENC_KEY") (Tor.Wire.starts_with ~prefix:(String.make 20 'c' ^ "\000\001\000\032") plain));
+          match Tor.Hs.rendezvous2 st (y ^ auth_mac) with
+          | Error e -> fail (name ("RENDEZVOUS2 from the reference's service: " ^ e))
+          | Ok layer ->
+              (* the service's side of K: it sends with Kb/Db and receives with Kf/Df *)
+              let service =
+                Tor.Crypto.layer_of_hs_keys ~df:(String.sub k 32 32) ~db:(String.sub k 0 32) ~kf:(String.sub k 96 32)
+                  ~kb:(String.sub k 64 32)
+              in
+              let cell_of d = Tor.Cell.Relay.encode_plain { Tor.Cell.Relay.rcmd = 2; stream = 3; data = d } in
+              let got l body = match Tor.Crypto.unseal [| l |] body with
+                | Some (0, p, _) -> (match Tor.Cell.Relay.decode_plain p with Ok m -> Some m.data | Error _ -> None)
+                | _ -> None
+              in
+              let from_service, _ = Tor.Crypto.seal [| service |] 0 (cell_of "to the client") in
+              let from_client, _ = Tor.Crypto.seal [| layer |] 0 (cell_of "to the service") in
+              check (name "RENDEZVOUS2 accepted; the hop's keys match K both ways")
+                (got layer from_service = Some "to the client" && got service from_client = Some "to the service")))
+    ref_hs_ntor;
+  List.iter
+    (fun (pk, period, length, blinded, subc) ->
+      let pk = unhex pk and blinded = unhex blinded in
+      check (Printf.sprintf "blinded key = Tor's blindPK, period %d of %d min" period length)
+        (Tor.Hs.blind_public ~param:(Tor.Hs.blind_param ~pubkey:pk ~period ~length) pk = Some blinded);
+      check (Printf.sprintf "subcredential, period %d of %d min" period length)
+        (Tor.Hs.subcredential ~pubkey:pk ~blinded = unhex subc))
+    ref_blind;
   (* .onion never into BEGIN or RESOLVE at an exit *)
   List.iter
     (fun h -> check (Printf.sprintf "BEGIN/RESOLVE refuse %S" h) (Tor.Circuit.onion_name h))
