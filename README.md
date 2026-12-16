@@ -614,9 +614,9 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
 
     cd unikernel                                # Xen/Qubes image
     mirage configure -t xen --extra-repos=opam-overlays:https://github.com/dune-universe/opam-overlays.git#3320932b74afc1d049ceeaf60dfe501d664bb143,mirage-overlays:https://github.com/dune-universe/mirage-opam-overlays.git#797cb363df3ff763c43c8fbec5cd44de2878757e
-    git checkout mirage/qubes-tor-xen.opam.locked   # the committed lock (configure leaves it; touch it if older)
+    git checkout mirage/qubes-tor-xen.opam.locked   # the committed lock (configure leaves it as it is)
     opam install --no-depexts -y ./mirage/qubes-tor-xen.opam --deps-only
-    opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r .
+    env OPAMVAR_monorepo=opam-monorepo opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r .
     make                                        # -> dist/qubes-tor.xen (Makefile.user repacks tor/*.ml into tor.ml
                                                 #    and patches duniverse/mirage-tcpip first)
 
@@ -627,7 +627,10 @@ committed: `unikernel/mirage/qubes-tor-xen.opam.locked`, with the sha256
 and sha512 of every tarball. Pull from it directly as above: `make pull`
 remakes the lock when the `.opam` is newer (it is, after `mirage
 configure`), and that runs `opam repo add`. `make lock` should give the
-same lock through the pins; it has not been run with them. 2.0.0's calls from
+same lock through the pins; it has not been run with them. Nor has this
+pull: the GSO build tree was the v0.2.0 one with mirage-net-xen and
+mirage-xen replaced by hand from their release tarballs (hashes checked
+against opam-repository) and the lock edited to match. 2.0.0's calls from
 the unikernel to dom0 were broken (the protocol-3 request carried the
 request id as the service name, and the reply raised an exception). 2.1.0
 speaks qrexec protocol 4 only: Qubes 4.3; on an older dom0 the qrexec
