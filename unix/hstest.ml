@@ -105,6 +105,8 @@ let ref_blind = [
   ("081faa81992e360ea22c06af1aba096e7a73f1c665bc8b3e4e531c46455fd1dd", 20448, 1440, "57f2ad5f346b3e58671cb81666a85dc7131aece34dfe547bb6578fcc75219902", "7311cf8a7a66a95b596ab2a485ad2b50e02c531824240ae8ba6f7f8fd42cf51d");
   ("081faa81992e360ea22c06af1aba096e7a73f1c665bc8b3e4e531c46455fd1dd", 123456, 30, "37b2e332bbb3742b4e925f8bd424a155752a6f59d6c3408f35dcb89c7bfc8ec3", "2da01c24a705f056d6802bf7b61c71e562b2bd4fc9f65aaeb0995c9ed19d1e87");
 ]
+(* set 0: a full DATA cell (stream 7) and the forward digest after one and two of them, from hashlib *)
+let ref_hop_digest = ("02000000070000000001f205121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f5020f1c293643505d6a7784919eabb8c5d2dfecf90613202d3a4754616e7b8895a2afbcc9d6e3f0fd0a1724313e4b5865727f8c99a6b3c0cddae7f4010e1b2835424f5c697683909daab7c4d1deebf805121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f5020f1c293643505d6a7784919eabb8c5d2dfecf90613202d3a4754616e7b8895a2afbcc9d6e3f0fd0a1724313e4b5865727f8c99a6b3c0cddae7f4010e1b283542", "d93da7013a9c0e87b62dcffd60757deabfb00ce7", "3b26c105d6bb3b7b166b41c48f6d283eeba2d532")
 
 
 (* ---- checks ---- *)
@@ -317,7 +319,17 @@ let () =
               let from_service, _ = Tor.Crypto.seal [| service |] 0 (cell_of "to the client") in
               let from_client, _ = Tor.Crypto.seal [| layer |] 0 (cell_of "to the service") in
               check (name "RENDEZVOUS2 accepted; the hop's keys match K both ways")
-                (got layer from_service = Some "to the client" && got service from_client = Some "to the service")))
+                (got layer from_service = Some "to the client" && got service from_client = Some "to the service");
+              (* the running digest against hashlib: SHA3-256 seeded with Df *)
+              if i = 0 then begin
+                let plain, d1, d2 = ref_hop_digest in
+                match Tor.Hs.rendezvous2 st (y ^ auth_mac) with
+                | Error e -> fail (name e)
+                | Ok fresh ->
+                    let _, g1 = Tor.Crypto.seal [| fresh |] 0 (unhex plain) in
+                    let _, g2 = Tor.Crypto.seal [| fresh |] 0 (unhex plain) in
+                    check (name "the hop's forward digest is SHA3-256 from Df (hashlib), twice") (g1 = unhex d1 && g2 = unhex d2)
+              end))
     ref_hs_ntor;
   List.iter
     (fun (pk, period, length, blinded, subc) ->
