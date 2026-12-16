@@ -3,6 +3,10 @@
    (scratch script, stdlib only); blinded keys from Tor's
    src/test/ed25519_vectors.inc; the address from Tor's hs_build_address.py.
    hs-ntor is checked against the service side written from rend-spec-v3.
+   Then two groups from a cross-check against C tor: "C:" known answers
+   that C tor's own unit tests assert, and "derived:" model checks of rules
+   read in C tor's source that no C test asserts (both recomputed from C
+   tor's formulas by a stdlib Python script before they were pinned).
    The live check is torcat hsdesc / onion. *)
 
 (* SHAKE-256 and SHA3-256 from Python's hashlib; input = det len 3 *)
@@ -107,6 +111,234 @@ let ref_blind = [
 ]
 (* set 0: a full DATA cell (stream 7) and the forward digest after one and two of them, from hashlib *)
 let ref_hop_digest = ("02000000070000000001f205121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f5020f1c293643505d6a7784919eabb8c5d2dfecf90613202d3a4754616e7b8895a2afbcc9d6e3f0fd0a1724313e4b5865727f8c99a6b3c0cddae7f4010e1b2835424f5c697683909daab7c4d1deebf805121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f5020f1c293643505d6a7784919eabb8c5d2dfecf90613202d3a4754616e7b8895a2afbcc9d6e3f0fd0a1724313e4b5865727f8c99a6b3c0cddae7f4010e1b283542", "d93da7013a9c0e87b62dcffd60757deabfb00ce7", "3b26c105d6bb3b7b166b41c48f6d283eeba2d532")
+
+
+(* HS_DESC_BAD_SIG, copied as data from C tor's src/test/test_hs_descriptor.inc
+   (the C string literal's bytes; the test checks its length and SHA3-256) *)
+let hs_desc_bad_sig = {|hs-descriptor 3
+descriptor-lifetime 180
+descriptor-signing-key-cert
+-----BEGIN ED25519 CERT-----
+AQgABl5+AQoPXRnCGEOxIup3AcjQXb8npNiUFm2Qv7A6JKk/K+EuAQAgBAD18iUD
+nbkUblnUvTHzipq4bcr6aPyFVB42Ptobg4xr8s3VjHiJtjs9MDEdr6nXS7UlyhEl
+78vsuFEvLp7cvAgGxYY1xGXdn5RdHMCdi8W9yZLKMQX9OuJckmp1C6q+cA4=
+-----END ED25519 CERT-----
+revision-counter 42
+superencrypted
+-----BEGIN MESSAGE-----
+BxzghAOjM4De6Z6eGTvBrTP2SJDdQOYV/u9qtvlFsa2FRQWk20Adv3zJ/AI10CQO
+mUP4DNXM8FWQYGTvmD7wGz2/cXGjKwBXg1qO7zF5eP/D/My1sXsIfCcb41mkheNt
+xn1I5eKXcnghtd4lw7OkPVjSb/Z+VARUMmf+0qSNgmHLgEVnAoGJsn8W8B4qtIay
+4h4PuV0jPPlqJx6jMFOOEW72uqnfmqeNvClENXXW60xhnaxsf0up62fuW8ktu6Wf
+lnX/lvTstBFZZQ8/XI1+G+BPf8TZf7mxu0WYVg1s/KWYasYMSw46as59nkqdq2Ii
+qJnqHX/R20mWBhgpLse6wO0aNpky/rozEnikaPqyO1DShf6a6jXY8ADBg7spnK2/
+h7sf1+F1xfi2dy2WGxc1EUMP1kTVUmbft7kOo2nA7+3YZwQuSJHaN/66HrzU2x5z
+ayRUJ8+qDtfpEf17xthc/Uh253blFK96IoJJiqBfI6xt3IqOdHJq0OOC9zBbF6Rj
+vKMsaxmc/nc6uOB2WePYSgkZ0qs/dRKBJs6+Ahn1KdGkadyd8mDKL86Oe8lncHdB
+m/6sQjhKqFgngkCDOIlEJyWizqfN84AGqD5Zyxq0rbsN+9KLsHFfEbCRjgqjO5nS
+FYSFtuKgCZl2gaYEslL1pIEYE6BD2Whjn/HWTRyWiULJr6SuavgcbxeNEQDuVCC+
+fm0X7Z+qERaMAMR0vTMJK/NzT4GifrDpgmgbxc+34CtNBF5TriM8aXTNZZlsW00k
+d0XRxFbbbtiT5VOaEHbny7R3MdTVutEc9E/BhLBvjSSrGX7vrryh6Oj++nthIIzm
+F4M7I11S0TyA+UE06qF1C8rKmhcqU9MWy1SiccJ9KOWhJ5xwlsXBIID7wVygUhVl
+ovzfKkDDPfRoBch6NdVkxNJx3gb63CUmC2TzfwOMh973nntMVzqqw9A7jYkro9ln
+217kHUwMk3e83UgFL4nn7NCf3Kj0zhJ4jSfAsuQpV6e7dhzrlNya0lqrUsY2zFXP
+xv8wUtg6Vo1KewgVQas4oElkgFjDN8RJ7uBAwfuE/b9NnYJoQd76G8DHei/1PHbu
+tbtwN9I5RHaTvEOfetsJFnIAkCG6O4CQpzwHu1DdvEP4s6/el10b/4awBJ4VwOVZ
+YHSe4X0DStTV4Cu6aLh5OvrOmGbieRj6HdGQ6syYCaEBTuxbBUUpjIAfVlReAIph
+6aOrY6HNcCmeVmL5qm4dKr2XXOREsnUFuMqmfQuQd9pN3zlmS+RqCgSJuFrguFpd
+mjo6UxZvbjE7yJjtCih38HRe5BaigP5RDRkXmiXjqJ4koLJpyjQh19k3BYGcdxUC
+RCcYXydbGF7qHlnoaX9HnX7y6ZRsyKQpt91PMTGOUsB4fS8NhsqPpl2gdp4poLNs
++hqjWZJ3uuLotXBcgM39Dtq9tqqu9vM12T80UAfWnVEHrBphmukh49EhEr2sx/la
+kAzRoTbLyTdlGVei8hI7/RtZIaIcOkzlhcFI5zmBlydyrv6/79vzt6WI/w9GVGpM
+OuSM0NS2CDJ7Iw412nz3CV1pEXB551ZBmbme6NHUe4EtEsDbgkP1Z201H4j51yVz
+wNoIksE5Bh5XRKuu4We5f9KZb+AEG9kxKJ5DbJk2YGJEQFTyfv0H68pl9urstPXD
+aMQF806COe2uhGm5gV/skvPVTeEvStE3K8DxZgcWNcTMVk8ZjrUHNfguVVToP8hT
+Fl4Iqo3r+JZEAGXnAbTpxUVC2Xxspf3jsT5xhUfB/NOexZxrXWnQZ+pscsbow0ba
+GATtakD3TF2WBqq5WscmOex+lrJcBCWVIzVWdwi5ngAtm1S7efkJlFUvmi4OuYnN
+RyZfxVIpoer8f2/xPXvxkOWFminDy5sFEvlh2/pnymfKOUV+CKih9ZApt+izlRJn
++sMIOW6Jhf/WYyjeN6KQpwi6CDpclQJXA1SVoOVVL5A3lotLjs0x7ThIcBoxCZBq
+rFBhBu1gJgJ8guMySAHssIvhHHwXJsYEwzWCVAg/zIUXy4PLwIkgHApl+vGcldGv
+Br5HNCuqQ2pD9z2RvzNneB/LrYB214i+BP2piO5HbmeJBhby93blGXVfQewQT6aF
+dBlK8/jQM0rvb+LkmvQm2ypOttRpX2kyQXooJHYTTusaUr4jVmgngCvGtgqAQVqD
+HULXfHWvugZbAh6dXF7gKnnsyDOWwAgy4OJRi8i0jCaZ8aWSFRUjeGKT26dg/ayB
+U4QfMb8vL8tMdXVBfQLGcBgvrzQYrY69//pV6bX3SbLfUfWXV9eqUVWVPqVyPEwa
+Tz/aGVnGv/dY8h2cVnrgSXJGlOO+mCwSl+k9nk7VcEaKYuNlaOP3ZlKJvVj1LefM
+FODh4qTDBo5NkyfKu5fcZcOqDMBeGWXZzltE7CmvY7fOpDNMsuAoXYWI7q9gK82F
+w+nS0tVFCIWYa9DgGMv9GKTOk4Ia9elkbWypdRE/4oz4QxmHsArEsK4gDI+wmcp7
+/NsAZeuy96r2YDIUam4uASKOiAqrEfCv6B6cYctdYwZbAEXdo4fkGrCIjNRZmZGv
+kcZzHzIymnAmKRTkPt/LQ7Rx27Qd/Vt++B3zt2ORFuopqowOP0ocGZtkm0daK3Fc
+YDXMwIpf6Z8PwvvsG1bQHcSR+cUZi7vK7+hj/LGhMPafHM7HmFUbAxpJYr5CvR6y
+V1pZQYltT8xWayCeMHlLAAg10RgDkqCnY4dHnrY4GdwI2O7Wpxomni7qVHMjn+cN
+UTrd7EeVw+dxAIYosuqG7ua7ee3VGoOs+XMLrscAqHahfGbyYC+j+6Tow4qwWBdU
+/W3NJXnRWaHTXFHllpClnxggPRQx4yPtgTOmBBVl/O0T6i4Bv0ygsJeZAqC3VmAJ
+QodQTzGf2jwqsZf4uHKQa0EKGQvTGjFVgAFNpHmAuzyqh0b1pq5JeXiFERGsKC3j
+xcJilq1XeIx4SL38YNuCxi4pnyJyLnGGHpNjdjeFO5lvgCaKPegsPo4hpNpTvBJ1
+D7+o3E5CqxzjRt9kQmtwBbuH/SQX2T0x8aQ6vhwjj8ftDfw+FbjpMR9zfU0Lf8V7
+UjVGIl2yiVBGScBZu1nSD83PxjFy3XdFtBYoU5OrlXwBEYQs91jwK7UCiGtjI2Ao
+ZGkJaBd4AqP6voyJiGnC3LWFcmeMyzfExgiclQwfhFqqf762TX5JwG6xGqtdcNKS
+k54LlcI/RfvJw3ncSs9YsodZr6Jz5irpRTHX5WwCrX9mLukP96SXo29bIXEZAqEr
+ZxEcF0zlYE+km5bRfRCRcVVrScugCshSNLOdQp6fOAtHCl7rdQ/8Rz7oHuqieLVi
+UldRsAmpk9fIfRLphXj4j24jRP0VtL/LoJwakWTa0xO8K7eBAMVITI+HgFfN4wSO
+Yh1B+bGD5WKxFsWSgBMmW+YLF5ZtxVmmbg7wK2dIpJs4pjg2YO/MTO7SifJ9kjcb
+bCc74Tjs5mLLGGjGCIoXfda6WXbt2it40XhFk2zUAcPPsgjbctftkaWph7JSZpmZ
+fVcPqKdhmA1U0LA2XEOMTxGyCAeseH6pJXZm9LdBozc1CwyWP8XEDHHJf35vfPKY
+JDe2PanFepIOHaoRTgE7ZkGWKzOIKlS0Ucr1ezVfcxiFgQUNM+MYXXbUz51BVVq1
+Dulg4VvX104nt/ULijcfa/TsE+uklEnkyk1mhavH337NQg38XF4cAngNlUF4nSW/
+j0jizbAtaSx1f7q6xqPm3zPRlHrGQizHXLyl+SLzDUVPOXbPwcoeev97YeeyB6h5
+NBbIK9hmekNDmYIwI0bmlrg6IXhC5pyvRe8sQlV+9wBY2liF0M1mq5onW3a55afp
++ynxXfQucb1HxZLXvRIGMBgWSQ7HfIPASqSE90Vu6qQCfkOW5PDqONr4BM65V4+g
+AYsVEgaosgHw9CF7yKgkvmZpToOtGpCHVcdUeeY2/rrQnAQeSy19gj/baJ+OKl6Q
+i1EGU8Yqo2r0d4XDFp/eKgC4sv57qp1PwkYQ/HKqoelJ09IAZL2sQWc05BGwt1A0
+11qDIEdkZBjzK3qUnY3QlOuoZtALZrnPg56SlF1RGDOPqbcF+3opqsvzBoiikh4V
+WV5OUYjRDMUDLQqf/OkuktdYf5N3RcbYP0XsAvY0ZWG3Gp068b3p8peCpkDzrF9p
+bQ2ZvS304tN7+p0hif3+JyZy5/sxl17RxTeg5I3mo2+J0ptQDYwF/WadONO8r7uU
+YlRltFtQfyMzyVzHON4NHGjZh7dDGtWp0MGeHRBHQsC8bEChhvWme19VXhgZoWpl
+dUIZkSuvRwiURXjhKbZrEdJbVmr9FX6zoyOahv3VnmcEARoR+umxzvo3hGQPbHyH
+jTsQtSBjs75/9fCxcYmBWkh3JHVDVsCbV+z+5KZpk3m50J4Y1hC8hvepC9CaBqOM
+DjfyXh58x1yKiueEbcjSWsRuF7CjcrYnFUBHOs9U1j9WytCI3fhOWPMgR4UZpGuU
+WlcR1BXg1wYxX273xOS/jYn9MLAVlbRpPTUMIH9VRP+sc8+XaxKpJSCl4C+vcwNY
+1YdKD2QiuoBJ3fXGtqMVRtn9eZvatSJuY9CnRKRbf0hWmFD4D5RkiwE0WkdtwoHR
+uEXJ47RlF0/JDU1fY1mXBkq3usvB4Absy78qL06vh45xkk9bHbdf+7Ao1RQKmqiB
+NL5XnjBu+YX535WG7t7Su3mTCJXYHvn72ATxry8yhSLgWqt81STkRwc14HmrOGG8
+Gw7bz7y5vikj/rnPyr7ry+QRgNNDDayAqenAu2vEAzWir0RQC/iZ9rc/r7YQWGgL
+Xrd4TQ6rTZePARhwB3VomnLDDvLvi2oq/jPzLKSYM2a7qj/vBSbJ/NnNaDW5Ccew
+RjMI1lIHeedqYTVAW/CKoSEPcFSAzi/Ija0gcWLgX5xsFDGIYBepAX0KS9426kMu
+0r/V66zmPMusMilqRTx7KW+jZMVxXVc2zClcdmohMmtjsbqLkczprfSbdGswMv9Q
+I1ktHJHIRD0vPeZXnvKZsRKZw3sKb0ltZi33ZxCJFQPeGGtM5aAFthj6awcXy6Tt
+DPUQdCU/vh1zmGRAX17/Xb0irfvN+GhQLEl42pzhigJXc/rCG3a4Na8wT+xAIZVf
+WUI7hMslx5wA+iB4lrAjCq0YIrjINI/lHYpotXUZGmz5wz0jOciTmXMSx9du4cpk
+fIQJfR+fr5tG3fjHMgSP+p+RewHkd/7RUAmHC2k3cuk5pCJvUVJrhUIqsi1fa0LG
+GA0UU6Nr9tpYdNr1WkbKQjxTg0D//AXe61jmUS5XUU4AQf6zQVfN0TMtmuYeacbK
+4r6Z1CSIRbsgcnL1BN8GSd4KddkCqSk941aJUCoX+77ou4t0btVSB9FnLKipigtE
+E/Rpmv+81lA4fLiIag62/pcJ3uppsZ9aaHdR10SMmuCjAVLYHqhJfrHHn32dyqLK
+UI8kEZJ6GQzHLUXcGbbdnk1Qm6JwO8TeF/oQvh9y9py+oAyFy0qzP2UeUMUI2yRQ
+mlWSy+wX1DbVDQ3UHwJjWp65CgyYXuW8eCB0AbyF0kF4KGf7/7Ae7tEGbmYSm5MA
+71z+Azxtv5gRyRb787V2dyo0wcmbRlL7iUBVXNM/czQo31tAZIwLc+lKNp0SPH6g
+gJ2yX/GeDSFNAeEVUZ/f4KZIa7QQsnGWrUr+agSnQFkySmIjWYjwC/abJwah0v0d
+ulwr3tECaaXtoWVdYXa3utEclBz9umBwMJ9MQCm4Kx7dTYUWFT3bMM/ESTkGPcfm
+m+C4FsqFBs80WY0ududu50vTDSdJt1RqZ7Sg6DNH6acBvWyXOpT5mPJKUjnSFwyG
+oVLgv0aDDx7lLZdCkhyz/Ff5LNmBgQsjGllPszJ2gTZxZ5LD68S4kUirQG/qtzlS
+PGfDOC79SMZGgsoAnr4wV3RUTxsTVFlxVHsBMB+EXOFHAr3wHTVxUGBbGzxBlQ9w
+I/jlu8LIIexXAU75HS5KCGGfg0Z7BLqEzqpMKqcBQC7BD7GnCXrDSQ2DCXnl7bLN
+lIrQ/z2Y8AgSdED46R40MqyyN6CPPNiOCjONHZ30fLEXuEgCp4R/+x0WWsWpjGk2
+Ydkc03cx/X6moUYxB5HTqTodBmAQuWMX0rxFDrnR0SWghWjdWth9gjd+dvZ82tt1
+UMUywDPhcYchtUi2lnqnYJm5p00GN9Mk14MC5ZC5qP57IJVqxu0ktOMpks+CLPnz
+qp9OBpI4sIzd0y0aUJC2Gd+E9aAhlREIiicyBDmxLdk1i37QeeCralI3eubLNmE+
+CjDjD8t8FUGPpKglSD3lfLTqbp2TUvyWfvJC6ulFPNsAbeLHTnPnpyPQmWxhMNGt
+h67B9tbYww2TvNwqIgmB4+YIR4/pSs15TpAqvuUvjpmRwGklqgiSmrQrlIxCxux/
+mfsaL3KE97wm8BsaMpMkjUL7ByTIFhFZ/gHPTxaFpbqTZ4G+lABLgp3bIsB9Dl/P
+ovoqX+qL2Mq9T0GrVJGfRBuA5hISw63hx5zdsj2Cj3A3khHPqR+GRN/rVYUuOpLm
+z3v5pU/74vZRmNMAIhyhmweSEPNtyVkgSdgbFErqvhxN0om2Cd/7cWh2g5BXHyUL
+PBr7ZkgfsE9TnuDH7Z0JoBqXJki+MO6nqz73oH2Mm86yxcXp6O/ieKTollrUJ3yQ
+P6hLcEbYPzUV99del7Va5Wi0nn0wbRXCGVQdwY+iWc7pT+VVlncyg0TvLXi0OtOt
+O8xbT2DAzVXxMwOsKV9ZgS/0dtwzwICpnTzBI/47V8GYhHbOUNTBPZ52GaXMeWlX
+cuRGb0+7OkKWuriyOQ5z5xaASCVfqgnOwSZYiAk0gcDoK+JHdr64/sMoJhH87R4i
+2TO90whkScgiGR7A06Ba42bT1nJtI6pxvzdB2b4BDAs2Lr2OdcB3BY1dtzKjFkw/
+qfIw3F55UQwcs84ZEFQDAB/tmfNHajblDFpXR4N5QvU/PdWVWJUub7oNyhIX6ruu
+ln4H7lpTUHJZ7jkr1qpnvkztZtHGlpJ0QdUHgyMYER1xU58Hg77yzIW3EdAa2PyK
+1t4udKbQKChShlShIMzwzj57ss/69QobrpYAHYi6IRMaMUGBfipGBACK3yeXsXz0
+c3Q2J5vI6QbxNsiJ5t7Ry1IqotbJcU7HND/yVUAUbEg5CpEDOSeSOW/ulyLuFxEV
+lRTwIO/68BoIoR7umlP23/1N5OYzaBHhH2nThILBovHeJRXnGXSgeFfwSj7LIYEV
+c1MdDSg/HzoADPXyEPLzqFzHRHeNiqEolmOPnFh0hRzbMZ0W5TQPDGWJdF21g816
+vA0WW4UQjLM+vnX9kKKLA1ut+9JWk1dGKsmWtdWUDfJjUP/L6dS4OYEl6O6+SjM9
+GcyGvHTiC5OpJllYpvELP/NjtTf9or8Bmruuga/axeOuS5ocYLK/sGRlmO6Z96da
+QSlyGWEQAnM2D1cDmdd4CetPslOVIcQ41+coWCi2xg3UjO/bFK1CA4R1rb4ekXfs
+s5U2XChyHhUPgl57y1r0ILXRXWJTJ0/F9hhu4aYQVFeIV/IuzJbmTKKkAcCOH6ys
+qnu2BXz8Pm2tU10JFfRcuZ8rHuUyUErA40ESsLijON98GMwL4Rat9ZSCNS5hlK7y
+yRJdr0ITp8oTbduAoulgWOvtcw1L87QBVojWz3cbhXra+WITirYuGNbzfmZn1WQM
+kukEZUEHSypGOrHr1XiuY4Rw/DBaJSLyZ+VybEOfXqXkDBh5s1ayypBvzrzFZCIn
+PJxIVsvrkhrpEbTJ9d7zLWjhOa9ZWw8lAubllbGm+7qCfdHmGsfBtvJdzx6zhB1Y
+otL/PCis2XVTBEDJeB8pGqKFOZjNz8PC5qP+ymtAfy2ktl/u4HsFlxV7CsEKGYPm
+p3LqnhPUy5M5gin4E4uPPyzzD2kcM3way49FKWUKlblQU0SyWtHRmMB3vcVmyT85
+BRULXF7jgog7XR/EMltwQyJI6GcUCrnWZu+G0BEwXG+CsgCzE7assDavc1NSGLZM
+rmzXiFFyfk7CE6lW2Lm+oWaFwKdvpmNZJFGGX8ZHRE9ZvkFMnfw9MYf2W7xa0jf7
+k3c6X5wMuk9mznVtq5itNFVXh1mT1ujeWOiiqyH5UhQQjj6O+ZXt4gqt/jT6dd1i
+jRuhhxaUGOlhpVBW/ySXhZ+HgOy9aCJ/bgjRGaqGixogk4f4rcgigHruwTpOQuDn
+xDZ3Xns70S40WtHSYN+Gbl9nIh4yl78aNnA4FVtTAuLlVKEKlMJi9OBFuP5TEczG
++0HTwL/VPSCI+8FUZBhlz3YwecYq6dY5mS46+luPW+5Wl+5jtzb8V9oxVnRx2hQq
+B5HJsM5FOOhHDHMXoCsevj7N/ufK7cU7Wbr0DkgYRwvb0ZJB5WYgcaQ0W7aduhGb
+MQsandhP8Ajb2cmLobi3mHHPbcEkvjT8JP9Sim5xtfF+oCMMB5ByA5bI2aIFybZm
+jX9e/V8wNgtpDKDVKPjB3+9dj5gU1N5JsrjQwQDB0kVRMWdpJCtD4hZ2+T/QE3SI
+f8Rdk8pj8qBzRPbnhW6qsoWZdjMRC8qixZqHw4jol09UF7Ab9hjEF5ZDTfNGXwy8
+/hz8su+mr8hhrlCrOF2vBYUayAA96zhbDWfg3Pdxo9bTn3/DmyAngL4J5Gu679xK
+rWN4j7uQG4bzTa8WJb09/lW49UzWvmrz0c6/yexk3T//xDD067FafdnP5pYs4Cvp
+rCoHpXbKjxx99DJmb5iXW0JRLSpFSCbf1HPHbmzST3minSXap5FCWDJcSgExKIJp
+DXZ9rk0LMnQA74MWC5gjjM+5t0AHKuNRhJbQSwYWTKqeApXho53T/COlfDlSs2tb
+Vz1Ia5z7IOfu1QheE93huNAHT3Ob+mSmUq782SqFPr6uwud/l5uP3HpcuwugdlFm
+Jw8uBBOQ53W4lLbYfQYTVgieClVhmYMu7Ye0xYZ5B2jf714sjZRMa0LCbsyj58xH
+uzs8ddNN1fLMzb0JRBE8JWj5PbxhA/sTwMkD7SnEMBUTtP0obmuQ982aTfyvQCH/
+ve8OUPtYf5XWNv18mpR+h+riMt1Y8Eb6BJzTMFNWagMJAe3JV6A6upHroNFo2FxY
+1XPRM1Rt0zKo7GD+oXnixfpl1aG8yqZhYo1ZC9buaHwH6zvM+xoiGD0iujeDtpVy
+Vp6cAqqaGmrNwcPVBLc7hNKrJnbFKyhjL5/xp9j6jQov1aWQ8HsaNvh0p2ljmlwb
+daTYZcwLgSgPna7HhiqnOSAmXZ7St/qe/b9TqBtIVzwzmtevgMyG98QV0syFP5X6
+2Jc1g9733sTZp7njq4Cu07JhpICpinhLWR3nkODJbjk/mpLcQZgtV6W749AUo8oT
+jRVEJ8MpCo1h0bVDxsRnA3DrMneD88L8/b10aHs+bPm1HKbCmT+kJAFaUQNa8JvJ
+pReN37qTWvZCte7vaPAIP5cboATMu/J4t3izpm+YJoJlWcIegGx3kQ+17P4MbgDl
+S93U4sOLvTk9+MoyPo9yGWU/zHgzcQ6wCFdzWMDRswuh+/4TJ2+yg6maq3iBtj39
+gNLMR+sRgGGvYisqE9bfvNQy5IWrABBKcSBTXeTM1DmW6jv3TI8DoCzCbpjqcIwT
+u2J+7k8wJEHPcAwnBjlyWphVvwNwM0cXqOnlJZ/4z7OGgjiNEem7TMuvxk+YkiXK
+OzftdTjeIpzBwsGRP8/teMBpjS95M7GloKtxO+muBVxXbmsq8GBRC9vtNJ2Ma/xP
+bXvd+7caytD3ob6ZfOzCpi4ZS8uByEfIMxlgZ5Sn3jhgEkcIU+YW9b3teMZOuWdA
+QpDCoMpXaHVyRqwVV59JjmftiBnNBEo1/QzRj2UxRi7fHMfmNxL5LRM4CHSLUSCq
+Y3A3pkxvBHUzemhynSFvtCPa8GHiUpe9so0V/2hlgaENAVELPjMlWytaYufRllgy
+tUnCd32C5PrrmYzMKnxKRPXLcxLgziruJGSks9vIspoPk0pWgkZm+M9fRpJKlWHF
+yT9OOGBW2yynw/yvXssxJmdUDxVcWL4uS2bZc4s0Zc6RSL9uQPjZVX0JLj+cXfx4
+93Gn5bDhMgm+CGM6j3RiAAD7tT5V0sytNFjXd1A4U1u8yj3wzhKqOtZpDmuGUlMn
+EODu7I5KtWxOTPThy7TecI5r+F/6KL+2MOtRhj2PmlT/Xed6PaAmDkQeiXGps08x
+u0JIpuB61axvT4PAsKZNUd4ExbzNxRDAARUMgY8krpmyKZyHVFIQ19uHM2lGl9/i
+h3PKlLHYI8RsHutHElzq+F5tWd5AA99LVRZX4axAVIQNiqRg8IMSoCwUaCCbjUMz
+sJCo2t36GYk5S2BRnfrCqYoZRHw+ENYN0tDEMhXq1OqjvNHW3TzL3DsUhM6EZU5n
+cRR4ynUvPqqWFphLefRW10vCtaW9roJQZyFYf9kd8xgW/BhcDNbTTaQ1U6xCHgX+
+78DKee/NvY1WIEBR8X0iVk5XlSJb14eRtxNawXFyebVdmC/DiMNgnTBncMbePnZi
+KCl1r5xqo7tSIoJ6Z0l6qINd89T9fcg9mujTVwsfQ+5/kdEy0Iw7CQcTOGvMaoPX
+IAJlWSVeZ8eu8kmsD1Z8ewoPufMKiY4cPRAK5bCDgsrK6bAExOlCwPnNNM8Ym1Hz
+aYFeGs5sW468Qww+Nbl5xcNFKtwUKZ6EebRHjwttiyTgCdAhv9wL1u2WFydWWgkG
+rwUbNpSLKls+pijCeJAscvxzbZz96iOaYrY8IyzGBFwfgFAESfnzBc8SQjZzMzoO
+vmYIRon2m/5w5AZA2IjQ4VxXJDK6XExD/ZLsxNXzMnROD++hE+s8DvPlRPmN4egF
+gAzJs/9t7IyE/dDf7gSSBqzEBbwduD8ozzYHwELUc4ERdRzjEdBM0azT61g7Yilr
+iT5Hy+2iw/pNwiqVOYiAbj2lwcoMlFZmdxviD4IMXdsNVWsCAVJL0PqIh1UDDb3z
+Urv3idBJeSBuuFr6AFS6kAgvrwV/pEGoBoHuyii/rZxVugGKeuMynKEvSHuFNuQU
+qIHcNgqQR34v2Ut5pQ1R8s7K3Rae/AhE5GncJa6FJmB9TF8MYMu9PlSZV/eGv8UL
+IDWQ7sY3NdhZini//xtwPqIw29yOeZ0X6Aqsek9tfh21UwKSpHb7T+PwXYmoB+23
+p3FXkP/rv4AGRq1xJqFYzKJvwsXqTFuNFWP74yhTg6rC90w2p5TeH1rJMAnv4u0L
+hGtG/NL+D1Tzdf00TYAjno5Ia5dQJDd/eO+Ygqnhl6hAqGtS6r9JhIEXw1nQD7SC
+lj96ZuKdUWO8rpIiAtvHAsn++xvMVPm/S1SwA8oE049iVwS8/eNNiMKoSlTlYc7o
+pusBZQrVF4We4HHYFjysBbcXlvoXDd8LkZ8Nh63VQPnoIGNKH2U6aXCnQcJ8dZqO
+DNxL4uyM4A578FUUR6vxqt2asnLHQ0Z7pPE4uqtz/WgbiHI/i2oHS8oe1clsifCw
+3ZY33kflqLftkTNka1oiftDb0OqFLjkS7/AUorqHazw53gM3gqJY5EXA3Px9+nhu
+NzxSK/t41JoCfgQJHMkIWb3yUcO4OFZeGCeAxIJY95hv/brt6/WNielXjNaohYvc
+lsSUHEJRHwVxQmWK0LS+g13HAgOI7cNt3MA8sSkzTneHGFgEvmrSyb0wCEmushC9
+mjQThvaxfQk9douA/cR2bHr7axXqv9vjztmxUr0a30a7lvLMBQbJmFtJJylW+tJe
+v/vKNOB+9mK793cttr2JFnMhwUKFKWiFDQJtxw/eLQWY4BJ19Rs2x4BJgmV+u1jB
+zR8uvxuArG/cqVEJsoC6uuSzhAWSwdvumijO6yuyWF6nHY6aAcy8dyFQlDFHAd+/
+J05Lrbzj4N9lcI7hPalh0uMdERGvtUdT8QRm5ebP1zogYEkZk/1GOU29dMawkAt/
+SWhp2yWdjLt8f5HQKu72vUF/yyTfzfdqQqJwfthP7+vp+sHDO85AMF45uU9g3pxW
+IbXSbZ4fFGC1/41db/2GOHFgaheMXj0SIWHqQE1jtihr3BBBO4b3Ccz5QCnrn48J
+8L+QRdh4a/cAx4ty/oHEiXwpSBBSFRl5+y2NijC8GITA5dRjCRWP+Y0zuTrJ7j1a
+h+3kGs1kxqskhaEuhXnXyknGLjXrU+ewRGhHzP23o5betVhX+c1XjVqmJNZ5OPn/
+wrqx/XwoIl/3F5lMmGDG9mPtyg0E227nKl9Sy0Vbwx2tu1unjOlzSCa7lpoD4TIX
+PBJ5+Zb0CE6HEt3V0ec1m4uUe/xObAnzyr4UbzdqLaMy8vTcF/qsncXyPBjwqdjR
+ReDAtt99bAPY4roPKGt8dgKUPE0t/XoY+SlmUp75TkZDXrOIJXpEW0GpLPf53T+W
+Ex3KtfLAnZzrw8+dIageY7IgoQ85h3sYE7uEI8QlcO/o4udqUzTp4Sn4sWvdTLrx
+W7ImvK2rsU5ubVdsEaFKM7+7nxGn2JyMpIWFz0SbP34CkXHhrXxyRD+GhMIDHFxV
+uBnZnjJsw+ooIm1rL4I7/VMWEwmVegreT6w9Gsmb5igw+zu9v2YBgTOhysA9XZd4
+7O3VjqKkhTXcBqdpRWuz8gPQ+4rfwij28Gg2alG04Eh3G3868NOCFJhhaHVmwYR2
+ygRm6N9eDW1bHhYSN75HSEb6aIebk+1AT4S1QtJaPSH0EduIXO++JYAs+jIFKy2c
+jCVFlO/LbXl7iCdXurJHpSbMNmZFNUri6zEolENODLwke836jBOKiVrWzLnEMxHI
+WDDTpLTYhR3C7sEprpEQm9SX2Eik3WxVb4ZTb7SZFU1y1d4tWnjGu3U1D+vO9wVq
+Sss9lDipbkhQ9k4j1/Pqozaxvi8lYLbh3WEjK3Iwpr66Bk6Ai2oRg4b+7vzV4o+6
+L47JPJhajdHac0CIlmupyA4eejECS6OpoLDf5Wr/616k3dxM//3kAWGUnXVw9GSo
+UF5W8AaKlaGZ6EZk09NyGSFRjEs18z+g5ckviGF0EhZI7ZPWQQmlqWUsL9O0S4GO
+ZZ9f0UhNmHEspcugbs7e1yfjwGVyxIBkrmxpkmfHE4Gb47UGlJevg2OvZOPT3wMH
+vOds2BtqdT3tuss9k+7hsISGse7isEOb7TN5MHb6yyzqnCUZhp5m3Iag7TUkiyfU
+jKH5R13tHqKUoJ2rofWoLO2H5xSfp/lqF9sLd4rJ+Pbjhiuvfwz5copYsuTNL4kB
+SPUikHlTxSOgTBYNV77qxpsqOI3+iziCrSqHsxNdlaA1T3fiq6SeZBNdD822AYm9
+L5hbcgpDPEEwT/n5kWNbRNueerJkJwboaOnT1ZX1601Pwj5QDi+YM1NYy5PsdWxb
+bPGpQyZ+uf917q9gV7Ykr5cic10YD11khAghr0n6fYfb8Ijc22uP6m47KItDqQc1
+eFym149F56B0yg5FR85Arg==
+-----END MESSAGE-----
+ signature Of+jvQKzH9ot2NV5twlDO2CFbzLSB4absWTwG58TCHb+TWgQi3z6SZIoTnGGY/uicJgEkCN++bZZR49GiyHyCQ
+|}
 
 
 (* ---- checks ---- *)
@@ -347,4 +579,348 @@ let () =
     (fun h -> check (Printf.sprintf "BEGIN/RESOLVE allow %S" h) (not (Tor.Circuit.onion_name h)))
     [ "example.com"; "onion.example"; "notonion"; "x.onionx" ];
   check "Hs.is_onion agrees" (Tor.Hs.is_onion "X.Onion." && not (Tor.Hs.is_onion "onion.example"));
+  (* ==== C tor known answers: values asserted by C tor's unit tests
+     (src/test/test_hs_common.c, test_shared_random.c,
+     test_hs_descriptor.c and its .inc), each recomputed from C tor's
+     formulas by a stdlib Python script before it was pinned ==== *)
+  let cons ?(vi = 3600.) ?(params = []) ?prev ?cur va =
+    { (cons ~params ?prev ?cur va) with Tor.Netdoc.fresh_until = va +. vi }
+  in
+  let c_ name b = check ("C: " ^ name) b in
+  (* test_time_period: 2016-04-13 11:00:00, 11:59:59, 12:00:00 UTC *)
+  List.iter
+    (fun (va, num, next) ->
+      let c = cons va in
+      let tp = Tor.Hs.current_period c in
+      c_ (Printf.sprintf "time period at %.0f is %d (1440 min)" va num) (tp.num = num && tp.length = 1440);
+      c_ (Printf.sprintf "next time period after %.0f starts at %.0f" va next) (Tor.Hs.next_period_start c va = next);
+      c_ (Printf.sprintf "the period at %.0f is %d" next (num + 1)) (Tor.Hs.period_of c next = num + 1))
+    [ (1460545200., 16903, 1460548800.); (1460548799., 16903, 1460548800.); (1460548800., 16904, 1460635200.) ];
+  (* test_blinding_basics: 1973-05-20 01:50:33 is period 1234; its blinding
+     parameter, blinded key and subcredential *)
+  (let pk = unhex "833990B085C1A688C1D4C8B1F6B56AFAF5A2ECA674449E1D704F83765CCB7BC6" in
+   let tp = Tor.Hs.current_period (cons 106710633.) in
+   c_ "1973-05-20 01:50:33 is period 1234" (tp.num = 1234 && tp.length = 1440);
+   let param = Tor.Hs.blind_param ~pubkey:pk ~period:tp.num ~length:tp.length in
+   c_ "blinding parameter, period 1234" (param = unhex "379E50DB31FEE6775ABD0AF6FB7C371E060308F4F847DB09FE4CFE13AF602287");
+   let blinded = unhex "3A50BF210E8F9EE955AE0014F7A6917FB65EBF098A86305ABB508D1A7291B6D5" in
+   c_ "blinded key, period 1234" (Tor.Hs.blind_public ~param pk = Some blinded);
+   c_ "subcredential, period 1234"
+     (Tor.Hs.subcredential ~pubkey:pk ~blinded = unhex "635D55907816E8D76398A675A50B1C2F3E36B42A5CA77BA3A0441285161AE07D"));
+  (* hs_in_period_between_tp_and_srv: 0 -> the previous SRV is fetched with,
+     1 -> the current one (nodelist.c node_set_hsdir_index) *)
+  let prev = String.make 32 'p' and cur = String.make 32 'c' in
+  let between_c c =
+    match Tor.Hs.srv_for_fetch c (Tor.Hs.current_period c) with
+    | s when s = prev -> 0
+    | s when s = cur -> 1
+    | _ -> -1
+  in
+  let between va = between_c (cons ~prev ~cur va) in
+  List.iter
+    (fun (va, b, what) -> c_ (Printf.sprintf "between TP and SRV at %s: %d" what b) (between va = b))
+    [ (499132800., 0, "1985-10-26 00:00"); (499172400., 0, "1985-10-26 11:00"); (499176000., 1, "1985-10-26 12:00");
+      (499215600., 1, "1985-10-26 23:00"); (499219200., 0, "1985-10-27 00:00") ];
+  (* test_reachability: the client's and the service's flags, scenarios 1-6 *)
+  List.iteri
+    (fun i (client_va, client_b, service_va, service_b) ->
+      c_ (Printf.sprintf "reachability scenario %d: client between = %d" (i + 1) client_b) (between client_va = client_b);
+      c_ (Printf.sprintf "reachability scenario %d: service between = %d" (i + 1) service_b) (between service_va = service_b))
+    [ (499186800., 1, 499179600., 1); (499222800., 0, 499215600., 1); (499237200., 0, 499230000., 0);
+      (499266000., 1, 499258800., 0); (499215600., 1, 499222800., 0); (499258800., 0, 499266000., 1) ];
+  (* test_get_start_time_of_current_run: from the consensus's valid-after *)
+  c_ "SR run start, consensus 2015-04-20 00:00 -> 2015-04-20 00:00" (Tor.Hs.srv_run_start (cons 1429488000.) = 1429488000.);
+  c_ "SR run start, consensus 2015-04-19 23:00 -> 2015-04-19 00:00" (Tor.Hs.srv_run_start (cons 1429484400.) = 1429401600.);
+  (* test_disaster_srv *)
+  c_ "disaster SRV, period 1"
+    (Tor.Hs.srv_for_fetch (cons 1460545200.) { Tor.Hs.num = 1; length = 1440 }
+    = unhex "F8A4948707653837FA44ABB5BBC75A12F6F101E7F8FAF699B9715F4965D3507D");
+  (* test_hs_indexes *)
+  (let tp = { Tor.Hs.num = 42; length = 1440 } in
+   c_ "hs_index (store-at-idx)"
+     (Tor.Hs.service_index ~blinded:(String.make 32 '\x42') ~replica:1 tp
+     = unhex "37e5cbbd56a22823714f18f1623ece5983a0d64c78495a8cfab854245e5f9a8a");
+   c_ "hsdir_index (node-idx)"
+     (Tor.Hs.relay_index ~ed_id:(String.make 32 '\x42') ~srv:(String.make 32 '\x43') tp
+     = unhex "db475361014a09965e7e5e4d4a25b8f8d4b8f16cb1d8a7e95eed50249cc1a2d5"));
+  (* test_hs_descriptor.c fixtures: auth-key (type 9), enc-key-cert (type
+     11), descriptor-signing-key-cert (type 8): fields, signature, expiry
+     at valid_until (C: expired when now > valid_until) *)
+  let b64 = Tor.Hs.b64 in
+  let auth_key_b64 =
+    "AQkACOhAAQW8ltYZMIWpyrfyE/b4Iyi8CNybCwYs6ADk7XfBaxsFAQAgBAD3/BE4XojGE/N2bW/wgnS9r2qlrkydGyuCKIGayYx3haZ39LD4ZTmSMRxwmplMAqzG/XNP0Kkpg4p2/VnLFJRdU1SMFo1lgQ4P0bqw7Tgx200fulZ4KUM5z5V7m+a/mgY="
+  in
+  let enc_cert_b64 =
+    "AQsACOhZAUpNvCZ1aJaaR49lS6MCdsVkhVGVrRqoj0Y2T4SzroAtAQAgBABFOcGglbTt1DF5nKTE/gU3Fr8ZtlCIOhu1A+F5LM7fqCUupfesg0KTHwyIZOYQbJuM5/he/jDNyLy9woPJdjkxywaY2RPUxGjLYtMQV0E8PUxWyICV+7y52fTCYaKpYQw="
+  in
+  List.iter
+    (fun (name, cert_b64, typ, exp_h, certified, signed_with) ->
+      match Tor.Certs.parse_ed (b64 cert_b64) with
+      | exception e -> fail (Printf.sprintf "C: %s cert parses (%s)" name (Printexc.to_string e))
+      | c ->
+          let key = unhex signed_with and until = float_of_int (exp_h * 3600) in
+          c_ (Printf.sprintf "%s cert: type %d, expires hour %d, keys" name typ exp_h)
+            (c.cert_type = typ && c.expires_h = exp_h && c.certified = unhex certified && c.signed_with = Some key
+           && String.length c.signed_part = 76);
+          c_ (Printf.sprintf "%s cert: good at its valid_until" name) (Tor.Certs.check_ed ~now:until ~key c = Ok ());
+          c_ (Printf.sprintf "%s cert: expired one second later" name)
+            (Tor.Certs.check_ed ~now:(until +. 1.) ~key c = Error "ed cert expired");
+          c_ (Printf.sprintf "%s cert: another key refused" name)
+            (Tor.Certs.check_ed ~now:(until -. 3600.) ~key:(unhex certified) c = Error "ed cert: bad signature"))
+    [ ("auth-key", auth_key_b64, 9, 583744, "05bc96d6193085a9cab7f213f6f82328bc08dc9b0b062ce800e4ed77c16b1b05",
+       "f7fc11385e88c613f3766d6ff08274bdaf6aa5ae4c9d1b2b8228819ac98c7785");
+      ("enc-key", enc_cert_b64, 11, 583769, "4a4dbc267568969a478f654ba30276c564855195ad1aa88f46364f84b3ae802d",
+       "4539c1a095b4edd431799ca4c4fe053716bf19b650883a1bb503e1792ccedfa8");
+      ("descriptor-signing-key",
+       "AQgABjvPAQaG3g+dc6oV/oJV4ODAtkvx56uBnPtBT9mYVuHVOhn7AQAgBABUg3mQmyBr4bu5LCr53wUEbW2EXui01CbUgU7pfo9LvJG3AcXRojj6HlfsUs9BkzYzYdjFA69Apikgu0ewHYkFFASt7Il+gB3w6J8YstQJZT7dtbtl+doM7ug8B68Qdg8=",
+       8, 408527, "0686de0f9d73aa15fe8255e0e0c0b64bf1e7ab819cfb414fd99856e1d53a19fb",
+       "548379909b206be1bbb92c2af9df05046d6d845ee8b4d426d4814ee97e8f4bbc") ];
+  (* the auth-key fixture with one byte appended: tor_cert_parse (torcert.c)
+     refuses it, the length parsed must be the whole *)
+  c_ "auth-key cert with a trailing byte refused (torcert.c)"
+    (match Tor.Certs.parse_ed (b64 auth_key_b64 ^ "\000") with exception Failure _ -> true | _ -> false);
+  (* HS_DESC_BAD_SIG (test_hs_descriptor.inc), as shipped and with the one
+     space before "signature" removed: then a descriptor C tor signed *)
+  c_ "HS_DESC_BAD_SIG copied intact (14104 bytes, SHA3-256)"
+    (String.length hs_desc_bad_sig = 14104
+    && hex (sha3 hs_desc_bad_sig) = "64276aaaddef78d52e8fb42dbc75096323166248cddd8bcada4f168eea63feaf");
+  let blinded = unhex "f5f225039db9146e59d4bd31f38a9ab86dcafa68fc85541e363eda1b838c6bf2" in
+  c_ "HS_DESC_BAD_SIG as shipped refused (Malformed signature line)"
+    (Result.is_error (Tor.Hs.parse_outer ~now:1502661599. ~blinded hs_desc_bad_sig));
+  let fixed =
+    match Tor.Netdoc.find_after hs_desc_bad_sig ~from:0 "\n signature " with
+    | Some i ->
+        let j = i - String.length " signature " in
+        String.sub hs_desc_bad_sig 0 j ^ String.sub hs_desc_bad_sig (j + 1) (String.length hs_desc_bad_sig - j - 1)
+    | None -> ""
+  in
+  c_ "HS_DESC_BAD_SIG fixed: 14103 bytes, SHA3-256"
+    (hex (sha3 fixed) = "6b2fd66ad0226719d127befe13cf9de4392d656fc0bececb5b502c2e7c24a5a7");
+  List.iter
+    (fun now ->
+      c_ (Printf.sprintf "HS_DESC_BAD_SIG fixed: parse_outer at %.0f, signing key, revision 42, superencrypted" now)
+        (match Tor.Hs.parse_outer ~now ~blinded fixed with
+        | Ok o ->
+            o.signing_key = unhex "0a0f5d19c21843b122ea7701c8d05dbf27a4d894166d90bfb03a24a93f2be12e"
+            && o.revision = unhex "000000000000002a"
+            && String.length o.superencrypted = 10048
+            && hex (sha3 o.superencrypted) = "cb6d96e8c818b1675f25536bed0f507210e6897c15aed170231a1108f04805ee"
+        | Error _ -> false))
+    [ 1502661599.; 1502661600. ];
+  c_ "HS_DESC_BAD_SIG fixed: the signing cert expired one second later"
+    (Tor.Hs.parse_outer ~now:1502661601. ~blinded fixed = Error "ed cert expired");
+  c_ "HS_DESC_BAD_SIG fixed: another blinded key refused"
+    (Tor.Hs.parse_outer ~now:1502661599. ~blinded:(String.make 32 '\x42') fixed
+    = Error "signing key not certified by the blinded key");
+  (let edited =
+     match Tor.Netdoc.find_after fixed ~from:0 "\nrevision-counter 42\n" with
+     | Some i -> String.sub fixed 0 (i - 3) ^ "43\n" ^ String.sub fixed i (String.length fixed - i)
+     | None -> fixed
+   in
+   c_ "HS_DESC_BAD_SIG fixed, revision-counter 42 -> 43: bad signature"
+     (edited <> fixed && Tor.Hs.parse_outer ~now:1502661599. ~blinded edited = Error "bad descriptor signature"));
+
+  (* ==== model checks derived from the C source: no C tor test asserts
+     these; each value is from a stdlib Python model of the C code ==== *)
+  let d_ name b = check ("derived: " ^ name) b in
+  (* consensus params as networkstatus.c get_net_param_from_list: clamped to
+     [min, max]; hsdir_interval in [5, 14400] (hs_common.h) *)
+  List.iter
+    (fun (v, len, num) ->
+      let tp = Tor.Hs.current_period (cons ~params:[ ("hsdir_interval", v) ] 1460545200.) in
+      d_ (Printf.sprintf "hsdir_interval=%d -> %d min, period %d" v len num) (tp.length = len && tp.num = num))
+    [ (20, 20, 1217085); (3, 5, 4868340); (20000, 14400, 1690); (29, 29, 839368); (720, 720, 33807); (0, 5, 4868340);
+      (-1, 5, 4868340); (14401, 14400, 1690) ];
+  (let p params name ~default ~min ~max = Tor.Hs.param (cons ~params 1460545200.) name ~default ~min ~max in
+   d_ "hsdir_n_replicas=0 -> 1, =17 -> 16, absent -> 2"
+     (p [ ("hsdir_n_replicas", 0) ] "hsdir_n_replicas" ~default:2 ~min:1 ~max:16 = 1
+     && p [ ("hsdir_n_replicas", 17) ] "hsdir_n_replicas" ~default:2 ~min:1 ~max:16 = 16
+     && p [] "hsdir_n_replicas" ~default:2 ~min:1 ~max:16 = 2);
+   d_ "hsdir_spread_fetch=200 -> 128" (p [ ("hsdir_spread_fetch", 200) ] "hsdir_spread_fetch" ~default:3 ~min:1 ~max:128 = 128));
+  (* values as tor_parse_long(v, 10, INT32_MIN, INT32_MAX) *)
+  d_ "params: base-10 int32 only"
+    (Tor.Netdoc.param_list
+       [ "a=+30"; "b=0x14"; "c=1_000"; "d=0o17"; "e=3000000000"; "f=2147483647"; "g=-2147483648"; "h=-2147483649"; "i=";
+         "j=12a"; "k=007"; "l"; "m=-0" ]
+    = [ ("a", 30); ("f", 2147483647); ("g", -2147483648); ("k", 7); ("m", 0) ]);
+  (* the shared-rand lines, and a hex hsdir_interval dropped (length 1440),
+     through the consensus parser *)
+  (let text =
+     String.concat "\n"
+       [ "network-status-version 3 microdesc"; "valid-after 2016-04-13 11:00:00"; "fresh-until 2016-04-13 12:00:00";
+         "valid-until 2016-04-13 14:00:00"; "params hsdir_interval=0x14 hsdir_n_replicas=+3";
+         "shared-rand-previous-value 42 WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=";
+         "shared-rand-current-value 128 Tk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk4="; "directory-footer";
+         "directory-signature sha256 AAAA BBBB"; "-----BEGIN SIGNATURE-----"; "AAAA"; "-----END SIGNATURE-----"; "" ]
+   in
+   match Tor.Netdoc.parse_consensus text with
+   | exception e -> fail ("derived: consensus parse: " ^ Printexc.to_string e)
+   | c ->
+       d_ "shared-rand-previous/current-value decoded"
+         (c.srv_previous = Some (String.make 32 'Z') && c.srv_current = Some (String.make 32 'N'));
+       d_ "params line: hsdir_interval=0x14 dropped (1440 min), hsdir_n_replicas=+3 kept"
+         (c.params = [ ("hsdir_n_replicas", 3) ] && (Tor.Hs.current_period c).length = 1440));
+  (* from 00:00 to 12:00 the previous SRV; when missing, the disaster SRV of
+     the current period (hs_get_previous_srv(fetch_tp)) *)
+  (let c = cons ~cur:(String.make 32 '\000') 1460595600. in
+   let tp = Tor.Hs.current_period c in
+   d_ "2016-04-14 01:00, no previous SRV: disaster SRV of period 16904"
+     (tp.num = 16904
+     && Tor.Hs.srv_for_fetch c tp = unhex "1863c9ceea4187efceb917ddcaf804752a59d4e09cee129e0435758c71021886"));
+  (* the between table's period numbers, and 1985-10-27 13:00 *)
+  d_ "1985-10-26 00:00/11:00 period 5776, 12:00/23:00 and 10-27 00:00 period 5777"
+    (List.for_all
+       (fun (va, n) -> (Tor.Hs.current_period (cons va)).num = n)
+       [ (499132800., 5776); (499172400., 5776); (499176000., 5777); (499215600., 5777); (499219200., 5777) ]);
+  d_ "1985-10-27 13:00: current SRV, period 5778" (between 499266000. = 1 && (Tor.Hs.current_period (cons 499266000.)).num = 5778);
+  (* the reachability scenarios' client SRVs (current 0x00.., previous
+     0x01.., or none) -> the SRV fetched with, and the period *)
+  (let z = String.make 32 '\000' and o = String.make 32 '\001' in
+   List.iteri
+     (fun i (va, cur, prev, want, num) ->
+       let c = cons ~cur ?prev va in
+       let tp = Tor.Hs.current_period c in
+       d_ (Printf.sprintf "reachability scenario %d: client fetches with %s, period %d" (i + 1)
+             (if want = z then "0x00.." else "0x01..") num)
+         (Tor.Hs.srv_for_fetch c tp = want && tp.num = num))
+     [ (499186800., z, None, z, 5777); (499222800., z, Some o, o, 5777); (499237200., z, Some o, o, 5777);
+       (499266000., z, Some o, z, 5778); (499215600., o, None, o, 5777); (499258800., z, Some o, o, 5777) ]);
+  (* the rotation offset in seconds for the next period's start: voting
+     interval 302 s, hsdir_interval 30 *)
+  (let c = cons ~vi:302. ~params:[ ("hsdir_interval", 30) ] ~prev ~cur 1704114010. in
+   d_ "vi 302 s, 30 min periods: run start 1704113708, next period at 1704114024 (12 vi in seconds)"
+     (Tor.Hs.srv_run_start c = 1704113708. && Tor.Hs.next_period_start c (Tor.Hs.srv_run_start c) = 1704114024.);
+   d_ "vi 302 s, consensus 2024-01-01 13:00:10: previous SRV, period 946728"
+     (between_c c = 0 && (Tor.Hs.current_period c).num = 946728));
+  (let c = cons ~vi:303. ~params:[ ("hsdir_interval", 30) ] ~prev ~cur 1704099621. in
+   d_ "vi 303 s, consensus 2024-01-01 09:00:21: previous SRV" (between_c c = 0));
+  (* the ring (hs_common.c hs_get_responsible_hsdirs) *)
+  (let relay name c =
+     ( { Tor.Netdoc.nickname = name; rsa_id = String.make 20 (Char.chr c); ip = Ipaddr.V4.localhost; or_port = 9001;
+         dir_port = 0; flags = [ "HSDir" ]; bw = 1; md_digest = "" },
+       String.make 32 (Char.chr c) )
+   in
+   let names l = List.map (fun (r : Tor.Netdoc.relay) -> r.nickname) l in
+   let resp ~relays ~srv ~tp ~blinded = names (Tor.Hs.responsible ~relays ~srv ~tp ~blinded ~n_replicas:2 ~spread:3) in
+   let tp = { Tor.Hs.num = 17653; length = 1440 } in
+   let disaster = sha3 ("shared-random-disaster" ^ Tor.Hs.int8 1440 ^ Tor.Hs.int8 17653) in
+   d_ "disaster SRV, period 17653"
+     (disaster = unhex "b3362a5f51b843ee92b043d7f8ddf3550967cd89bb2dbe56afe2f5d52ee8614e");
+   d_ "ring of 2 HSDirs: [victor; igor]"
+     (resp ~relays:[ relay "igor" 1; relay "victor" 2 ] ~srv:disaster ~tp ~blinded:(String.make 32 '\x2a') = [ "victor"; "igor" ]);
+   let big = List.init 250 (fun i -> relay (Printf.sprintf "n%d" (i + 1)) (i + 1)) in
+   d_ "ring of 250, SRV 0x00..: [n106; n136; n178; n91; n222; n200]"
+     (resp ~relays:big ~srv:(String.make 32 '\000') ~tp ~blinded:(String.make 32 '\x2a')
+     = [ "n106"; "n136"; "n178"; "n91"; "n222"; "n200" ]);
+   d_ "ring of 250, SRV 0x01..: [n119; n65; n158; n52; n6; n137]"
+     (resp ~relays:big ~srv:(String.make 32 '\001') ~tp ~blinded:(String.make 32 '\x2a')
+     = [ "n119"; "n65"; "n158"; "n52"; "n6"; "n137" ]);
+   let r n = List.init n (fun i -> relay (Printf.sprintf "r%d" (i + 1)) (i + 1)) in
+   let tp42 = { Tor.Hs.num = 42; length = 1440 } and s43 = String.make 32 '\x43' in
+   d_ "ring of 4 (fewer than 2 x 3): [r3; r1; r2; r4]"
+     (resp ~relays:(r 4) ~srv:s43 ~tp:tp42 ~blinded:(String.make 32 '\x42') = [ "r3"; "r1"; "r2"; "r4" ]);
+   d_ "ring of 5, replica 1 above every relay (wrap), early stop: [r5; r3; r1; r2; r4]"
+     (resp ~relays:(r 5) ~srv:s43 ~tp:tp42 ~blinded:(String.make 32 '\x19') = [ "r5"; "r3"; "r1"; "r2"; "r4" ]);
+   let tp720 = { Tor.Hs.num = 84; length = 720 } in
+   d_ "hsdir_interval 720: hs_index of both replicas"
+     (Tor.Hs.service_index ~blinded:(String.make 32 '\x42') ~replica:1 tp720
+      = unhex "76e38a063929a2c7730c5000421fd55f8816025189cdf6fb8da4677178c64639"
+     && Tor.Hs.service_index ~blinded:(String.make 32 '\x42') ~replica:2 tp720
+        = unhex "f3c33e8373bd9d0383326c0ffbf7cd3b28286bfad4d70a5f5dc798ad84721cfc");
+   d_ "hsdir_interval 720: [r3; r1; r4; r5; r2]"
+     (resp ~relays:(r 5) ~srv:s43 ~tp:tp720 ~blinded:(String.make 32 '\x42') = [ "r3"; "r1"; "r4"; "r5"; "r2" ]));
+  (* a cert with two signing-key extensions (torcert.c) *)
+  (let c = b64 auth_key_b64 in
+   let two =
+     String.sub c 0 39 ^ "\002" ^ String.sub c 40 36 ^ String.sub c 40 36 ^ String.sub c 76 (String.length c - 76)
+   in
+   d_ "cert with two signing-key extensions refused (torcert.c)"
+     (match Tor.Certs.parse_ed two with exception Failure _ -> true | _ -> false));
+  (* an introduction point's onion-key and enc-key as hs_descriptor.c's
+     token table: GE(2) arguments, the last ntor onion-key, one enc-key *)
+  (let signing_key = unhex "f7fc11385e88c613f3766d6ff08274bdaf6aa5ae4c9d1b2b8228819ac98c7785" in
+   let lspecs =
+     Tor.Hs.lspecs_of ~ip:(Ipaddr.V4.of_string_exn "192.0.2.1") ~port:9001 ~rsa_id:(String.make 20 'i') ~ed_id:None
+   in
+   let k1 = Tor.Wire.b64_encode_nopad (String.make 32 'a') and k2 = Tor.Wire.b64_encode_nopad (String.make 32 'b') in
+   let enc = "bpZKLsuhxP6woDQ3yVyjm5gUKSk7RjfAijT2qrzbQk0=" in
+   let pem b = "-----BEGIN ED25519 CERT-----\n" ^ b ^ "\n-----END ED25519 CERT-----" in
+   let section onion enc_lines =
+     String.concat "\n"
+       ([ "introduction-point " ^ Tor.Wire.b64_encode_nopad lspecs ]
+       @ onion
+       @ [ "auth-key"; pem auth_key_b64 ]
+       @ enc_lines
+       @ [ "enc-key-cert"; pem enc_cert_b64; "" ])
+   in
+   let ips text =
+     match Tor.Hs.parse_inner ~now:1.8e9 ~signing_key text with
+     | Ok d -> List.map (fun (ip : Tor.Hs.intro_point) -> ip.onion_key) d.intro_points
+     | Error _ -> [ "error" ]
+   in
+   let ok1 = [ "onion-key ntor " ^ k1 ] and enc1 = [ "enc-key ntor " ^ enc ] in
+   d_ "intro point: the C fixture's auth-key and enc-key, onion-key ntor"
+     (match Tor.Hs.parse_inner ~now:1.8e9 ~signing_key (section ok1 enc1) with
+     | Ok { Tor.Hs.intro_points = [ ip ]; _ } ->
+         ip.onion_key = String.make 32 'a' && ip.enc_key = b64 enc
+         && ip.auth_key = unhex "05bc96d6193085a9cab7f213f6f82328bc08dc9b0b062ce800e4ed77c16b1b05"
+     | _ -> false);
+   d_ "intro point: onion-key and enc-key with a third argument (GE(2))"
+     (ips (section [ "onion-key ntor " ^ k1 ^ " extra" ] [ "enc-key ntor " ^ enc ^ " extra" ]) = [ String.make 32 'a' ]);
+   d_ "intro point: of two ntor onion-keys the last" (ips (section [ "onion-key ntor " ^ k1; "onion-key ntor " ^ k2 ] enc1) = [ String.make 32 'b' ]);
+   d_ "intro point: other onion-key types skipped" (ips (section [ "onion-key ntor " ^ k1; "onion-key x448 " ^ k2 ] enc1) = [ String.make 32 'a' ]);
+   d_ "intro point dropped: onion-key with one argument" (ips (section [ "onion-key ntor " ^ k1; "onion-key ntor" ] enc1) = []);
+   d_ "intro point dropped: no ntor onion-key" (ips (section [ "onion-key x448 " ^ k1 ] enc1) = []);
+   d_ "intro point dropped: a bad ntor onion-key before a good one"
+     (ips (section [ "onion-key ntor " ^ String.sub k1 0 40; "onion-key ntor " ^ k2 ] enc1) = []);
+   d_ "intro point dropped: two enc-keys" (ips (section ok1 [ "enc-key ntor " ^ enc; "enc-key ntor " ^ enc ]) = []);
+   d_ "intro point dropped: enc-key not ntor" (ips (section ok1 [ "enc-key x25519 " ^ enc ]) = []);
+   d_ "intro point dropped: auth-key cert with a trailing byte"
+     (ips
+        (String.concat "\n"
+           [ "introduction-point " ^ Tor.Wire.b64_encode_nopad lspecs; "onion-key ntor " ^ k1; "auth-key";
+             pem (Tor.Wire.b64_encode_nopad (b64 auth_key_b64 ^ "\000")); "enc-key ntor " ^ enc; "" ])
+     = []));
+  (* the descriptor cache: never a lower revision for the same period
+     (hs_cache.c cache_store_as_client), an equal one is fine; a refetch
+     after a failure tries each HSDir once *)
+  (let tbl = Hashtbl.create 3 and calls = ref 0 in
+   let desc rev = { Tor.Hs.intro_points = []; single_onion = false; pow = false; revision = rev } in
+   let hsdirs revs ~accept =
+     incr calls;
+     let rec go = function
+       | [] -> Lwt.fail_with "no usable descriptor"
+       | r :: rest -> ( match accept (desc r) with Ok () -> Lwt.return (desc r, "blinded") | Error _ -> go rest)
+     in
+     go revs
+   in
+   let tp = { Tor.Hs.num = 100; length = 1440 } in
+   let get ?(fresh = false) ?(tp = tp) ~now revs =
+     Lwt_main.run
+       (Lwt.catch
+          (fun () ->
+            Lwt.map
+              (fun ((d : Tor.Hs.descriptor), _, cached) -> Some (d.revision, cached))
+              (Tor.Client.hs_cached_descriptor ~now ~tp ~fresh ~fetch:(hsdirs revs) tbl "k"))
+          (fun _ -> Lwt.return None))
+   in
+   let entry () = Hashtbl.find tbl "k" in
+   d_ "cache: first fetch, revision 100" (get ~now:1000. [ 100L ] = Some (100L, false));
+   d_ "cache: then from the cache, no fetch" (get ~now:1100. [] = Some (100L, true) && !calls = 1);
+   Tor.Client.hs_descriptor_failed tbl "k";
+   d_ "cache: after a failure, HSDirs with 90 then 100: 90 refused, 100 (equal) taken"
+     (get ~fresh:true ~now:1200. [ 90L; 100L ] = Some (100L, false) && not (entry ()).Tor.Client.hd_failed);
+   Tor.Client.hs_descriptor_failed tbl "k";
+   let n = !calls in
+   d_ "cache: after a failure, only 90 on offer: fails once, no loop, 100 stays the floor"
+     (get ~fresh:true ~now:1300. [ 90L ] = None && !calls = n + 1 && (entry ()).Tor.Client.hd_desc.revision = 100L && (entry ()).Tor.Client.hd_failed);
+   d_ "cache: a newer revision replaces it" (get ~fresh:true ~now:1400. [ 101L ] = Some (101L, false));
+   d_ "cache: an hour later only older on offer: the cached one is kept"
+     (get ~now:(1400. +. 3601.) [ 50L ] = Some (101L, true));
+   d_ "cache: the next period has no floor" (get ~tp:{ tp with num = 101 } ~now:5100. [ 5L ] = Some (5L, false));
+   d_ "cache: revisions compare unsigned"
+     (Tor.Client.hs_revision_ok ~floor:(Some Int64.min_int) 1L = false
+     && Tor.Client.hs_revision_ok ~floor:(Some 1L) Int64.min_int
+     && Tor.Client.hs_revision_ok ~floor:(Some 7L) 7L
+     && Tor.Client.hs_revision_ok ~floor:None 0L));
   if !failures > 0 then (Printf.printf "%d FAILED\n" !failures; exit 1) else print_endline "all passed"
