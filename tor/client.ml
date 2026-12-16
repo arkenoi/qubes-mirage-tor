@@ -1163,3 +1163,97 @@ let resolve t ?(isolation = "") host =
         | e -> Lwt.fail e)
   in
   go 3
+
+(* ---------- Onion services v3 (rend-spec-v3), client side ---------- *)
+
+(* guard -> m1 -> m2, all three ours: m2 is a rendezvous point, or the
+   circuit is extended to a hop someone else chose (an HSDir the ring
+   names, an introduction point the service names), as C tor's internal
+   circuits. [avoid]: relays not to use as m1 or m2. *)
+let internal_circuit ?(avoid = []) t =
+  match ready t with
+  | Error why -> Lwt.fail_with why
+  | Ok () ->
+      let c = t.consensus and g = t.guard in
+      let rec attempt n =
+        if n = 0 then Lwt.fail_with "could not find a path"
+        else
+          match pick c `Middle ~exclude:([ not_ g; no_md t ] @ avoid) with
+          | None -> Lwt.fail_with "no middle candidates"
+          | Some m1 -> (
+              match pick c `Middle ~exclude:([ not_ g; not_ m1; no_md t ] @ avoid) with
+              | None -> Lwt.fail_with "no middle candidates"
+              | Some m2 -> (
+                  let* r = three_hops t m1 m2 in
+                  match r with
+                  | Some (circ, md2) -> Lwt.return (circ, m2, md2)
+                  | None -> attempt (n - 1)))
+      in
+      attempt 8
+
+(* An internal circuit extended to [r], a relay of the consensus, for [f];
+   destroyed afterwards. *)
+let with_circuit_to t (r : Netdoc.relay) f =
+  match md_of t r with
+  | None -> Lwt.fail_with ("no microdescriptor for " ^ r.nickname)
+  | Some m ->
+      let* circ, _, _ = internal_circuit ~avoid:[ not_ r ] t in
+      Lwt.finalize
+        (fun () ->
+          let* circ = Circuit.extend circ ~ip:r.ip ~port:r.or_port ~rsa_id:r.rsa_id ?ed_id:m.ed_id ~ntor_key:m.ntor_key () in
+          f circ)
+        (fun () -> Circuit.destroy circ)
+
+(* The ring as C tor builds it: every relay with the HSDir flag whose
+   Ed25519 identity we know, usable or not, or our ring would differ from
+   the service's. *)
+let hsdir_ring t =
+  Array.fold_left
+    (fun acc (r : Netdoc.relay) ->
+      if Netdoc.has_flag r "HSDir" then match relay_ed t r with Some ed -> (r, ed) :: acc | None -> acc else acc)
+    [] t.consensus.relays
+
+let shuffle l =
+  let a = Array.of_list l in
+  for i = Array.length a - 1 downto 1 do
+    let j = Wire.random_int (i + 1) in
+    let x = a.(i) in
+    a.(i) <- a.(j);
+    a.(j) <- x
+  done;
+  Array.to_list a
+
+(* The descriptor of the service with identity key [pubkey]: from the HSDirs
+   responsible for it in this time period, in random order, each over a
+   fresh circuit. Returns the descriptor and the blinded key. *)
+let fetch_hs_descriptor t ~pubkey =
+  let c = t.consensus in
+  let tp = Hs.current_period c in
+  match Hs.blind_public ~param:(Hs.blind_param ~pubkey ~period:tp.num ~length:tp.length) pubkey with
+  | None -> Lwt.fail_with "onion address key is not a curve point"
+  | Some blinded ->
+      let dirs =
+        Hs.responsible ~relays:(hsdir_ring t) ~srv:(Hs.srv_for_fetch c tp) ~tp ~blinded
+          ~n_replicas:(Hs.param c "hsdir_n_replicas" ~default:2 ~min:1 ~max:16)
+          ~spread:(Hs.param c "hsdir_spread_fetch" ~default:3 ~min:1 ~max:128)
+      in
+      let path = "/tor/hs/3/" ^ Wire.b64_encode_nopad blinded in
+      let rec go errs = function
+        | [] -> Lwt.fail_with ("no usable descriptor (" ^ String.concat "; " (List.rev errs) ^ ")")
+        | (d : Netdoc.relay) :: rest -> (
+            let* r =
+              Lwt.catch
+                (fun () ->
+                  let* text = with_circuit_to t d (fun circ -> http_get ~max:Hs.max_descriptor ~deadline:60. circ path) in
+                  Lwt.return (Hs.decrypt_descriptor ~now:(t.net.now ()) ~pubkey ~blinded text))
+                (fun e -> Lwt.return (Error (Printexc.to_string e)))
+            in
+            match r with
+            | Ok desc ->
+                Log.info (fun m -> m "onion descriptor from HSDir %s: %d introduction points" d.nickname (List.length desc.Hs.intro_points));
+                Lwt.return (desc, blinded)
+            | Error e ->
+                Log.info (fun m -> m "HSDir %s: %s" d.nickname e);
+                go ((d.nickname ^ ": " ^ e) :: errs) rest)
+      in
+      if dirs = [] then Lwt.fail_with "no HSDirs known" else go [] (shuffle dirs)

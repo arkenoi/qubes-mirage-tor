@@ -1,6 +1,7 @@
 (* Host-side test harness for the OCaml Tor client.
      torcat fetch HOST PORT [PATH]  - plain HTTP GET through Tor
      torcat resolve HOST            - RELAY_RESOLVE
+     torcat hsdesc ADDR.onion       - fetch, check and decrypt an onion service's descriptor
      torcat socks [PORT]            - SOCKS5 proxy on 127.0.0.1 (IsolateSOCKSAuth)
      torcat time [N]                - this machine's clock against the Date: of N relays
      torcat time-of RELAY...        - the same, from relays given by nickname, IP or fingerprint
@@ -28,6 +29,24 @@ let fetch host port path =
   print_string body;
   print_newline ();
   Lwt.return_unit
+
+(* Stage 1 of onion services: fetch, check and decrypt a descriptor *)
+let hsdesc addr =
+  match Tor.Hs.parse_address addr with
+  | Error e -> prerr_endline e; exit 2
+  | Ok pubkey ->
+      let* c = client () in
+      let* desc, blinded = Tor.Client.fetch_hs_descriptor c ~pubkey in
+      Printf.printf "blinded key %s: %d introduction points%s%s\n" (Tor.Wire.hex blinded)
+        (List.length desc.Tor.Hs.intro_points)
+        (if desc.single_onion then ", single onion service" else "")
+        (if desc.pow then ", proof-of-work parameters" else "");
+      List.iter
+        (fun (ip : Tor.Hs.intro_point) ->
+          Printf.printf "  %s:%d %s%s\n" (Ipaddr.V4.to_string ip.ip) ip.port (Tor.Wire.hex ip.rsa_id)
+            (if ip.ed_id = None then "" else " (ed25519)"))
+        desc.intro_points;
+      Lwt.return_unit
 
 let resolve host =
   let* c = client () in
@@ -238,6 +257,7 @@ let () =
     | [ "fetch"; host; port ] -> fetch host (int_of_string port) "/"
     | [ "fetch"; host; port; path ] -> fetch host (int_of_string port) path
     | [ "resolve"; host ] -> resolve host
+    | [ "hsdesc"; addr ] -> hsdesc addr
     | [ "mem"; n ] -> mem (int_of_string n)
     | [ "socks" ] -> let* c = client () in socks c 9150
     | [ "socks"; p ] -> let* c = client () in socks c (int_of_string p)
