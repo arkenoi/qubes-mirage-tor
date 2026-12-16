@@ -65,6 +65,35 @@ let onion addr port path =
       print_newline ();
       Lwt.return_unit
 
+(* Flow control over the hop to a service: [n] GETs of [path], all on one
+   joined circuit (more than its 1000-cell window in all: the service must
+   accept our authenticated SENDMEs), then a POST of [up_kb] KB (the
+   service's SENDMEs to us are checked; DEBUG=1 shows them). *)
+let onionload addr port path n up_kb =
+  let* c = client () in
+  let first = ref None and same = ref true in
+  let rec loop i total =
+    if i > n then Lwt.return total
+    else
+      let* s = Tor.Client.connect c ~host:addr ~port () in
+      (match !first with None -> first := Some s.Tor.Circuit.circ | Some f -> if f != s.Tor.Circuit.circ then same := false);
+      let* () = Tor.Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n" path addr) in
+      let* body = read_all s in
+      Printf.printf "fetch %d: %d bytes\n%!" i (String.length body);
+      loop (i + 1) (total + String.length body)
+  in
+  let* total = loop 1 0 in
+  Printf.printf "%d bytes in %d fetches, %s\n%!" total n
+    (if !same then "all on one joined circuit" else "NOT all on one circuit");
+  let* s = Tor.Client.connect c ~host:addr ~port () in
+  let body = String.make (up_kb * 1024) 'x' in
+  let* () =
+    Tor.Circuit.write s (Printf.sprintf "POST / HTTP/1.0\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s" addr (String.length body) body)
+  in
+  let* reply = read_all s in
+  Printf.printf "uploaded %d bytes; reply: %S\n" (String.length body) (String.sub reply 0 (min 60 (String.length reply)));
+  Lwt.return_unit
+
 let resolve host =
   let* c = client () in
   let* ips = Tor.Client.resolve c host in
@@ -277,6 +306,7 @@ let () =
     | [ "hsdesc"; addr ] -> hsdesc addr
     | [ "onion"; addr; port ] -> onion addr (int_of_string port) "/"
     | [ "onion"; addr; port; path ] -> onion addr (int_of_string port) path
+    | [ "onionload"; addr; port; path; n; up ] -> onionload addr (int_of_string port) path (int_of_string n) (int_of_string up)
     | [ "mem"; n ] -> mem (int_of_string n)
     | [ "socks" ] -> let* c = client () in socks c 9150
     | [ "socks"; p ] -> let* c = client () in socks c (int_of_string p)

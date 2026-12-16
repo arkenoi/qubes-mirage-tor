@@ -28,7 +28,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
-| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); 70 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
+| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); 80 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
 built from `637c1de` (later commits change only this README and
@@ -492,28 +492,43 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   INTRODUCE1 through each introduction point over its own four-hop circuit
   until one acknowledges; RENDEZVOUS2; then a hop to the service with
   SHA3-256 digests and AES-256, and BEGIN `:port`. Descriptors are cached
-  for the time period (an hour at most, 64 services); a joined circuit is
-  reused for the same isolation key and service while it is younger than
-  10 minutes, as exit circuits are; setups for one key are shared, hold a
-  build slot, and count against the client's share.
+  per client (a shared cache would let one qube time another's visits) for
+  the time period, an hour at most, 64 in all; a joined circuit is reused
+  for the same isolation key and service while it is younger than 10
+  minutes, as exit circuits are, and every joined circuit stays tracked
+  (and counted) until the janitor destroys it once its streams are done;
+  setups for one key are shared, hold a build slot, and count against the
+  client's share.
 - `.onion` never reaches an exit: `Client.connect` sends a v3 address to
   the service and fails without falling back, and `Circuit.connect` and
   `Circuit.resolve` refuse any `.onion` name.
 - Not supported: client authorization (a service that needs it fails with
   a message saying so), proof of work (a service under attack that demands
   it may not answer), onion service hosting, SOCKS ExtendedErrors.
+- Weaker than C tor: no vanguards-lite. C tor (0.4.7 on) picks the second
+  hop of onion-service circuits from a small, slowly rotating set, against
+  guard discovery through many onion circuits; here every middle is chosen
+  anew, as for exit circuits.
+- Tested live only after 12:00 UTC so far: the SRV used for fetching is the
+  previous one from 00:00 to 12:00 UTC, the current one after (checked
+  offline in `unix/hstest`).
+- The time-period length parameter is `hsdir_interval`, as C tor reads it
+  (`hs_common.c`); rend-spec-v3's text says `hsdir-interval`.
 
 Evidence, 2026-12-16, from this AppVM:
 
-    unix/hstest                    70 offline checks: SHAKE-256 and SHA3-256 against Python's
+    unix/hstest                    80 offline checks: SHAKE-256 and SHA3-256 against Python's
                                    hashlib, Tor's ed25519 blinding vectors, Tor's address vector,
                                    the torsion check, the spec's time-period example, the SRV
                                    choice, the ring, hs-ntor against a service side from the spec
     torcat hsdesc <torproject.org's onion>   8 introduction points, decrypted
     torcat hsdesc <DuckDuckGo's onion>       10 introduction points, single onion service
     torcat onion <torproject.org's onion> 80 /                       HTTP 200, 25,724 bytes, all of Content-Length
-    torcat onion ... /static/fonts/fontawesome/css/all.min.css      96,518 bytes intact (past an
-                                   authenticated SENDME from the SHA3-256 digest)
+    torcat onion ... /static/fonts/fontawesome/css/all.min.css      96,518 bytes intact
+    torcat onionload ... <that file> 8 300   777,240 bytes in 8 fetches on one joined circuit
+                                   (past the service's 1000-cell window: it accepted our
+                                   authenticated SENDMEs from the SHA3-256 digest), then a
+                                   300 KB upload: 6 SENDMEs from the service, each checked
     termtest live                  through unikernel/term.ml: transparent (DNS-mapped onion
                                    name, port 80) and SOCKS by name, the second SOCKS connection
                                    on the same joined circuit

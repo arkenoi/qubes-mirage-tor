@@ -157,8 +157,10 @@ let () =
       params; srv_previous = prev; srv_current = cur; digest_sha256 = ""; digest_sha1 = ""; signatures = [] }
   in
   check "time period, spec example" ((Tor.Hs.current_period (cons 1460546101.)).num = 16903);
-  check "hsdir-interval parameter"
-    ((Tor.Hs.current_period (cons ~params:[ ("hsdir-interval", 720) ] 1460546101.)).length = 720);
+  check "hsdir_interval parameter (C tor's spelling)"
+    ((Tor.Hs.current_period (cons ~params:[ ("hsdir_interval", 720) ] 1460546101.)).length = 720);
+  check "hsdir-interval (the spec text's spelling) ignored"
+    ((Tor.Hs.current_period (cons ~params:[ ("hsdir-interval", 720) ] 1460546101.)).length = 1440);
   (* the SRV for fetching: 00:00-12:00 UTC the previous, 12:00-24:00 the current *)
   let prev = String.make 32 'p' and cur = String.make 32 'c' in
   let day = 1460505600. (* 2016-04-13 00:00 UTC *) in

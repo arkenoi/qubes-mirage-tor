@@ -173,7 +173,9 @@ let voting_interval (c : Netdoc.consensus) =
 let param (c : Netdoc.consensus) name ~default ~min ~max =
   match List.assoc_opt name c.params with Some v when v >= min && v <= max -> v | _ -> default
 
-let period_length c = param c "hsdir-interval" ~default:1440 ~min:30 ~max:14400
+(* "hsdir_interval" as C tor reads it (hs_common.c get_time_period_length);
+   rend-spec-v3's text says "hsdir-interval" *)
+let period_length c = param c "hsdir_interval" ~default:1440 ~min:30 ~max:14400
 
 (* minutes since the epoch, less a rotation offset of 12 voting intervals *)
 let offset_min c = int_of_float (12. *. voting_interval c) / 60

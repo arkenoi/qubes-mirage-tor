@@ -80,11 +80,12 @@ type t = {
   mutable refresh_failures : int;
   mutable md_failures : int; (* consecutive rounds that left too few microdescriptors *)
   mutable md_retry_at : float;
-  (* onion services: descriptors by service key (time period, descriptor,
-     blinded key, fetched at); joined rendezvous circuits by isolation key
-     and service (circuit, first used at, owner); setups under way *)
-  hs_descs : (string, int * Hs.descriptor * string * float) Hashtbl.t;
-  hs_circs : (string, Circuit.t * float * string) Hashtbl.t;
+  (* onion services: descriptors by owner and service key (time period,
+     descriptor, blinded key, fetched at); joined rendezvous circuits by
+     isolation key and service (circuit, first used at, owner), every one
+     tracked until destroyed; setups under way *)
+  hs_descs : (string, int * Hs.descriptor * string * float) Hashtbl.t; (* by owner and service key *)
+  hs_circs : (string, (Circuit.t * float * string) list) Hashtbl.t;
   hs_inflight : (string, Circuit.t Lwt.t) Hashtbl.t;
 }
 
@@ -960,7 +961,25 @@ let owned t owner =
 
 (* Destroy circuits past max_dirtiness that carry no streams, and drop dead
    ones, across all isolation keys. *)
+(* Joined rendezvous circuits: the dead go, and one past max_dirtiness
+   goes once its streams have; until then it stays here, so nothing is left
+   open untracked. Run by the janitor every minute. *)
+let sweep_hs t =
+  let now = t.net.now () in
+  let keys = Hashtbl.fold (fun k _ acc -> k :: acc) t.hs_circs [] in
+  List.iter
+    (fun k ->
+      let keep, drop =
+        List.partition
+          (fun (c, first, _) -> Circuit.alive c && (now -. first < t.max_dirtiness || Circuit.n_streams c > 0))
+          (Hashtbl.find t.hs_circs k)
+      in
+      List.iter (fun (c, _, _) -> Lwt.async (fun () -> Circuit.destroy c)) drop;
+      if keep = [] then Hashtbl.remove t.hs_circs k else Hashtbl.replace t.hs_circs k keep)
+    keys
+
 let sweep t =
+  sweep_hs t;
   let keys = Hashtbl.fold (fun k _ acc -> k :: acc) t.pool [] in
   List.iter
     (fun k ->
@@ -1287,9 +1306,12 @@ let hs_rendezvous t ~pubkey ~(desc : Hs.descriptor) ~blinded =
 let hs_desc_ttl = 3600.
 let max_hs_descs = 64
 
-let hs_descriptor ?(fresh = false) t ~pubkey =
+let hs_descriptor ?(fresh = false) t ~owner ~pubkey =
   let tp = Hs.current_period t.consensus in
-  match Hashtbl.find_opt t.hs_descs pubkey with
+  (* per client: a shared cache would let one qube time whether another
+     visited a service lately *)
+  let key = owner ^ "\000" ^ pubkey in
+  match Hashtbl.find_opt t.hs_descs key with
   | Some (num, d, b, at) when (not fresh) && num = tp.num && t.net.now () -. at < hs_desc_ttl -> Lwt.return (d, b, true)
   | _ ->
       let* d, b = fetch_hs_descriptor t ~pubkey in
@@ -1298,14 +1320,14 @@ let hs_descriptor ?(fresh = false) t ~pubkey =
         | Some (k, _) -> Hashtbl.remove t.hs_descs k
         | None -> ()
       end;
-      Hashtbl.replace t.hs_descs pubkey (tp.num, d, b, t.net.now ());
+      Hashtbl.replace t.hs_descs key (tp.num, d, b, t.net.now ());
       Lwt.return (d, b, false)
 
 (* A joined circuit for [pubkey]: with a cached descriptor first, and if
    that fails, once more with a fresh one (the service may have moved its
    introduction points). *)
-let hs_join t ~pubkey =
-  let* d, b, cached = hs_descriptor t ~pubkey in
+let hs_join t ~owner ~pubkey =
+  let* d, b, cached = hs_descriptor t ~owner ~pubkey in
   let hint (d : Hs.descriptor) e =
     if not d.pow then e
     else
@@ -1319,25 +1341,14 @@ let hs_join t ~pubkey =
   Lwt.catch
     (fun () -> hs_rendezvous t ~pubkey ~desc:d ~blinded:b)
     (fun e ->
-      Hashtbl.remove t.hs_descs pubkey;
+      Hashtbl.remove t.hs_descs (owner ^ "\000" ^ pubkey);
       if not cached then Lwt.fail e
       else
-        let* d, b, _ = hs_descriptor ~fresh:true t ~pubkey in
+        let* d, b, _ = hs_descriptor ~fresh:true t ~owner ~pubkey in
         hs_rendezvous t ~pubkey ~desc:d ~blinded:b)
 
 let max_hs_circuits = 32 (* joined rendezvous circuits held *)
 let max_hs_circuits_per_client = max_hs_circuits / Circuit.client_share / 2
-
-(* Dead joined circuits go; one past max_dirtiness goes once its streams
-   have. *)
-let hs_prune t =
-  let now = t.net.now () in
-  Hashtbl.filter_map_inplace
-    (fun _ ((c, first, _) as v) ->
-      if not (Circuit.alive c) then None
-      else if Circuit.n_streams c = 0 && now -. first >= t.max_dirtiness then (Lwt.async (fun () -> Circuit.destroy c); None)
-      else Some v)
-    t.hs_circs
 
 (* A joined circuit for [isolation] and [pubkey], as circuit_for for exit
    circuits: one in use and not dirtier than max_dirtiness is shared; a
@@ -1348,19 +1359,23 @@ let hs_circuit_for ?(owner = "") t ~isolation ~pubkey =
   match ready t with
   | Error why -> Lwt.fail_with why
   | Ok () -> (
-      hs_prune t;
+      sweep_hs t;
       let key = isolation ^ "\000onion\000" ^ pubkey in
-      match Hashtbl.find_opt t.hs_circs key with
-      | Some (c, first, _) when Circuit.alive c && t.net.now () -. first < t.max_dirtiness -> Lwt.return c
-      | _ -> (
+      let held = Option.value ~default:[] (Hashtbl.find_opt t.hs_circs key) in
+      match List.find_opt (fun (c, first, _) -> Circuit.alive c && t.net.now () -. first < t.max_dirtiness) held with
+      | Some (c, _, _) -> Lwt.return c
+      | None -> (
           match Hashtbl.find_opt t.hs_inflight key with
           | Some pending -> pending
           | None ->
-              let held_by o = Hashtbl.fold (fun _ (_, _, o') acc -> if o' = o then acc + 1 else acc) t.hs_circs 0 in
+              let total = Hashtbl.fold (fun _ l acc -> acc + List.length l) t.hs_circs 0 in
+              let held_by o =
+                Hashtbl.fold (fun _ l acc -> acc + List.length (List.filter (fun (_, _, o') -> o' = o) l)) t.hs_circs 0
+              in
               if t.waiting >= max_waiting then Lwt.fail_with "too many circuits waiting to be built"
               else if owner <> "" && count t.client_waiting owner >= max_waiting_per_client then
                 Lwt.fail_with "too many circuits waiting to be built for this client"
-              else if Hashtbl.length t.hs_circs >= max_hs_circuits then Lwt.fail_with "too many onion-service circuits"
+              else if total >= max_hs_circuits then Lwt.fail_with "too many onion-service circuits"
               else if owner <> "" && held_by owner >= max_hs_circuits_per_client then
                 Lwt.fail_with "too many onion-service circuits for this client"
               else begin
@@ -1376,13 +1391,12 @@ let hs_circuit_for ?(owner = "") t ~isolation ~pubkey =
                             let* () = Io.with_timeout t.net build_deadline (acquire_slot ~owner t) in
                             let* c =
                               Lwt.finalize
-                                (fun () -> Io.with_timeout t.net build_deadline (hs_join t ~pubkey))
+                                (fun () -> Io.with_timeout t.net build_deadline (hs_join t ~owner ~pubkey))
                                 (fun () -> release_slot ~owner t; Lwt.return_unit)
                             in
-                            (match Hashtbl.find_opt t.hs_circs key with
-                             | Some (old, _, _) when old != c && Circuit.n_streams old = 0 -> Lwt.async (fun () -> Circuit.destroy old)
-                             | _ -> ());
-                            Hashtbl.replace t.hs_circs key (c, t.net.now (), owner);
+                            (* an older one for this key stays listed until its streams are done (sweep_hs) *)
+                            Hashtbl.replace t.hs_circs key
+                              ((c, t.net.now (), owner) :: Option.value ~default:[] (Hashtbl.find_opt t.hs_circs key));
                             Lwt.wakeup_later u c;
                             Lwt.return_unit)
                           (fun e -> Lwt.wakeup_later_exn u e; Lwt.return_unit))

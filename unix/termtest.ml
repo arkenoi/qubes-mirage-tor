@@ -351,10 +351,11 @@ let test_live () =
   pass (Printf.sprintf "transparent onion: client dials %s:80 -> rendezvous with torproject.org's onion (%d bytes)" (pp_ip ip) (String.length r));
   let* r = timeout 180. (socks_get c onion 80) in
   if not (contains r "200 OK") then fail "SOCKS onion: %S" (String.sub r 0 (min 200 (String.length r)));
-  let joined = Hashtbl.length tor.Tor.Client.hs_circs in
+  let n_joined () = Hashtbl.fold (fun _ l a -> a + List.length l) tor.Tor.Client.hs_circs 0 in
+  let joined = n_joined () in
   let* r = timeout 180. (socks_get c onion 80) in
   if not (contains r "200 OK") then fail "SOCKS onion again: %S" (String.sub r 0 (min 200 (String.length r)));
-  if Hashtbl.length tor.Tor.Client.hs_circs <> joined then fail "a second SOCKS connection built another joined circuit";
+  if n_joined () <> joined then fail "a second SOCKS connection built another joined circuit";
   pass (Printf.sprintf "SOCKS onion twice, one joined circuit for the SOCKS key (%d joined in all)" joined);
   (* client closes first, while the exit still waits for the end of the headers *)
   let ip = resolve ctx.automap "example.com" in
