@@ -29,7 +29,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
 | GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
-| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 387 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
+| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 388 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 | onion-service proof of work v1, client side (2026-12-17, branch `feat/onion-pow`) | BLAKE2b, HashX, Equi-X and C tor's client policy in OCaml, byte-exact on every applicable C tor and Arti test vector (`unix/powtest`, 260 checks); solves accepted by two live PoW services (see [Proof of work](#proof-of-work-onion-services)); bounded where C is not; **unaudited, never run on Xen**, not in any image |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
@@ -771,7 +771,7 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
     small-order keys) were not compared between mirage-crypto and
     ed25519-donna.
   - `ExtendAllowPrivateAddresses` is always off (C's default).
-- Pinned in `unix/hstest` (384 checks; 387 since proof of work, see below): as `C:` (61), values and outcomes
+- Pinned in `unix/hstest` (384 checks; 388 since proof of work, see below): as `C:` (61), values and outcomes
   C tor's own tests assert on the same input and function (time periods,
   blinding, SRV choice, the ring; its tokenizer tests from
   `test_parsecommon.c`; the descriptor tests with fixed inputs:
@@ -893,12 +893,16 @@ proof a request comes last.
   one, raised for each failure of an introduction circuit to that
   introduction point (not a timeout, not a NACK): doubled below 1000, times
   1.5 above, at least 8; failures are forgotten 120 s after the first, and
-  an introduction point that failed 5 times is skipped meanwhile. A
-  cached descriptor whose parameters have expired is fetched again.
+  an introduction point that failed 5 times is skipped meanwhile (for
+  every onion service, with or without proof of work: new for those
+  without). A cached descriptor whose parameters have expired is fetched
+  again; if the fetch brings nothing newer, the expired one is used and
+  solved for (C would hold the stream until a fetch succeeds; neither
+  checks expiry again just before a solve).
 - Where it differs from C, on purpose:
   - **Effort capped at 800** (C: 10000). C solves on worker threads with
     compiled HashX, about ten times faster than an interpreter; here the
-    interpreter takes 0.08-0.09 s per Equi-X challenge (below), so a solve
+    interpreter takes 0.077-0.091 s per Equi-X challenge (below), so a solve
     at effort E takes E/2 challenges on average, and the time is close to
     exponential: 95% of solves end within 3 times the mean. 800 is the
     largest effort that ends within the budget 95% of the time at that
@@ -929,24 +933,36 @@ proof a request comes last.
   - Kept as C, though weak: only introduction-circuit failures raise the
     effort. A rendezvous that never comes, which is what a busy service
     looks like from here, does not; Arti raises the effort per service
-    after any failed attempt. Expiry is not checked again just before a
-    solve (C does not either).
+    after any failed attempt.
 - Each solve logs one Info line: effort, time, Equi-X challenges, and the
   longest stretch without yielding (no service or client named).
 - Speed, `unix/powtest bench` on this AppVM (Intel Core Ultra 9 185H, 4
   vCPUs, one used), native code, the same in the release and dev profiles
   (no flambda), from run to run: HashX 0.66-0.97 million hashes/s
   (1.0-1.5 us each), a program generated in 0.13-0.23 ms; Equi-X
-  0.078-0.091 s per challenge (11-13 per second, 97% of it in the 65,536
-  hashes), about 2 solutions per challenge (2.09 over 100). Expected times: effort 1 about 0.1 s; 10, 0.5 s (95%
-  within 1.4 s); 100, 4.5 s (13.6 s); 800, 36 s (109 s); 1000, 45 s
-  (136 s); 10000, 7.5 minutes. The work between two yields: median
+  0.077-0.091 s per challenge (11-13 per second, 97% of it in the 65,536
+  hashes), about 2 solutions per challenge (2.09 over 100). Expected
+  times: effort 1 about 0.1 s; 10, 0.5 s (95% within 1.4 s); 100, 4.5 s
+  (13.6 s); 800, 36 s (109 s); 1000, 45 s (136 s); 10000, 7.5 minutes. The work between two yields: median
   1.1-1.2 ms, 99th percentile 5-6 ms, longest 10-16 ms; stage-0 slices,
   which allocate nothing, show the same outliers, so they are this VM's
   scheduling. A 1 ms ticker run beside a solve saw gaps of at most
-  3-15 ms. **Not measured on Xen.** The unikernel runs the same OCaml
-  native code on one vCPU; until it is measured, the Info line of each
-  solve gives its speed there.
+  3-15 ms. Solves from random nonces (`powtest dist`): at effort 100, 60
+  solves took 42.6 challenges on average (median 37, 95th percentile 120,
+  most 192) and 3.5 s (95th percentile 10.1 s), 2.03 solutions per
+  challenge, as the model above predicts (49 challenges on average, 95%
+  within about 3 times that); at effort 800, 20 solves took 364
+  challenges on average (median 242, most 919) and 28 s (most 67 s), all
+  within the budget (model: 404 on average), and the two live ones below
+  72 and 90 s.
+- **Not measured on Xen.** The unikernel is built by the same OCaml 5.3.0
+  (ocaml-solo5's cross compiler, amd64, no flambda either) and runs on
+  one vCPU of the same machine, so a
+  challenge should take about as long when nothing else competes for that
+  vCPU; the Info line of each solve gives the speed there. The cap is
+  sensitive to it: at twice the time per challenge (0.18 s) a solve at
+  effort 800 averages 72 s and ends within the 120 s budget 81% of the
+  time, and 95% would need a cap of 400.
 - `unix/powtest` (260 checks, under a minute): every vector of C tor's
   and Arti's tests that a client's code can run, extracted by script from
   their test files with file and line (`unix/powvectors.ml`): C tor's
@@ -966,28 +982,40 @@ proof a request comes last.
   runs, eight challenges found by search that reach the solver's rare
   paths (full buckets, the early return at 8 solutions), the effort test
   at its boundary up to 2^32 - 1, C's effort ladder, the cooperative solve
-  (same result, stops, cancels). `unix/hstest`: 3 more (the kept
-  parameters; the INTRODUCE1 layout with a proof, decrypted). `unix/regress`:
-  7 more (`pow_*`: effort policy and its memory, the budget, waiting for a
-  turn, turns, abandonment, slot and deadline; `socks_gone`: a SOCKS
+  (same result, stops, cancels). `unix/hstest`: 4 more (the kept
+  parameters; the INTRODUCE1 layout with a proof, decrypted, padded and
+  past 246 bytes; expiry: fetched again, kept when nothing newer comes).
+  `unix/regress`: 9 more (`pow_*`: effort policy and its memory, the
+  budget, waiting for a turn, turns, abandonment and a client coming back,
+  slot and deadline, expired parameters solved for; `socks_gone`: a SOCKS
   client's FIN, then another's reset, while they wait; it fails without
   the change).
-- Live, 2026-12-17 from 11:04 to 11:37 UTC, `torcat` (unix): both PoW
+- Live, 2026-12-17 from 11:04 to 11:58 UTC, `torcat` (unix), both PoW
   onions tried, the Whonix forum (`dds6qkxp…`) and securedrop.org's
-  (`sdolvtfh…`), suggested effort 0 then (as all 15 PoW descriptors of the
-  216-descriptor corpus, fetched the day before), so a C client sends no
-  proof and neither did this one: HTTP 200 from both (126,186 and 351,481
-  bytes). With the test-only `torcat onion --pow-effort N` (never sent
-  without a v1 line; not in the unikernel): the forum at effort 100 in
-  1.0 s and 4.6 s (13 and 47 challenges), HTTP 200 both times; at effort
-  800 in 11.7 s, 6.3 s and 5.2 s, HTTP 200 twice, and once no
-  RENDEZVOUS2 within 60 s; securedrop.org at effort 100 in 7.3 s and
-  19.1 s, HTTP 200. Control: with `--pow-tamper` (a proof with one byte
-  changed) the introduction was acknowledged and no RENDEZVOUS2 came: the
-  service checks the proofs it gets, so those it answered were good. The
-  solver's own longest stretch without yielding: 1-17 ms. `termtest live`
-  (SOCKS and transparent, onion included, through `term.ml` with the
-  client read during the connect): all pass.
+  (`sdolvtfh…`). Their suggested effort was 0 throughout (as for all 15
+  PoW descriptors of the 216-descriptor corpus, fetched the day before),
+  so a C client sends no proof and neither did this one: HTTP 200 from
+  both, twice each (126,186 and 351,481 bytes). With the test-only
+  `torcat onion --pow-effort N` (never sent without a v1 line; not in the
+  unikernel), 13 connections carried a proof and 12 got HTTP 200: the
+  forum at effort 10 (3 of 3, 0.1-3.6 s), 100 (2 of 2, 1.0 and 4.6 s) and
+  800 (2 of 3, 6.3 and 5.2 s; after an 11.7 s solve, made before proofs
+  were checked before sending, no RENDEZVOUS2 came within 60 s);
+  securedrop.org at effort 10 (1 of 1), 100 (2 of 2, 7.3 and 19.1 s) and
+  800 (2 of 2, 72.4 s for 655 challenges and 89.5 s for 1,006, with
+  another solve running beside them). Control: with `--pow-tamper` (one
+  byte of the proof changed) the introduction was acknowledged and no
+  RENDEZVOUS2 came within 60 s, 4 times of 4 (3 forum, 1 securedrop.org),
+  while the untampered run right after each succeeded: the services check
+  the proofs they get. The solver's own longest stretch without yielding:
+  1-27 ms. At 11:53 one HSDir served the forum's descriptor with 3
+  introduction points and no `pow-params`; streams through it ended with
+  `END MISC` (3 of 3, no proof sent, as none was asked for), and a minute
+  later another HSDir served the 12-point one with a new seed: the
+  service has two different descriptors out, which may be what made it
+  load slowly before. `termtest live` (SOCKS and transparent, onion
+  included, through `term.ml` with the client read during the connect):
+  all pass.
 
 ## liteqube: core-tor duties
 
@@ -1022,10 +1050,10 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/termtest.exe bridge 19050  # 127.0.0.1:19050 -> the SOCKS code, for curl and the like
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
-    ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (387)
+    ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (388)
     ./_build/default/unix/powtest.exe           # proof of work: C tor's and Arti's vectors and more (260; under a minute)
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
-    ./_build/default/unix/regress/regress.exe   # the regression checks (83; about 8 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (85; about 8 minutes)
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
 
@@ -1244,3 +1272,16 @@ are adapted from it; and the Xen plumbing in `unikernel/clients.ml`,
 firewall's BSD-2-Clause license, reproduced in
 [LICENSE.qubes-mirage-firewall.md](LICENSE.qubes-mirage-firewall.md).
 No license has been chosen yet for the rest of this repository.
+
+`tor/hashx.ml`, `tor/equix.ml` and `tor/siphash.ml` are ports of HashX and
+Equi-X by tevador, as C tor carries them in `src/ext/equix` (C tor builds
+them only when configured `--enable-gpl`); those are under the GNU Lesser
+General Public License, version 3, and so are these three files. Any
+binary that links them, the Xen image included, must meet the LGPL-3.0's
+terms for a combined work, and the license's text (with the GPL-3.0's,
+which it incorporates) must go with this code before it is distributed:
+**not done yet**. `tor/blake2b.ml` follows RFC 7693 (whose reference code is
+CC0) and `tor/hs_pow.ml` C tor's `hs_pow.c` and `hs_client.c` (3-clause
+BSD). The vectors in `unix/powvectors.ml` come from C tor's tests (3-clause
+BSD), HashX's and Equi-X's tests and Arti's `hashx` and `equix` crates
+(LGPL-3.0), and Arti's other crates (MIT or Apache-2.0).

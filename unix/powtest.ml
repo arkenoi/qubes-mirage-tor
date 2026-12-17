@@ -476,11 +476,35 @@ let search a b =
           Printf.printf "%d sols %d drops %s\n%!" n ctx.nsols (String.concat "," (Array.to_list (Array.map string_of_int ctx.drops)))
   done
 
+(* [n] solves at [effort] from random nonces: how many challenges and how
+   long each took (the model behind the effort cap: E/2 on average, close
+   to exponential) *)
+let dist effort n =
+  let v = List.hd V.pow_solve_c in
+  let ctx = Tor.Equix.create () in
+  let runs =
+    List.init n (fun _ ->
+        let stats = Tor.Hs_pow.new_stats () in
+        let t0 = Unix.gettimeofday () in
+        ignore (Tor.Hs_pow.solve_sync ~ctx ~stats ~blinded_id:(unhex v.id) ~seed:(Tor.Wire.random 32) ~effort ~nonce:(Tor.Wire.random 16) ());
+        (stats.challenges, stats.solutions, Unix.gettimeofday () -. t0))
+  in
+  let a = Array.of_list (List.map (fun (c, _, _) -> c) runs) and ts = Array.of_list (List.map (fun (_, _, t) -> t) runs) in
+  Array.sort compare a;
+  Array.sort compare ts;
+  let mean f = List.fold_left (fun acc r -> acc +. f r) 0. runs /. float n in
+  let pct arr p = arr.(min (n - 1) (int_of_float (p *. float n))) in
+  Printf.printf
+    "effort %d, %d solves: challenges mean %.1f, median %d, 95th percentile %d, max %d; time mean %.1f s, 95th percentile %.1f s, max %.1f s; %.2f solutions tested per challenge\n%!"
+    effort n (mean (fun (c, _, _) -> float c)) (pct a 0.5) (pct a 0.95) a.(n - 1) (mean (fun (_, _, t) -> t)) (pct ts 0.95) ts.(n - 1)
+    (mean (fun (_, s, _) -> float s) /. mean (fun (c, _, _) -> float c))
+
 let () =
   Mirage_crypto_rng_unix.use_default ();
   match Array.to_list Sys.argv |> List.tl with
   | [ "bench" ] -> bench ()
   | [ "search"; a; b ] -> search (int_of_string a) (int_of_string b)
+  | [ "dist"; e; n ] -> dist (int_of_string e) (int_of_string n)
   | _ ->
       let t0 = Unix.gettimeofday () in
       blake2b ();
