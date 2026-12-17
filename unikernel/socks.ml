@@ -149,13 +149,95 @@ let error_reply code = Printf.sprintf "\005%c\000\001\000\000\000\000\000\000" (
 
 (* ---- addresses, as C tor's lib/net/address.c reads them ---- *)
 
-(* tor_inet_pton(AF_INET): a plain dotted quad, no leading zeros *)
-let ipv4_literal s = match Ipaddr.V4.of_string s with Ok ip when Ipaddr.V4.to_string ip = s -> Some ip | _ -> None
+(* Both parsers below are lib/net/inaddr.c's, step by step, not Ipaddr's
+   (which takes a group of five hex digits, '00001::', and refuses a
+   dotted quad with a leading zero inside an IPv6 address). *)
 
+let is_digit c = c >= '0' && c <= '9'
+let is_xdigit c = is_digit c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+let xvalue c = if is_digit c then Char.code c - 48 else (Char.code (Char.lowercase_ascii c) - 87)
+
+(* tor_sscanf(s + pos, "%3u.%3u.%3u.%3u%c") = 4, then each value <= 255:
+   four groups of 1-3 decimal digits joined by '.', nothing after. With
+   [leading_zeros] false a group may not start with '0' unless it is "0"
+   (tor_inet_aton's octal check; tor_inet_pton's IPv4 tail has none). *)
+let dotted_quad ~leading_zeros s pos =
+  let n = String.length s in
+  let rec group k i acc =
+    let rec digits j v = if j < n && j < i + 3 && is_digit s.[j] then digits (j + 1) ((v * 10) + Char.code s.[j] - 48) else (j, v) in
+    let j, v = digits i 0 in
+    if j = i || v > 255 || ((not leading_zeros) && j - i > 1 && s.[i] = '0') then None
+    else if k = 3 then (if j = n then Some (List.rev (v :: acc)) else None)
+    else if j < n && s.[j] = '.' then group (k + 1) (j + 1) (v :: acc)
+    else None
+  in
+  group 0 pos []
+
+(* tor_inet_pton(AF_INET) = tor_inet_aton: a dotted quad, no leading zeros *)
+let ipv4_literal s =
+  match dotted_quad ~leading_zeros:false s 0 with
+  | Some [ a; b; c; d ] -> Some (Ipaddr.V4.make a b c d)
+  | _ -> None
+
+(* tor_inet_pton(AF_INET6), inaddr.c: groups of 1-4 hex digits (strtol
+   stops at the first other character; a longer run, or "0x", is
+   refused), at most one "::" (at the start only as "::"), no single
+   trailing ':', and an optional IPv4 tail after the last ':' that starts
+   at the first '.' and counts as two groups; with "::" fewer than 8
+   groups, without it exactly 8. *)
 let ipv6_literal s =
-  if s = "" || not (String.for_all (fun c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c = ':' || c = '.') s)
-  then None
-  else match Ipaddr.V6.of_string s with Ok ip -> Some ip | Error _ -> None
+  let n = String.length s in
+  if n > 2 && s.[n - 1] = ':' && s.[n - 2] <> ':' then None
+  else
+    (* eow: where the hex groups end; the IPv4 tail, if any, starts there *)
+    let tail =
+      match String.index_opt s '.' with
+      | None -> Some (n, [])
+      | Some 0 -> None
+      | Some dot ->
+          let rec back e = if e > 0 && is_digit s.[e] then back (e - 1) else e in
+          let e = back (dot - 1) in
+          if s.[e] <> ':' then None
+          else
+            match dotted_quad ~leading_zeros:true s (e + 1) with
+            | Some [ a; b; c; d ] -> Some (e + 1, [ (a lsl 8) lor b; (c lsl 8) lor d ])
+            | _ -> None
+    in
+    match tail with
+    | None -> None
+    | Some (eow, tailw) -> (
+        (* [i] groups read so far, [ws] their values, newest first; [gap]
+           the group index of "::" *)
+        let rec walk src i gap ws =
+          if src >= eow then Some (i, gap, List.rev ws)
+          else if i > 7 then None
+          else if is_xdigit s.[src] then
+            (* strtol's run of hex digits, read up to a fifth one: that is already too long *)
+            let rec run j v = if j < n && j <= src + 4 && is_xdigit s.[j] then run (j + 1) ((v * 16) + xvalue s.[j]) else (j, v) in
+            let next, v = run src 0 in
+            if next - src > 4 then None
+            else if next <> eow && (next >= n || s.[next] <> ':') then None
+            else walk (next + 1) (i + 1) gap (v :: ws)
+          else if s.[src] = ':' && i > 0 && gap = None then walk (src + 1) i (Some i) ws
+          else if s.[src] = ':' && i = 0 && src + 1 < eow && s.[src + 1] = ':' && gap = None then walk (src + 2) i (Some 0) ws
+          else None
+        in
+        match walk 0 0 None [] with
+        | None -> None
+        | Some (i, gap, ws) -> (
+            let set = i + List.length tailw in
+            let rec zeros k acc = if k <= 0 then acc else zeros (k - 1) (0 :: acc) in
+            let words =
+              match gap with
+              | _ when set > 8 -> []
+              | None -> if set = 8 then ws @ tailw else []
+              | Some g ->
+                  if set = 8 then []
+                  else List.filteri (fun k _ -> k < g) ws @ zeros (8 - set) (List.filteri (fun k _ -> k >= g) ws @ tailw)
+            in
+            match words with
+            | [ a; b; c; d; e; f; g; h ] -> Some (Ipaddr.V6.make a b c d e f g h)
+            | _ -> None))
 
 let unbracket s =
   let n = String.length s in

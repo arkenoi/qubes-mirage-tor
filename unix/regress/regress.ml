@@ -957,6 +957,113 @@ let socks_req ?(port = 42) cmd atyp addr =
 let v4b a = Ipaddr.V4.to_octets (Ipaddr.V4.of_string_exn a)
 let v6b a = Ipaddr.V6.to_octets (Ipaddr.V6.of_string_exn a)
 
+(* IP literals as C tor's lib/net/inaddr.c reads them (tor_inet_pton,
+   tor_inet_aton) and lib/net/address.c's tor_addr_parse. The expected
+   values are C's own unit tests, src/test/test_addr.c at tor 7102877
+   (test_addr_ip6_helpers: test_pton6_same, test_ntop6_reduces,
+   test_pton6_bad; test_addr_octal; test_addr_parse), except the rows
+   marked "traced", worked out by hand from inaddr.c. *)
+
+(* an address written out in full, 8 groups of 4 hex digits: the
+   reference the parser's answer is compared with *)
+let full_v6 s =
+  match List.map (fun g -> int_of_string ("0x" ^ g)) (String.split_on_char ':' s) with
+  | [ a; b; c; d; e; f; g; h ] -> Ipaddr.V6.make a b c d e f g h
+  | _ -> invalid_arg "full_v6"
+
+let pton6_same =
+  [ ("0102:0304:0506:0708:090A:0B0C:0D0E:0F10", "0102:0304:0506:0708:090A:0B0C:0D0E:0F10");
+    ("0102:0304:0506:0708:090A:0B0C:13.14.15.16", "0102:0304:0506:0708:090A:0B0C:0D0E:0F10");
+    ("1:99:BEEF:0:0123:FFFF:1:1", "0001:0099:BEEF:0000:0123:FFFF:0001:0001");
+    ("::9:c0a8:1:1", "0000:0000:0000:0000:0009:C0A8:0001:0001");
+    ("::9:c0a8:0.1.0.1", "0000:0000:0000:0000:0009:C0A8:0001:0001");
+    ("fe80::202:1111:1:1", "fe80:0000:0000:0000:0202:1111:0001:0001");
+    ("1000:1:0:7::", "1000:0001:0000:0007:0000:0000:0000:0000");
+    ("0:0:0:0:0:0:0:0", "0000:0000:0000:0000:0000:0000:0000:0000"); ("::", "0000:0000:0000:0000:0000:0000:0000:0000");
+    ("1:99:beef:6:123:ffff:1:1", "0001:0099:BEEF:0006:0123:FFFF:0001:0001");
+    ("0:0:0:0:0:ffff:c0a8:0101", "0000:0000:0000:0000:0000:ffff:c0a8:0101");
+    ("::ffff:192.168.1.1", "0000:0000:0000:0000:0000:ffff:c0a8:0101");
+    ("::192.168.1.1", "0000:0000:0000:0000:0000:0000:c0a8:0101");
+    ("002:0:0000:0:3::4", "0002:0000:0000:0000:0003:0000:0000:0004"); ("2::3:0:0:4", "0002:0000:0000:0000:0003:0000:0000:0004");
+    ("0:0::1:0:3", "0000:0000:0000:0000:0000:0001:0000:0003"); ("::1:0:3", "0000:0000:0000:0000:0000:0001:0000:0003");
+    ("008:0::0", "0008:0000:0000:0000:0000:0000:0000:0000"); ("8::", "0008:0000:0000:0000:0000:0000:0000:0000");
+    ("0:0:0:0:0:ffff::1", "0000:0000:0000:0000:0000:ffff:0000:0001"); ("::ffff:0.0.0.1", "0000:0000:0000:0000:0000:ffff:0000:0001");
+    ("abcd:0:0:0:0:0:7f00::", "abcd:0000:0000:0000:0000:0000:7f00:0000"); ("abcd::7f00:0", "abcd:0000:0000:0000:0000:0000:7f00:0000");
+    ("2001::1234", "2001:0000:0000:0000:0000:0000:0000:1234"); ("::ffff:192.168.1.2", "0000:0000:0000:0000:0000:ffff:c0a8:0102");
+    ("11:22:33:44:55:66:1.2.3.4", "0011:0022:0033:0044:0055:0066:0102:0304");
+    ("11:22::33:44:1.2.3.4", "0011:0022:0000:0000:0033:0044:0102:0304");
+    ("123:45:6789::5005:11", "0123:0045:6789:0000:0000:0000:5005:0011"); ("2000::1337", "2000:0000:0000:0000:0000:0000:0000:1337");
+    ("11:22::88:99", "0011:0022:0000:0000:0000:0000:0088:0099") ]
+
+let pton6_bad =
+  [ "foobar."; "-1::"; "00001::"; "10000::"; "::10000"; "55555::"; "9:-60::"; "9:+60::"; "9|60::"; "0x60::"; "::0x60";
+    "9:0x60::"; "1:2:33333:4:0002:3::"; "1:2:3333:4:fish:3::"; "1:2:3:4:5:6:7:8:9"; "1:2:3:4:5:6:7";
+    "1:2:3:4:5:6:1.2.3.4.5"; "1:2:3:4:5:6:1.2.3"; "::1.2.3"; "::1.2.3.4.5"; "::ffff:0xff.0.0.0"; "::ffff:ff.0.0.0";
+    "::ffff:256.0.0.0"; "::ffff:-1.0.0.0"; "99"; ""; "."; ":"; "1::2::3:4"; "a:::b:c"; ":::a:b:c"; "a:b:c:::"; "1.2.3.4";
+    ":1.2.3.4"; ".2.3.4"; "0xfoo"; "0x88"; "0xyxxy"; "0XFOO"; "0X88"; "0XYXXY"; "0x"; "0X"; "2000::1a00::1000:fc098" ]
+
+(* traced: the review's spellings and the edges of each rule in inaddr.c *)
+let traced_v6_same =
+  [ ("::ffff:01.2.3.4", "0000:0000:0000:0000:0000:ffff:0102:0304"); ("::ffff:1.2.3.004", "0000:0000:0000:0000:0000:ffff:0102:0304");
+    ("::ffff:001.002.003.004", "0000:0000:0000:0000:0000:ffff:0102:0304");
+    ("1::", "0001:0000:0000:0000:0000:0000:0000:0000"); ("1:2:3:4:5:6:7::", "0001:0002:0003:0004:0005:0006:0007:0000");
+    ("::1:2:3:4:5:6:7", "0000:0001:0002:0003:0004:0005:0006:0007"); ("1:2:3:4:5::1.2.3.4", "0001:0002:0003:0004:0005:0000:0102:0304");
+    ("FFFF::Ab:cD", "ffff:0000:0000:0000:0000:0000:00ab:00cd") ]
+
+let traced_v6_bad =
+  [ "1::00001"; "::ffff:1.2.3.0004"; "::ffff:1234.2.3.4"; ":::"; "1:"; "1::2:"; "1:2:3:4:5:6:7:8::"; "::1:2:3:4:5:6:7:8";
+    "1:2:3:4:5:6:7:1.2.3.4"; "::ffff:1.2.3.4:5"; "::ffff:1.2.3.4 "; " ::1"; "::1%eth0"; "[::1]"; "::ffff:a.2.3.4" ]
+
+let aton_good = [ "0.1.2.3"; "1.0.2.3"; "1.2.3.0"; "176.192.208.224"; "18.0.0.1"; "1.2.3.4"; "255.255.255.255" ]
+
+(* test_addr_octal, test_addr_parse ("192.0.1"); traced: the rest *)
+let aton_bad = [ "01.1.2.3"; "1.02.3.4"; "1.2.3.04"; "192.0.1"; "1.2.3.256"; "1.2.3.4."; "1.2.3.4.5"; "0001.2.3.4"; " 1.2.3.4"; "1.2.3.-4"; "+1.2.3.4"; "" ]
+
+(* test_addr_parse: TEST_ADDR_PARSE_XFAIL_MALFORMED and TEST_HOSTNAME *)
+let addr_parse_bad =
+  [ ""; "[192.0.2.1]"; "[192.0.2.3]:12345"; "[11:22::33:44"; "11:22::33:44]"; ":11:22::33:44"; "11:22::33:44:"; "[::1]:";
+    "localhost:"; "192.0.2.2:66666"; "[::1]:77777"; "::1:88888"; "localhost:99999"; "192.0.2.2:-1"; "[::1]:-2"; "::1:-3";
+    "localhost:-4"; "192.0.2.2:1 bad"; "192.0.2.2:bad-port"; "[::1]:bad-port-1"; "::1:1-bad-port"; "localhost:1-bad-port";
+    "definitely invalid"; "localhost"; "torproject.org"; "11:22:33:44:55:66:77:88:1.2.3.4"; "11:22::33:44:12345";
+    "11:22:33:44:55:66:77:88:99"; "192.0.1"; "::1:12345" ]
+
+let literal_rules () =
+  let v6 = Option.map Ipaddr.V6.to_octets in
+  let same (a, full) = v6 (Socks.ipv6_literal a) = Some (Ipaddr.V6.to_octets (full_v6 full)) in
+  let none f l = List.filter (fun a -> f a <> None) l in
+  let wrong l = List.map fst (List.filter (fun x -> not (same x)) l) in
+  (* what Socks.handshake writes for an ATYP 4 address, read back *)
+  let rnd = Random.State.make [| 7102877 |] in
+  let word () = match Random.State.int rnd 4 with 0 | 1 -> 0 | 2 -> 1 + Random.State.int rnd 9 | _ -> Random.State.int rnd 0x10000 in
+  let fixed =
+    List.map full_v6
+      [ "0000:0000:0000:0000:0000:0000:0000:0000"; "0000:0000:0000:0000:0000:0000:0000:0001"; "0001:0000:0000:0000:0000:0000:0000:0000";
+        "0000:0000:0000:0000:0000:ffff:0102:0304"; "0000:0000:0000:0000:0000:0000:0102:0304"; "0000:0001:0001:0001:0001:0001:0001:0001";
+        "0001:0001:0001:0000:0001:0001:0001:0001"; "0001:0001:0001:0001:0001:0001:0001:0000"; "0000:0000:0000:0000:ffff:0000:0102:0304";
+        "0064:ff9b:0000:0000:0000:0000:0102:0304"; "fe80:0000:0000:0000:0000:0000:0000:0001" ]
+  in
+  let randoms = List.init 3000 (fun _ -> Ipaddr.V6.make (word ()) (word ()) (word ()) (word ()) (word ()) (word ()) (word ()) (word ())) in
+  let round_trip = List.filter (fun a -> Socks.ipv6_literal (Ipaddr.V6.to_string a) <> Some a) (fixed @ randoms) in
+  let show l = if l = [] then "" else " [" ^ String.concat " " (List.map (Printf.sprintf "%S") l) ^ "]" in
+  [ ("tor_inet_pton(AF_INET6), test_addr.c's good spellings: the same 16 bytes" ^ show (wrong pton6_same), wrong pton6_same = []);
+    ("tor_inet_pton(AF_INET6), test_addr.c's bad spellings: refused" ^ show (none Socks.ipv6_literal pton6_bad), none Socks.ipv6_literal pton6_bad = []);
+    ("traced: '::ffff:01.2.3.4' and other good spellings: the same 16 bytes" ^ show (wrong traced_v6_same), wrong traced_v6_same = []);
+    ("traced: '1::00001' and other bad spellings: refused" ^ show (none Socks.ipv6_literal traced_v6_bad), none Socks.ipv6_literal traced_v6_bad = []);
+    ("tor_inet_aton, test_addr.c (octal, test_addr_parse): good ones read",
+      List.for_all (fun a -> Option.map Ipaddr.V4.to_string (Socks.ipv4_literal a) = Some a) aton_good);
+    ("tor_inet_aton: leading zeros, short quads and the rest refused" ^ show (none Socks.ipv4_literal aton_bad), none Socks.ipv4_literal aton_bad = []);
+    ("tor_addr_parse, test_addr_parse's malformed addresses and host names: no address" ^ show (none Socks.addr_parse addr_parse_bad),
+      none Socks.addr_parse addr_parse_bad = []);
+    ("tor_addr_parse: brackets for IPv6 only, IPv6 with or without them",
+      Socks.addr_parse "[11:22::88:99]" = Some (Ipaddr.V6 (full_v6 "0011:0022:0000:0000:0000:0000:0088:0099"))
+      && Socks.addr_parse "[::ffff:01.2.3.4]" = Some (Ipaddr.V6 (full_v6 "0000:0000:0000:0000:0000:ffff:0102:0304"))
+      && Socks.addr_parse "18.0.0.1" = Some (Ipaddr.V4 (Ipaddr.V4.make 18 0 0 1)) && Socks.addr_parse "[00001::]" = None);
+    ("string_is_valid_dest: '[1.2.3.4]' and '::ffff:01.2.3.4' yes, '00001::' and '[1::00001]' no",
+      Socks.valid_dest "[1.2.3.4]" && Socks.valid_dest "::ffff:01.2.3.4" && Socks.valid_dest "[::ffff:01.2.3.4]"
+      && (not (Socks.valid_dest "00001::")) && not (Socks.valid_dest "[1::00001]"));
+    (Printf.sprintf "an ATYP 4 address as the handshake writes it (Ipaddr.V6.to_string) reads back the same, %d addresses%s"
+       (List.length fixed + List.length randoms) (show (List.map Ipaddr.V6.to_string round_trip)), round_trip = []) ]
+
 (* the handshake alone, as C parses it: what it wrote, how it ended *)
 let socks_resolve_parse () =
   let ok = "\005\001\000" and nul = "\005\000" in
@@ -988,7 +1095,14 @@ let socks_resolve_parse () =
       "a request whose version is not 5: 05 01", shown (ok ^ "\006\001\000\001") = (nul ^ c_error 1, Error reply_err);
       "no method C takes: 05 FF, then a FIN", shown "\005\001\001" = ("\005\255", Error reply_err);
       "an empty method list: nothing written, then a FIN", shown "\005\000" = ("", Error reply_err);
-      "CONNECT: as before", shown (ok ^ socks_req ~port:443 1 3 "example.com") = (nul, Ok "CONNECT auth=\"\" host=\"example.com\" port=443 leftover=\"\"") ]
+      "CONNECT: as before", shown (ok ^ socks_req ~port:443 1 3 "example.com") = (nul, Ok "CONNECT auth=\"\" host=\"example.com\" port=443 leftover=\"\"");
+      "RESOLVE of '00001::' (ATYP 3): 05 01, as C (a group of five hex digits is no address)",
+        shown (ok ^ socks_req 0xF0 3 "00001::") = (nul ^ c_error 1, Error reply_err);
+      "RESOLVE_PTR of '1::00001': 05 08, as C", shown (ok ^ socks_req 0xF1 3 "1::00001") = (nul ^ c_error 8, Error reply_err);
+      "RESOLVE of '::ffff:01.2.3.4' and RESOLVE_PTR of '[::ffff:01.2.3.4]': taken, as C",
+        shown (ok ^ socks_req 0xF0 3 "::ffff:01.2.3.4") = (nul, Ok "RESOLVE auth=\"\" host=\"::ffff:01.2.3.4\" port=42 leftover=\"\"")
+        && shown (ok ^ socks_req 0xF1 3 "[::ffff:01.2.3.4]") = (nul, Ok "RESOLVE_PTR auth=\"\" host=\"[::ffff:01.2.3.4]\" port=42 leftover=\"\"") ]
+    @ literal_rules ()
   in
   let bad = List.filter (fun (_, ok) -> not ok) rules in
   let w, r = shown (ok ^ socks_req 0xF0 3 "example.com") in
@@ -1097,6 +1211,9 @@ let socks_resolve () =
   let ptr6, ptr6_cells = via (socks_req 0xF1 4 (v6b "2001:db8::1")) in
   let lit, lit_cells = via (socks_req 0xF0 3 "127.0.0.1") in
   let lit6, _ = via (socks_req 0xF0 4 (v6b "2001:db8::7")) in
+  (* spellings Ipaddr and C tor's tor_inet_pton read differently *)
+  let lit_mapped, lit_mapped_cells = via (socks_req 0xF0 3 "::ffff:01.2.3.4") in
+  let lit_long, lit_long_cells = via (socks_req 0xF0 3 "00001::") in
   (* an exit that sends DATA on the RESOLVE stream before its RESOLVED: the
      DATA is dropped, as C tor drops it on a stream that is not open
      (connection_edge_process_relay_cell_not_open); nothing is kept for
@@ -1139,6 +1256,10 @@ let socks_resolve () =
         && names ptr6_cells = [ "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa\000" ];
       "an IP literal: itself, no exit asked", replied_then_fin (v4_reply "127.0.0.1") lit && lit_cells = [];
       "an IPv6 literal: itself", replied_then_fin (v6_reply "2001:db8::7") lit6;
+      "'::ffff:01.2.3.4' (C's tor_inet_pton takes a leading zero in the IPv4 part): ::ffff:1.2.3.4, 22 bytes, no exit asked",
+        replied_then_fin (v6_reply "::ffff:1.2.3.4") lit_mapped && lit_mapped_cells = [];
+      "'00001::' (five hex digits: no address, and no host name): 05 01, no exit asked",
+        replied_then_fin (c_error 1) lit_long && lit_long_cells = [];
       "DATA before RESOLVED: dropped, nothing queued (queued_total, backlog, queued_by), the answer as usual",
         replied_then_fin (v4_reply "93.184.215.14") dat && List.length dat_cells = 1 && held1 = held0;
       "an onion name: the client's virtual address for it, no exit asked", oni_ok && oni_cells = [];
@@ -1147,10 +1268,11 @@ let socks_resolve () =
   in
   let bad = List.filter (fun (_, ok) -> not ok) rules in
   let show_held (q, b, o) = Printf.sprintf "%d bytes, %d streams, %d owners" q b o in
-  check "socks_resolve" (bad = []) "%d rules; broken: %s (IPv4 RESOLVE on 9050: %s; RESOLVE cells: %d; streams %d, flows %d; DATA before RESOLVED: %s, queued %s -> %s; torsocks pair: RESOLVE on %s, CONNECT on %s)" (List.length rules)
+  check "socks_resolve" (bad = []) "%d rules; broken: %s (IPv4 RESOLVE on 9050: %s; RESOLVE cells: %d; streams %d, flows %d; DATA before RESOLVED: %s, queued %s -> %s; torsocks pair: RESOLVE on %s, CONNECT on %s; '::ffff:01.2.3.4': %s; '00001::': %s)" (List.length rules)
     (String.concat ", " (List.map fst bad)) (show_side v4) (List.length r.resolves) (T.Client.n_streams tor) t.ctx.n_flows
     (show_side dat) (show_held held0) (show_held held1)
     (String.concat "," (List.map (fun (c, _) -> Int32.to_string c) iso_cells)) (match conn_circ with Some c -> Int32.to_string c | None -> "-")
+    (show_side lit_mapped) (show_side lit_long)
 
 (* A RESOLVE that fails, in each way C tor knows: the same 10 bytes (REP 4,
    ATYP 0), then a FIN; the exit retried as C does; the stream slot given
