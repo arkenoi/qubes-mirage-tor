@@ -18,7 +18,7 @@ diff -ruN a/lib/main.ml b/lib/main.ml
 diff -ruN a/lib/time.ml b/lib/time.ml
 --- a/lib/time.ml
 +++ b/lib/time.ml
-@@ -72,10 +72,50 @@
+@@ -72,10 +72,51 @@
        get_next_timeout ()
    | { time; _ } -> Some time
  
@@ -46,6 +46,7 @@ diff -ruN a/lib/time.ml b/lib/time.ml
 +  while not (SleepQueue.is_empty sleep_queue) do
 +    SleepQueue.remove sleep_queue
 +  done;
++  (* bound: the live sleepers, no more than were there *)
 +  List.iter (SleepQueue.add sleep_queue) live;
 +  live_at_rebuild := SleepQueue.length sleep_queue;
 +  incr rebuilds
@@ -53,11 +54,11 @@ diff -ruN a/lib/time.ml b/lib/time.ml
  let select_next () =
    (* Transfer all sleepers added since the last iteration to the main
       sleep queue: *)
-+  (* bound: entries <= 2 x the live sleepers at the last rebuild + 1024 (+
-+     the sleepers started since the last iteration); evicts the cancelled
-+     ones by rebuilding; removed at their deadline or by a rebuild *)
    List.iter
 -    (fun e -> SleepQueue.add sleep_queue e)
++    (* bound: entries <= 2 x the live sleepers at the last rebuild + 1024 (+
++       those started since the last iteration); the cancelled ones evicted
++       by a rebuild, the rest removed at their deadline *)
 +    (fun e -> if not e.Mirage_sleep.canceled then SleepQueue.add sleep_queue e)
      (Mirage_sleep.new_sleepers ());
 +  if SleepQueue.length sleep_queue > (2 * !live_at_rebuild) + 1024 then rebuild ();
@@ -73,7 +74,7 @@ diff -ruN a/lib/time.ml b/lib/time.ml
 diff -ruN a/lib/xen.ml b/lib/xen.ml
 --- a/lib/xen.ml
 +++ b/lib/xen.ml
-@@ -143,38 +143,28 @@
+@@ -143,38 +143,29 @@
  
    let refs t = t.refs
    let mapping t = t.mapping
@@ -88,6 +89,7 @@ diff -ruN a/lib/xen.ml b/lib/xen.ml
 -    | None -> ()
 -    | Some u -> Lwt.wakeup u ()
  
++  (* bound: each reference is put back once, when it is no longer in use *)
 +  let put_no_count r = Queue.push r free_list
    let put r = put_no_count r
    let num_free_grants () = Queue.length free_list
@@ -126,7 +128,7 @@ diff -ruN a/lib/xen.ml b/lib/xen.ml
    let get_n_nonblock num =
      let rec aux acc num =
        match num with
-@@ -189,6 +179,11 @@
+@@ -189,6 +180,11 @@
      in
      aux [] num
  

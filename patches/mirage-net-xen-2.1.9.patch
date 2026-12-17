@@ -259,7 +259,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        ending;
        peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
        accepts_gso_v4;
-@@ -683,17 +731,29 @@
+@@ -683,17 +731,30 @@
        in
        let to_grant, remaining = take [] n t.free_pages in
        t.free_pages <- remaining;
@@ -277,6 +277,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +        | page :: rest as pages ->
 +          match Xen_os.Xen.Export.get_nonblock () with
 +          | None ->
++            (* bound: the device's 256 receive pages, back where they were taken from *)
 +            t.free_pages <- pages @ t.free_pages;
 +            List.rev acc
 +          | Some gnt ->
@@ -294,18 +295,19 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      }
  
    let connect id =
-@@ -749,6 +809,10 @@
+@@ -749,6 +810,11 @@
        l = Lwt_mutex.create ();
        c = Lwt_condition.create ();
        get_rx_grants = (fun _t _n -> Lwt.return []);
 +      (* PATCH (qubes-mirage-tor): the vif goes, as when its frontend closes *)
 +      on_overflow = (fun () ->
 +        transport.closed <- true;
++        (* bound: once per vif (the switch turns off once) *)
 +        Lwt.async (fun () -> Lwt_switch.turn_off switch));
      } in
      (* Last pushed, first performed: stop anyone touching the rings before they
         are unmapped. *)
-@@ -802,10 +866,21 @@
+@@ -802,10 +868,21 @@
           if len > size then failwith "length exceeds total size";
           Unified_TX_Ops.fragment_data nf.t ?src_page (Cstruct.sub data 0 len)
           >|= fun fragments -> (len, fragments)) >|= fun (total_size, fragments) ->
@@ -329,7 +331,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
    let rec write nf ~size fillf =
      match nf.t.ending with
      | Back _ ->
-@@ -815,30 +890,60 @@
+@@ -815,30 +892,60 @@
          (fun () -> write_locked nf ~size fillf >|= fun _released -> Ok ())
          (function
            | Netback_shutdown -> Lwt.return (Error `Disconnected)
@@ -401,7 +403,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
    let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
  
-@@ -847,21 +952,37 @@
+@@ -847,21 +954,37 @@
         data the peer controls. *)
      match Unified_RX_Ops.read_packets nf with
      | exception Netback_shutdown -> Lwt.fail Netback_shutdown
@@ -444,7 +446,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
            (* Lwt.async here would let the next frame start before this one has
               finished, and would put the callback outside the catch below. The
-@@ -889,6 +1010,11 @@
+@@ -889,6 +1012,11 @@
        (fun () -> loop Xen_os.Activations.program_start)
        (function
          | Netback_shutdown -> Lwt.return (Ok ())
@@ -456,7 +458,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          | ex -> Lwt.fail ex)
  
    let frontend_mac nf =
-@@ -913,13 +1039,47 @@
+@@ -913,13 +1041,47 @@
  
    (* Unplug shouldn't block, although the Xen one might need to due
       to Xenstore? XXX *)
