@@ -5750,6 +5750,29 @@ let make_raises () =
   check "make_raises" (r1 <> "ok" && r2 <> "ok" && n = n0)
     "two circuits whose ntor keys are malformed: %s; %s; circuits registered on the channel: %d (before: %d)" r1 r2 n n0
 
+(* TC06: the ports an exit refused, kept with its circuit so the retry
+   gets another one, were prepended with no dedup and no cap; a circuit
+   kept fresh took one more for each port its exit refused. Now each once,
+   at most 8, and at 8 the circuit takes no new stream *)
+let refused_cap () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  (* the first circuit is built; every build after it fails at once *)
+  r.answer <- (fun ~create ~n ~hop:_ -> if create && n > 1 then `Destroy_after 0. else `Now);
+  r.on_begin <- (fun ~circ:_ ~n:_ -> `End 4 (* EXITPOLICY *));
+  let conn port = outcome (T.Client.connect t ~isolation:"r/1" ~host:"example.com" ~port ()) in
+  ignore (Lwt_main.run (conn 999));
+  (* two at once to one port: both on the same circuit *)
+  let rs2 = Lwt_main.run (Lwt.all [ conn 2000; conn 2000 ]) in
+  let rs = Lwt_main.run (Lwt_list.map_s conn (List.init 20 (fun i -> 1000 + i))) in
+  let p = match Hashtbl.find_opt t.pool "r/1" with Some (p :: _) -> Some p | _ -> None in
+  let refused = match p with Some p -> p.refused | None -> [] in
+  let dup = List.length refused <> List.length (List.sort_uniq compare refused) in
+  let fresh = match p with Some p -> T.Client.fresh t p | None -> true in
+  check "refused_cap" (p <> None && List.length refused <= 8 && (not dup) && not fresh)
+    "an exit that refuses every port, 20 ports one after the other and one twice at once (%s; %s): %d ports kept with its circuit (duplicates: %b), circuit still taking streams: %b"
+    (tally rs) (tally rs2) (List.length refused) dup fresh
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5795,7 +5818,7 @@ let tests =
     ("dir_sig_spaces", 1., dir_sig_spaces); ("dir_sig_longobj", 1., dir_sig_longobj); ("versions_big", 1., versions_big);
     ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., drip_guard);
     ("late_build", 100., late_build); ("late_onion", 100., late_onion); ("connect_deadline", 100., connect_deadline);
-    ("queue_tiny_cells", 1., queue_tiny_cells); ("make_raises", 1., make_raises);
+    ("queue_tiny_cells", 1., queue_tiny_cells); ("make_raises", 1., make_raises); ("refused_cap", 100., refused_cap);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

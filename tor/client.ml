@@ -1398,6 +1398,18 @@ let build_with_retries t ~port ~deadline =
 
 let usable_for t p port = fresh t p && exit_takes p.exit_md port && not (List.mem port p.refused)
 
+(* [port] refused on [p] (or timed out, or 0: a resolve that failed): not
+   asked of it again; each port once, at most [max_refused], and at that
+   many the circuit takes no new stream (made dirty) *)
+let max_refused = 8
+
+let refuse t p port =
+  if not (List.mem port p.refused) then
+    if List.length p.refused >= max_refused then p.dirty_at <- t.net.now () -. t.max_dirtiness
+    else
+      (* bound: max_refused ports, each once; then the circuit is dirty *)
+      p.refused <- port :: p.refused
+
 (* Get (or build) a circuit for [isolation] whose exit allows [port] (0:
    a resolve, see [exit_takes]).
    Lookups never wait for builds; builds for the same key and port are
@@ -2403,7 +2415,7 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
           | Circuit.Circuit_closed _ when n > 1 -> go (n - 1)
           | Circuit.Stream_error r when n > 1 && List.mem r retry_reasons ->
               (* not this circuit again for this port: the retry gets another exit *)
-              p.refused <- port :: p.refused;
+              refuse t p port;
               go (n - 1)
           | e -> Lwt.fail e)
       end
@@ -2482,8 +2494,7 @@ let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") ?(deadline = 1
       let timeout = Float.max 0.01 (Float.min (if tries < 2 then 10. else 15.) (left ())) in
       let again ~failed =
         (* not this circuit again for a resolve *)
-        (* bound: one entry per try of a lookup (max_resolve_tries); the circuit is not chosen for a resolve again *)
-        p.refused <- 0 :: p.refused;
+        refuse t p 0;
         if tries + 1 >= max_resolve_tries then Lwt.fail (Circuit.Stream_error "no answer")
         else go (tries + 1) (if failed then failures + 1 else failures)
       in
