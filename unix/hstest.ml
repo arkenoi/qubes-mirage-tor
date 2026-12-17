@@ -790,11 +790,19 @@ let () =
           f_ (Printf.sprintf "%s cert: type %d, expires hour %d, keys" name typ exp_h)
             (c.cert_type = typ && c.expires_h = exp_h && c.certified = unhex certified && c.signed_with = Some key
            && String.length c.signed_part = 76);
-          f_ (Printf.sprintf "%s cert: good at its valid_until" name) (Tor.Certs.check_ed ~now:until ~key c = Ok ());
+          (* as the descriptor decoder checks them: cert_is_valid (the
+             included key, with expiry), tor_cert_checksig *)
+          f_ (Printf.sprintf "%s cert: good at its valid_until" name)
+            (Tor.Certs.is_valid ~now:(exp_h * 3600) ~typ c = Ok () && Tor.Certs.checksig ~now:(Some (exp_h * 3600)) ~key c = Ok ());
           f_ (Printf.sprintf "%s cert: expired one second later" name)
-            (Tor.Certs.check_ed ~now:(until +. 1.) ~key c = Error "ed cert expired");
+            (Tor.Certs.is_valid ~now:((exp_h * 3600) + 1) ~typ c = Error "ed cert expired");
           f_ (Printf.sprintf "%s cert: another key refused" name)
-            (Tor.Certs.check_ed ~now:(until -. 3600.) ~key:(unhex certified) c = Error "ed cert: bad signature"))
+            (Tor.Certs.checksig ~now:None ~key:(unhex certified) c = Error "ed cert: bad signature");
+          (* the link handshake's check_ed on the same certs *)
+          check (Printf.sprintf "%s cert through check_ed (CERTS cell path): good at valid_until, expired 1 s later, another key refused" name)
+            (Tor.Certs.check_ed ~now:until ~key c = Ok ()
+            && Tor.Certs.check_ed ~now:(until +. 1.) ~key c = Error "ed cert expired"
+            && Tor.Certs.check_ed ~now:(until -. 3600.) ~key:(unhex certified) c = Error "ed cert: bad signature"))
     [ ("auth-key", auth_key_b64, 9, 583744, "05bc96d6193085a9cab7f213f6f82328bc08dc9b0b062ce800e4ed77c16b1b05",
        "f7fc11385e88c613f3766d6ff08274bdaf6aa5ae4c9d1b2b8228819ac98c7785");
       ("enc-key", enc_cert_b64, 11, 583769, "4a4dbc267568969a478f654ba30276c564855195ad1aa88f46364f84b3ae802d",
@@ -1089,7 +1097,11 @@ let () =
      (Result.is_error
         (tokenize T.[ r ~at_end:true ~concat:true "client-name" concat_args No_obj t1; r "uptime" (eq 1) No_obj t01 ]
            "client-name Alice\nuptime 1024\n"));
-   c_ "tokenizer: an annotation fails" (Result.is_error (tokenize [] "@last-listed 2018-09-21 15:30:03\n"));
+   (* test_parsecommon_tokenize_string_no_annotations has an
+      A01("@last-listed") rule in its table; ours cannot hold one, so the
+      same line meets an empty table: the outcome is what is shared *)
+   check "derived: tokenizer: an annotation fails (C's test has an A01 rule for it; same outcome)"
+     (Result.is_error (tokenize [] "@last-listed 2018-09-21 15:30:03\n"));
    c_ "tokenizer: \"uptime 1024\": one argument, no object, ends at the end"
      (match next1 T.(r "uptime" (ge 1) No_obj t01) "uptime 1024" with
      | Ok (t, e) -> t.args = [| "1024" |] && t.obj = None && e = 11
@@ -1138,6 +1150,17 @@ let () =
      = Error "Malformed object: bad begin line");
    c_ "tokenizer: mismatched END tag"
      (next1 dsr (ds ^ sig_obj ^ "-----END SOMETHINGELSE-----\n") = Error "Malformed object: mismatched end tag SIGNATURE");
+   check "derived: a BEGIN type with ESC, CR, BEL and 40000 bytes: still a mismatched end tag, the error printable and under 200 bytes"
+     (match tokenize [] ("x\n-----BEGIN \027[2J\027[H\rFAKE\027]0;t\007" ^ String.make 40000 'Z' ^ "-----\nAAAA\n-----END X-----\n") with
+     | Error e ->
+         String.length e < 200
+         && String.starts_with ~prefix:"Malformed object: mismatched end tag " e
+         && String.for_all (fun c -> c >= ' ' && c <= '~') e
+     | Ok _ -> false);
+   check "derived: Client.printable: HSDir text escaped and cut at 200 bytes"
+     (Tor.Client.printable "\027[2J\r\007" = "\\027[2J\\r\\007"
+     && String.length (Tor.Client.printable (String.make 50000 '\027')) < 1000
+     && Tor.Client.printable "Malformed object: mismatched end tag SIGNATURE" = "Malformed object: mismatched end tag SIGNATURE");
    c_ "tokenizer: bad base64"
      (next1 dsr (ds ^ "-----BEGIN SIGNATURE-----\n%%@%%%%%%%!!!'\n-----END SIGNATURE-----\n")
      = Error "Malformed object: bad base64-encoded data");
@@ -1377,10 +1400,36 @@ let () =
      && Result.is_error (reply ~keep:10 [ h200 ^ "\r\n"; String.make 5 'a'; String.make 30 'a' ^ "\000" ])
      && reply ~keep:10 [ h200 ^ "Content-Length: 9\r\n\r\n" ^ String.make 30 'a' ] = Ok (String.make 9 'a')
      && reply ~keep:10 [ h200 ^ "\r\n" ^ String.make 5 'a' ^ "\000" ^ String.make 300 'b' ] = Ok (String.make 5 'a'));
-   d_ "R1 a body of 2^24 - 1 bytes fails, even after a NUL (counted, not kept)"
+   d_ "R1 at most 10 MiB received in all (MAX_DIRECTORY_OBJECT_SIZE, head and body): 10485760 bytes accepted, 10485761 refused, after a NUL or past a Content-Length too"
      (let mb = String.make (1 lsl 20) 'x' in
-      Result.is_error (reply ([ h200 ^ "\r\n\000" ] @ List.init 16 (fun _ -> mb)))
-      && reply ([ h200 ^ "\r\n\000" ] @ List.init 15 (fun _ -> mb)) = Ok "");
+      let total = 10 * (1 lsl 20) in
+      let after_nul extra =
+        let h = h200 ^ "\r\n\000" in
+        [ h ] @ List.init 9 (fun _ -> mb) @ [ String.make ((1 lsl 20) - String.length h + extra) 'x' ]
+      in
+      let after_cl extra =
+        let h = h200 ^ "Content-Length: 4\r\n\r\nbody" in
+        [ h ] @ List.init 9 (fun _ -> mb) @ [ String.make ((1 lsl 20) - String.length h + extra) 'x' ]
+      in
+      List.fold_left (fun a c -> a + String.length c) 0 (after_nul 0) = total
+      && List.fold_left (fun a c -> a + String.length c) 0 (after_cl 1) = total + 1
+      && reply (after_nul 0) = Ok "" && reply (after_nul 1) = Error "reply over 10 MiB"
+      && reply (after_cl 0) = Ok "body" && reply (after_cl 1) = Error "reply over 10 MiB"
+      && reply [ String.make total 'x' ^ "y" ] = Error "reply over 10 MiB");
+   d_ "R1 status line as parse_http_response: no reason phrase, '200OK', leading whitespace, HTTP/1.00, 0200, 9999 digits of minor version accepted"
+     (let ok_head h = reply [ h ^ "\r\n\r\nbody" ] = Ok "body" in
+      ok_head "HTTP/1.0 200" && ok_head "HTTP/1.0 200\r\nContent-Type: x" && ok_head "HTTP/1.0 200OK" && ok_head " \t\r\nHTTP/1.0 200 OK"
+      && ok_head "\011\012HTTP/1.1 200 OK" && ok_head "HTTP/1.00 200 OK" && ok_head "HTTP/1.1 0200 OK"
+      && ok_head ("HTTP/1." ^ String.make 9998 '0' ^ "1 200"));
+   d_ "R1 status line refused: HTTP/1.2, HTTP/2.0, two spaces, a sign, no code, 099, 600, 2000, minor over UINT_MAX, 10000 digits, a NUL before the code; 404 and 199 fail as codes"
+     (let bad_head h = reply [ h ^ "\r\n\r\nbody" ] = Error "HTTP status line unparseable" in
+      bad_head "HTTP/1.2 200 OK" && bad_head "HTTP/2.0 200 OK" && bad_head "HTTP/1.0  200 OK" && bad_head "HTTP/1.0 +200 OK"
+      && bad_head "HTTP/1.0 OK" && bad_head "HTTP/1.0 099 OK" && bad_head "HTTP/1.0 600 OK" && bad_head "HTTP/1.4294967296 200"
+      && bad_head ("HTTP/1." ^ String.make 9999 '0' ^ "1 200") && bad_head "HTTP/1.0 \0000200" && bad_head "http/1.0 200 OK"
+      && bad_head "HTTP/1. 200" && bad_head "HTTP/1.0 2000"
+      && reply [ "HTTP/1.0 404 Not found\r\n\r\nbody" ] = Error "HTTP status 404"
+      && reply [ "HTTP/1.0 199 x\r\n\r\nbody" ] = Error "HTTP status 199"
+      && reply [ "HTTP/1.0 4294967295 x\r\n\r\nbody" ] = Error "HTTP status line unparseable");
    (* the superencrypted layer (R33-R38) *)
    let mid ?head ?clients ?enc_kw ?otype ?tail ?(l1 = Fun.id) () =
      G.build ~middle_of:(fun b -> G.middle ?head ?clients ?enc_kw ?otype ?tail b) ~l1 ()
