@@ -604,6 +604,37 @@ let () =
        check "INTRODUCE1: plaintext layout (cookie, no extensions, ntor key, link specifiers)"
          (Tor.Wire.starts_with ~prefix:(cookie ^ "\000\001\000\032" ^ rp_key ^ rp_lspecs) plain);
        check "INTRODUCE1: header and plaintext padded to 246 bytes" (hlen + String.length plain = 246);
+       (* with a proof of work: one extension (type 2, 41 bytes) after the
+          cookie, as hs_cell.c builds it without a congestion-control
+          request; the padding takes it up to 246, beyond which nothing is
+          added *)
+       let pow = { Tor.Hs_pow.nonce = String.make 16 'n'; effort = 0x01020304; seed_head = "SEED"; equix = String.make 16 's' } in
+       let open_cell cell =
+         let xpub = String.sub cell hlen 32 in
+         let enc = String.sub cell (hlen + 32) (String.length cell - hlen - 32 - 32) in
+         let keys = Tor.Keccak.shake256 (String.concat "" [ exp bsec xpub; auth; xpub; b; Tor.Hs.protoid ] ^ Tor.Hs.t_hsenc ^ Tor.Hs.m_hsexpand ^ subcred) 64 in
+         let module C = Mirage_crypto.AES.CTR in
+         ( String.sub cell 0 hlen,
+           Tor.Hs.mac ~key:(String.sub keys 32 32) (String.sub cell 0 (String.length cell - 32)) = String.sub cell (String.length cell - 32) 32,
+           C.decrypt ~key:(C.of_secret (String.sub keys 0 32)) ~ctr:(C.ctr_of_octets (String.make 16 '\000')) enc )
+       in
+       let ext = "\001\002\041\001" ^ String.make 16 'n' ^ "\001\002\003\004" ^ "SEED" ^ String.make 16 's' in
+       (match Tor.Hs.introduce1 ~x ~pow ~subcred ip ~cookie ~rp_onion_key:rp_key ~rp_lspecs () with
+       | Error e -> fail ("introduce1 with PoW: " ^ e)
+       | Ok (_, cell') ->
+           let head, mac_ok, plain' = open_cell cell' in
+           check "INTRODUCE1 with PoW: same header, MAC good, plaintext cookie | 01 | 02 29 | 01 nonce effort seed-head solution | the rest unchanged, padded to 246"
+             (head = String.sub cell 0 hlen && mac_ok
+             && Tor.Wire.starts_with ~prefix:(cookie ^ ext ^ "\001\000\032" ^ rp_key ^ rp_lspecs) plain'
+             && hlen + String.length plain' = 246 && String.length cell' = String.length cell
+             && String.sub plain' (String.length plain' - 26) 26 = String.make 26 '\000'));
+       let long = rp_lspecs ^ String.make 150 'z' in
+       (match Tor.Hs.introduce1 ~x ~pow ~subcred ip ~cookie ~rp_onion_key:rp_key ~rp_lspecs:long () with
+       | Error e -> fail ("introduce1 with PoW: " ^ e)
+       | Ok (_, cell') ->
+           let _, mac_ok, plain' = open_cell cell' in
+           check "INTRODUCE1 with PoW past 246 bytes: no padding at all"
+             (mac_ok && plain' = cookie ^ ext ^ "\001\000\032" ^ rp_key ^ long && hlen + String.length plain' > 246));
        (* the service's reply, from the spec's formulas *)
        let rend = String.concat "" [ exp ysec xpub; exp bsec xpub; auth; b; xpub; y; Tor.Hs.protoid ] in
        let verify = Tor.Hs.mac ~key:rend Tor.Hs.t_hsverify in

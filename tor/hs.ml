@@ -1130,8 +1130,11 @@ let lspecs_of ~ip ~port ~rsa_id ~ed_id =
    specifiers). ENCRYPTED_DATA is AES-256-CTR with a zero IV, the MAC covers
    the cell from LEGACY_KEY_ID to the end of ENCRYPTED_DATA, and the
    plaintext is padded with zeros so that header and plaintext come to 246
-   bytes, all as C tor (hs_cell.c). [x] is for the tests. *)
-let introduce1 ?x ~subcred (ip : intro_point) ~cookie ~rp_onion_key ~rp_lspecs () =
+   bytes, all as C tor (hs_cell.c). With [pow], the plaintext's extensions
+   (after the cookie) are the proof of work, as C builds them when it sends
+   no congestion-control request: one extension, type 2, 41 bytes. [x] is
+   for the tests. *)
+let introduce1 ?x ?pow ~subcred (ip : intro_point) ~cookie ~rp_onion_key ~rp_lspecs () =
   let x, xpub =
     match x with
     | Some s -> (
@@ -1143,7 +1146,8 @@ let introduce1 ?x ~subcred (ip : intro_point) ~cookie ~rp_onion_key ~rp_lspecs (
   let keys = kdf (secret ^ t_hsenc ^ m_hsexpand ^ subcred) 64 in
   let enc_key = String.sub keys 0 32 and mac_key = String.sub keys 32 32 in
   let header = String.concat "" [ String.make 20 '\000'; "\002"; Wire.be16 32; ip.auth_key; "\000" ] in
-  let plain = String.concat "" [ cookie; "\000"; "\001"; Wire.be16 32; rp_onion_key; rp_lspecs ] in
+  let extensions = match pow with None -> "\000" | Some p -> "\001" ^ Hs_pow.extension p in
+  let plain = String.concat "" [ cookie; extensions; "\001"; Wire.be16 32; rp_onion_key; rp_lspecs ] in
   let pad = introduce1_min_size - String.length header - String.length plain in
   let plain = if pad > 0 then plain ^ String.make pad '\000' else plain in
   let module C = Mirage_crypto.AES.CTR in
