@@ -30,6 +30,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
 | GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
 | SOCKS `RESOLVE` / `RESOLVE_PTR` as C tor, and a FIN after every SOCKS error reply (2026-12-17, branch `feat/socks-resolve`) | tested on unix (`unix/regress`: 4 new checks, each failing at `96c8196`; `termtest`, offline and live), and with the Fedora package of torsocks 2.4.0 through `termtest bridge`; not booted on Xen |
+| control port for Whonix workstations (2026-12-17, branch `feat/control-port`): onion-grater's Whonix profile at 9051, NEWNYM per client | tested on unix (`unix/controltest`: 114 checks with a fuzzer, and a model of onion-grater + C tor, 1,000,000 inputs, the same bytes; `unix/regress`: 13 new checks, each failing at `a18016d`; `termtest`), and with emulations of stem's helpers, sdwdate's pre-script and Tor Browser 15 and 16 through `termtest bridge`, offline and live; not booted on Xen, never tried with a real workstation (see [Control port](#control-port-whonix-workstations)) |
 | onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 384 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
@@ -194,11 +195,11 @@ netvm of the torified qubes:
   closes those with a FIN too).
 
   As in C tor, streams from different ports never share a circuit. Not
-  served: Whonix's 40 HTTP CONNECT ports (`HTTPTunnelPort`) and the
-  control port. A v3 `.onion` host goes to its onion service, never to an
-  exit; other `.onion` hosts are refused. At
-  `10.152.152.10` a port that is not a SOCKS port is refused like any
-  private address.
+  served: Whonix's 40 HTTP CONNECT ports (`HTTPTunnelPort`). The control
+  port is: see [Control port](#control-port-whonix-workstations). A v3
+  `.onion` host goes to its onion service, never to an exit; other
+  `.onion` hosts are refused. At `10.152.152.10` a port that is neither a
+  SOCKS port nor 9051 is refused like any private address.
 - **Limits**, totals over all clients. Each client gets at most half of
   each, so one qube cannot take them all from the others (two together
   still can). A client is a qube attached directly, or a firewall with
@@ -436,6 +437,147 @@ connection comes from, and that is what joins their circuits.
 So attach qubes that must not be linked directly, and put behind a
 firewall only qubes that may share circuits and want its rules.
 
+## Control port (Whonix workstations)
+
+Whonix workstations need a control port: sdwdate's pre-script, systemcheck
+and tb-updater ask it whether Tor has a circuit, and Tor Browser
+authenticates to it and sends New Identity's `SIGNAL NEWNYM` there. On
+liteqube's `core-tor` they never reach C tor's control port: they talk to
+onion-grater (liteqube's pin, Whonix/onion-grater `347c8f0`) with Whonix's
+default profile (`30_whonix-default.yml`), which lets a handful of
+commands through and answers the rest with `510`. The unikernel answers
+that same surface itself, byte for byte (`unikernel/control.ml`); it is
+not C tor's control port.
+
+**Where.** TCP 9051 at the unikernel's own address (the workstation's
+`/qubes-gateway`) and at `10.152.152.10`, the address Whonix forwards its
+local `127.0.0.1:9051`, `127.0.0.1:9151`, `/run/tor/control` and Tor
+Browser's socket to. Only from qubes attached here: the uplink's TCP stack
+has no listener, and only `clients.ml` feeds the terminating stack, after
+dropping spoofed sources. It answers from boot on, before Tor is ready, so
+the helpers report "busy" rather than "unreachable". Other ports at
+`10.152.152.10` are refused as before. The workstations' IPv6 forwards
+(`[::1]:9051` → `fd19:c33d:88bc::10:9051`) are not served: the unikernel
+drops IPv6, so a client using them waits until it times out; no default
+Whonix client does.
+
+**What is answered** (onion-grater's built-ins and the profile's rules,
+with C tor's answers to what onion-grater hands on):
+
+| request | reply |
+|---|---|
+| `PROTOCOLINFO` (any argument) | `250-PROTOCOLINFO 1`, `250-AUTH METHODS=NULL`, `250-VERSION Tor="0.4.8.25 (qubes-mirage-tor)"`, `250 OK` |
+| `AUTHENTICATE` with any argument or none, in any case (stem's and Tor Browser 16's `AUTHENTICATE`, Tor Browser 15's `authenticate `) | `250 OK`; every command also works before it |
+| `TAKEOWNERSHIP`, `RESETCONF …` | `250 OK`, nothing done |
+| `SETEVENTS` with names only from STREAM, SIGNAL, CONF_CHANGED, STATUS_SERVER, CIRC (any case; none at all too) | `250 OK`; no event is ever sent |
+| `GETCONF __OwningControllerProcess` (the key in any case) | `250 __OwningControllerProcess` |
+| `GETINFO version` | `250-version=0.4.8.25 (qubes-mirage-tor)`, `250 OK` |
+| `GETINFO status/circuit-established` | `=1` when Tor has bootstrapped and is ready, else `=0` |
+| `GETINFO consensus/valid-after`, `…/valid-until`, `…/fresh-until` | `YYYY-MM-DD HH:MM:SS` (UTC) of the current consensus; before there is one C tor's `551 No consensus available` |
+| `GETINFO net/listeners/socks` | `250-net/listeners/socks="127.0.0.1:9150"` (onion-grater's rewrite) |
+| `SIGNAL NEWNYM` | `250 OK`, then a NEWNYM for that client (below) |
+| `QUIT` | `250 closing connection`, then a FIN |
+| anything else (`GETINFO dormant`, `status/bootstrap-phase`, `circuit-status`, `SIGNAL ACTIVE`, `SIGNAL newnym`, two keys in one GETINFO, a trailing space, `SETCONF`, `AUTHCHALLENGE`, `ADD_ONION`, `ONION_CLIENT_AUTH_*`, `+` lines, unknown words) | `510 Command filtered` |
+
+Lines are read as onion-grater reads them: up to LF, an optional CR; a
+line of more than 10240 bytes, or a byte that is not ASCII, ends the
+session (after a FIN for what was answered); whitespace-only lines and
+lines its pattern does not match are skipped without a reply; the command
+word is upper-cased, the argument compared whole and case-sensitively;
+whitespace is Python's (`\x1c`-`\x1f` included). Replies never contain a
+byte of the client's: where onion-grater would hand a line on to C tor and
+C would answer an error that quotes it, the answer is onion-grater's
+`510`. Workstations never ask for `status/bootstrap-phase` (the pre-script
+skips it on a workstation, and so does systemcheck).
+
+**`<V>` = `0.4.8.25 (qubes-mirage-tor)`**, the same in PROTOCOLINFO and
+GETINFO: it matches stem's `VERSION_PATTERN` and is above every version
+stem requires on the helpers' paths (0.2.3.3-alpha); it says which tor
+release this follows, and that it is not C tor.
+
+**`status/circuit-established`** is 1 exactly when the Tor client has
+bootstrapped and `Tor.Client.ready` holds (a live consensus, the guard
+reachable with its microdescriptor, enough directory information for
+paths): what the SOCKS and transparent paths need. It is not C tor's latch
+on a circuit actually built; nothing builds an exit circuit on its own
+after bootstrap, and Whonix treats the flag as "worth trying" anyway:
+sdwdate's fetch is the real probe.
+
+**NEWNYM, per client.** A client is an address, as everywhere here: a qube
+attached directly, or a firewall with every qube behind it (those share
+one NEWNYM, as they share circuits). `SIGNAL NEWNYM` moves the client's
+epoch, and the epoch is part of every isolation key its traffic builds
+(each SOCKS port's CONNECT, RESOLVE and RESOLVE_PTR, the transparent path
+to addresses and to names our DNS mapped, onion services either way): its
+new streams never join a circuit of its old ones. The owner Tor.Client
+counts the client's streams and circuits by does not change, so its shares
+do not reset. As in C tor, `250 OK` comes first, and NEWNYMs are rate
+limited to one per 10 s (`MAX_SIGNEWNYM_RATE`), per client: one within the
+window is deferred to its end, any more fold into that one (one timer per
+client). Unlike C tor, whose NEWNYM is global (on `core-tor` any qube
+renews circuits for every qube, and holds off every other qube's NEWNYM
+for 10 s), it touches that client only. Not done yet: the client's old
+circuits are not closed; they take no new streams, and leave the pool
+once idle past the 10-minute dirtiness or when the client's share needs
+room (they count in its share until then). Its joined onion-service
+circuits are not evicted at all: one of the old epoch stays until 10
+minutes after its first use, and counts in the client's 8 onion circuits
+until then, so a client that NEWNYMs while using many onion services can
+have new ones refused ("too many onion-service circuits for this client")
+for up to 10 minutes. Its cached onion-service descriptors are kept (C tor
+purges them). Streams already open go on.
+`drop_client` takes the epoch and a deferred NEWNYM's timer with it; a
+qube attached later with the address starts afresh.
+
+**Caps.** 8 sessions per client and 32 in all (`Control.max_sessions_per_client`,
+`Control.max_sessions`). Real use is Tor Browser's one session for the
+browser's life plus stem helpers, one at a time (four per pre-script run).
+A client at its own cap gets a FIN for a new session. At the total, the
+longest-idle session of the client holding the most is reset, if that
+client holds more than its fair share (32 over the number of clients
+holding sessions, the newcomer counted); otherwise the newcomer gets the
+FIN. So a client whose sessions stay within its fair share is never
+refused because of others. With more than 32 clients every holder is over
+its share and newcomers take idle sessions in turn. Sessions are also
+connections: they count in the client's share of the flow table, the SYN
+rate and memory admission, and are never taken for stale SOCKS
+handshakes.
+
+**Timers.** No idle timeout: Tor Browser keeps its session, and TCP
+keep-alive and `drop_client` end a session of a qube that is gone. A
+line must be complete 30 s after its first byte, and a reply must be
+taken by the TCP stack within 60 s; one line is read and answered at a
+time. One watchdog per session, alive only while either applies, resets
+the connection within a second of the deadline.
+
+**Memory.** No per-packet or per-stream cost on the data path: a new
+stream looks its client's epoch up once. Per session: a line buffer that
+grows to 10240 bytes only while a long line is partial (128 bytes
+otherwise), the TCP read in hand (one segment), a few hundred bytes of
+state, and its TCP connection (16 KB receive window, 16 KB send buffer).
+Measured (`regress control_memory`): 32 sessions each holding a
+10240-byte partial line, heap +0.73 MB and RSS +1.75 MB; 32 sessions each
+with 680 replies piled up in the stack (a client that takes none) and its
+input unread, heap +1.39 MB and RSS +1.91 MB: about 60 KB per session and
+2 MB at the caps, about 2% of the 96 MB VM. These are measurements of the
+two worst states found, on unix, not a proof; the arithmetic behind them is
+10240 bytes of line, one 1460-byte segment in hand, up to 16 KB unread in
+the receive window and 16 KB of replies in the send buffer (each a small
+view: about 680 of 22 bytes), plus what is in flight. An idle Tor Browser
+session costs its TCP connection and well under 1 KB more.
+
+**Logs.** One line per session when it ends (client address, duration,
+commands, how many got 510), rate limited with the other connection
+lines; never what the client sent.
+
+**Left out.** Events of any kind; Tor Browser's circuit display (its
+circuit panel stays empty, as on Whonix workstations today); `GETINFO
+dormant`, `status/bootstrap-phase` and `circuit-status`, `SIGNAL
+ACTIVE`/`DORMANT`, onion client authorization, `ADD_ONION`, cookie and
+password authentication: all `510`, as from onion-grater. Closing a
+client's old circuits and purging its onion descriptors on NEWNYM, and a
+circuit-established latched on a probe circuit, come later.
+
 ## Evidence
 
 All of this ran on 2026-12-13 from a Qubes AppVM against the live Tor network.
@@ -510,7 +652,34 @@ All of this ran on 2026-12-13 from a Qubes AppVM against the live Tor network.
    `socks_error_fin`) and the new offline `termtest` check fail at
    `96c8196`. Not booted on Xen.
 
+6. **Control port** (2026-12-17, this AppVM, branch `feat/control-port`).
+   Clients emulated in Python from their sources (stem 1.8.2's
+   `connect()` and `get_info()` with its reply parsing and version checks,
+   sdwdate's pre-script on a workstation, Tor Browser 15.0's and 16.0's
+   `TorControlPort`), through `termtest bridge` to `10.152.152.10:9051` and
+   `gw:9051` of one terminating stack, SOCKS on the same client. Offline
+   (Tor never ready): the helpers get `0` and C tor's `551`, the pre-script
+   exits 2 (busy), both Tor Browsers authenticate and send NEWNYM; a hostile
+   client gets fixed replies only, a FIN after a 10241-byte line or a
+   non-ASCII byte, a reset 30 s into a partial line, and a FIN for a 9th
+   session. Live: `status/circuit-established` went from 0 to 1 six seconds
+   after start (cached consensus); the consensus times were the cached
+   consensus' own (`2026-12-17 12:00:00`, `15:00:00`), and the pre-script
+   exited 0. A SOCKS stream to example.com ran on circuit key
+   `10.137.0.50#0 socks9050`; after Tor Browser 16's NEWNYM the next one
+   built a new circuit for `10.137.0.50#0~1 socks9050` (another middle and
+   exit); Tor Browser 15's NEWNYM 4 s later was deferred by 7 s, and a
+   stream 12 s later got `…#0~2` and a third circuit (from the bridge's
+   circuit log, not from exit addresses). `unix/controltest`'s transcripts
+   and the 1,000,000 inputs of the onion-grater + C tor model give the same
+   bytes; a fuzzer run of 20,000,000 inputs found no exception, no reply
+   but the fixed ones, no line buffer over 10240 bytes, and no difference
+   between chunkings. The 13 new `unix/regress` checks, built against
+   `a18016d`'s `term.ml` with stubs for the names they use, all fail there.
+   Not booted on Xen.
+
 Not exercised anywhere yet:
+- the control port with a real Whonix workstation (stem, sdwdate, systemcheck, Tor Browser)
 - Xen netfront and netback
 - QubesDB
 - qrexec
@@ -622,7 +791,7 @@ Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
   - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise). A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - No prop-271 sampled or filtered guard sets, and no vanguards.
-- **Missing features.** No onion service hosting (the client side works), no client authorization or proof of work for onion services, no bridges or pluggable transports, no ControlPort, no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
+- **Missing features.** No onion service hosting (the client side works), no client authorization or proof of work for onion services, no bridges or pluggable transports, no C tor control port (only onion-grater's Whonix profile, see [Control port](#control-port-whonix-workstations)), no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
 - **Uplink changes.** A restarted or changed netvm is picked up without a
   restart (see Upstream above; not yet tested on Xen). A network outage
   does not need a restart either (before the recheck's fixes, an outage
@@ -712,10 +881,13 @@ Live results from this AppVM, whose clock is not NTP-synced:
    consensus-window failure.
 5. Finding out whether the monotonic clock stops while the host is suspended.
 
-Whonix workstations' sdwdate would still have no time source. Its onion
-time sources are reachable now (see [Onion services](#onion-services)), but
-it also needs control-port answers for `status/bootstrap-phase`,
-`consensus/valid-after` and `consensus/valid-until`.
+Whonix workstations' sdwdate needs no time source from us: its onion time
+sources are reachable (see [Onion services](#onion-services)), and the
+control port now answers what its pre-script asks:
+`status/circuit-established`, `consensus/valid-after` and
+`consensus/valid-until` (a workstation never asks for
+`status/bootstrap-phase`; see [Control port](#control-port-whonix-workstations)).
+Neither has run on Xen yet.
 
 ## Onion services
 
@@ -962,11 +1134,11 @@ Evidence, 2026-12-16 and 17, from this AppVM:
 |---|---|---|
 | TransPort 9040 + DNSPort (redirected), `VirtualAddrNetwork 10.192.0.0/10` | every torified qube, attached directly or behind `fw-tor` | **yes** (same isolation, same virtual range) |
 | SocksPort `<ip>:9050 IsolateClientAddr IsolateSOCKSAuth` | dom0 `dnf.conf proxy=socks5h://…:9050`, Tor Browser in an AppVM | **yes**; the branch points dnf at the unikernel's IP |
-| Whonix's per-application ports at `10.152.152.10` and core-tor's address: 59 SocksPorts, 40 HTTPTunnelPorts | Whonix workstations | **SOCKS yes**, the same ports and isolation flags; **HTTP CONNECT no**. Onion services yes (client side). Workstations also need the control port (sdwdate), so they stay on `core-tor` |
+| Whonix's per-application ports at `10.152.152.10` and core-tor's address: 59 SocksPorts, 40 HTTPTunnelPorts | Whonix workstations | **SOCKS yes**, the same ports and isolation flags; **HTTP CONNECT no**. Onion services yes (client side). The control port they use: see below |
 | `clockvm`, plus htpdate over onion time servers after bootstrap (`liteqube-tor-monitor`) | dom0 time | **not yet**: the measurement exists (see [Clock](#clock)); answering `qubes.GetDate` comes next |
 | `liteqube.TorSetAP` (per-access-point bridges, called by sys-net on interface up) | sys-net | **no** (no bridges or PT). sys-net will still start `core-tor` through this call |
 | `liteqube.SignalTor+N` bootstrap notices to dom0 | dom0 notifications and the awesome widget | **yes**, the same calls and rule as core-tor's `liteqube-tor-monitor` (connecting at boot, 100 when ready, 200 when not); `liteqube.TorMonitor` sends the state again; `lq-mirage-tor.sh install` adds the dom0 policy line. Untested on Xen. Details: `qvm-run --service core-tor-u liteqube.TorStatus` |
-| ControlPort 9051 (Tor Browser launcher settings in the README) | Tor Browser | **no** |
+| ControlPort 9051 behind onion-grater with Whonix's default profile, at core-tor's address and `10.152.152.10` | Whonix workstations: sdwdate, systemcheck, tb-updater, Tor Browser | **yes**, the same commands and replies, NEWNYM per client (see [Control port](#control-port-whonix-workstations)); untested on Xen and with a real workstation |
 
 So the prototype can take over the **data path** (the torified qubes' netvm and
 the SOCKS users) while `core-tor` remains for the clock and bridges. Nothing routes
@@ -983,16 +1155,20 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     . scripts/env.sh
     scripts/vendor-tcpip.sh          # vendor/mirage-tcpip: tcpip 9.0.1 + patches/, used instead of the installed one
 
-    dune build ./unix/torcat.exe ./unix/termtest.exe ./unix/timetest.exe ./unix/doctest.exe ./unix/hstest.exe ./unix/regress/regress.exe
+    dune build ./unix/torcat.exe ./unix/termtest.exe ./unix/timetest.exe ./unix/doctest.exe ./unix/hstest.exe ./unix/controltest.exe ./unix/regress/regress.exe
     ./_build/default/unix/termtest.exe          # offline tests
     ./_build/default/unix/termtest.exe live     # + live Tor network
     ./_build/default/unix/termtest.exe bridge 19050  # 127.0.0.1:19050 -> the SOCKS code, for curl and the like
     ./_build/default/unix/termtest.exe bridge 19050 4 live  # the same for 4 connections, with the live Tor network
+    ./_build/default/unix/termtest.exe bridge 19050 0 live 19051=10.152.152.10:9051
+                                                # also the control port, same client and stack; 0: no limit
                                                 # (e.g. torsocks with TorPort 19050: its RESOLVE, then its CONNECT)
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
     ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (384)
-    ./_build/default/unix/regress/regress.exe   # the regression checks (80; about 8 minutes)
+    ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
+    ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
+    ./_build/default/unix/regress/regress.exe   # the regression checks (93; about 10 minutes)
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
 
@@ -1189,12 +1365,14 @@ Nothing here has run on Xen yet.
                          and `bridge`: a host port in front of its SOCKS code),
                          timetest (offline checks of Timesync), doctest (directory documents;
                          netdoc_old.ml: the parser before round 2, for comparison),
-                         hstest (offline checks of the onion-service client), hostnet (Lwt.Unix glue)
+                         hstest (offline checks of the onion-service client), controltest (the control port),
+                         hostnet (Lwt.Unix glue)
     unix/regress/        the audit's regression checks: mock Tor network, raw TCP client, fast clocks
     patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it),
                          mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh)
     vendor/mirage-tcpip  patched tcpip for the unix harness (scripts/vendor-tcpip.sh; not in git)
-    unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, frames (uplink frame checks), clients, term, socks, command;
+    unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, frames (uplink frame checks), clients, term, socks,
+                         control (the control port's lines, caps and NEWNYM rate limit; pure), command;
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
     unikernel-virtio/    test unikernel: Tor + SOCKS over a solo5 virtio stack (QEMU); logs [mem] every 15 s
                          and forces a consensus refresh 25 s after bootstrap (test hook)
