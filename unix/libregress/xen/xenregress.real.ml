@@ -392,6 +392,67 @@ let bench_netback frames =
 
 let () = add [ ("netback_norx", netback_norx) ]; benches := ("netback", bench_netback) :: !benches
 
+(* ==== export ==== *)
+
+(* ---------- mirage-xen's grant table (F7, LB33) ---------- *)
+
+let export_exhausted () =
+  let module E = Xr_xen.Xen.Export in
+  let free0 = E.num_free_grants () in
+  let got = List.init free0 (fun _ -> E.get ()) in
+  let all_got = List.for_all (fun p -> match Lwt.state p with Lwt.Return _ -> true | _ -> false) got in
+  let ninth = E.get () in
+  let many = E.get_n 2 in
+  settle ();
+  let s9 = state ninth and sn = state many in
+  let failed p = match Lwt.state p with Lwt.Fail _ -> true | _ -> false in
+  (* one back: a new get has it at once *)
+  (match got with p :: _ -> (match Lwt.state p with Lwt.Return r -> E.put r | _ -> ()) | [] -> ());
+  let again = E.get () in
+  let again_ok = match Lwt.state again with Lwt.Return _ -> true | _ -> false in
+  check "export_exhausted" (free0 = 8 && all_got && failed ninth && failed many && again_ok)
+    "a table with %d free: all taken %b; one more get %s; get_n 2 %s; one put back, a get has it %b" free0 all_got s9 sn
+    again_ok
+
+let () = add [ ("export_exhausted", export_exhausted) ]
+
+(* ==== netfront-teardown ==== *)
+
+let netfront_teardown () =
+  let n_granted0 = !Xg.Export.n_granted and n_ended0 = !Xg.Export.n_ended in
+  let dev, listener, _conf = frontend () in
+  let bound_before = Hashtbl.length Xen_os.Eventchn.bound in
+  (* nobody answers: 256 frames fill the transmit ring, the 257th waits for
+     a slot, holding tx_mutex, and the 258th waits for the mutex *)
+  let writes = List.init 256 (fun _ -> N.write dev ~size:60 (frame 60)) in
+  let blocked = N.write dev ~size:60 (frame 60) in
+  let queued = N.write dev ~size:60 (frame 60) in
+  settle ();
+  let first_ok = List.for_all (fun p -> match Lwt.state p with Lwt.Return (Ok ()) -> true | _ -> false) writes in
+  let was_blocked = Lwt.state blocked = Lwt.Sleep in
+  (* the netvm still maps one receive page *)
+  let busy = ref (-1) in
+  Hashtbl.iter (fun r _ -> if !busy < 0 && r > 9 then busy := r) Xg.Export.granted;
+  Hashtbl.replace Xg.Export.busy !busy ();
+  let granted = !Xg.Export.n_granted - n_granted0 in
+  let d = N.disconnect dev in
+  settle ();
+  let ended = !Xg.Export.n_ended - n_ended0 in
+  let disconnected p = match Lwt.state p with Lwt.Return (Error `Disconnected) -> true | _ -> false in
+  let after = N.write dev ~size:60 (frame 60) in
+  settle ();
+  let bound_after = Hashtbl.length Xen_os.Eventchn.bound in
+  let ok =
+    first_ok && was_blocked && Lwt.state d = Lwt.Return () && disconnected blocked && disconnected queued
+    && disconnected after && granted = 386 && ended = granted - 1 && bound_after = bound_before - 1
+  in
+  check "netfront_teardown" ok
+    "256 writes %b, the 257th waiting for a slot %b; disconnect %s with one page still mapped by the netvm; the waiting writer %s, the one behind it %s, a later one %s; grants given %d, ended %d; event channels bound %d -> %d; listener %s"
+    first_ok was_blocked (state d) (state blocked) (state queued) (state after) granted ended bound_before bound_after
+    (state listener)
+
+let () = add [ ("netfront_teardown", netfront_teardown) ]
+
 (* ==== driver ==== *)
 
 let main () =

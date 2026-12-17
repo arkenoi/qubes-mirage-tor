@@ -24,7 +24,14 @@
 # (Netif.rx_starved), as Linux's netback does; a client that stopped
 # posting held every later writer, and their frames, for good.
 #
-# See the patch's PATCH comments and README "GSO".
+# And a frontend's disconnect gives back what it holds: every receive
+# page's grant and both rings' (a grant the netvm still maps is retried in
+# the background), the transmit pool and the event channel; both rings are
+# shut down, so a writer waiting for a slot ends with Disconnected. Each
+# netvm restart kept about 258 grant references and 1 MB, and the grant
+# table has 2040. A grant that cannot be had (Export.get fails with the
+# mirage-xen patch) drops a frame or fails the connect, never waits. See
+# the patch's PATCH comments and README "GSO".
 set -euo pipefail
 dir=${1:?usage: patch-netxen.sh MIRAGE_NET_XEN_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-net-xen-2.1.9.patch")

@@ -70,6 +70,74 @@ diff -ruN a/lib/time.ml b/lib/time.ml
 +    SleepQueue.fold
 +      (fun e n -> if e.Mirage_sleep.canceled then n + 1 else n)
 +      sleep_queue 0 )
+diff -ruN a/lib/xen.ml b/lib/xen.ml
+--- a/lib/xen.ml
++++ b/lib/xen.ml
+@@ -143,38 +143,28 @@
+ 
+   let refs t = t.refs
+   let mapping t = t.mapping
++  (* bound: the grant table's entries (nr_entries - nr_reserved, 2040 on
++     Qubes); a ref is in the free list or in use, never both *)
+   let free_list : Gntref.t Queue.t = Queue.create ()
+-  let free_list_waiters = Lwt_dllist.create ()
+-
+-  let put_no_count r =
+-    Queue.push r free_list;
+-    match Lwt_dllist.take_opt_l free_list_waiters with
+-    | None -> ()
+-    | Some u -> Lwt.wakeup u ()
+ 
++  let put_no_count r = Queue.push r free_list
+   let put r = put_no_count r
+   let num_free_grants () = Queue.length free_list
+ 
+-  let rec get () =
+-    match Queue.is_empty free_list with
+-    | true ->
+-        let th, u = Lwt.task () in
+-        let node = Lwt_dllist.add_r u free_list_waiters in
+-        Lwt.on_cancel th (fun () -> Lwt_dllist.remove node);
+-        th >>= fun () -> get ()
+-    | false -> return (Queue.pop free_list)
+-
+-  let get_n num =
+-    let rec gen_gnts num acc =
+-      match num with
+-      | 0 -> return acc
+-      | n -> get () >>= fun gnt -> gen_gnts (n - 1) (gnt :: acc)
+-    in
+-    gen_gnts num []
+-
+   let get_nonblock () =
+     try Some (Queue.pop free_list) with Queue.Empty -> None
+ 
++  (* PATCH (qubes-mirage-tor): [get] and [get_n] fail when no grant is free
++     (Failure "Grant table full", as share_pages_exn has it). 9.0.1 waited
++     with no limit for one to be put back, so once the grants had leaked
++     (a netfront's at each netvm restart, a vchan's at each qrexec call)
++     the next uplink, or a writer that needed a page, hung for good with
++     nothing logged. A caller that cannot get one now fails and says so. *)
++  let get () =
++    match get_nonblock () with
++    | Some r -> return r
++    | None -> Lwt.fail (Failure "Grant table full")
++
+   let get_n_nonblock num =
+     let rec aux acc num =
+       match num with
+@@ -189,6 +179,11 @@
+     in
+     aux [] num
+ 
++  let get_n num =
++    match get_n_nonblock num with
++    | [] when num > 0 -> Lwt.fail (Failure "Grant table full")
++    | gnts -> return gnts
++
+   let with_ref f =
+     get () >>= fun gnt ->
+     Lwt.finalize (fun () -> f gnt) (fun () -> Lwt.return (put gnt))
 diff -ruN a/lib/xen_os.ml b/lib/xen_os.ml
 --- a/lib/xen_os.ml
 +++ b/lib/xen_os.ml
@@ -98,3 +166,19 @@ diff -ruN a/lib/xen_os.mli b/lib/xen_os.mli
  module Memory : sig
    (** Memory management operations. *)
  
+@@ -362,10 +370,13 @@
+     (** {2 Low-level interface} *)
+ 
+     val get : unit -> Gntref.t Lwt.t
+-    (** Allocate a single grant table index *)
++    (** Allocate a single grant table index. PATCH (qubes-mirage-tor): fails
++        with [Failure "Grant table full"] when none is free, instead of
++        waiting for one. *)
+ 
+     val get_n : int -> Gntref.t list Lwt.t
+-    (** Allocate a block of n grant table indices *)
++    (** Allocate a block of n grant table indices, all or none. PATCH
++        (qubes-mirage-tor): fails as [get] does. *)
+ 
+     val put : Gntref.t -> unit
+     (** Deallocate a grant table index. *)
