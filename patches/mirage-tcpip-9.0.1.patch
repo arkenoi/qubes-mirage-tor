@@ -107,7 +107,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      | _ -> Lwt.return (Error `Not_ready)
  
    let rec iter_s f = function
-@@ -641,6 +671,28 @@
+@@ -641,6 +671,35 @@
    (* Close *)
    let close pcb = Tx.shutdown `Close pcb
  
@@ -127,6 +127,13 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +  (* PATCH: resolved when the connection goes, for whatever reason *)
 +  let gone pcb = pcb.gone
 +
++  (* PATCH: what the application wrote that the peer has not acknowledged:
++     still in the buffer, or sent and kept for retransmission (a SYN or FIN
++     in flight counts one). Nothing once the connection is gone. *)
++  let unacked pcb =
++    if UTX.is_closed pcb.utx then 0
++    else UTX.buffered pcb.utx + Sequence.to_int (Sequence.sub (Window.tx_nxt pcb.wnd) (Window.tx_una pcb.wnd))
++
 +  (* PATCH: the receive window offered to connections accepted from now on:
 +     up to 65535 bytes unscaled, more with window scaling *)
 +  let set_rx_window t bytes =
@@ -136,7 +143,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
    let shutdown pcb mode =
      let wr, rd = match mode with | `read -> false, true | `write -> true, false | `read_write -> true, true in
      (if wr then Tx.shutdown `Shutdown pcb else Lwt.return_unit) >>= fun () ->
-@@ -758,7 +810,8 @@
+@@ -758,7 +817,8 @@
      Log.info (fun f -> f "TCP layer connected on %a"
                   Fmt.(list ~sep:(any ", ") Ip.pp_prefix)
                   (Ip.configured_ips ip));
@@ -149,7 +156,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 --- a/src/tcp/flow.mli
 +++ b/src/tcp/flow.mli
-@@ -23,4 +23,18 @@
+@@ -23,4 +23,25 @@
    val num_open_channels : t -> int
    (**/**)
  
@@ -161,6 +168,13 @@ diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 +  val gone : flow -> unit Lwt.t
 +  (** PATCH: [gone flow] resolves when the connection goes, for whatever
 +      reason (close, reset, timeout, keep-alive, abort). *)
++
++  val unacked : flow -> int
++  (** PATCH: [unacked flow] is how many bytes written to [flow] the peer
++      has not acknowledged yet: buffered, or sent and kept for
++      retransmission. 0 once the connection is gone. Whatever window the
++      peer advertises, a writer that waits until this is small holds only
++      that much. *)
 +
 +  val set_rx_window : t -> int -> unit
 +  (** PATCH: [set_rx_window t bytes] sets the receive window offered to
@@ -587,7 +601,7 @@ diff -ruN a/src/tcp/user_buffer.ml b/src/tcp/user_buffer.ml
        Lwt.return_unit
      end
      else begin
-@@ -316,6 +344,24 @@
+@@ -316,6 +344,27 @@
      clear_buffer t >>= fun () ->
      inform_app t
  
@@ -609,6 +623,9 @@ diff -ruN a/src/tcp/user_buffer.ml b/src/tcp/user_buffer.ml
 +
 +  let is_closed t = t.closed
 +
++  (* PATCH: bytes written and not yet handed to the segment queue *)
++  let buffered t = Int32.to_int t.bufbytes
++
    let reset t =
      (* FIXME: duplicated code with Segment.reset_seq *)
      let rec reset_seq segs =
@@ -625,7 +642,7 @@ diff -ruN a/src/tcp/user_buffer.mli b/src/tcp/user_buffer.mli
  end
  
  module Tx : sig
-@@ -45,4 +48,8 @@
+@@ -45,4 +48,10 @@
    val write_nodelay: t -> Cstruct.t list -> unit Lwt.t
    val free: t -> int -> unit Lwt.t
    val reset: t -> unit Lwt.t
@@ -633,4 +650,6 @@ diff -ruN a/src/tcp/user_buffer.mli b/src/tcp/user_buffer.mli
 +  (** PATCH: the connection is gone: drop the buffer, wake every writer
 +      and every close waiting for the buffer to drain. *)
 +  val is_closed : t -> bool
++  val buffered : t -> int
++  (** PATCH: bytes written and not yet sent (in the buffer). *)
  end

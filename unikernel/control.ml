@@ -29,11 +29,21 @@ let socks_listeners = "\"127.0.0.1:9150\""
 let max_line = 10240
 
 (* A line must be complete this long after its first byte; a reply must be
-   taken by the TCP stack within [write_timeout]. Neither is in og; an
-   honest client needs milliseconds. There is no idle timeout: Tor Browser
-   keeps one session for its whole life. *)
+   taken by the TCP stack, and the client must acknowledge enough of what
+   it was sent (see [max_unacked]), within [write_timeout]. Neither is in
+   og; an honest client needs milliseconds. There is no idle timeout: Tor
+   Browser keeps one session for its whole life. *)
 let line_timeout = 30.
 let write_timeout = 60.
+
+(* The next line is answered only once the client has acknowledged all
+   but this many bytes of the replies it was sent: what a session holds in
+   the TCP stack is at most this plus one reply, whatever window the
+   client advertises (without it, a client that never acknowledges and
+   advertises a scaled window gets every reply sent and kept for
+   retransmission). stem and Tor Browser wait for each reply, so they
+   never come near it; nor does a client that sends a few lines at once. *)
+let max_unacked = 1024
 
 (* Sessions at once, from one client (a qube attached here: qubes behind a
    firewall are one client) and in all. Real use is Tor Browser's one

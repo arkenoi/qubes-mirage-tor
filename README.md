@@ -545,25 +545,39 @@ handshakes.
 
 **Timers.** No idle timeout: Tor Browser keeps its session, and TCP
 keep-alive and `drop_client` end a session of a qube that is gone. A
-line must be complete 30 s after its first byte, and a reply must be
-taken by the TCP stack within 60 s; one line is read and answered at a
-time. One watchdog per session, alive only while either applies, resets
-the connection within a second of the deadline.
+line must be complete 30 s after its first byte, and within 60 s of a
+reply the TCP stack must have taken it and the client must have
+acknowledged all but 1 KB (`Control.max_unacked`) of what it was sent;
+one line is read and answered at a time. One watchdog per session, alive
+only while either applies, resets the connection within a second of the
+deadline.
 
 **Memory.** No per-packet or per-stream cost on the data path: a new
 stream looks its client's epoch up once. Per session: a line buffer that
 grows to 10240 bytes only while a long line is partial (128 bytes
 otherwise), the TCP read in hand (one segment), a few hundred bytes of
-state, and its TCP connection (16 KB receive window, 16 KB send buffer).
-Measured (`regress control_memory`): 32 sessions each holding a
-10240-byte partial line, heap +0.73 MB and RSS +1.75 MB; 32 sessions each
-with 680 replies piled up in the stack (a client that takes none) and its
-input unread, heap +1.39 MB and RSS +1.91 MB: about 60 KB per session and
-2 MB at the caps, about 2% of the 96 MB VM. These are measurements of the
-two worst states found, on unix, not a proof; the arithmetic behind them is
-10240 bytes of line, one 1460-byte segment in hand, up to 16 KB unread in
-the receive window and 16 KB of replies in the send buffer (each a small
-view: about 680 of 22 bytes), plus what is in flight. An idle Tor Browser
+state, and its TCP connection: a 16 KB receive window, and replies the
+client has not acknowledged. Those are at most 1 KB plus one reply,
+whatever window the client advertises: the next line is answered only
+once the client has acknowledged the rest (`TT.unacked`, a patch to
+mirage-tcpip). Without that, a client that never acknowledges and
+advertises a scaled window was sent every reply, each kept for
+retransmission: at window scale 14 one session held 893 KB of replies
+after 600 segments of lines, more with every segment, and four sessions
+of one qube could pass 96 MB within seconds (the stack grows its
+congestion window on every segment that carries an ACK, moving or not). `regress control_inflight` checks the bound at
+window scales 0, 3 and 14. Measured (`regress control_memory`): 32
+sessions each holding a 10240-byte partial line, heap +0.73 MB and RSS
++1.75 MB; 32 sessions each with replies piled up (a client that takes
+none) and its input unread, heap +0.63 MB and RSS +1.52 MB: about 55 KB
+per session and under 2 MB at the caps, about 2% of the 96 MB VM. These
+are measurements of the worst states found, on unix, not a proof; the
+arithmetic behind them is 10240 bytes of line, one 1460-byte segment in
+hand, up to 16 KB unread in the receive window and 1 KB of replies plus
+one. Separately, the stack keeps about 0.5 KB for each segment a client
+sends while its replies wait unacknowledged, until the connection's
+timers have ended (a minute or two after the session is reset): the
+same for any connection, not only the control port. An idle Tor Browser
 session costs its TCP connection and well under 1 KB more.
 
 **Logs.** One line per session when it ends (client address, duration,

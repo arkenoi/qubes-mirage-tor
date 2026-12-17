@@ -2659,9 +2659,10 @@ let control_slowloris () =
 
 (* A client that sends lines and never takes the replies (window 0 after
    the first): the replies wait in the TCP stack, the session stops
-   reading, and Control.write_timeout after its write blocked it is reset.
-   What the stack holds stays bounded: every reply answered sits in the
-   stack (none was acknowledged), and their number stops growing. *)
+   reading, and Control.write_timeout after it stopped it is reset. What
+   the stack holds stays bounded: every reply answered sits in the stack
+   (none was acknowledged), and their number stops at Control.max_unacked
+   bytes plus one reply. *)
 let control_write_deadline () =
   let t = Raw.create ~dport:Control.port () in
   let c = conn ~win:0 t ~sport:48200 in
@@ -2679,9 +2680,9 @@ let control_write_deadline () =
   run_wait 35.;
   let gone = machine () = None and _, _, rst = server_bytes t c.sport in
   let held = n30 * 22 in
-  check "control_write_deadline" (n20 > 0 && n20 = n30 && held <= 16384 + 2 * 1460 && gone && rst)
-    "replies answered and unacknowledged after 20 s: %d, after 30 s: %d (%d bytes held: the stack's 16 KB send buffer and a segment in flight); 65 s after: session gone %b, reset %b"
-    n20 n30 held gone rst
+  check "control_write_deadline" (n20 > 0 && n20 = n30 && held <= Control.max_unacked + 22 && gone && rst)
+    "replies answered and unacknowledged after 20 s: %d, after 30 s: %d (%d bytes held, at most %d); 65 s after: session gone %b, reset %b"
+    n20 n30 held (Control.max_unacked + 22) gone rst
 
 (* make_room takes stale SOCKS handshakes for room; a control session is
    never one, however long it has been open *)
@@ -2741,6 +2742,81 @@ let control_memory () =
   check "control_memory" (na = 32 && nb = 32 && buf_a = 32 * 10240 && ha < budget && hb < budget && ra < budget && rb < budget)
     "32 sessions with a 10240-byte partial line: %d sessions, line buffers %d bytes, heap +%.2f MB, RSS +%.2f MB; 32 sessions with replies piled up and input unread: %d sessions, %d replies (%d bytes) queued, heap +%.2f MB, RSS +%.2f MB (budget %.0f MB each)"
     na buf_a ha ra nb ans_b (ans_b * 22) hb rb budget
+
+(* A client that advertises a large window, never advances its ACK, and
+   sends line after line (each data segment an ACK that does not move): the
+   stack would send every reply, whatever the window allows, and hold each
+   for retransmission. A session answers the next line only while what its
+   client has not acknowledged is at most Control.max_unacked, so what it
+   holds is that plus one reply, at every window scale, and the session is
+   reset Control.write_timeout after it stopped. (The heap it leaves is the
+   stack's, for each segment the client sent meanwhile, until the
+   connection's timers end: README "Memory".) *)
+let control_inflight () =
+  let reply = String.length Control.filtered (* "x\n": 510 Command filtered *) in
+  let per_seg = 1400 / 2 in
+  let payload = String.concat "" (List.init per_seg (fun _ -> "x\n")) in
+  let run ~wscale ~nsess ~rounds ~base =
+    let t = Raw.create ~dport:Control.port () in
+    Raw.settle 0.1;
+    Gc.compact ();
+    let w0 = (Gc.stat ()).live_words and r0 = vm_rss_mb () in
+    let opts = Printf.sprintf "\002\004\005\180\001\003\003%c" (Char.chr wscale) in
+    let sess =
+      List.init nsess (fun i ->
+          let sport = base + i in
+          Raw.seg t ~sport ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts "";
+          Raw.settle 0.05;
+          let isn = Raw.isn t sport in
+          Raw.seg t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:Raw.ack ~win:65535 "";
+          Raw.settle 0.02;
+          (sport, isn, ref 1))
+    in
+    (* each round, a segment of lines from where the stack's ACK says the
+       client is (in its receive window, never ahead of it) *)
+    for round = 1 to rounds do
+      List.iter
+        (fun (sport, isn, off) ->
+          (match Raw.last t sport with Some o -> off := max !off (Int32.to_int (Int32.sub o.ack Raw.c0)) | None -> ());
+          Raw.seg t ~sport ~seq:(Int32.add Raw.c0 (Int32.of_int !off)) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) ~win:65535 payload)
+        sess;
+      Raw.settle 0.003;
+      if round mod 50 = 0 then
+        List.iter (fun (sport, _, off) ->
+            (match Raw.last t sport with Some o -> off := max !off (Int32.to_int (Int32.sub o.ack Raw.c0)) | None -> ());
+            Hashtbl.remove t.sent sport) sess
+    done;
+    Raw.settle 0.5;
+    Hashtbl.reset t.sent;
+    let most = Hashtbl.fold (fun _ (s : Term.control_session) acc -> max acc (Control.commands s.machine)) t.ctx.control.sessions 0 in
+    let heap = live_mb w0 and rss = vm_rss_mb () -. r0 in
+    let alive = sessions t in
+    run_wait (Control.write_timeout +. 5.);
+    let reset = List.for_all (fun (sport, _, _) -> Raw.any t sport (fun o -> o.flags land Raw.rst <> 0)) sess in
+    let gone = sessions t = 0 in
+    Hashtbl.iter (fun _ (f : Term.flow_rec) -> f.abort ()) t.ctx.flows;
+    Raw.settle 0.2;
+    Hashtbl.reset t.sent;
+    let after = live_mb w0 in
+    (alive, most, heap, rss, reset && gone, after)
+  in
+  let cases = [ (0, 1, 60300); (3, 1, 60310); (14, 1, 60320); (14, 4, 60330) ] in
+  let results = List.map (fun (wscale, nsess, base) -> (wscale, nsess, run ~wscale ~nsess ~rounds:600 ~base)) cases in
+  let bound = Control.max_unacked + reply in
+  let ok =
+    List.for_all
+      (fun (_, nsess, (alive, most, heap, rss, ended, after)) ->
+        ignore after;
+        alive = nsess && most * reply <= bound && heap < 0.5 *. float nsess && rss < 4. && ended)
+      results
+  in
+  check "control_inflight" ok "ACK never advanced, 600 segments of 700 lines per session; replies answered by the busiest session against %d bytes: %s" bound
+    (String.concat "; "
+       (List.map
+          (fun (ws, n, (alive, most, heap, rss, ended, after)) ->
+            Printf.sprintf "window 65535<<%d, %d session(s) (alive %d): %d replies (%d bytes), heap +%.2f MB, RSS +%.2f MB, reset and gone %.0f s later %b (heap then +%.2f MB)"
+              ws n alive most (most * reply) heap rss (Control.write_timeout +. 5.) ended after)
+          results))
 
 (* ---------- NEWNYM on the control port, per client (2026-12-17) ---------- *)
 
@@ -3012,7 +3088,9 @@ let tests =
     ("control_drop", 1., control_drop); ("control_slowloris", 10., control_slowloris);
     ("control_write_deadline", 10., control_write_deadline); ("control_reaper", 1., control_reaper); ("control_memory", 1., control_memory);
     ("newnym_keys", 5., newnym_keys); ("newnym_rate", 5., newnym_rate); ("newnym_drop", 5., newnym_drop);
-    ("newnym_other", 1., newnym_other); ("newnym_spam", 20., newnym_spam) ]
+    ("newnym_other", 1., newnym_other); ("newnym_spam", 20., newnym_spam);
+    (* the control port's review (2026-12-17) *)
+    ("control_inflight", 10., control_inflight) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

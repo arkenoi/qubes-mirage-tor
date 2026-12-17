@@ -954,15 +954,23 @@ let control_wire r = if r == Control.ok then control_ok else if r == Control.fil
    deadline. *)
 let control_tick = 1.
 
+(* How often a session whose client is behind with its ACKs looks again
+   (Control.max_unacked): only a client that sends lines without taking
+   the replies ever waits. *)
+let control_ack_poll = 0.05
+
 (* A session at gw:9051 or 10.152.152.10:9051, answered whether Tor is
    ready or not. It is a tracked flow (counted in its client's share,
    never taken for a stale SOCKS handshake), within Control's caps: a
    refused one gets a FIN, an evicted one a reset. One line is read and
    answered at a time: the next is read only once the reply is with the
-   TCP stack. Nothing but its watchdog times it out: one thread, alive
-   while a line is partial (Control.line_timeout from its first byte) or
-   a reply is being written (Control.write_timeout), that resets the
-   connection once either has passed; an idle session is never timed out
+   TCP stack and the client has acknowledged all but Control.max_unacked
+   bytes of what it was sent, so a session holds at most that plus one
+   reply in the stack, whatever window its client advertises. Nothing but
+   its watchdog times it out: one thread, alive while a line is partial
+   (Control.line_timeout from its first byte) or a reply is being written
+   and acknowledged (Control.write_timeout), that resets the connection
+   once either has passed; an idle session is never timed out
    (TCP keep-alive and drop_client end a gone one). One note line when it
    ends: counts, never what the client sent. A NEWNYM acts once its 250
    OK is with the TCP stack, as C tor's comes before it acts. *)
@@ -1002,6 +1010,14 @@ let control_flow ctx flow ~cli_ip =
           Lwt.async watchdog
         end
       in
+      (* the client is near enough with its ACKs, or the connection is gone *)
+      let rec taken () =
+        if TT.unacked flow <= Control.max_unacked || not (Lwt.is_sleeping (TT.gone flow)) then Lwt.return_unit
+        else
+          (* bound: one sleep of control_ack_poll at a time, per session, until the write deadline resets it *)
+          let* () = ctx.sleep control_ack_poll in
+          taken ()
+      in
       let rec session chunk pos =
         match Control.step m (control_answers ctx) chunk pos with
         | _, Control.Close -> close_within ctx reply_timeout flow
@@ -1015,12 +1031,14 @@ let control_flow ctx flow ~cli_ip =
             s.used <- ctx.mono ();
             until (s.used +. Control.write_timeout);
             let* w = TT.write flow (control_wire reply) in
-            until Float.infinity;
             match w, next with
-            | Error _, _ -> TT.abort flow; Lwt.return_unit
-            | Ok (), Control.Quit -> close_within ctx reply_timeout flow
-            | Ok (), Control.Newnym -> newnym ctx cli_ip; session chunk pos
-            | Ok (), Control.Nothing -> session chunk pos)
+            | Error _, _ -> until Float.infinity; TT.abort flow; Lwt.return_unit
+            | Ok (), Control.Quit -> until Float.infinity; close_within ctx reply_timeout flow
+            | Ok (), (Control.Newnym | Control.Nothing) ->
+                if next = Control.Newnym then newnym ctx cli_ip;
+                let* () = taken () in
+                until Float.infinity;
+                session chunk pos)
       in
       Lwt.finalize
         (fun () -> tracked ctx ~cli_ip flow (fun () -> session "" 0))

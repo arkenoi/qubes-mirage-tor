@@ -12,7 +12,9 @@
 # abort a connection, keeps every out-of-order segment, and parks a thread
 # per segment once an application stops reading; and it checks only the
 # first byte of a segment against the window, which with aggregated (GSO)
-# segments of up to 64 KB let one segment run far past it. See the patch's
+# segments of up to 64 KB let one segment run far past it; and it shows no
+# way to see what the peer has not acknowledged, which the control port
+# needs to bound what a session holds (Flow.unacked). See the patch's
 # PATCH comments, README "Audit" and README "GSO".
 set -euo pipefail
 dir=${1:?usage: patch-tcpip.sh MIRAGE_TCPIP_DIR}
