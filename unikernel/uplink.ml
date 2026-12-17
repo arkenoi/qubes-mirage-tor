@@ -57,6 +57,13 @@ let negotiated net backend =
              "uplink netfront: mtu %d; we offer feature-sg=%s feature-gso-tcpv4=%s feature-no-csum-offload=%s; backend feature-sg=%s feature-gso-tcpv4=%s; RX flags (csum_blank, data_validated, gso_size) are not passed up by mirage-net-xen 2.1.9: IPv4 header checksums verified here, TCP checksums not"
              (Netif.mtu net) our_sg our_gso our_nocsum be_sg be_gso)))
 
+(* Set at boot (Unikernel.start, from Memory_pressure): the receive window
+   offered to relays, and the gate on frames in flight (one for every
+   uplink the VM has, so its counts go on across a rebuild). *)
+let window = ref (256 * 1024)
+let gate = Tor.Membudget.Gate.create (8 lsl 20)
+let on_bytes = ref (fun (_ : int) -> ())
+
 let connect (config : Dao.network_config) =
   let* net = Netif.connect "0" in
   let* eth = Eth.connect net in
@@ -65,6 +72,9 @@ let connect (config : Dao.network_config) =
   let cidr = Ipaddr.V4.Prefix.make 32 config.our_ip in
   let* ip = I.connect ~cidr ~gateway:config.netvm_ip eth arp in
   let* tcp = T.connect ip in
+  (* a fast guard link's bandwidth-delay product, where memory allows
+     (Membudget.uplink_window): 256 KB was 21 Mbit/s at 100 ms *)
+  T.set_rx_window tcp !window;
   let* backend = Lwt.catch read_backend (fun _ -> Lwt.return "") in
   Log.info (fun f -> f "uplink connected (backend %s)" backend);
   let* line = Lwt.catch (fun () -> negotiated net backend) (fun e -> Lwt.return ("uplink netfront: " ^ Printexc.to_string e)) in
@@ -108,6 +118,9 @@ type holder = { mutable current : t option }
 
 let holder () = { current = None }
 
+(* Tor's TCP connections on the uplink in use, for the memory line *)
+let n_flows holder = match holder.current with Some t -> Hashtbl.length t.flows | None -> 0
+
 (* Frames Frames.check dropped: the first of each reason is logged, the
    rest only counted (the count is logged when the uplink goes). *)
 let drop t why =
@@ -120,14 +133,19 @@ let dropped t = Hashtbl.fold (fun why n acc -> Printf.sprintf "%d %s" n why :: a
 (* Each frame gets a thread of its own, as mirage-net-xen 2.1.6 gave it:
    2.1.9's listen waits for the callback before it reads the next frame,
    and a segment for a connection whose reader is behind waits in the TCP
-   stack, which would stall the whole uplink. *)
+   stack, which would stall the whole uplink. Those threads hold their
+   frames, so they pass the gate (Membudget.Gate): past its budget a frame
+   is dropped, as a NIC drops what it has no buffer for, and TCP sends it
+   again. While the stack keeps up, the gate holds about one ring batch. *)
 let listen t =
   let noop ~src:_ ~dst:_ _ = Lwt.return_unit in
   let link = Netif.mtu t.net + Ethernet.Packet.sizeof_ethernet in
   let* r =
     Netif.listen t.net ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
+        let n = Cstruct.length frame in
+        !on_bytes n;
         (* one bad frame is logged, never fatal *)
-        Lwt.async (fun () ->
+        if not (Tor.Membudget.Gate.run gate n (fun () ->
         Lwt.catch
           (fun () ->
             match Frames.check frame with
@@ -143,7 +161,8 @@ let listen t =
                   ~ipv4:(I.input t.ip ~tcp:(T.input t.tcp) ~udp:noop ~default:(fun ~proto:_ -> noop))
                   ~ipv6:(fun _ -> Lwt.return_unit)
                   frame)
-          (fun e -> Log.warn (fun f -> f "uplink frame: %s" (Printexc.to_string e)); Lwt.return_unit));
+          (fun e -> Log.warn (fun f -> f "uplink frame: %s" (Printexc.to_string e)); Lwt.return_unit)))
+        then drop t "frames in flight past their budget (the stack is behind)";
         Lwt.return_unit)
   in
   match r with

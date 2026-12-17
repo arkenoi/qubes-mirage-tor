@@ -47,16 +47,28 @@ module Main (S : Tcpip.Stack.V4V6) = struct
     let m = Solo5_os.Memory.quick_stat () in
     100. *. float m.free_words /. float m.heap_words
 
+  (* The memory budget, as the Xen unikernel has it (tor/membudget.ml):
+     the arena from Solo5_os.Memory, the GC's pacing, the queued-data
+     budget and its shedding. *)
+  module B = Tor.Membudget
+
+  let budget =
+    lazy
+      (let words w = w * (Sys.word_size / 8) in
+       B.create
+         ~arena:(words (Solo5_os.Memory.quick_stat ()).heap_words)
+         ~used:(fun () -> let m = Solo5_os.Memory.quick_stat () in words (m.heap_words - m.free_words)))
+
   (* No Gc.compact anywhere: on OCaml 5.3/solo5 one call made the heap grow
      with every byte forwarded until the VM ran out of memory (measured). *)
-  let mem label =
+  let mem_line label =
     let st = Gc.quick_stat () in
     let mb w = float_of_int (w * 8) /. 1048576. in
     let arena = mb (Solo5_os.Memory.quick_stat ()).heap_words in
     Log.info (fun m -> m "[mem] %s: heap=%.1fMB top_heap=%.1fMB arena=%.1fMB free=%.0f%%" label (mb st.heap_words)
                  (mb st.top_heap_words) arena (free_pct ()))
 
-  let splice flow s =
+  let splice mem flow s =
     let up =
       let rec go () =
         let* r = T.read flow in
@@ -70,7 +82,9 @@ module Main (S : Tcpip.Stack.V4V6) = struct
       let rec go () =
         let* d = Tor.Circuit.read s in
         match d with
-        | Some d -> (let* r = T.write flow (Cstruct.of_string d) in match r with Ok () -> go () | Error _ -> Tor.Circuit.close s)
+        | Some d -> (
+            B.tick mem (String.length d);
+            let* r = T.write flow (Cstruct.of_string d) in match r with Ok () -> go () | Error _ -> Tor.Circuit.close s)
         | None -> T.close flow
       in
       go ()
@@ -80,35 +94,53 @@ module Main (S : Tcpip.Stack.V4V6) = struct
       (fun () -> Tor.Circuit.finish s)
 
   let start stack =
+    let mem = Lazy.force budget in
+    let full_queued = B.queued_budget mem.B.arena in
+    Tor.Circuit.max_queued := full_queued;
+    Tor.Client.memory_short := (fun () -> mem.B.level <> B.Normal);
+    let client_ref = ref None in
+    mem.B.on_level <-
+      (fun lvl ->
+        let q = match lvl with B.Normal -> full_queued | B.High -> full_queued / 2 | B.Critical -> full_queued / 4 in
+        Tor.Circuit.max_queued := q;
+        Tor.Circuit.shed_to q;
+        match lvl, !client_ref with
+        | (B.High | B.Critical), Some c -> ignore (Tor.Client.shed_idle c)
+        | _ -> ());
+    Lwt.async (fun () -> let rec go () = let* () = Mirage_sleep.ns (Duration.of_sec 1) in ignore (B.check mem); go () in go ());
+    Log.info (fun m -> m "memory: arena %d KB, GC space_overhead %d" (mem.B.arena / 1024) mem.B.base);
     let tcp = S.tcp stack in
     let net =
       { Tor.Io.connect_tls = connect_tls tcp;
         now = (fun () -> Ptime.to_float_s (Mirage_ptime.now ()));
         sleep = (fun s -> Mirage_sleep.ns (Int64.of_float (s *. 1e9))) }
     in
-    mem "boot";
+    mem_line "boot";
     let* client = Tor.Client.create net in
-    mem "bootstrapped";
+    client_ref := Some client;
+    mem_line "bootstrapped";
     (* test hook: force a consensus refresh 25 s in, to measure its peak *)
     Lwt.async (fun () ->
         let* () = Mirage_sleep.ns (Duration.of_sec 25) in
-        mem "pre-refresh";
+        mem_line "pre-refresh";
         let* () = Tor.Client.refresh client in
-        mem "refreshed";
+        mem_line "refreshed";
         Lwt.return_unit);
     Lwt.async (fun () ->
-        let rec tick () = let* () = Mirage_sleep.ns (Duration.of_sec 15) in mem "tick"; tick () in tick ());
+        let rec tick () = let* () = Mirage_sleep.ns (Duration.of_sec 15) in mem_line "tick"; Log.info (fun m -> m "%s" (B.line mem)); tick () in tick ());
     T.listen tcp ~port:Socks.port (fun flow ->
         let read () = let* r = T.read flow in match r with Ok (`Data b) -> Lwt.return_some b | _ -> Lwt.return_none in
         let write s = let* _ = T.write flow (Cstruct.of_string s) in Lwt.return_unit in
         Lwt.catch
           (fun () ->
+            (* new connections refused while memory is critical, as Term.admit_syn does *)
+            let* () = if B.check mem = B.Critical then Lwt.fail_with "memory is short" else Lwt.return_unit in
             let* auth, host, port, leftover = Socks.handshake ~read ~write in
             let* s = Tor.Client.connect client ~isolation:auth ~host ~port () in
             let* () = write Socks.reply_ok in
             let* () = if leftover <> "" then Tor.Circuit.write s leftover else Lwt.return_unit in
-            let* () = splice flow s in
-            mem "stream-done"; Lwt.return_unit)
+            let* () = splice mem flow s in
+            mem_line "stream-done"; Lwt.return_unit)
           (fun e ->
             Log.warn (fun m -> m "socks: %s" (Printexc.to_string e));
             let* () = write Socks.reply_fail in

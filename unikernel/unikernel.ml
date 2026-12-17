@@ -83,8 +83,46 @@ let rec watch_tor qrexec ~current ~last =
    | None -> ());
   watch_tor qrexec ~current ~last:now
 
+(* ---- memory: the budget (Tor.Membudget, Memory_pressure) ---- *)
+
+module B = Tor.Membudget
+
+let kb n = n / 1024
+
+(* One line a minute on the console: what holds memory. *)
+let mem_line mem holder clients tor =
+  let g = Uplink.gate in
+  let cheld, cdropped = Clients.inflight clients in
+  let tor_part =
+    match Lwt.state tor with
+    | Lwt.Return c ->
+        let descs, hcircs = Tor.Client.n_onion c in
+        Printf.sprintf "circuits=%d streams=%d onion-descs=%d onion-circs=%d" (Tor.Client.n_circuits c) (Tor.Client.n_streams c)
+          descs hcircs
+    | _ -> "circuits=- streams=- onion-descs=- onion-circs=-"
+  in
+  Printf.sprintf
+    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d flows=%d/%d %s queued-for-clients=%dKB/%dKB"
+    (B.line mem) (kb (Memory_pressure.malloc_used ())) (kb g.held) g.frames (kb g.peak) (kb g.limit) g.dropped (kb cheld)
+    cdropped (Uplink.n_flows holder) (Clients.n_flows clients) tor_part (kb !Tor.Circuit.queued_total)
+    (kb !Tor.Circuit.max_queued)
+
+(* For liteqube.TorStatus, after everything else on the line *)
+let mem_status mem clients =
+  let _, cdropped = Clients.inflight clients in
+  Printf.sprintf "%s frames-dropped=%d" (B.status mem) (Uplink.gate.dropped + cdropped)
+
 let start () =
   Lwt.async_exception_hook := on_async_exception;
+  (* first, before anything allocates much: the budget, the GC's pacing and
+     the bounds that follow from the arena *)
+  let mem = Memory_pressure.init () in
+  let full_queued = B.queued_budget mem.arena and full_gate = B.inflight_budget mem.arena in
+  Tor.Circuit.max_queued := full_queued;
+  Uplink.window := B.uplink_window mem.arena;
+  Uplink.gate.limit <- full_gate;
+  Uplink.on_bytes := B.tick mem;
+  Tor.Client.memory_short := (fun () -> mem.level <> B.Normal);
   (* the console is read in dom0 and a console write blocks the VM: every
      source is rate limited, and the libraries' per-packet chatter is off
      (dns warns once per truncated query, tcpip notes every timed-out
@@ -114,6 +152,22 @@ let start () =
   let on_uplink_change () =
     match Lwt.state tor with Lwt.Return client -> Tor.Client.uplink_changed client | _ -> ()
   in
+  (* Shedding (Membudget.check, once per level entered): queued stream data
+     cut to half (high) or a quarter (critical) of its budget, the oldest
+     waits first; the uplink's frames in flight to half; idle circuits
+     closed. New connections are refused while critical (Term.admit_syn).
+     Never the guard's channel, nor the consensus. *)
+  mem.on_level <-
+    (fun lvl ->
+      let q, g = match lvl with B.Normal -> (full_queued, full_gate) | B.High -> (full_queued / 2, full_gate / 2) | B.Critical -> (full_queued / 4, full_gate / 2) in
+      Tor.Circuit.max_queued := q;
+      Tor.Circuit.shed_to q;
+      Uplink.gate.limit <- g;
+      match lvl, Lwt.state tor with
+      | (B.High | B.Critical), Lwt.Return c ->
+          let n = Tor.Client.shed_idle c in
+          Log.warn (fun f -> f "memory %s: %d idle circuits closed; queued stream data now at most %d KB" (B.level_name lvl) n (kb q))
+      | _ -> ());
   let uplink_listener = Uplink.serve holder qubesDB ~on_change:on_uplink_change (config, uplink) in
   let current_tor () =
     match Lwt.state tor with
@@ -126,7 +180,13 @@ let start () =
     (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Lwt.async (fun () -> signal_tor qrexec n) | None -> ());
   let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~tor in
   let* () = Dao.set_iptables_error qubesDB "" in
-  Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients);
+  Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients ^ " " ^ mem_status mem clients);
+  (* the budget looked at every second (and on the data path, every 256 KB
+     of frames), and a line of figures every minute *)
+  let rec every n k f = let* () = Mirage_sleep.ns (Duration.of_sec n) in f k; every n (k + 1) f in
+  Lwt.async (fun () -> every 1 0 (fun _ -> ignore (B.check mem)));
+  Log.info (fun f -> f "%s" (mem_line mem holder clients tor));
+  Lwt.async (fun () -> every 60 0 (fun _ -> Log.info (fun f -> f "%s" (mem_line mem holder clients tor))));
   (* Retries back off from 30 s to 30 minutes: a wrong clock or a dead
      uplink should not mean a full consensus download every minute. *)
   let rec boot n =
@@ -136,17 +196,18 @@ let start () =
         let delay = min 1800 (30 * (1 lsl min 6 (n - 1))) in
         let why = printable (Printexc.to_string e) in
         Log.warn (fun f -> f "Tor bootstrap failed (%s); next try in %d s" why delay);
-        Command.status := (fun () -> Printf.sprintf "bootstrap failed (%s), retrying; %s" why (Clients.status clients));
+        Command.status := (fun () -> Printf.sprintf "bootstrap failed (%s), retrying; %s %s" why (Clients.status clients) (mem_status mem clients));
         let* () = Mirage_sleep.ns (Duration.of_sec delay) in
         boot (n + 1))
   in
   Lwt.async (fun () ->
       let* client = boot 1 in
       Log.info (fun f -> f "Tor ready: %s" (Tor.Client.status client));
-      Command.status := (fun () -> Tor.Client.status client ^ " " ^ Clients.status clients);
+      (* the memory fields go last: lq-mirage-tor.sh pin-guard reads
+         "ready guard=FP " at the start *)
+      Command.status := (fun () -> Tor.Client.status client ^ " " ^ Clients.status clients ^ " " ^ mem_status mem clients);
       Lwt.wakeup tor_ready client;
       Lwt.async (fun () -> Tor.Client.janitor client);
       Tor.Client.refresher client);
-  Memory_pressure.init ();
   let* () = Lwt.choose [ agent_listener; uplink_listener; Clients.watch clients; shutdown_rq ] in
   Mirage_sleep.ns (Duration.of_sec 1)

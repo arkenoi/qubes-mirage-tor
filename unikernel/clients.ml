@@ -53,6 +53,7 @@ type client = {
   mac : Macaddr.t;
   eth : ClientEth.t;
   name : string;
+  gate : Tor.Membudget.Gate.t; (* its frames in flight (see add_client) *)
 }
 
 let send_ipv4 client fill =
@@ -77,6 +78,12 @@ type t = {
 let status t =
   Printf.sprintf "clients=%d open-streams=%d open-flows=%d mapped-names=%d" (Ipaddr.V4.Map.cardinal t.clients)
     t.ctx.n_streams t.ctx.n_flows (Term.Automap.length t.ctx.automap)
+
+let n_flows t = t.ctx.n_flows
+
+(* frames of all clients in flight: bytes charged, frames dropped at the gate *)
+let inflight t =
+  Ipaddr.V4.Map.fold (fun _ c (held, dropped) -> (held + c.gate.Tor.Membudget.Gate.held, dropped + c.gate.dropped)) t.clients (0, 0)
 
 let tcp_input t ~src ~dst seg =
   Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx ~cli:src) t.tcp t.listening ~on_flow:(Term.on_flow t.ctx) ~src ~dst seg
@@ -144,7 +151,13 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
   let* eth = ClientEth.connect backend in
   if !gone then Lwt.return_unit
   else begin
-    let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip } in
+    (* Each frame gets a thread of its own (see the top of this file), and
+       a thread that waits in the TCP stack holds its segment: a client that
+       keeps sending while it takes nothing back (its receive ring never
+       refilled, so every reply waits) would pile them up without end. The
+       gate turns its frames away past its budget, as a NIC would. *)
+    let gate = Tor.Membudget.(Gate.create (client_inflight_budget (Memory_pressure.get ()).arena)) in
+    let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate } in
     t.clients <- Ipaddr.V4.Map.add ip client t.clients;
     Term.new_client t.ctx ip;
     added := Some client;
@@ -181,7 +194,12 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
            (fun () ->
              let* _ =
                Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
-                   Lwt.async (fun () -> on_frame frame);
+                   let n = Cstruct.length frame in
+                   Tor.Membudget.tick (Memory_pressure.get ()) n;
+                   if not (Tor.Membudget.Gate.run gate n (fun () -> on_frame frame)) && gate.dropped = 1 then
+                     Log.warn (fun f ->
+                         f "%s: frames in flight past the client's budget (%d KB): dropped (logged once; counted in the memory line)"
+                           client.name (gate.limit / 1024));
                    Lwt.return_unit)
              in
              Lwt.return_unit)

@@ -29,7 +29,14 @@
      segment corrupted upstream of the netvm (one that no NIC and no GRO
      checked) costs at worst the TLS connection it is in, never its data.
      Behind a mirage firewall (fw-net) every TCP checksum is complete: its
-     NAT recomputes it. *)
+     NAT recomputes it.
+   - Fragments are dropped. Tor's TCP to relays never needs them (Linux
+     relays set DF; fw-net and Linux netvms reassemble before they forward),
+     and mirage-tcpip's reassembly cache charges a fragment only its payload:
+     a 1-byte fragment keeps its frame and about 0.46 KB of bookkeeping
+     (40,000 kept 18 MB, unix/regress mem_fragments), and the 256 KB cache
+     takes 262,144 of them, over 100 MB. Linux charges the real buffer size
+     (ipfrag_high_thresh, 4 MB). *)
 
 let ethernet = 14
 let max_ipv4 = 65535
@@ -55,6 +62,7 @@ let check frame =
       let ihl = (vihl land 0x0f) * 4 and len = Cstruct.BE.get_uint16 ip 2 in
       if vihl lsr 4 <> 4 || ihl < 20 || len < ihl || len > Cstruct.length ip then Drop "IPv4 header malformed"
       else if Tcpip_checksum.ones_complement (Cstruct.sub ip 0 ihl) <> 0 then Drop "IPv4 header checksum wrong"
+      else if Cstruct.BE.get_uint16 ip 6 land 0x3fff <> 0 then Drop "IPv4 fragment"
       else if Cstruct.length ip - len > slack then Pass (Cstruct.sub_copy frame 0 (ethernet + len))
       else Pass frame
 
