@@ -5485,6 +5485,100 @@ let versions_big () =
   check "versions_big" (alloc < 384. *. 1024. && contains res "no common link protocol")
     "a VERSIONS cell of 65,534 bytes offering no version we speak: %.0f KB allocated for the exchange (%s)" (alloc /. 1024.) res
 
+(* F11: SENDMEs are sent for what was delivered, and owed only once
+   written. The window used to be credited back as each SENDME was
+   spawned (one Lwt.async each), so neither window could ever run out: an
+   exit (or a last hop) flooding DATA, while a guard in league with it
+   read our cells at a drip, piled up SENDMEs without end (one per 100
+   cells for the circuit, per 50 for a stream). Now a SENDME is credited
+   when it is encoded, at most the window's worth (10) are pending, the
+   windows are enforced, and DATA on stream 0, or more DATA to streams
+   that are not ours than they could still be owed, kills the circuit.
+   What the client sent shows how many were pending: each one is written
+   in the end, at one cell a second (at most 10 pending, and those written
+   before the circuit is killed). *)
+let sendme_unknown_flood () =
+  let drip () = Mock.sleep 1. in
+  (* the circuit: 20,000 DATA cells to a stream that was never opened *)
+  let flow, r = Mock.mk_link ~gate:drip () in
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+  Mock.flood r ~circ:c.id ~stream:77 20_000;
+  run_wait 400.;
+  let why1 = Option.value ~default:"alive" c.dead in
+  (* a stream that is read as fast as cells come, and an exit that sends
+     past the stream's window *)
+  let flow2, r2 = Mock.mk_link ~gate:drip () in
+  let c2 = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow2)) in
+  let s = Lwt_main.run (T.Circuit.begin_dir c2) in
+  let rec drain n = Lwt.catch (fun () -> let* d = T.Circuit.read s in match d with Some _ -> drain (n + 1) | None -> Lwt.return n) (fun _ -> Lwt.return n) in
+  let reader = drain 0 in
+  Mock.flood r2 ~circ:c2.id ~stream:s.sid 20_000;
+  run_wait 800.;
+  let why2 = Option.value ~default:"alive" c2.dead in
+  let read = match Lwt.state reader with Lwt.Return n -> n | _ -> -1 in
+  check "sendme_unknown_flood"
+    (r.circ_sendmes <= 20 && why1 <> "alive" && r2.circ_sendmes <= 20 && r2.stream_sendmes <= 20 && why2 <> "alive")
+    "20,000 DATA cells to an unknown stream, our cells read one a second: %d circuit SENDMEs sent, circuit %s; 20,000 to an open stream read at once (%d cells read): %d circuit and %d stream SENDMEs sent, circuit %s"
+    r.circ_sendmes why1 read r2.circ_sendmes r2.stream_sendmes why2
+
+(* The honest side of F11: an exit that keeps to its windows, a download
+   of 8 MB on three streams of one circuit (so the circuit window, 1000
+   cells, is the one that runs out) through a 5 s stall of our writes. The
+   SENDMEs owed pile up during the stall and go once it ends: killing a
+   circuit past 10 pending (the first proposed rule) would have ended
+   this one. Every circuit SENDME must carry the digest of its 100th
+   cell. Then three streams closed unread, each with its 500 cells on the
+   way: the circuit takes them, as they were owed. *)
+let sendme_honest () =
+  let stall_until = ref 0. in
+  let gate () = let d = !stall_until -. Mock.now () in if d > 0. then Mock.sleep d else Lwt.return_unit in
+  let flow, r = Mock.mk_link ~gate () in
+  r.windowed <- true;
+  let per = (8 lsl 20) / 3 in
+  r.fill <- (per / 498) + 1;
+  r.fill_end <- true;
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  (* the stall: 5 s from the first MB received *)
+  let total = ref 0 and stalled = ref false in
+  let rec drain s n =
+    let* d = T.Circuit.read s in
+    match d with
+    | Some d ->
+        total := !total + String.length d;
+        if !total > 1 lsl 20 && not !stalled then (stalled := true; stall_until := Mock.now () +. 5.);
+        drain s (n + String.length d)
+    | None -> Lwt.return n
+  in
+  let open_one () = T.Client.connect t ~isolation:"h/1" ~host:"example.com" ~port:80 () in
+  let t0 = Mock.now () in
+  let got =
+    Lwt_main.run
+      (Lwt.pick
+         [ Lwt_list.map_p (fun () -> Lwt.catch (fun () -> let* s = open_one () in drain s 0) (fun e -> prerr_endline (Printexc.to_string e); Lwt.return (-1))) [ (); (); () ];
+           (let* () = Mock.sleep 120. in Lwt.return []) ])
+  in
+  let took = Mock.now () -. t0 in
+  let circs = Hashtbl.fold (fun _ ps acc -> ps @ acc) t.pool [] in
+  let circ = match circs with p :: _ -> Some p.T.Client.circ | [] -> None in
+  let alive () = match circ with Some c -> T.Circuit.alive c | None -> false in
+  let alive1 = alive () in
+  (* streams closed with their 500 cells on the way *)
+  r.windowed <- false;
+  r.fill <- 500;
+  r.fill_end <- false;
+  let closed = Lwt_main.run (Lwt_list.map_s (fun () -> outcome (let* s = open_one () in T.Circuit.close s)) [ (); (); () ]) in
+  run_wait 2.;
+  let alive2 = alive () in
+  r.fill <- 100;
+  r.fill_end <- true;
+  let after = Lwt_main.run (Lwt.pick [ outcome (let* s = open_one () in drain s 0); (let* () = Mock.sleep 60. in Lwt.return "no end") ]) in
+  check "sendme_honest"
+    (List.length got = 3 && List.for_all (fun n -> n = ((per / 498) + 1) * 498) got && List.length circs = 1 && alive1
+    && r.sendme_bad = 0 && r.circ_sendmes >= 3 * ((per / 498) + 1) / 100 - 3 && alive2 && after = "ok")
+    "8 MB on three streams of one circuit (%d circuits), a 5 s stall of our writes: %s bytes in %.0f s, circuit alive %b; %d circuit SENDMEs (%d with a wrong digest), %d stream SENDMEs; three streams closed with 500 cells each on the way (%s): circuit alive %b; another stream then: %s"
+    (List.length circs) (String.concat "/" (List.map string_of_int got)) took alive1 r.circ_sendmes r.sendme_bad r.stream_sendmes
+    (tally closed) alive2 after
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5528,6 +5622,7 @@ let tests =
     ("mem_window", 1., mem_window); ("mem_ims", 1., mem_ims); ("mem_netdoc", 1., mem_netdoc); ("mem_queued", 1., mem_queued);
     ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak);
     ("dir_sig_spaces", 1., dir_sig_spaces); ("dir_sig_longobj", 1., dir_sig_longobj); ("versions_big", 1., versions_big);
+    ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
