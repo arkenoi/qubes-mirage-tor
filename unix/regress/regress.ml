@@ -5579,6 +5579,37 @@ let sendme_honest () =
     (List.length circs) (String.concat "/" (List.map string_of_int got)) took alive1 r.circ_sendmes r.sendme_bad r.stream_sendmes
     (tally closed) alive2 after
 
+(* TR07, measured once SENDMEs are counted (F11): what waits on a channel
+   whose guard takes one cell a second, for 300 s, with four downloads on
+   two circuits, four uploads of 1 MB, and an exit flooding a third
+   circuit. Every writer waits for its own cell and SENDMEs are pending
+   only while owed, so the waiters stay at a few per stream and circuit,
+   far under the 1,024 a cap on the channel would have allowed: no cap *)
+let drip_guard () =
+  let flow, r = Mock.mk_link ~gate:(fun () -> Mock.sleep 1.) () in
+  r.windowed <- true;
+  r.fill <- 4000;
+  r.fill_end <- true;
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let rec drain s = let* d = T.Circuit.read s in match d with Some _ -> drain s | None -> Lwt.return_unit in
+  let peak = ref 0 in
+  let rec sample () = peak := max !peak !T.Channel.sends_pending; let* () = Mock.sleep 0.5 in sample () in
+  Lwt.async sample;
+  let job iso i =
+    Lwt.catch
+      (fun () ->
+        let* s = T.Client.connect t ~isolation:iso ~host:"example.com" ~port:(80 + i) () in
+        if i mod 2 = 0 then drain s else T.Circuit.write s (String.make (1 lsl 20) 'u'))
+      (fun _ -> Lwt.return_unit)
+  in
+  List.iter (fun i -> Lwt.async (fun () -> job (if i < 4 then "d/1" else "d/2") i)) (List.init 8 Fun.id);
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net (match t.guard_chan with Some c -> c | None -> assert false)) in
+  Mock.flood r ~circ:c.id ~stream:9 5000;
+  run_wait 300.;
+  check "drip_guard" (!peak <= 200)
+    "a guard that takes one cell a second for 300 s; four downloads, four uploads and a flooding exit: at most %d cells waited for the channel (%d circuit and %d stream SENDMEs written; the flooded circuit %s)"
+    !peak r.circ_sendmes r.stream_sendmes (Option.value ~default:"alive" c.dead)
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5622,7 +5653,7 @@ let tests =
     ("mem_window", 1., mem_window); ("mem_ims", 1., mem_ims); ("mem_netdoc", 1., mem_netdoc); ("mem_queued", 1., mem_queued);
     ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak);
     ("dir_sig_spaces", 1., dir_sig_spaces); ("dir_sig_longobj", 1., dir_sig_longobj); ("versions_big", 1., versions_big);
-    ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest);
+    ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., drip_guard);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
