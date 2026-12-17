@@ -11,7 +11,42 @@ diff -ruN a/lib/engine.ml b/lib/engine.ml
    }
    in
    {
-@@ -350,12 +353,38 @@
+@@ -277,16 +280,25 @@
+     Ok (Some ctx', msg, ty)
+ 
+ (* party time *)
+-let rec separate_records : string -> ((tls_hdr * string) list * string, failure) result
++(* PATCH (qubes-mirage-tor): by offset. Each record split off copied the
++   rest of the buffer twice (Reader.parse_record's split_str), and the
++   recursion went a frame deeper per record: one read of many small records
++   cost its length times their count (128 KB of empty records: 3.3 GB
++   allocated).
++   bound: the records of one read (a TCP read, a segment at most) *)
++let separate_records : string -> ((tls_hdr * string) list * string, failure) result
+ = fun buf ->
+-  match Reader.parse_record buf with
+-  | Ok (`Fragment b) -> Ok ([], b)
+-  | Ok (`Record (packet, fragment)) ->
+-    let* tl, frag = separate_records fragment in
+-    Ok (packet :: tl, frag)
+-  | Error e ->
+-    Tracing.cs ~tag:"buf-in" buf ;
+-    Error (`Fatal e)
++  let rec go off acc =
++    match Reader.parse_record_at buf off with
++    | Ok (`Fragment off) ->
++      let rest = if off = 0 then buf else String.sub buf off (String.length buf - off) in
++      Ok (List.rev acc, rest)
++    | Ok (`Record (packet, off)) -> go off (packet :: acc)
++    | Error e ->
++      Tracing.cs ~tag:"buf-in" buf ;
++      Error (`Fatal e)
++  in
++  go 0 []
+ 
+ let encrypt_records encryptor version records =
+   let rec crypt st acc = function
+@@ -350,12 +362,38 @@
    | Server13 (AwaitClientCertificate13 _) | Server13 (AwaitClientCertificateVerify13 _) -> true
    | _ -> false
  
@@ -56,7 +91,7 @@ diff -ruN a/lib/engine.ml b/lib/engine.ml
  
  let handle_change_cipher_spec = function
    | Client cs -> Handshake_client.handle_change_cipher_spec cs
-@@ -404,8 +433,32 @@
+@@ -404,8 +442,32 @@
       Ok (hs, items, None, false)
  
    | Packet.HANDSHAKE ->
@@ -91,7 +126,53 @@ diff -ruN a/lib/engine.ml b/lib/engine.ml
       let* hs, items =
         List.fold_left (fun acc raw ->
             let* hs, items = acc in
-@@ -589,6 +642,9 @@
+@@ -478,12 +540,6 @@
+   let state' = { state with handshake ; encryptor ; decryptor ; read_closed } in
+   Ok (state', encs, data)
+ 
+-let maybe_app a b = match a, b with
+-  | Some x, Some y -> Some (x ^ y)
+-  | Some x, None   -> Some x
+-  | None  , Some y -> Some y
+-  | None  , None   -> None
+-
+ let assemble_records (version : tls_version) rs =
+   let version = match version with `TLS_1_3 -> `TLS_1_2 | x -> x in
+   String.concat "" (List.map (Writer.assemble_hdr version) rs)
+@@ -492,16 +548,27 @@
+ let handle_tls state buf =
+   Tracing.cs ~tag:"wire-in" buf ;
+ 
+-  let rec handle_records st = function
+-    | []    -> Ok (st, [], None)
++  (* PATCH (qubes-mirage-tor): a loop, what to send and the data kept in
++     lists, newest first, joined once: the data of each record was joined
++     to that of all the records after it ([maybe_app], recursion first),
++     the length of the read times the count of its records.
++     bound: the records of one read *)
++  let rec handle_records st outs datas = function
++    | []    ->
++      let data = match datas with
++        | [] -> None
++        | [ d ] -> Some d
++        | ds -> Some (String.concat "" (List.rev ds))
++      in
++      Ok (st, List.concat (List.rev outs), data)
+     | r::rs ->
+       let* st, raw_rs, data = handle_raw_record st r in
+-      let* st', raw_rs', data' = handle_records st rs in
+-      Ok (st', raw_rs @ raw_rs', maybe_app data data')
++      let datas = match data with Some d -> d :: datas | None -> datas in
++      handle_records st (raw_rs :: outs) datas rs
+   in
+   match
+     let* in_records, fragment = separate_records (state.fragment ^ buf) in
+-    let* state', out_records, data = handle_records state in_records in
++    let* state', out_records, data = handle_records state [] [] in_records in
+     let version = state'.handshake.protocol_version in
+     let resp = match out_records with
+       | [] -> None
+@@ -589,6 +656,9 @@
          | _ -> None )
      | _ -> None
  
@@ -176,7 +257,55 @@ diff -ruN a/lib/handshake_server13.ml b/lib/handshake_server13.ml
 diff -ruN a/lib/reader.ml b/lib/reader.ml
 --- a/lib/reader.ml
 +++ b/lib/reader.ml
-@@ -549,45 +549,68 @@
+@@ -45,20 +45,23 @@
+ 
+ let parse_any_version = catch parse_any_version_exn
+ 
+-let parse_record buf =
+-  if String.length buf < 5 then
+-    Ok (`Fragment buf)
++(* PATCH (qubes-mirage-tor): the record at [off] of [buf], and the offset
++   after it, or [`Fragment off] when what is left is not a whole record:
++   only the record's payload is copied (Engine.separate_records) *)
++let parse_record_at buf off =
++  if String.length buf - off < 5 then
++    Ok (`Fragment off)
+   else
+-    let typ = String.get_uint8 buf 0
+-    and version = parse_version_int (shift buf 1)
++    let typ = String.get_uint8 buf off
++    and version = (String.get_uint8 buf (off + 1), String.get_uint8 buf (off + 2))
+     in
+-    match String.get_uint16_be buf 3 with
++    match String.get_uint16_be buf (off + 3) with
+     | x when x > (1 lsl 14 + 2048) ->
+       (* 2 ^ 14 + 2048 for TLSCiphertext
+          2 ^ 14 + 1024 for TLSCompressed
+          2 ^ 14 for TLSPlaintext *)
+       Error (`Record_overflow x)
+-    | x when 5 + x > String.length buf -> Ok (`Fragment buf)
++    | x when off + 5 + x > String.length buf -> Ok (`Fragment off)
+     | x ->
+       match
+         tls_any_version_of_pair version,
+@@ -67,8 +70,14 @@
+       | None, _ -> Error (`Protocol_version (`Unknown_record version))
+       | _, None -> Error (`Unexpected (`Content_type typ))
+       | Some version, Some content_type ->
+-        let payload, rest = split_str ~start:5 buf x in
+-        Ok (`Record (({ content_type ; version }, payload), rest))
++        let payload = String.sub buf (off + 5) x in
++        Ok (`Record (({ content_type ; version }, payload), off + 5 + x))
++
++let parse_record buf =
++  match parse_record_at buf 0 with
++  | Ok (`Fragment _) -> Ok (`Fragment buf)
++  | Ok (`Record (r, off)) -> Ok (`Record (r, String.sub buf off (String.length buf - off)))
++  | Error e -> Error e
+ 
+ let validate_alert (lvl, typ) =
+   let open Packet in
+@@ -549,45 +558,68 @@
      ServerHello { server_version ; server_random ; sessionid ; ciphersuite ; extensions }
    end
  
@@ -273,6 +402,26 @@ diff -ruN a/lib/reader.ml b/lib/reader.ml
 +    (context, certs)
  
  let parse_certificates_1_3 = catch @@ parse_certificates_1_3_exn
+ 
+diff -ruN a/lib/reader.mli b/lib/reader.mli
+--- a/lib/reader.mli
++++ b/lib/reader.mli
+@@ -8,6 +8,16 @@
+       | `Protocol_version of [> `Unknown_record of int * int ]
+       | `Record_overflow of int ]) result
+ 
++(** PATCH (qubes-mirage-tor): [parse_record] at an offset, copying only the
++    record's payload: the record and the offset after it, or [`Fragment
++    off] when what is left from [off] is not a whole record. *)
++val parse_record_at   : string -> int ->
++  ([ `Record of (Core.tls_hdr * string) * int
++   | `Fragment of int
++   ], [> `Unexpected of [> `Content_type of int ]
++      | `Protocol_version of [> `Unknown_record of int * int ]
++      | `Record_overflow of int ]) result
++
+ val parse_handshake_frame : string -> (string option * string)
+ val parse_handshake : string -> (Core.tls_handshake, [> `Decode of string ]) result
  
 diff -ruN a/lib/state.ml b/lib/state.ml
 --- a/lib/state.ml
