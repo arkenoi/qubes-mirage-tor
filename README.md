@@ -646,9 +646,9 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   bounded time, from 4 MB hostile inputs. Each rule group (certs, outer
   layer, superencrypted layer, inner layer, introduction points, link
   specifiers, size cap, NUL handling, the fetch's framing), reverted alone
-  in a scratch copy, fails at least one check (32 reversions, and 12 more
-  for the fetch's 10 MiB cap and status line and the escaping of HSDir
-  text). The tokenizer's annotation check is `derived:`: C's test has an
+  in a scratch copy, fails at least one check (32 reversions; then 9 new
+  ones for the fetch's 10 MiB cap, its status line and the escaping of
+  HSDir text, with 3 earlier ones repeated, all caught). The tokenizer's annotation check is `derived:`: C's test has an
   `A01` rule for the line, which our tables cannot hold. The ten
   intro-point checks that paired C's auth-key and enc-key-cert fixtures
   (two signers) in an inner layer without `create2-formats` now use
@@ -708,7 +708,7 @@ Evidence, 2026-12-16 and 17, from this AppVM:
     after the fetch's framing became Client.Desc_reply (c58b88e), 00:53 UTC: the same 14
                                    descriptors fetched and decoded again, the onion GET again
                                    HTTP 200, 25,724 bytes
-    after the 10 MiB cap and parse_http_response (ef10160), 02:04 UTC: the same 14
+    after the 10 MiB cap, parse_http_response and the escaping (bd0af7f), 02:04 UTC: the same 14
                                    descriptors fetched and decoded again (same counts), the
                                    onion GET HTTP 200, 25,724 bytes; the corpus again all 216
                                    as before
