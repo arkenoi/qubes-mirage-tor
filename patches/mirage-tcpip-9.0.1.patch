@@ -274,7 +274,7 @@ diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 diff -ruN a/src/tcp/keepalive.ml b/src/tcp/keepalive.ml
 --- a/src/tcp/keepalive.ml
 +++ b/src/tcp/keepalive.ml
-@@ -55,11 +55,13 @@
+@@ -55,16 +55,21 @@
    mutable state: state;
    mutable timer: unit Lwt.t;
    mutable start: int64;
@@ -288,7 +288,16 @@ diff -ruN a/src/tcp/keepalive.ml b/src/tcp/keepalive.ml
    let ns = Int64.sub (Mirage_mtime.elapsed_ns ()) t.start in
    match next ~configuration:t.configuration ~ns t.state with
    | `Wait ns, state ->
-@@ -78,13 +80,21 @@
++    let start = t.start in
+     Mirage_sleep.ns ns >>= fun () ->
+-    t.state <- state;
++    (* PATCH: a refresh while we slept (no new timer: see [refresh]) set
++       the state afresh; keep it *)
++    if t.start = start then t.state <- state;
+     restart t
+   | `SendProbe, state ->
+     t.callback `SendProbe >>= fun () ->
+@@ -78,13 +83,27 @@
    let state = alive in
    let timer = Lwt.return_unit in
    let start = Mirage_mtime.elapsed_ns () in
@@ -297,12 +306,20 @@ diff -ruN a/src/tcp/keepalive.ml b/src/tcp/keepalive.ml
    t.timer <- restart t;
    t
  
++(* PATCH: no new timer per segment. [refresh] is called for every segment
++   the connection receives; it cancelled the timer and started another,
++   and a cancelled sleep stays queued until it would have fired (mirage-xen
++   and Lwt_unix alike): about 340 bytes per segment for [after] (5 minutes
++   for qubes-mirage-tor's clients), whoever sent them. Now it only moves
++   the start: the timer that sleeps wakes when it was due, finds the
++   connection alive since, and sleeps for what remains. *)
  let refresh t =
 +  if not t.stopped then begin
    t.start <- Mirage_mtime.elapsed_ns ();
    t.state <- alive;
-   Lwt.cancel t.timer;
-   t.timer <- restart t
+-  Lwt.cancel t.timer;
+-  t.timer <- restart t
++  if not (Lwt.is_sleeping t.timer) then t.timer <- restart t
 +  end
 +
 +(* PATCH: stop for good, so the timer no longer keeps a closed connection
@@ -441,7 +458,19 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
  
    let pp fmt t =
      let pp_v fmt seg =
-@@ -142,11 +234,40 @@
+@@ -133,7 +225,10 @@
+ 
+   let send_challenge_ack q =
+     (* TODO:  rfc5961 ACK Throttling *)
+-    ACK.pushack q.ack Sequence.zero
++    (* PATCH: one on its way at a time (push_ack), not a thread per segment
++       waiting on the ACK thread *)
++    push_ack q;
++    Lwt.return_unit
+ 
+   (* Given an input segment, the window information, and a receive
+      queue, update the window, extract any ready segments into the
+@@ -142,11 +237,40 @@
      match check_valid_segment q seg with
      | `Ok ->
        let force_ack = ref false in
@@ -484,7 +513,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
            | (-1) ->
              (* Sequence number is in the past, probably an overlapping
                 segment. Drop it for now, but TODO segment
-@@ -167,6 +288,10 @@
+@@ -167,6 +291,10 @@
            | _ -> assert false
          ) segs (S.empty, S.empty) in
        q.segs <- waiting;
@@ -495,7 +524,23 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        (* If the segment has an ACK, tell the transmit side *)
        let tx_ack =
          if seg.header.ack && (Sequence.geq seg.header.ack_number (Window.ack_seq q.wnd)) then begin
-@@ -195,14 +320,25 @@
+@@ -178,7 +306,14 @@
+               (not data_in_flight && win_has_changed)) then begin
+             Window.set_ack_serviced q.wnd false;
+             Window.set_ack_seq_win q.wnd seg.header.ack_number seg.header.window;
+-            Lwt_mvar.put q.tx_ack ((Window.ack_seq q.wnd), (Window.ack_win q.wnd))
++            (* PATCH: one ACK waits for the transmit side at a time; it
++               reads the window when it is taken, so later ones fold into
++               it. A put per segment parked each segment's thread here
++               while the transmit side was busy (a client whose output
++               stalled: one thread per segment it sent). *)
++            if Lwt_mvar.is_empty q.tx_ack then
++              Lwt_mvar.put q.tx_ack ((Window.ack_seq q.wnd), (Window.ack_win q.wnd))
++            else Lwt.return_unit
+           end else begin
+             Window.set_ack_seq_win q.wnd seg.header.ack_number seg.header.window;
+             Lwt.return_unit
+@@ -195,14 +330,25 @@
          let elems = List.rev elems_r in
          let w = if !force_ack || Sequence.(gt winadv zero)
            then Some winadv else None in
@@ -529,7 +574,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        in
        tx_ack <&> urx_inform
      | `ChallengeAck ->
-@@ -212,7 +348,7 @@
+@@ -212,11 +358,13 @@
      | `Reset ->
        State.tick q.state State.Recv_rst;
        (* Abandon our current segments *)
@@ -538,7 +583,51 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        (* Signal TX side *)
        let txalert ack_svcd =
          if not ack_svcd then Lwt.return_unit
-@@ -416,6 +552,15 @@
+-        else Lwt_mvar.put q.tx_ack (Window.ack_seq q.wnd, Window.ack_win q.wnd)
++        else if Lwt_mvar.is_empty q.tx_ack then (* PATCH: one at a time, as above *)
++          Lwt_mvar.put q.tx_ack (Window.ack_seq q.wnd, Window.ack_win q.wnd)
++        else Lwt.return_unit
+       in
+       txalert (Window.ack_serviced q.wnd) >>= fun () ->
+       (* Use the fin path to inform the application of end of stream *)
+@@ -265,6 +413,7 @@
+     tx_wnd_update: int Lwt_mvar.t; (* Received updates to the transmit window *)
+     rexmit_timer: Tcptimer.t;      (* Retransmission timer for this connection *)
+     mutable dup_acks: int;         (* dup ack count for re-xmits *)
++    mutable rexmitting: bool;      (* PATCH: a fast retransmission is on its way *)
+   }
+ 
+   type t = T: ('a, 'b) q -> t
+@@ -366,10 +515,18 @@
+             let { wnd; _ } = q in
+             let flags=rexmit_seg.flags in
+             let options=[] in (* TODO: put the right options *)
+-            Lwt.async (fun () ->
+-                q.xmit ~flags ~wnd ~options ~seq rexmit_seg.data
+-                (* TODO should this return value really be ignored? *)
+-                >|= fun (_: ('a,'b) result) -> () );
++            (* PATCH: at most one on its way: each partial ACK in fast
++               recovery started one, and with the peer's output stalled
++               every one of them waited, outside any bound *)
++            if not q.rexmitting then begin
++              q.rexmitting <- true;
++              Lwt.async (fun () ->
++                  Lwt.finalize (fun () ->
++                      q.xmit ~flags ~wnd ~options ~seq rexmit_seg.data
++                      (* TODO should this return value really be ignored? *)
++                      >|= fun (_: ('a,'b) result) -> () )
++                    (fun () -> q.rexmitting <- false; Lwt.return_unit))
++            end;
+             Lwt.return_unit
+           end else
+             Lwt.return_unit
+@@ -411,11 +568,20 @@
+     let rexmit_timer = Tcptimer.t ~period_ns ~expire in
+     let q =
+       { xmit; wnd; state; rx_ack; segs; tx_wnd_update;
+-        rexmit_timer; dup_acks }
++        rexmit_timer; dup_acks; rexmitting = false }
+     in
      let t = rto_t q tx_ack in
      T q, t
  

@@ -4446,6 +4446,10 @@ let gate_leak () =
       Term.tcp_input ~admit:(fun () -> true) t.tcp t.listening ~on_flow:writer ~src:Raw.cli_ip ~dst:t.dst seg));
     if i mod 64 = 63 then Raw.settle 0.002
   done;
+  (* the stack no longer parks a thread per such segment (ack_flood): the
+     rest of the share is filled by frames whose replies wait on the
+     client's ring, as an ARP or DNS reply's write does, until it goes *)
+  while Memshim.dispatch ~within:shared mine 1514 (fun () -> Lwt.pick [ fst (Lwt.task ()); Lwt.protected gone ]) do () done;
   Raw.settle 0.3;
   let held_before = shared.held and frames_before = shared.frames and dropped_before = shared.dropped in
   (* the client goes, as clients.ml's cleanup has it *)
@@ -4712,6 +4716,153 @@ let mem_latch () =
     "92%% of the arena in use, the OCaml heap down to 10 of 60 MB: level %s, after 10 s %s, after 60 s with no growth %s; %d MB more: %s; %d MB more: %s; 120 s quiet after that: %s; 10 minutes quiet: %s; at 98%% (less than arena/32 left), 120 s quiet: %s, 599 s: %s, 601 s: %s; growing by arena/32 + 1 MB from 80%% with 10 minutes quiet after each: %s (normal with less than arena/8 left: %d times)"
     entered after_10 after_60 ((arena / 32 / 1048576) - 1) within ((arena / 32 / 1048576) + 1) after_growth requiet reanchored
     full full_599 full_later (String.concat "; " walk) !bad
+
+(* A client that floods a connection with segments that do not advance
+   its ACK (the control port review's unpaced attack: 10^6 lines of a
+   filtered GETINFO, each segment repeating the first ACK; and pure ACKs)
+   kept about 340 bytes of heap per segment for 5 minutes: each segment
+   refreshed the connection's TCP keep-alive, which cancelled its timer and
+   started a new one, and a cancelled sleep stays queued until it would
+   have fired (in Lwt_unix's timer queue here; in mirage-xen's sleep queue
+   on Xen). Every client connection did this, for every segment it
+   received, honest ones included. Found with Gc.Memprof: every sample
+   still live was Keepalive.refresh's sleep. Also with the client's output
+   stalled (its ring never refilled), each such segment's thread waited to
+   hand its ACK to the connection's transmit side, one thread per segment
+   in the client's gate until the gate dropped everything; and each
+   partial ACK in fast recovery started a retransmission that waited for
+   ever, outside any gate. Heap per connection, with RSS and what the
+   stack holds printed; then the stalled cases. *)
+let ack_flood () =
+  let flood ~what ~dport ~setup ~seg_of ~segs =
+    let t = Raw.create ~dport () in
+    Raw.settle 0.1;
+    Gc.compact ();
+    let w0 = (Gc.stat ()).live_words and r0 = vm_rss_mb () in
+    let sport = 61000 + dport mod 1000 in
+    Raw.seg t ~sport ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180\001\003\003\014" "";
+    Raw.settle 0.05;
+    let isn = Raw.isn t sport in
+    Raw.seg t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:Raw.ack ~win:65535 "";
+    Raw.settle 0.02;
+    let off = setup t sport isn in
+    for i = 1 to segs do
+      seg_of t sport isn off i;
+      if i mod 2000 = 0 then (Raw.settle 0.001; Hashtbl.remove t.sent sport)
+    done;
+    Raw.settle 0.5;
+    Hashtbl.reset t.sent;
+    let heap = live_mb w0 and rss = vm_rss_mb () -. r0 and held = Term.stack_held t.ctx in
+    Hashtbl.iter (fun _ (f : Term.flow_rec) -> f.abort ()) t.ctx.flows;
+    Raw.settle 0.2;
+    (what, segs, heap, rss, held)
+  in
+  let line = "GETINFO consensus/valid-afteX\n" in
+  let per_seg = 1400 / String.length line in
+  let payload = String.concat "" (List.init per_seg (fun _ -> line)) in
+  let segs = 1_000_000 / per_seg in
+  (* unpaced lines: each segment further on, whatever the window *)
+  let lines t sport isn off _ =
+    Raw.seg t ~sport ~seq:(Int32.add Raw.c0 (Int32.of_int !off)) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) ~win:65535 payload;
+    off := !off + String.length payload
+  in
+  let socks_open t sport isn =
+    Raw.seg t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) ~win:65535 hello;
+    Raw.settle 0.05;
+    ref (1 + String.length hello)
+  in
+  (* pure ACKs that repeat the first, with the greeting's reply unacknowledged *)
+  let acks t sport isn off _ = Raw.seg t ~sport ~seq:(Int32.add Raw.c0 (Int32.of_int !off)) ~ack:(Int32.succ isn) ~flags:Raw.ack ~win:65535 "" in
+  let results =
+    [ flood ~what:"control port, lines" ~dport:Control.port ~setup:(fun _ _ _ -> ref 1) ~seg_of:lines ~segs;
+      flood ~what:"SOCKS, lines" ~dport:Socks.port ~setup:socks_open ~seg_of:lines ~segs;
+      flood ~what:"SOCKS, pure ACKs" ~dport:Socks.port ~setup:socks_open ~seg_of:acks ~segs ]
+  in
+  (* the client's output stalled: duplicate ACKs, then partial ACKs in
+     fast recovery, on a download through the mock Tor, each segment
+     through the client's share of a 10-client gate *)
+  let stalled ~partial =
+    let flow, r = Mock.mk_link () in
+    let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+    r.fill <- 80000;
+    let stall = ref false in
+    let t = Raw.create ~stall ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+    let shared = Memshim.gate (Memshim.client_inflight_budget (88 lsl 20)) in
+    let mine = Memshim.gate (Memshim.share shared 10) in
+    let dispatch n f = ignore (Memshim.dispatch ~within:shared mine n f) in
+    let p = 42200 + if partial then 1 else 0 in
+    Raw.seg t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180\001\003\003\014" "";
+    Raw.settle 0.05;
+    let isn = Raw.isn t p in
+    Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req80;
+    Raw.settle 0.3;
+    for _ = 1 to 30 do Raw.seg t ~sport:p ~seq:cseq80 ~ack:(top_of t isn p) ~flags:Raw.ack ~win:65535 ""; Raw.settle 0.01 done;
+    let acked = top_of t isn p in
+    Raw.settle 0.2;
+    stall := true;
+    Hashtbl.reset t.sent;
+    Gc.compact ();
+    let w0 = (Gc.stat ()).live_words in
+    let n = 30_000 in
+    for i = 1 to n do
+      let a = if partial && i > 3 then Int32.add acked (Int32.of_int (i - 3)) else acked in
+      Raw.seg ~dispatch t ~sport:p ~seq:cseq80 ~ack:a ~flags:Raw.ack ~win:65535 "";
+      if i mod 1000 = 0 then (Raw.settle 0.001; Hashtbl.reset t.sent)
+    done;
+    Raw.settle 0.5;
+    let heap = live_mb w0 in
+    (n, heap, mine.peak, mine.dropped)
+  in
+  let dn, dheap, dpeak, ddrop = stalled ~partial:false in
+  let pn, pheap, ppeak, pdrop = stalled ~partial:true in
+  let bound = 1. in
+  let ok = List.for_all (fun (_, _, heap, _, _) -> heap < bound) results && dheap < bound && pheap < bound && ddrop = 0 && pdrop = 0 in
+  check "ack_flood" ok "%s; output stalled, %d duplicate ACKs through a 10-client share: heap +%.2f MB, the share's peak %d KB, %d frames dropped; %d partial ACKs in fast recovery: heap +%.2f MB, peak %d KB, %d dropped (bound %.0f MB a connection)"
+    (String.concat "; "
+       (List.map (fun (w, n, heap, rss, held) -> Printf.sprintf "%s, %d segments: heap +%.2f MB, RSS +%.2f MB, stack %d KB" w n heap rss (held / 1024)) results))
+    dn dheap (dpeak / 1024) ddrop pn pheap (ppeak / 1024) pdrop bound
+
+(* TCP keep-alive as before, with no timer per segment (ack_flood): a
+   connection that received segment after segment, then nothing, is probed
+   after the 5 minutes and a probe interval (mirage-tcpip sends its first
+   probe once a full interval has passed since [after]: at 6 minutes),
+   counted from its last segment, not its first; probed again a minute
+   apart; and gone once the 5 probes go unanswered (11 minutes); a segment
+   in between starts it all again. The same before the change and after. *)
+let tcp_keepalive () =
+  let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let reader flow = let rec r () = let* x = Term.TT.read flow in match x with Ok (`Data _) -> r () | _ -> Lwt.return_unit in r () in
+  let sport = 46600 in
+  if not (Raw.handshake ~admit:(fun () -> true) ~on_flow:reader t ~sport) then failwith "handshake";
+  let isn = Raw.isn t sport in
+  let sent = ref 1 in
+  let byte () =
+    Raw.seg t ~sport ~seq:(Int32.add Raw.c0 (Int32.of_int !sent)) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) "x";
+    incr sent
+  in
+  (* 200 segments over 200 s *)
+  for _ = 1 to 200 do byte (); Raw.settle (1. /. Mock.scale ()) done;
+  let last = Mock.now () in
+  let probe (o : Raw.out) = o.data = "" && o.flags land (Raw.rst lor Raw.syn) = 0 && o.seq = isn in
+  let probes () = count probe (Raw.outs t sport) in
+  let wait_until cond limit = let rec go () = if cond () || Mock.now () -. last > limit then Mock.now () -. last else (Raw.settle 0.01; go ()) in go () in
+  let first = wait_until (fun () -> probes () >= 1) 400. in
+  let second = wait_until (fun () -> probes () >= 2) 500. in
+  (* a segment now: 5 minutes again from here *)
+  byte ();
+  let last2 = Mock.now () in
+  let n2 = probes () in
+  let next = (let rec go () = if probes () > n2 || Mock.now () -. last2 > 400. then Mock.now () -. last2 else (Raw.settle 0.01; go ()) in go ()) in
+  let reset_at =
+    let rec go () =
+      if Raw.any t sport (fun o -> o.flags land Raw.rst <> 0) || Raw.channels t = 0 || Mock.now () -. last2 > 900. then Mock.now () -. last2
+      else (Raw.settle 0.01; go ())
+    in
+    go ()
+  in
+  check "tcp_keepalive" (first >= 359. && first <= 370. && second >= 419. && second <= 430. && next >= 359. && next <= 370. && reset_at >= 659. && reset_at <= 700. && Raw.channels t = 0)
+    "200 segments over 200 s, then silence: first probe %.0f s after the last segment, the second at %.0f s; a segment then, the next probe %.0f s after it, the connection gone %.0f s after it (open connections %d)"
+    first second next reset_at (Raw.channels t)
 
 (* The worst case a hostile client reaches on the client side, from the
    measured cost of each thing (connections, half-open ones, names) and the
@@ -5043,7 +5194,7 @@ let tests =
     ("watch_kept", 1., watch_kept); ("resolve_gone", 20., resolve_gone); ("pow_memory", 1., pow_memory);
     (* the open issues of the memory budget's review, on the merged branches (2026-12-17) *)
     ("gate_latch", 1., gate_latch); ("retire_inflight", 1., retire_inflight);
-    ("half_open_three", 1., half_open_three) ]
+    ("half_open_three", 1., half_open_three); ("ack_flood", 1., ack_flood); ("tcp_keepalive", 50., tcp_keepalive) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

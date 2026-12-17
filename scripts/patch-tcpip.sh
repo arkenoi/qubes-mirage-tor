@@ -14,8 +14,12 @@
 # first byte of a segment against the window, which with aggregated (GSO)
 # segments of up to 64 KB let one segment run far past it; and it shows no
 # way to see what the peer has not acknowledged, which the control port
-# needs to bound what a session holds (Flow.unacked). See the patch's
-# PATCH comments, README "Audit" and README "GSO".
+# needs to bound what a session holds (Flow.unacked); and every segment a
+# connection received started a new keep-alive timer (the cancelled one
+# stayed queued for 5 minutes), while with output stalled every segment's
+# thread waited to hand its ACK over and every partial ACK in fast
+# recovery started a retransmission that waited for ever. See the patch's
+# PATCH comments, README "Audit", README "GSO" and README "Memory".
 set -euo pipefail
 dir=${1:?usage: patch-tcpip.sh MIRAGE_TCPIP_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-tcpip-9.0.1.patch")
