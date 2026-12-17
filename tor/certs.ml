@@ -90,6 +90,73 @@ let parse_certs_cell body =
 
 let crosscert_prefix = "Tor TLS RSA/Ed25519 cross-certificate"
 
+(* The RSA identity certificate (type 2) is DER that x509 decodes, and
+   asn1-combinators 0.3.2's decoder copied the rest of a value at every
+   level of nesting, with no limit on the depth: 23,829 bytes nested a
+   thousand deep cost 79.5 MB (patches/asn1-combinators-0.3.2.patch now
+   stops at 16 in the image). A relay's real one is about 500 bytes, five
+   levels deep. So before decoding, as for the TLS certificates
+   (patches/tls-2.0.3.patch): at most [max_der] bytes, constructed values
+   nested at most [max_der_depth] deep, every length inside its container;
+   a walk over the bytes with a stack of the open values' ends, nothing
+   copied. *)
+let max_der = 8192
+let max_der_depth = 16
+
+let der_check s =
+  let n = String.length s in
+  if n > max_der then Error (Printf.sprintf "%d bytes of DER, more than %d" n max_der)
+  else begin
+    (* bound: max_der_depth + 1 ints, for this call *)
+    let ends = Array.make (max_der_depth + 1) n in
+    let depth = ref 0 and o = ref 0 and err = ref None in
+    let fail m = err := Some m in
+    while !err = None && !o < n do
+      let limit = ends.(!depth) in
+      if !o >= limit then decr depth
+      else begin
+        let tag = Char.code s.[!o] in
+        let p = ref (!o + 1) in
+        (* a tag number of more than one byte: up to 4 *)
+        if tag land 0x1f = 0x1f then begin
+          let k = ref 0 in
+          while !p < limit && !k < 4 && Char.code s.[!p] land 0x80 <> 0 do incr p; incr k done;
+          if !k >= 4 then fail "DER tag too long" else incr p
+        end;
+        if !err = None then
+          if !p >= limit then fail "DER truncated"
+          else begin
+            let l0 = Char.code s.[!p] in
+            incr p;
+            let len =
+              if l0 < 0x80 then l0
+              else if l0 = 0x80 || l0 > 0x82 then (fail "DER length form not allowed"; 0)
+              else begin
+                let k = l0 land 0x7f in
+                if !p + k > limit then (fail "DER truncated"; 0)
+                else begin
+                  let v = ref 0 in
+                  for i = 0 to k - 1 do v := (!v lsl 8) lor Char.code s.[!p + i] done;
+                  p := !p + k;
+                  !v
+                end
+              end
+            in
+            if !err = None then
+              if !p + len > limit then fail "DER length past its container"
+              else if tag land 0x20 = 0 then o := !p + len
+              else if !depth >= max_der_depth then fail (Printf.sprintf "DER nested deeper than %d" max_der_depth)
+              else begin
+                incr depth;
+                ends.(!depth) <- !p + len;
+                o := !p
+              end
+          end
+      end
+    done;
+    match !err with Some m -> Error m | None -> Ok ()
+  end
+
 (* Validate; [tls_cert_der] is the DER of the TLS certificate the peer
    presented. Returns the authenticated identities. *)
 let validate ~now ~tls_cert_der body =
@@ -118,6 +185,7 @@ let validate ~now ~tls_cert_der body =
           else Error "cert 5: does not match TLS certificate"
         in
         (* RSA identity *)
+        let* () = Result.map_error (fun m -> "cert 2: " ^ m) (der_check c2) in
         let* x509 =
           Result.map_error (fun (`Msg m) -> "cert 2: " ^ m) (X509.Certificate.decode_der c2)
         in
