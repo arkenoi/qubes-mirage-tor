@@ -1060,7 +1060,16 @@ let decode_descriptor ?(max_size = max_descriptor_default) ?(sendme_inc = 31) ~n
         Result.to_option (decrypt_layer ~secret_data ~subcred ~revision:o.revision ~constant:"hsdir-encrypted-data" enc)
         |> Fun.flip Option.bind layer_text
       with
-      | None -> Error need_client_auth
+      | None ->
+          (* C returns NEED_CLIENT_AUTH before it checks the cert under
+             the computed blinded key, and then asks no other HSDir. The
+             subcredential is public to whoever knows the address, so an
+             HSDir could forge such a descriptor under a blinded key of
+             its own and stop the fetch: here that key is checked first,
+             and a forgery fails as any bad descriptor does (the next
+             HSDir is asked). This never refuses what C accepts. *)
+          let* () = check_blinded ~now ~blinded o in
+          Error need_client_auth
       | Some l2 ->
           let* d, n = decode_inner ~now ~signing_key:o.signing_key ~sendme_inc l2 in
           let* () = check_blinded ~now ~blinded o in

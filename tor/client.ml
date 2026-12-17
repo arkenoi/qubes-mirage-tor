@@ -175,6 +175,120 @@ let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
 let max_headers_size = 50000
 let max_dir_dl_size = (1 lsl 24) - 1
 
+(* The reply as it arrives, cell by cell: pure, so that the tests can feed
+   it any split *)
+module Desc_reply = struct
+  type t = {
+    keep : int;
+    head : Buffer.t;
+    mutable scanned : int; (* no CRLFCRLF starts before this *)
+    mutable header : string option;
+    kept : Buffer.t;
+    mutable total : int; (* body bytes *)
+    mutable nul : bool;
+    mutable clen : int option;
+  }
+
+  let create ~keep =
+    { keep; head = Buffer.create 1024; scanned = 0; header = None; kept = Buffer.create 4096; total = 0; nul = false; clen = None }
+
+  exception Fail of string
+
+  let fail m = raise (Fail m)
+
+  let add_body t d off len =
+    t.total <- t.total + len;
+    if t.total >= max_dir_dl_size then fail "reply body too large";
+    if (not t.nul) && Buffer.length t.kept < t.keep then begin
+      let take = min len (t.keep - Buffer.length t.kept) in
+      match String.index_from_opt d off '\000' with
+      | Some j when j < off + take ->
+          Buffer.add_substring t.kept d off (j - off);
+          t.nul <- true
+      | _ ->
+          Buffer.add_substring t.kept d off take;
+          (* no NUL in [keep] bytes, and no Content-Length to cut it
+             shorter: over the cap whatever follows *)
+          if Buffer.length t.kept >= t.keep && match t.clen with None -> true | Some c -> c >= t.keep then
+            fail "descriptor over the size limit"
+    end
+
+  (* buf_http_find_content_length: the first "\r\nContent-Length: ", to
+     the end of its line, a number up to INT_MAX and then only spaces *)
+  let content_length hdr =
+    let key = "\r\nContent-Length: " in
+    match Hs.find_sub hdr 0 (String.length hdr) key with
+    | None -> None
+    | Some p -> (
+        let p = p + String.length key in
+        match String.index_from_opt hdr p '\n' with
+        | None -> fail "bad Content-Length"
+        | Some nl -> (
+            match Hs.parse_u64 ~space:true (String.sub hdr p (nl - p)) ~min:0L ~max:0x7fff_ffffL with
+            | Some v -> Some (Int64.to_int v)
+            | None -> fail "bad Content-Length"))
+
+  let find_crlf2 t =
+    let n = Buffer.length t.head in
+    let rec go i =
+      if i + 4 > n then None
+      else if Buffer.nth t.head i = '\r' && Buffer.nth t.head (i + 1) = '\n' && Buffer.nth t.head (i + 2) = '\r' && Buffer.nth t.head (i + 3) = '\n'
+      then Some i
+      else go (i + 1)
+    in
+    let r = go t.scanned in
+    t.scanned <- max t.scanned (n - 3);
+    r
+
+  let feed_exn t d =
+    match t.header with
+    | Some _ -> add_body t d 0 (String.length d)
+    | None -> (
+        Buffer.add_string t.head d;
+        match find_crlf2 t with
+        | Some o when o + 4 < max_headers_size ->
+            let hdr = Buffer.sub t.head 0 (o + 4) in
+            t.header <- Some hdr;
+            t.clen <- content_length hdr;
+            let rest = Buffer.sub t.head (o + 4) (Buffer.length t.head - o - 4) in
+            Buffer.reset t.head;
+            add_body t rest 0 (String.length rest)
+        | Some _ -> fail "HTTP head too long"
+        | None -> if Buffer.length t.head >= max_headers_size then fail "HTTP head too long")
+
+  (* Error: the reply fails whatever follows *)
+  let feed t d = try Ok (feed_exn t d) with Fail m -> Error m
+
+  (* at the end of the reply: the status code and the body as the decoder
+     sees it *)
+  let finish t =
+    match t.header with
+    | None -> Error "bad HTTP response"
+    | Some h -> (
+        let code =
+          match String.split_on_char ' ' (String.sub h 0 (min 16 (String.length h))) with
+          | ("HTTP/1.0" | "HTTP/1.1") :: c :: _ when String.length c = 3 && String.for_all (fun ch -> ch >= '0' && ch <= '9') c -> c
+          | _ -> "unreadable"
+        in
+        if code <> "200" then Error ("HTTP status " ^ code)
+        else
+          let body = Buffer.contents t.kept in
+          match t.clen with
+          | Some c when t.total < c -> Error "reply shorter than its Content-Length"
+          | Some c when c < String.length body -> Ok (String.sub body 0 c)
+          | _ -> Ok body)
+end
+
+(* An onion-service descriptor fetch, framed as C tor frames it
+   (dirclient.c with fetch_from_buf_http, proto_http.c): the head, up to
+   and including the first CRLFCRLF, under MAX_HEADERS_SIZE (50000)
+   bytes; the body under MAX_DIR_DL_SIZE (2^24 - 1) bytes; a
+   Content-Length (the first "\r\nContent-Length: ") cuts a longer body
+   and fails a shorter one, a malformed one fails. The decoder then sees
+   the body up to its first NUL, so only that much is kept, and at most
+   [keep] bytes of it: a body without a NUL in its first [keep] bytes is
+   past the size cap anyway (and fails at once when no Content-Length can
+   cut it shorter). Returns the body as kept. *)
 let http_get_hsdesc ~keep ?(deadline = 60.) circ path =
   let net = circ.Circuit.net in
   let* s = Circuit.begin_dir circ in
@@ -182,77 +296,15 @@ let http_get_hsdesc ~keep ?(deadline = 60.) circ path =
     (fun () ->
       Io.with_timeout net deadline
         (let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n\r\n" path) in
-         let head = Buffer.create 1024 and kept = Buffer.create 4096 in
-         let header = ref None and total = ref 0 and nul = ref false and clen = ref None in
-         let fail m = failwith (path ^ ": " ^ m) in
-         let add_body d off len =
-           total := !total + len;
-           if !total >= max_dir_dl_size then fail "reply body too large";
-           if (not !nul) && Buffer.length kept < keep then begin
-             let take = min len (keep - Buffer.length kept) in
-             match String.index_from_opt d off '\000' with
-             | Some j when j < off + take ->
-                 Buffer.add_substring kept d off (j - off);
-                 nul := true
-             | _ ->
-                 Buffer.add_substring kept d off take;
-                 (* no NUL in [keep] bytes, and no Content-Length to cut it
-                    shorter: over the cap whatever follows *)
-                 if Buffer.length kept >= keep && match !clen with None -> true | Some c -> c >= keep then
-                   fail "descriptor over the size limit"
-           end
-         in
-         let scanned = ref 0 in
-         let on_head () =
-           let h = Buffer.contents head in
-           let from = !scanned in
-           scanned := max 0 (String.length h - 3);
-           match Hs.find_sub h from (String.length h) "\r\n\r\n" with
-           | Some o when o + 4 < max_headers_size ->
-               let hdr = String.sub h 0 (o + 4) in
-               header := Some hdr;
-               (match Hs.find_sub hdr 0 (String.length hdr) "\r\nContent-Length: " with
-               | None -> ()
-               | Some p -> (
-                   let p = p + String.length "\r\nContent-Length: " in
-                   match String.index_from_opt hdr p '\n' with
-                   | None -> fail "bad Content-Length"
-                   | Some nl -> (
-                       match Hs.parse_u64 ~space:true (String.sub hdr p (nl - p)) ~min:0L ~max:0x7fff_ffffL with
-                       | Some v -> clen := Some (Int64.to_int v)
-                       | None -> fail "bad Content-Length")));
-               add_body h (o + 4) (String.length h - o - 4)
-           | Some _ -> fail "HTTP head too long"
-           | None -> if Buffer.length head >= max_headers_size then fail "HTTP head too long"
-         in
+         let st = Desc_reply.create ~keep in
          let rec loop () =
            let* d = Io.with_timeout net 30. (Circuit.read s) in
            match d with
            | None -> Lwt.return_unit
-           | Some d ->
-               (match !header with
-               | Some _ -> add_body d 0 (String.length d)
-               | None ->
-                   Buffer.add_string head d;
-                   on_head ());
-               loop ()
+           | Some d -> ( match Desc_reply.feed st d with Ok () -> loop () | Error m -> Lwt.fail_with (path ^ ": " ^ m))
          in
          let* () = loop () in
-         match !header with
-         | None -> fail "bad HTTP response"
-         | Some h ->
-             let code =
-               match String.split_on_char ' ' (String.sub h 0 (min 16 (String.length h))) with
-               | ("HTTP/1.0" | "HTTP/1.1") :: c :: _ when String.length c = 3 && String.for_all (fun ch -> ch >= '0' && ch <= '9') c -> c
-               | _ -> "unreadable"
-             in
-             if code <> "200" then Lwt.fail_with (Printf.sprintf "%s: HTTP status %s" path code)
-             else
-               let body = Buffer.contents kept in
-               match !clen with
-               | Some c when !total < c -> fail "reply shorter than its Content-Length"
-               | Some c when c < String.length body -> Lwt.return (String.sub body 0 c)
-               | _ -> Lwt.return body))
+         match Desc_reply.finish st with Ok body -> Lwt.return body | Error m -> Lwt.fail_with (path ^ ": " ^ m)))
     (fun () -> Circuit.finish s)
 
 (* ---------- Path selection (path-spec) ---------- *)
