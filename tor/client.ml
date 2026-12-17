@@ -165,7 +165,10 @@ let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
 (* An onion-service descriptor fetch, framed as C tor frames it
    (dirclient.c with fetch_from_buf_http, proto_http.c): the head, up to
    and including the first CRLFCRLF, under MAX_HEADERS_SIZE (50000)
-   bytes; the body under MAX_DIR_DL_SIZE (2^24 - 1) bytes; a
+   bytes; the body under MAX_DIR_DL_SIZE (2^24 - 1) bytes; no more than
+   MAX_DIRECTORY_OBJECT_SIZE (10 MiB) received in all, head and body,
+   whatever comes after a NUL or past the Content-Length
+   (connection_dir_process_inbuf, directory.c); a
    Content-Length (the first "\r\nContent-Length: ") cuts a longer body
    and fails a shorter one, a malformed one fails. The decoder then sees
    the body up to its first NUL, so only that much is kept, and at most
@@ -174,6 +177,38 @@ let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
    cut it shorter). Returns the body as kept. *)
 let max_headers_size = 50000
 let max_dir_dl_size = (1 lsl 24) - 1
+let max_directory_object_size = 10 * (1 lsl 20)
+
+(* parse_http_response (directory.c): leading TOR_ISSPACE skipped, then
+   tor_sscanf(headers, "HTTP/1.%u %u"): each %u at least one and at most
+   9999 digits, no sign or space, at most UINT_MAX; the rest ignored.
+   Good iff the minor version is 0 or 1 and 100 <= code < 600. The head
+   as a C string, so up to its first NUL. *)
+let http_status h =
+  let n = match String.index_opt h '\000' with Some i -> i | None -> String.length h in
+  let digit i = i < n && h.[i] >= '0' && h.[i] <= '9' in
+  let scan_u i =
+    let j = ref i and v = ref 0 and over = ref false in
+    while digit !j && !j - i < 9999 do
+      if not !over then begin
+        v := (!v * 10) + Char.code h.[!j] - 48;
+        if !v > 0xffff_ffff then over := true
+      end;
+      incr j
+    done;
+    if !j = i || !over then None else Some (!v, !j)
+  in
+  let i = ref 0 in
+  while !i < n && match h.[!i] with ' ' | '\t' | '\n' | '\011' | '\012' | '\r' -> true | _ -> false do incr i done;
+  let lit = "HTTP/1." in
+  if !i + String.length lit > n || String.sub h !i (String.length lit) <> lit then None
+  else
+    match scan_u (!i + String.length lit) with
+    | Some (n1, j) when j < n && h.[j] = ' ' -> (
+        match scan_u (j + 1) with
+        | Some (n2, _) when (n1 = 0 || n1 = 1) && n2 >= 100 && n2 < 600 -> Some n2
+        | _ -> None)
+    | _ -> None
 
 (* The reply as it arrives, cell by cell: pure, so that the tests can feed
    it any split *)
@@ -185,12 +220,13 @@ module Desc_reply = struct
     mutable header : string option;
     kept : Buffer.t;
     mutable total : int; (* body bytes *)
+    mutable received : int; (* every byte, head and body *)
     mutable nul : bool;
     mutable clen : int option;
   }
 
   let create ~keep =
-    { keep; head = Buffer.create 1024; scanned = 0; header = None; kept = Buffer.create 4096; total = 0; nul = false; clen = None }
+    { keep; head = Buffer.create 1024; scanned = 0; header = None; kept = Buffer.create 4096; total = 0; received = 0; nul = false; clen = None }
 
   exception Fail of string
 
@@ -241,6 +277,8 @@ module Desc_reply = struct
     r
 
   let feed_exn t d =
+    t.received <- t.received + String.length d;
+    if t.received > max_directory_object_size then fail "reply over 10 MiB";
     match t.header with
     | Some _ -> add_body t d 0 (String.length d)
     | None -> (
@@ -265,13 +303,10 @@ module Desc_reply = struct
     match t.header with
     | None -> Error "bad HTTP response"
     | Some h -> (
-        let code =
-          match String.split_on_char ' ' (String.sub h 0 (min 16 (String.length h))) with
-          | ("HTTP/1.0" | "HTTP/1.1") :: c :: _ when String.length c = 3 && String.for_all (fun ch -> ch >= '0' && ch <= '9') c -> c
-          | _ -> "unreadable"
-        in
-        if code <> "200" then Error ("HTTP status " ^ code)
-        else
+        match http_status h with
+        | None -> Error "HTTP status line unparseable"
+        | Some code when code <> 200 -> Error (Printf.sprintf "HTTP status %d" code)
+        | Some _ ->
           let body = Buffer.contents t.kept in
           match t.clen with
           | Some c when t.total < c -> Error "reply shorter than its Content-Length"
@@ -282,7 +317,10 @@ end
 (* An onion-service descriptor fetch, framed as C tor frames it
    (dirclient.c with fetch_from_buf_http, proto_http.c): the head, up to
    and including the first CRLFCRLF, under MAX_HEADERS_SIZE (50000)
-   bytes; the body under MAX_DIR_DL_SIZE (2^24 - 1) bytes; a
+   bytes; the body under MAX_DIR_DL_SIZE (2^24 - 1) bytes; no more than
+   MAX_DIRECTORY_OBJECT_SIZE (10 MiB) received in all, head and body,
+   whatever comes after a NUL or past the Content-Length
+   (connection_dir_process_inbuf, directory.c); a
    Content-Length (the first "\r\nContent-Length: ") cuts a longer body
    and fails a shorter one, a malformed one fails. The decoder then sees
    the body up to its first NUL, so only that much is kept, and at most
