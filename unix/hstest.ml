@@ -1096,6 +1096,45 @@ let () =
      && Tor.Client.hs_revision_ok ~floor:(Some 1L) Int64.min_int
      && Tor.Client.hs_revision_ok ~floor:(Some 7L) 7L
      && Tor.Client.hs_revision_ok ~floor:None 0L));
+  (* proof of work: a cached descriptor whose v1 parameters have expired is
+     fetched again (C: connection_edge.c, "Descriptor PoW parameters have
+     expired"); unexpired, it is used as it is; if the fetch brings nothing
+     newer, the expired one is kept and used, as the cache keeps any good
+     descriptor (C would hold the stream until a fetch succeeds) *)
+  (let tbl = Hashtbl.create 3 and calls = ref 0 and offer = ref [] in
+   let desc rev expiration =
+     { Tor.Hs.intro_points = []; single_onion = false; revision = rev;
+       pow = Some { Tor.Hs_pow.seed = String.make 32 's'; suggested_effort = 0; expiration } }
+   in
+   let fetch ~accept =
+     incr calls;
+     match List.find_opt (fun d -> accept d = Ok ()) !offer with
+     | Some d -> Lwt.return (d, "blinded")
+     | None -> Lwt.fail_with "no usable descriptor"
+   in
+   let tp = { Tor.Hs.num = 100; length = 1440 } in
+   let get ~now =
+     Lwt_main.run
+       (Lwt.catch
+          (fun () ->
+            Lwt.map
+              (fun ((d : Tor.Hs.descriptor), _, cached) -> Some (d.revision, cached))
+              (Tor.Client.hs_cached_descriptor ~now ~tp ~fresh:false ~fetch tbl "k"))
+          (fun _ -> Lwt.return None))
+   in
+   offer := [ desc 100L 2000. ];
+   let first = get ~now:1000. in
+   let before = get ~now:1999. and n_before = !calls in
+   offer := [ desc 101L 9000. ];
+   let after = get ~now:2001. and n_after = !calls in
+   let again = get ~now:2100. in
+   offer := [];
+   let expired_failed = get ~now:9001. and n_failed = !calls in
+   offer := [ desc 100L 99999. ];
+   let expired_older = get ~now:9002. and n_older = !calls in
+   d_ "pow-params expiry: fetched, then from the cache until it expires, then fetched again (the newer one); a failed or older fetch keeps the expired one, fetched again next time"
+     (first = Some (100L, false) && before = Some (100L, true) && n_before = 1 && after = Some (101L, false) && n_after = 2
+     && again = Some (101L, true) && expired_failed = Some (101L, true) && n_failed = 3 && expired_older = Some (101L, true) && n_older = 4));
   (* ==== C-exact descriptor decoding (hs_descriptor.c, parsecommon.c,
      torcert.c, hs_common.c). "C:" values and outcomes C tor's tests
      assert (test_parsecommon.c, test_hs_descriptor.c); "C fixture:" C's

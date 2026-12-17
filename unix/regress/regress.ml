@@ -2197,6 +2197,40 @@ let socks_gone () =
     "two SOCKS clients wait for the same onion join: %d waiting, after 5 s %d (replied: %b); one sends FIN: %d waiting, it is answered/closed %b, join still wanted %b; the other resets: %d waiting, join abandoned %b, %d flows"
     both (fst still) (snd still) w1 r1 s1 job.waiters (not (Lwt.is_sleeping job.abandoned)) t.ctx.n_flows
 
+(* Expired parameters are solved for all the same, as C does (it checks
+   expiry only when it picks a cached descriptor for a new stream) *)
+let pow_expired () =
+  let t = Compat.mk_client () in
+  let job = T.Client.new_job "a" in
+  job.waiters <- 1;
+  let desc =
+    { T.Hs.intro_points = []; single_onion = false; revision = 0L;
+      pow = Some { T.Hs_pow.seed = String.make 32 's'; suggested_effort = 1; expiration = Mock.now () -. 3600. } }
+  in
+  let blinded = String.make 32 'b' in
+  let r = Lwt_main.run (T.Client.proof t ~job ~pubkey:"P" ~blinded desc (fake_ip 0)) in
+  let ok = match r with Some s -> s.effort = 1 && T.Hs_pow.verify ~blinded_id:blinded ~seed:(String.make 32 's') s = Valid | None -> false in
+  let none = Lwt_main.run (T.Client.proof t ~job ~pubkey:"P" ~blinded { desc with pow = None } (fake_ip 0)) = None in
+  check "pow_expired" (ok && none) "parameters expired an hour ago, effort 1: %s; no parameters: %s"
+    (if ok then "a good proof" else "NO PROOF") (if none then "no proof" else "A PROOF")
+
+(* The last client gone, then one back: the join is wanted again *)
+let pow_rejoin () =
+  let t = Compat.mk_client () in
+  let job = T.Client.new_job "a" in
+  let result, _ = Lwt.wait () and gone, go = Lwt.wait () in
+  let w1 = outcome (T.Client.wait_join job result ~gone ()) in
+  Lwt.wakeup go ();
+  run_wait 0.1;
+  let left = (state w1, Lwt.is_sleeping job.abandoned) in
+  let _w2 = T.Client.wait_join job result () in
+  let back = (job.waiters, Lwt.is_sleeping job.abandoned) in
+  let r = Lwt_main.run (T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1) in
+  check "pow_rejoin"
+    (contains (fst left) "went away" && (not (snd left)) && back = (1, true) && r <> None)
+    "the only client went: %s, join abandoned %b; another came: %d waiting, wanted %b; its solve: %s" (fst left)
+    (not (snd left)) (fst back) (snd back) (if r = None then "no proof" else "a proof")
+
 (* Turns: one solve at a time, each client's further requests behind its own *)
 let pow_turns () =
   let t = Compat.mk_client () in
@@ -2279,7 +2313,7 @@ let tests =
     (* proof of work for onion services (2026-12-17) *)
     ("pow_effort", 100., pow_effort); ("pow_budget", 1., pow_budget); ("pow_abandoned", 1., pow_abandoned);
     ("pow_turns", 1., pow_turns); ("pow_wait", 1., pow_wait); ("pow_off_slot", 100., pow_off_slot);
-    ("socks_gone", 1., socks_gone) ]
+    ("socks_gone", 1., socks_gone); ("pow_expired", 1., pow_expired); ("pow_rejoin", 1., pow_rejoin) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

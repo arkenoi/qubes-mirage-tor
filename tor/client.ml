@@ -37,8 +37,8 @@ type hs_desc = {
 type hs_job = {
   j_owner : string;
   mutable waiters : int;
-  abandoned : unit Lwt.t; (* resolved once no client waits any more *)
-  abandon : unit Lwt.u;
+  mutable abandoned : unit Lwt.t; (* resolved while no client waits; a new one when a client comes back *)
+  mutable abandon : unit Lwt.u;
   mutable pow_left : float;
   mutable spare : (string * Hs_pow.solution) option;
   mutable off_slot : (unit -> Hs_pow.solution option Lwt.t) -> Hs_pow.solution option Lwt.t;
@@ -1550,18 +1550,24 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
             (* the turn, unless the budget runs out or the clients go first;
                a turn granted as the wait is given up is released at once *)
             let wait = pow_turn t job.j_owner in
-            let* () =
-              Lwt.choose
-                [ Lwt.map ignore (Lwt.protected wait); Lwt.protected timer; Lwt.protected job.abandoned ]
-              |> fun p -> Lwt.catch (fun () -> p) (fun _ -> Lwt.return_unit)
-            in
-            let turn =
+            let rec await_turn () =
+              let* () =
+                Lwt.choose [ Lwt.map ignore (Lwt.protected wait); Lwt.protected timer; Lwt.protected job.abandoned ]
+                |> fun p -> Lwt.catch (fun () -> p) (fun _ -> Lwt.return_unit)
+              in
+              let expired = !over || not (Lwt.is_sleeping timer) in
               match Lwt.state wait with
-              | Lwt.Return release when (not !over) && job.waiters > 0 -> Some release
-              | Lwt.Return release -> release (); None
-              | Lwt.Sleep -> Lwt.on_success wait (fun release -> release ()); Lwt.cancel wait; None
-              | Lwt.Fail _ -> None
+              | Lwt.Return release when (not expired) && job.waiters > 0 -> Lwt.return_some release
+              | Lwt.Return release -> release (); Lwt.return_none
+              | Lwt.Fail _ -> Lwt.return_none
+              | Lwt.Sleep when (not expired) && job.waiters > 0 && Lwt.is_sleeping job.abandoned ->
+                  await_turn () (* the clients went, and one came back *)
+              | Lwt.Sleep ->
+                  Lwt.on_success wait (fun release -> release ());
+                  Lwt.cancel wait;
+                  Lwt.return_none
             in
+            let* turn = await_turn () in
             match turn with
             | None when job.waiters <= 0 -> Lwt.fail Abandoned
             | None ->
@@ -1880,6 +1886,11 @@ let rec join_deadline t ~start st =
    the join is done or when [gone] resolves (its client went away), and
    the last to leave abandons the join's proof of work *)
 let wait_join job result ?gone () =
+  if job.waiters <= 0 && not (Lwt.is_sleeping job.abandoned) then begin
+    let p, u = Lwt.wait () in
+    job.abandoned <- p;
+    job.abandon <- u
+  end;
   job.waiters <- job.waiters + 1;
   let leave () =
     job.waiters <- job.waiters - 1;
