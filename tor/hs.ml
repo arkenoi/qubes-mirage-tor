@@ -783,7 +783,7 @@ type intro_point = {
 type descriptor = {
   intro_points : intro_point list; (* those a client can use, in order *)
   single_onion : bool;
-  pow : bool; (* v1 proof-of-work parameters published: the service may want PoW when busy *)
+  pow : Hs_pow.params option; (* the v1 proof-of-work parameters, if published (the service may want PoW when busy) *)
   revision : int64; (* revision-counter, unsigned *)
 }
 
@@ -923,7 +923,18 @@ let decode_intro_point ~now ~signing_key section =
    only, the 2-wide fields one or two digits) and nothing after; year
    1970 to INT32_MAX - 1, month 1-12, day 1-31 (timegm normalises the rest),
    hour <= 23, minute <= 59, second <= 60 *)
-let iso_time_nospace_ok s =
+(* days since 1970-01-01 of the first of [m] in [y], proleptic Gregorian *)
+let days_from_civil y m d =
+  let y = if m <= 2 then y - 1 else y in
+  let era = (if y >= 0 then y else y - 399) / 400 in
+  let yoe = y - (era * 400) in
+  let doy = ((153 * ((m + 9) mod 12)) + 2) / 5 + d - 1 in
+  (era * 146097) + (yoe * 365) + (yoe / 4) - (yoe / 100) + doy - 719468
+
+(* The time as seconds since the epoch, as glibc's timegm, which tor_timegm
+   calls, normalises it: linearly (31 Feb is 3 March, second 60 the next
+   minute) *)
+let iso_time_nospace s =
   let n = String.length s and i = ref 0 in
   let num width =
     let start = !i and v = ref 0 in
@@ -946,31 +957,41 @@ let iso_time_nospace_ok s =
                   | Some mi when lit ':' -> (
                       match num 2 with
                       | Some sec ->
-                          !i = n && y >= 1970 && y < 0x7fff_ffff && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && h <= 23
-                          && mi <= 59 && sec <= 60
-                      | None -> false)
-                  | _ -> false)
-              | _ -> false)
-          | _ -> false)
-      | _ -> false)
-  | _ -> false
+                          if
+                            !i = n && y >= 1970 && y < 0x7fff_ffff && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && h <= 23
+                            && mi <= 59 && sec <= 60
+                          then Some (float_of_int ((((days_from_civil y mo 1 + d - 1) * 24 + h) * 60 + mi) * 60 + sec))
+                          else None
+                      | None -> None)
+                  | _ -> None)
+              | _ -> None)
+          | _ -> None)
+      | _ -> None)
+  | _ -> None
+
+let iso_time_nospace_ok s = Option.is_some (iso_time_nospace s)
 
 (* decode_pow_params: entries other than v1 are skipped; one v1 at most,
    with a 32-byte seed, an effort (uint32) and an expiration time. Returns
-   whether there is a v1 entry. *)
+   the v1 entry's parameters, if there is one. *)
 let pow_params toks =
   List.fold_left
     (fun acc (t : Tok.token) ->
       let* found = acc in
       if t.args.(0) <> "v1" then Ok found
-      else if found then Error "duplicate v1 pow-params"
+      else if found <> None then Error "duplicate v1 pow-params"
       else if Array.length t.args < 4 then Error "pow-params v1: too few arguments"
-      else if (match c_b64_string ~destlen:32 t.args.(1) with Some v -> String.length v <> 32 | None -> true) then
-        Error "pow-params v1: bad seed"
-      else if parse_u64 t.args.(2) ~min:0L ~max:0xFFFF_FFFFL = None then Error "pow-params v1: bad effort"
-      else if not (iso_time_nospace_ok t.args.(3)) then Error "pow-params v1: bad expiration"
-      else Ok true)
-    (Ok false) toks
+      else
+        match c_b64_string ~destlen:32 t.args.(1) with
+        | Some seed when String.length seed = 32 -> (
+            match parse_u64 t.args.(2) ~min:0L ~max:0xFFFF_FFFFL with
+            | None -> Error "pow-params v1: bad effort"
+            | Some e -> (
+                match iso_time_nospace t.args.(3) with
+                | None -> Error "pow-params v1: bad expiration"
+                | Some expiration -> Ok (Some { Hs_pow.seed; suggested_effort = Int64.to_int e; expiration })))
+        | _ -> Error "pow-params v1: bad seed")
+    (Ok None) toks
 
 (* congestion_control_validate_sendme_increment: not 0, and within one of
    the consensus's cc_sendme_inc *)

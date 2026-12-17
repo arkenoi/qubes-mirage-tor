@@ -1012,7 +1012,7 @@ let () =
      (hs_cache.c cache_store_as_client), an equal one is fine; a refetch
      after a failure tries each HSDir once *)
   (let tbl = Hashtbl.create 3 and calls = ref 0 in
-   let desc rev = { Tor.Hs.intro_points = []; single_onion = false; pow = false; revision = rev } in
+   let desc rev = { Tor.Hs.intro_points = []; single_onion = false; pow = None; revision = rev } in
    let hsdirs revs ~accept =
      incr calls;
      let rec go = function
@@ -1230,7 +1230,7 @@ let () =
          | [ a; b ] ->
              a.onion_key = G.onion_k 1 && a.enc_key = G.enc_k 1 && a.auth_key = G.auth_k 1 && b.onion_key = G.onion_k 2
              && Ipaddr.V4.to_string a.ip = "198.51.100.7" && a.port = 9001 && a.rsa_id = String.make 20 'r'
-             && a.ed_id = Some (String.make 32 'e') && d.revision = 42L && (not d.single_onion) && not d.pow
+             && a.ed_id = Some (String.make 32 'e') && d.revision = 42L && (not d.single_onion) && d.pow = None
          | _ -> false)
      | _ -> false);
    d_ "decrypt_descriptor (the corpus's call) agrees"
@@ -1499,14 +1499,23 @@ let () =
    let pw = "pow-params v1 " ^ G.b64 (String.make 32 's') ^ " 0 2027-01-01T00:00:00\n" in
    f_ "pow-params 'v1 a a' (test_hs_descriptor.c's line) refused" (inner ~head:("create2-formats 2\npow-params v1 a a\n") G.two = None);
    d_ "R46 pow-params v1 (padded seed) accepted and flagged; other types skipped; v1 twice, a 31-byte seed, a bad date refused; 31 Feb and second 60 accepted"
-     ((match G.dec (G.build ~inner:(G.inner ~head:("create2-formats 2\n" ^ pw) G.two) ()) with Ok (d, _) -> d.pow | Error _ -> false)
-     && (match G.dec (G.build ~inner:(G.inner ~head:"create2-formats 2\npow-params v2 x\n" G.two) ()) with Ok (d, _) -> not d.pow | Error _ -> false)
+     ((match G.dec (G.build ~inner:(G.inner ~head:("create2-formats 2\n" ^ pw) G.two) ()) with Ok (d, _) -> d.pow <> None | Error _ -> false)
+     && (match G.dec (G.build ~inner:(G.inner ~head:"create2-formats 2\npow-params v2 x\n" G.two) ()) with Ok (d, _) -> d.pow = None | Error _ -> false)
      && inner ~head:("create2-formats 2\n" ^ pw ^ pw) G.two = None
      && inner ~head:("create2-formats 2\n" ^ G.repl (G.b64 (String.make 32 's')) (G.b64 (String.make 31 's')) pw) G.two = None
      && List.for_all (fun d -> inner ~head:("create2-formats 2\n" ^ G.repl "2027-01-01T00:00:00" d pw) G.two = None)
           [ "2027-01-01 00:00:00"; "2027-13-01T00:00:00"; "2027-01-01T00:00:00Z"; "1969-01-01T00:00:00"; "2027-01-01T24:00:00" ]
      && List.for_all (fun d -> inner ~head:("create2-formats 2\n" ^ G.repl "2027-01-01T00:00:00" d pw) G.two = Some (2, 2))
           [ "2027-02-31T00:00:00"; "2027-1-1T0:0:60" ]);
+   d_ "pow-params v1 kept: the seed (padded or not), the suggested effort (to 2^32 - 1), the expiration as timegm gives it"
+     (List.for_all
+        (fun (seed64, effort, date, expiration) ->
+          match G.dec (G.build ~inner:(G.inner ~head:(Printf.sprintf "create2-formats 2\npow-params v1 %s %s %s\n" seed64 effort date) G.two) ()) with
+          | Ok (d, _) -> d.pow = Some { Tor.Hs_pow.seed = String.make 32 's'; suggested_effort = int_of_string effort; expiration }
+          | Error _ -> false)
+        [ (G.b64 (String.make 32 's'), "0", "2027-01-01T00:00:00", 1798761600.);
+          (G.b64np (String.make 32 's'), "4294967295", "2027-02-31T23:59:60", 1804118400.);
+          (G.b64np (String.make 32 's'), "614", "2024-04-11T05:15:37", 1712812537.) ]);
    d_ "R40 a bad object inside a section fails the whole descriptor (first pass), not one section"
      (inner [ G.section ~i:1 (); G.section ~i:2 ~extra:[ "foo"; "-----BEGIN X-----"; "AA!A"; "-----END X-----" ] () ] = None);
    d_ "R47 an indented or tab-separated introduction-point is no separator: the section before it is skipped"

@@ -300,6 +300,22 @@ let rules () =
   check "derived: extension field: type 2, length 41, version 1, nonce, effort big-endian, seed head, solution"
     (Tor.Hs_pow.extension s = "\002\041\001" ^ s.nonce ^ "\001\002\003\004" ^ "\xaa\xaa\xaa\xaa" ^ s.equix)
 
+(* the v1 pow-params line as the descriptor decoder reads it *)
+let descriptor () =
+  let line, seed, effort, exp = V.desc_line in
+  let toks = String.split_on_char ' ' line in
+  check (Printf.sprintf "a C tor pow-params line (Arti testdata): seed, effort %d, expiration %.0f" effort exp)
+    (match toks with
+    | [ _; "v1"; s64; e; t ] ->
+        Tor.Hs.c_b64_string ~destlen:32 s64 = Some (unhex seed) && int_of_string e = effort && Tor.Hs.iso_time_nospace t = Some exp
+    | _ -> false);
+  check "derived: expirations as timegm: 1970-01-01T00:00:00 = 0, 2027-02-31 = 2027-03-03, second 60 = next minute, 2000-02-29 leap"
+    (Tor.Hs.iso_time_nospace "1970-01-01T00:00:00" = Some 0.
+    && Tor.Hs.iso_time_nospace "2027-02-31T00:00:00" = Tor.Hs.iso_time_nospace "2027-03-03T00:00:00"
+    && Tor.Hs.iso_time_nospace "2027-1-1T0:0:60" = Tor.Hs.iso_time_nospace "2027-01-01T00:01:00"
+    && Tor.Hs.iso_time_nospace "2000-03-01T00:00:00" = Some 951868800.
+    && Tor.Hs.iso_time_nospace "2024-04-11T05:15:37" = Some 1712812537.)
+
 (* The cooperative solve: same result as C's loop, yields, stops *)
 let coop () =
   let v = List.find (fun (v : V.pow_solve) -> v.effort = 10 && v.first_nonce = "ffffffffffffffffffffffffffffffff") V.pow_solve_c in
@@ -423,6 +439,7 @@ let () =
       equix ();
       pow ();
       rules ();
+      descriptor ();
       coop ();
       Printf.printf "%d checks in %.0f s\n" !count (Unix.gettimeofday () -. t0);
       if !failures > 0 then (Printf.printf "%d FAILED\n" !failures; exit 1) else print_endline "all passed"

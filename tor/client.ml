@@ -1591,7 +1591,7 @@ let hs_descriptor ?(fresh = false) t ~owner ~pubkey =
 let hs_join t ~owner ~pubkey =
   let* d, b, cached = hs_descriptor t ~owner ~pubkey in
   let hint (d : Hs.descriptor) e =
-    if not d.pow then e
+    if d.pow = None then e
     else
       match e with
       | Failure m -> Failure (m ^ " (the service publishes proof-of-work parameters: when busy it may demand proof of work, which is not supported)")

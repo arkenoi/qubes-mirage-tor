@@ -34,6 +34,12 @@ let fetch host port path =
   Lwt.return_unit
 
 let print_desc (desc : Tor.Hs.descriptor) =
+  Option.iter
+    (fun (p : Tor.Hs_pow.params) ->
+      Printf.printf "  pow-params v1: suggested effort %d, seed %s..., expires %s\n" p.suggested_effort
+        (Tor.Wire.hex (String.sub p.seed 0 4))
+        (match Ptime.of_float_s p.expiration with Some t -> Ptime.to_rfc3339 t | None -> "?"))
+    desc.pow;
   List.iter
     (fun (ip : Tor.Hs.intro_point) ->
       Printf.printf "  %s:%d %s%s\n" (Ipaddr.V4.to_string ip.ip) ip.port (Tor.Wire.hex ip.rsa_id)
@@ -60,7 +66,7 @@ let hsdesc ?save addrs =
               Printf.printf "%s: blinded key %s: %d introduction points%s%s\n%!" name (Tor.Wire.hex blinded)
                 (List.length desc.Tor.Hs.intro_points)
                 (if desc.single_onion then ", single onion service" else "")
-                (if desc.pow then ", proof-of-work parameters" else "");
+                (if desc.pow <> None then ", proof-of-work parameters" else "");
               print_desc desc;
               (match (save, !body) with
               | Some dir, Some (at, text) ->
@@ -102,7 +108,7 @@ let summary = function
   | Ok ((d : Tor.Hs.descriptor), n) ->
       Printf.sprintf "OK %d%s%s rev %Lu%s" (List.length d.intro_points)
         (if d.single_onion then " single" else "")
-        (if d.pow then " pow" else "") d.revision
+        (if d.pow <> None then " pow" else "") d.revision
         (if n <> List.length d.intro_points then Printf.sprintf " (%d decoded)" n else "")
   | Error e -> "ERR " ^ e
 
