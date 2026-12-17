@@ -13,8 +13,13 @@
 # pages (up to 18 with GSO) never went back to the ring, which then ran
 # dry with nothing noticing. The patch reads the status signed, rejects a
 # slot whose data leaves its page (as xen-netfront does), and gives back
-# every page and descriptor slot of a frame it drops. See the patch's
-# PATCH comments and README "GSO".
+# every page and descriptor slot of a frame it drops.
+#
+# It also closes a vif, or ends the uplink's listen, when the peer breaks
+# the ring protocol (Ring.Ring_overflow: it needs the shared-memory-ring
+# patch, scripts/patch-ring.sh).
+#
+# See the patch's PATCH comments and README "GSO".
 set -euo pipefail
 dir=${1:?usage: patch-netxen.sh MIRAGE_NET_XEN_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-net-xen-2.1.9.patch")

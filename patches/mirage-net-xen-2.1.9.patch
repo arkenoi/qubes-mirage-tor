@@ -88,7 +88,19 @@ diff -ruN a/lib/assemble.mli b/lib/assemble.mli
 diff -ruN a/lib/netif.ml b/lib/netif.ml
 --- a/lib/netif.ml
 +++ b/lib/netif.ml
-@@ -512,10 +512,14 @@
+@@ -95,6 +95,11 @@
+   (* Only the frontend has anything to do here: it owns the pages behind the
+      receive ring and grants fresh ones as the ring is refilled. *)
+   get_rx_grants: transport -> int -> (Xen_os.Xen.Gntref.t * Io_page.t) list Lwt.t;
++  (* PATCH (qubes-mirage-tor): what to do when the peer breaks the ring
++     protocol (Ring.Ring_overflow): a backend turns its switch off, which
++     tears the vif down; a frontend's listen ends with an error and its
++     user disconnects it. *)
++  mutable on_overflow: unit -> unit;
+ }
+ 
+ (* Whether this end may hand the peer a frame larger than the link, which needs
+@@ -512,10 +517,14 @@
           Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
           Lwt.fail_with (Printf.sprintf "Netif: no RX page registered for id %d" id)
         | Some (gref, page) ->
@@ -106,7 +118,47 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
      | Back { tx_ring ; rx_scratch ; _ } -> (* Backend: the page is the peer's, reached through its grant *)
        (* Only frag.size bytes move, where the mapping cost a whole page plus the
-@@ -829,16 +833,25 @@
+@@ -694,6 +703,7 @@
+       l = Lwt_mutex.create ();
+       c = Lwt_condition.create ();
+       get_rx_grants;
++      on_overflow = (fun () -> transport.closed <- true);
+     }
+ 
+   let connect id =
+@@ -749,6 +759,10 @@
+       l = Lwt_mutex.create ();
+       c = Lwt_condition.create ();
+       get_rx_grants = (fun _t _n -> Lwt.return []);
++      (* PATCH (qubes-mirage-tor): the vif goes, as when its frontend closes *)
++      on_overflow = (fun () ->
++        transport.closed <- true;
++        Lwt.async (fun () -> Lwt_switch.turn_off switch));
+     } in
+     (* Last pushed, first performed: stop anyone touching the rings before they
+        are unmapped. *)
+@@ -806,6 +820,12 @@
+       Stats.tx nf.t.stats (Int64.of_int total_size);
+       Lwt.join (List.map snd fragments))
+ 
++  (* PATCH (qubes-mirage-tor): the peer broke the ring protocol *)
++  let ring_overflow nf m =
++    Log.err (fun f -> f "[%s] dom%d vif %d: %s; closing it"
++      (match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend") nf.t.peer_domid nf.t.vif_id m);
++    nf.on_overflow ()
++
+   let rec write nf ~size fillf =
+     match nf.t.ending with
+     | Back _ ->
+@@ -815,6 +835,7 @@
+         (fun () -> write_locked nf ~size fillf >|= fun _released -> Ok ())
+         (function
+           | Netback_shutdown -> Lwt.return (Error `Disconnected)
++          | Ring.Ring_overflow m -> ring_overflow nf m; Lwt.return (Error `Disconnected)
+           | ex -> Lwt.fail ex)
+     | Front _ ->
+       Lwt.catch
+@@ -829,16 +850,25 @@
          );
        Lwt.return (Ok ())
  
@@ -139,7 +191,16 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
    let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
  
-@@ -853,15 +866,28 @@
+@@ -847,21 +877,37 @@
+        data the peer controls. *)
+     match Unified_RX_Ops.read_packets nf with
+     | exception Netback_shutdown -> Lwt.fail Netback_shutdown
++    (* PATCH (qubes-mirage-tor): not a bad frame but a broken ring; read
++       again, it would only raise again: [listen] closes the device *)
++    | exception (Ring.Ring_overflow _ as ex) -> Lwt.fail ex
+     | exception ex ->
+       Log.err (fun f -> f "[%s-RX] Failed to read the ring: %s"
+         (direction nf) (Printexc.to_string ex));
        Lwt.return_unit
      | packets ->
      packets |> Lwt_list.iter_s (function
@@ -173,6 +234,18 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
            (* Lwt.async here would let the next frame start before this one has
               finished, and would put the callback outside the catch below. The
+@@ -889,6 +935,11 @@
+       (fun () -> loop Xen_os.Activations.program_start)
+       (function
+         | Netback_shutdown -> Lwt.return (Ok ())
++        (* PATCH (qubes-mirage-tor): from rx_poll, post_receive or the
++           transmit ring's poll: the peer broke the ring protocol *)
++        | Ring.Ring_overflow m ->
++          ring_overflow nf m;
++          Lwt.return (match nf.t.ending with Back _ -> Ok () | Front _ -> Error `Disconnected)
+         | ex -> Lwt.fail ex)
+ 
+   let frontend_mac nf =
 diff -ruN a/lib/rX.ml b/lib/rX.ml
 --- a/lib/rX.ml
 +++ b/lib/rX.ml

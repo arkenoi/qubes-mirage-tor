@@ -1,0 +1,8 @@
+; mirage-xen xen.ml's grant-table externals for the library checks: a table
+; of 16 entries, 8 of them reserved, so Export's free list starts with 8.
+; Mapping and copying are not available.
+(library
+ (name xr_gnttab)
+ (foreign_stubs
+  (language c)
+  (names gnttab_stubs)))

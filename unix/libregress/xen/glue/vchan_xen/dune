@@ -1,0 +1,7 @@
+; A Vchan_xen in memory for mirage-qubes in the library checks: every
+; server or client it opens is counted until it is closed, and a check
+; plays the peer of each. Optional: it needs gen/ (vendor-xenlibs.sh).
+(library
+ (name vchan_xen)
+ (optional)
+ (libraries lwt cstruct fmt mirage-flow vchan))

@@ -1,0 +1,328 @@
+(* Checks of the patches to the Xen-side libraries (patches/), on unix:
+   copies of shared-memory-ring, mirage-xen's timer heap and grant table,
+   mirage-net-xen, ocaml-xenstore's client, ocaml-vchan and mirage-qubes'
+   qrexec agent, made by scripts/vendor-xenlibs.sh, with glue/ standing in
+   for Xen. Each check runs in a process of its own, as unix/regress's do.
+
+     xenregress.exe              every check
+     xenregress.exe NAME ...     those
+     xenregress.exe list
+     xenregress.exe bench ring|netback N   throughput of the patched paths
+
+   Each check fails on the libraries without the patches (vendor-xenlibs.sh
+   on a tree without them), and passes with them. *)
+
+let failed = ref 0
+
+let check name ok fmt =
+  Printf.ksprintf
+    (fun msg ->
+      if not ok then incr failed;
+      Printf.printf "%s %s: %s\n%!" (if ok then "ok  " else "FAIL") name msg)
+    fmt
+
+(* warnings from the libraries, on stderr *)
+let () =
+  Logs.set_level (Some Logs.Warning);
+  Logs.set_reporter
+    { Logs.report =
+        (fun src level ~over k msgf ->
+          msgf (fun ?header:_ ?tags:_ fmt ->
+              Format.kfprintf
+                (fun _ -> over (); k ())
+                Format.err_formatter
+                ("[%s %s] " ^^ fmt ^^ "@.")
+                (Logs.level_to_string (Some level))
+                (Logs.Src.name src))) }
+
+(* let what the threads started can do run *)
+let settle () =
+  let rec go n = if n = 0 then Lwt.return_unit else Lwt.bind (Lwt.pause ()) (fun () -> go (n - 1)) in
+  Lwt_main.run (go 50)
+
+let state p = match Lwt.state p with Lwt.Return _ -> "resolved" | Lwt.Fail e -> "failed (" ^ Printexc.to_string e ^ ")" | Lwt.Sleep -> "pending"
+
+let mask = 0xFFFF_FFFF
+
+(* the checks and benchmarks, each section adding its own *)
+let tests : (string * (unit -> unit)) list ref = ref []
+let benches : (string * (int -> unit)) list ref = ref []
+let add l = tests := !tests @ l
+
+let time f = let t0 = Unix.gettimeofday () in f (); Unix.gettimeofday () -. t0
+
+(* ==== ring ==== *)
+
+(* ---------- shared-memory-ring (F1) ---------- *)
+
+exception Stop
+
+(* [ack f] with a callback that counts, cut off at [cap] *)
+let count_acks ?(cap = 1000) ack =
+  let n = ref 0 in
+  let outcome =
+    try
+      ack (fun _ -> incr n; if !n >= cap then raise Stop);
+      "returned"
+    with
+    | Stop -> Printf.sprintf "cut off at %d (the loop does not end)" cap
+    | e -> "raised " ^ Printexc.to_string e
+  in
+  (!n, outcome)
+
+let contains s sub =
+  let n = String.length s and m = String.length sub in
+  let rec at i = i + m <= n && (String.sub s i m = sub || at (i + 1)) in
+  at 0
+
+let raised_overflow outcome = String.starts_with ~prefix:"raised " outcome && contains outcome "Ring_overflow"
+
+(* a netif-sized ring: 12-byte slots, 256 of them; req_prod at 0, rsp_prod at 8 *)
+let mk_ring () =
+  let buf = Cstruct.create 4096 in
+  (buf, Ring.Rpc.of_buf ~buf ~idx_size:12 ~name:"check")
+
+(* the private counters are the first two fields of Front.t
+   (req_prod_pvt, rsp_cons) and Back.t (rsp_prod_pvt, req_cons), with or
+   without the patch: start them near 2^32 without 2^32 slots of traffic *)
+let set_counters r a b =
+  Obj.set_field (Obj.repr r) 0 (Obj.repr (a : int));
+  Obj.set_field (Obj.repr r) 1 (Obj.repr (b : int))
+
+let ring_index () =
+  (* Back: a producer index 10M past ours *)
+  let buf, sring = mk_ring () in
+  let back = Ring.Rpc.Back.init ~sring in
+  Ring.unsafe_save_uint32 buf 0 10_000_000;
+  let n1, o1 = count_acks (Ring.Rpc.Back.ack_requests back) in
+  (* Back: an index set behind ours *)
+  let buf, sring = mk_ring () in
+  let back = Ring.Rpc.Back.init ~sring in
+  set_counters back 100 100;
+  Ring.unsafe_save_uint32 buf 0 50;
+  let n2, o2 = count_acks (Ring.Rpc.Back.ack_requests back) in
+  (* Back: 256 more each round and never an answer: rx_grants would grow *)
+  let buf, sring = mk_ring () in
+  let back = Ring.Rpc.Back.init ~sring in
+  Ring.unsafe_save_uint32 buf 0 256;
+  let n3, o3 = count_acks (Ring.Rpc.Back.ack_requests back) in
+  Ring.unsafe_save_uint32 buf 0 512;
+  let n4, o4 = count_acks (Ring.Rpc.Back.ack_requests back) in
+  (* Front: responses where no request was made *)
+  let buf, sring = mk_ring () in
+  let front = Ring.Rpc.Front.init ~sring in
+  Ring.unsafe_save_uint32 buf 8 10_000_000;
+  let n5, o5 = count_acks (Ring.Rpc.Front.ack_responses front) in
+  (* Front: 4 requests, 5 responses; then an honest 4 *)
+  let buf, sring = mk_ring () in
+  let front = Ring.Rpc.Front.init ~sring in
+  for _ = 1 to 4 do ignore (Ring.Rpc.Front.next_req_id front) done;
+  ignore (Ring.Rpc.Front.push_requests_and_check_notify front);
+  Ring.unsafe_save_uint32 buf 8 5;
+  let n6, o6 = count_acks (Ring.Rpc.Front.ack_responses front) in
+  let buf, sring = mk_ring () in
+  let front = Ring.Rpc.Front.init ~sring in
+  for _ = 1 to 4 do ignore (Ring.Rpc.Front.next_req_id front) done;
+  Ring.unsafe_save_uint32 buf 8 4;
+  let n7, o7 = count_acks (Ring.Rpc.Front.ack_responses front) in
+  let ok =
+    n1 = 0 && raised_overflow o1 && n2 = 0 && raised_overflow o2 && n3 = 256 && o3 = "returned" && n4 = 0
+    && raised_overflow o4 && n5 = 0 && raised_overflow o5 && n6 = 0 && raised_overflow o6 && n7 = 4 && o7 = "returned"
+  in
+  check "ring_index" ok
+    "Back, req_prod 10M ahead: %d callbacks, %s; set behind ours: %d, %s; 256 then 256 more unanswered: %d, %s then %d, %s; Front, 10M responses to no request: %d, %s; 5 responses to 4 requests: %d, %s; 4 to 4: %d, %s"
+    n1 o1 n2 o2 n3 o3 n4 o4 n5 o5 n6 o6 n7 o7
+
+let ring_wrap () =
+  (* Back: both counters at 2^32 - 5, then 10 requests: req_prod wraps to 5 *)
+  let start = mask - 4 in
+  let buf, sring = mk_ring () in
+  let back = Ring.Rpc.Back.init ~sring in
+  set_counters back start start;
+  Ring.unsafe_save_uint32 buf 0 start;
+  Ring.unsafe_save_uint32 buf 8 start;
+  Ring.unsafe_save_uint32 buf 0 ((start + 10) land mask);
+  let n1, o1 = count_acks (Ring.Rpc.Back.ack_requests back) in
+  (* answer them, the peer asking to be told after the first *)
+  Ring.unsafe_save_uint32 buf 12 ((start + 1) land mask);
+  let ids = List.init 10 (fun _ -> Ring.Rpc.Back.next_res_id back) in
+  let notify = Ring.Rpc.Back.push_responses_and_check_notify back in
+  let rsp_prod = Ring.unsafe_load_uint32 buf 8 in
+  let slots_ok = List.for_all (fun i -> i >= 0 && i <= mask) ids in
+  (* Front: 10 requests from 2^32 - 5, 10 responses wrapping to 5 *)
+  let buf, sring = mk_ring () in
+  let front = Ring.Rpc.Front.init ~sring in
+  set_counters front start start;
+  Ring.unsafe_save_uint32 buf 0 start;
+  Ring.unsafe_save_uint32 buf 4 ((start + 1) land mask);
+  for _ = 1 to 10 do ignore (Ring.Rpc.Front.next_req_id front) done;
+  let fnotify = Ring.Rpc.Front.push_requests_and_check_notify front in
+  let req_prod = Ring.unsafe_load_uint32 buf 0 in
+  let free_before = Ring.Rpc.Front.get_free_requests front in
+  Ring.unsafe_save_uint32 buf 8 ((start + 10) land mask);
+  let n2, o2 = count_acks (Ring.Rpc.Front.ack_responses front) in
+  let free_after = Ring.Rpc.Front.get_free_requests front in
+  let ok =
+    n1 = 10 && o1 = "returned" && notify && rsp_prod = 5 && slots_ok && fnotify && req_prod = 5 && free_before = 246
+    && n2 = 10 && o2 = "returned" && free_after = 256
+  in
+  check "ring_wrap" ok
+    "Back from 2^32-5, 10 requests: %d callbacks, %s; 10 answers: rsp_prod %d, notify %b; Front from 2^32-5, 10 requests: req_prod %d, notify %b, %d slots free; 10 responses: %d callbacks, %s, then %d free"
+    n1 o1 rsp_prod notify req_prod fnotify free_before n2 o2 free_after
+
+(* both ends of one 256-slot ring in this process: requests posted as fast
+   as there are free slots, consumed, answered, the answers consumed *)
+let bench_ring slots =
+  let buf, sring = mk_ring () in
+  ignore buf;
+  let front = Ring.Rpc.Front.init ~sring and back = Ring.Rpc.Back.init ~sring in
+  let done_ = ref 0 and taken = ref 0 in
+  let dt =
+    time (fun () ->
+        while !done_ < slots do
+          for _ = 1 to Ring.Rpc.Front.get_free_requests front do ignore (Ring.Rpc.Front.next_req_id front) done;
+          ignore (Ring.Rpc.Front.push_requests_and_check_notify front);
+          let n = ref 0 in
+          Ring.Rpc.Back.ack_requests back (fun _ -> incr n);
+          for _ = 1 to !n do ignore (Ring.Rpc.Back.next_res_id back) done;
+          ignore (Ring.Rpc.Back.push_responses_and_check_notify back);
+          Ring.Rpc.Front.ack_responses front (fun _ -> incr taken);
+          done_ := !done_ + !n
+        done)
+  in
+  Printf.printf "bench ring: %d slots in %.3f s: %.1f M slots/s (%d answers taken)\n%!" !done_ dt (float !done_ /. dt /. 1e6) !taken
+
+let () = add [ ("ring_index", ring_index); ("ring_wrap", ring_wrap) ]; benches := ("ring", bench_ring) :: !benches
+
+(* ==== netif ==== *)
+
+(* ---------- mirage-net-xen's netif over glue/xen_os (F1, F4, F7) ---------- *)
+
+module Nx = Mirage_net_xen
+module Xg = Xen_os.Xen
+
+let page () =
+  let p = Io_page.get 1 in
+  Cstruct.memset (Io_page.to_cstruct p) 0;
+  p
+
+(* What netif asks of xenstore, answered here. [backend_closed] counts the
+   backend directories deleted (a vif's switch turned off). *)
+let backend_closed = ref 0
+let frontend_conf = ref None
+
+module Conf = struct
+  open Nx.S
+
+  let mac = Macaddr.of_string_exn "00:16:3e:00:00:01"
+  let read_frontend_mac _ = Lwt.return mac
+  let read_backend_mac _ = Lwt.return mac
+  let read_mtu _ = Lwt.return 1500
+  let features = { Nx.Features.supported with gso_tcpv4 = false }
+
+  (* the frontend's grants for its rings, and its event channel *)
+  let peer = ref { tx_ring_ref = 1l; rx_ring_ref = 2l; event_channel = "5"; feature_requests = features }
+  let read_frontend_configuration _ = Lwt.return !peer
+  let write_frontend_configuration _ c = frontend_conf := Some c; Lwt.return_unit
+  let enumerate () = Lwt.return [ "0" ]
+  let connect _ = Lwt.return_unit
+  let disconnect_frontend _ = Lwt.return_unit
+  let disconnect_backend _ = incr backend_closed; Lwt.return_unit
+  let wait_until_backend_connected _ = Lwt.return_unit
+  let read_backend _ = Lwt.return { frontend_id = 0; backend_id = 1; backend = "backend/vif/0/0"; features_available = features }
+  let init_backend _ _ = read_backend ()
+  let description = "the library checks"
+  let wait_for_frontend_closing _ = fst (Lwt.wait ())
+  let wait_for_backend_closing _ = fst (Lwt.wait ())
+end
+
+module N = Nx.Netif.Make (Conf)
+
+(* A client qube's frontend, played here: its two ring pages (granted as
+   1 and 2), our netback on them. *)
+type client = { tx_buf : Cstruct.t; rx_buf : Cstruct.t; rx_front : (unit, int) Ring.Rpc.Front.t; tx_front : (unit, int) Ring.Rpc.Front.t; dev : N.t; evtchn : int }
+
+let client () =
+  let tx = page () and rx = page () in
+  Hashtbl.replace Xg.Import.pages 1 tx;
+  Hashtbl.replace Xg.Import.pages 2 rx;
+  let tx_buf = Io_page.to_cstruct tx and rx_buf = Io_page.to_cstruct rx in
+  let tx_front = Ring.Rpc.Front.init ~sring:(Ring.Rpc.of_buf ~buf:tx_buf ~idx_size:Nx.TX.total_size ~name:"client TX") in
+  let rx_front = Ring.Rpc.Front.init ~sring:(Ring.Rpc.of_buf ~buf:rx_buf ~idx_size:Nx.RX.total_size ~name:"client RX") in
+  let evtchn = !Xen_os.Eventchn.next in
+  let dev = Lwt_main.run (N.make_backend ~domid:7 ~device_id:0) in
+  { tx_buf; rx_buf; rx_front; tx_front; dev; evtchn }
+
+let frame n b = Cstruct.memset (Cstruct.sub b 0 n) 0; Cstruct.BE.set_uint16 b 12 0x0800; n
+
+(* the uplink's netfront, its backend (the netvm) played here *)
+let frontend () =
+  Xg.Export.reset ~size:2040;
+  let dev = Lwt_main.run (N.connect "0") in
+  let listener = N.listen dev ~header_size:14 (fun _ -> Lwt.return_unit) in
+  settle ();
+  let conf = Option.get !frontend_conf in
+  (dev, listener, conf)
+
+(* ==== netif-overflow ==== *)
+
+let netback_overflow () =
+  let c = client () in
+  let closed0 = !backend_closed in
+  let l = N.listen c.dev ~header_size:14 (fun _ -> Lwt.return_unit) in
+  settle ();
+  (* the client says it posted 300 transmit requests on a ring of 256 *)
+  Ring.unsafe_save_uint32 c.tx_buf 0 300;
+  Xen_os.Activations.fire c.evtchn;
+  settle ();
+  let w = N.write c.dev ~size:60 (frame 60) in
+  settle ();
+  let ended = match Lwt.state l with Lwt.Return (Ok ()) -> true | _ -> false in
+  let closed = !backend_closed - closed0 in
+  check "netback_overflow" (ended && closed = 1 && (match Lwt.state w with Lwt.Return (Error `Disconnected) -> true | _ -> false))
+    "a client's transmit producer 300 ahead on a 256-slot ring: listen %s, the vif's backend torn down %d time(s), a write %s"
+    (state l) closed (state w)
+
+let netfront_overflow () =
+  let _dev, listener, conf = frontend () in
+  let was_listening = Lwt.state listener = Lwt.Sleep in
+  (* the netvm answers 300 of the 256 receive requests posted *)
+  let rx = Io_page.to_cstruct (Hashtbl.find Xg.Export.granted (Int32.to_int conf.Nx.S.rx_ring_ref)) in
+  let posted = Ring.unsafe_load_uint32 rx 0 in
+  Ring.unsafe_save_uint32 rx 8 300;
+  Xen_os.Activations.fire (int_of_string conf.Nx.S.event_channel);
+  settle ();
+  let ended = match Lwt.state listener with Lwt.Return (Error _) -> true | _ -> false in
+  check "netfront_overflow" (was_listening && posted = 256 && ended)
+    "the netvm answers 300 of %d receive requests: the uplink's listen %s (its user then tears the uplink down)" posted
+    (state listener)
+
+let () = add [ ("netback_overflow", netback_overflow); ("netfront_overflow", netfront_overflow) ]
+
+(* ==== driver ==== *)
+
+let main () =
+  match Array.to_list Sys.argv with
+  | [ _; "list" ] -> List.iter (fun (n, _) -> print_endline n) !tests
+  | [ _; "bench"; what; n ] when List.mem_assoc what !benches -> (List.assoc what !benches) (int_of_string n)
+  | _ :: "bench" :: _ -> prerr_endline ("bench: " ^ String.concat "|" (List.map fst !benches) ^ " N"); exit 2
+  | [ _; name ] when Sys.getenv_opt "XENREGRESS_CHILD" = Some "1" ->
+      let f = try List.assoc name !tests with Not_found -> (fun () -> check name false "no such check") in
+      (try f () with e -> check name false "exception %s" (Printexc.to_string e));
+      exit (if !failed > 0 then 1 else 0)
+  | _ :: names ->
+      let names = if names = [] then List.map fst !tests else names in
+      Unix.putenv "XENREGRESS_CHILD" "1";
+      let bad =
+        List.filter
+          (fun n ->
+            let pid = Unix.create_process Sys.executable_name [| Sys.executable_name; n |] Unix.stdin Unix.stdout Unix.stderr in
+            match snd (Unix.waitpid [] pid) with Unix.WEXITED 0 -> false | _ -> true)
+          names
+      in
+      Printf.printf "%d of %d checks failed%s\n%!" (List.length bad) (List.length names)
+        (if bad = [] then "" else ": " ^ String.concat " " bad);
+      exit (if bad = [] then 0 else 1)
+  | [] -> ()
+
+let () = main ()
