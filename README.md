@@ -985,35 +985,40 @@ proof a request comes last.
   (same result, stops, cancels). `unix/hstest`: 4 more (the kept
   parameters; the INTRODUCE1 layout with a proof, decrypted, padded and
   past 246 bytes; expiry: fetched again, kept when nothing newer comes).
-  `unix/regress`: 9 more (`pow_*`: effort policy and its memory, the
+  `unix/regress`: 12 more (`pow_*`: effort policy and its memory, the
   budget, waiting for a turn, turns, abandonment and a client coming back,
-  slot and deadline, expired parameters solved for; `socks_gone`: a SOCKS
-  client's FIN, then another's reset, while they wait; it fails without
-  the change).
-- Live, 2026-12-17 from 11:04 to 11:58 UTC, `torcat` (unix), both PoW
+  slot and deadline, expired parameters solved for, a join cancelled while
+  it waits for its turn and while it solves, a join that finds its
+  descriptor cached and reaches its solve before it first waits;
+  `socks_gone`: a SOCKS client's FIN, then another's reset, while they
+  wait). `socks_gone` and `pow_cached_join` failed on the code before
+  their fix, `pow_cancel_wait` crashed it.
+- Live, 2026-12-17 from 11:04 to 12:18 UTC, `torcat` (unix), both PoW
   onions tried, the Whonix forum (`dds6qkxp…`) and securedrop.org's
   (`sdolvtfh…`). Their suggested effort was 0 throughout (as for all 15
   PoW descriptors of the 216-descriptor corpus, fetched the day before),
   so a C client sends no proof and neither did this one: HTTP 200 from
   both, twice each (126,186 and 351,481 bytes). With the test-only
   `torcat onion --pow-effort N` (never sent without a v1 line; not in the
-  unikernel), 13 connections carried a proof and 12 got HTTP 200: the
+  unikernel), 15 connections carried a proof and 14 got HTTP 200: the
   forum at effort 10 (3 of 3, 0.1-3.6 s), 100 (2 of 2, 1.0 and 4.6 s) and
   800 (2 of 3, 6.3 and 5.2 s; after an 11.7 s solve, made before proofs
   were checked before sending, no RENDEZVOUS2 came within 60 s);
-  securedrop.org at effort 10 (1 of 1), 100 (2 of 2, 7.3 and 19.1 s) and
+  securedrop.org at effort 10 (1 of 1), 100 (4 of 4, 0.8-19.1 s) and
   800 (2 of 2, 72.4 s for 655 challenges and 89.5 s for 1,006, with
-  another solve running beside them). Control: with `--pow-tamper` (one
-  byte of the proof changed) the introduction was acknowledged and no
-  RENDEZVOUS2 came within 60 s, 4 times of 4 (3 forum, 1 securedrop.org),
-  while the untampered run right after each succeeded: the services check
-  the proofs they get. The solver's own longest stretch without yielding:
+  another solve running beside them); two of the four at effort 100 were
+  one `--twice` run: the page fetched again in the same process on
+  another circuit, with the descriptor cached (1.5 s; a run before it
+  ended when its rendezvous circuit timed out, before any INTRODUCE1).
+  Control: with `--pow-tamper` (one byte of the proof changed) the
+  introduction was acknowledged and no RENDEZVOUS2 came within 60 s, 4
+  times of 4 (3 forum, 1 securedrop.org), while the untampered run right
+  after each succeeded: the services check the proofs they get. The solver's own longest stretch without yielding:
   1-27 ms. At 11:53 one HSDir served the forum's descriptor with 3
   introduction points and no `pow-params`; streams through it ended with
   `END MISC` (3 of 3, no proof sent, as none was asked for), and a minute
-  later another HSDir served the 12-point one with a new seed: the
-  service has two different descriptors out, which may be what made it
-  load slowly before. `termtest live` (SOCKS and transparent, onion
+  later another HSDir served the 12-point one with a new seed: two
+  different descriptors of the service were out at once. `termtest live` (SOCKS and transparent, onion
   included, through `term.ml` with the client read during the connect):
   all pass.
 
@@ -1053,7 +1058,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (388)
     ./_build/default/unix/powtest.exe           # proof of work: C tor's and Arti's vectors and more (260; under a minute)
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
-    ./_build/default/unix/regress/regress.exe   # the regression checks (85; about 8 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (88; about 8 minutes)
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
 
