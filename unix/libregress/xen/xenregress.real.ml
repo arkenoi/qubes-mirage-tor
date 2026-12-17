@@ -559,6 +559,98 @@ let msg_chan_body () =
 
 let () = add [ ("msg_chan_body", msg_chan_body) ]
 
+(* ==== xenstore ==== *)
+
+(* ---------- ocaml-xenstore's client (F9) ---------- *)
+
+module P = Xs_protocol
+
+(* a xenstored in memory, answering what netback's wait asks *)
+module Xs_io = struct
+  type 'a t = 'a Lwt.t
+
+  let return = Lwt.return
+  let ( >>= ) = Lwt.bind
+
+  type backend = [ `xen | `unix ]
+
+  let backend = `unix
+
+  type channel = { inbuf : Buffer.t; mutable inpos : int; cond : unit Lwt_condition.t; mutable parser : P.Parser.parse; mutable watches : (string * string) list }
+
+  let the = { inbuf = Buffer.create 4096; inpos = 0; cond = Lwt_condition.create (); parser = P.Parser.start (); watches = [] }
+  let create () = Lwt.return the
+  let destroy _ = Lwt.return ()
+
+  let push pkt =
+    Buffer.add_bytes the.inbuf (P.to_bytes pkt);
+    Lwt_condition.broadcast the.cond ()
+
+  let rec read c buf ofs len =
+    let avail = Buffer.length c.inbuf - c.inpos in
+    if avail = 0 then Lwt.bind (Lwt_condition.wait c.cond) (fun () -> read c buf ofs len)
+    else begin
+      let n = min avail len in
+      Buffer.blit c.inbuf c.inpos buf ofs n;
+      c.inpos <- c.inpos + n;
+      if c.inpos = Buffer.length c.inbuf then (Buffer.clear c.inbuf; c.inpos <- 0);
+      Lwt.return n
+    end
+
+  let handle pkt =
+    let tid = P.get_tid pkt and rid = P.get_rid pkt in
+    let reply p = push (P.Response.print p tid rid) in
+    match P.Request.parse pkt with
+    | Some (P.Request.PathOp (_, P.Request.Read)) -> reply (P.Response.Read "4")
+    | Some (P.Request.Watch (path, token)) ->
+        the.watches <- (path, token) :: the.watches;
+        reply P.Response.Watch;
+        push (P.Response.print (P.Response.Watchevent (path, token)) 0l 0l)
+    | Some (P.Request.Unwatch (path, token)) ->
+        the.watches <- List.filter (fun w -> w <> (path, token)) the.watches;
+        reply P.Response.Unwatch
+    | _ -> reply (P.Response.Error "EINVAL")
+
+  let write c buf ofs len =
+    let rec feed s =
+      if s <> "" then
+        match P.Parser.state c.parser with
+        | P.Parser.Need_more_data n ->
+            let k = min n (String.length s) in
+            c.parser <- P.Parser.input c.parser (String.sub s 0 k);
+            (match P.Parser.state c.parser with P.Parser.Packet p -> c.parser <- P.Parser.start (); handle p | _ -> ());
+            feed (String.sub s k (String.length s - k))
+        | P.Parser.Packet p -> c.parser <- P.Parser.start (); handle p; feed s
+        | _ -> failwith "parser"
+    in
+    feed (Bytes.sub_string buf ofs len);
+    Lwt.return ()
+end
+
+module Xc = Xs_client_lwt.Client (Xs_io)
+
+let xs_watch_leak () =
+  let path = "/local/domain/7/device/vif/0/state" in
+  let live () = Gc.full_major (); Gc.full_major (); (Gc.stat ()).Gc.live_words * (Sys.word_size / 8) in
+  let c = Lwt_main.run (Xc.make ()) in
+  (* netback's wait for a client's frontend to close: every state but 6 is
+     Eagain, and the wait goes on *)
+  let _w = Xc.wait c (fun h -> Lwt.bind (Xc.read h path) (fun st -> if st = "6" then Lwt.return () else Lwt.fail P.Eagain)) in
+  settle ();
+  let token = match Xs_io.the.watches with (_, t) :: _ -> t | [] -> failwith "no watch" in
+  let base = live () in
+  let n = 100_000 in
+  for _ = 1 to n do
+    Xs_io.push (P.Response.print (P.Response.Watchevent (path, token)) 0l 0l);
+    Xs_io.push (P.Response.print (P.Response.Watchevent (path, "999:stale")) 0l 0l);
+    settle ()
+  done;
+  let kept = live () - base in
+  check "xs_watch_leak" (kept < 65536) "%d watch events and as many stale ones: %d bytes kept (%.1f per event)" n kept
+    (float kept /. float n)
+
+let () = add [ ("xs_watch_leak", xs_watch_leak) ]
+
 (* ==== driver ==== *)
 
 let main () =
