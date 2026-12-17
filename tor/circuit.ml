@@ -191,6 +191,7 @@ let drop s why =
    | `Failed _ -> ());
   if Hashtbl.mem t.streams s.sid then begin
     Hashtbl.remove t.streams s.sid;
+    (* bound: one END per stream, sent once (the stream just left t.streams); ends when the cell is written or the channel's 60 s write deadline fails it *)
     if alive t then Lwt.async (fun () -> send_end t s)
   end;
   Lwt_condition.broadcast s.cond ();
