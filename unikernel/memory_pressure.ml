@@ -38,7 +38,7 @@ let get () = Lazy.force budget
 let init () =
   let b = get () in
   Log.info (fun f ->
-      f "memory: arena %d KB; GC space_overhead %d (tightened past 55%% of the arena in use), custom_major_ratio %d; queued stream data %d KB, uplink frames in flight %d KB, per client %d KB, uplink receive window %d KB"
+      f "memory: arena %d KB; GC space_overhead %d (tightened past 55%% of the arena in use), custom_major_ratio %d; queued stream data %d KB, uplink frames in flight %d KB, all clients' %d KB (each at most half), uplink receive window %d KB"
         (b.arena / 1024) b.base (Gc.get ()).Gc.custom_major_ratio (B.queued_budget b.arena / 1024)
         (B.inflight_budget b.arena / 1024) (B.client_inflight_budget b.arena / 1024) (B.uplink_window b.arena / 1024));
   b

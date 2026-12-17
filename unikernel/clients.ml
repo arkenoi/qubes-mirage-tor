@@ -73,6 +73,7 @@ type t = {
   tcp : Term.TT.t;
   listening : (int, unit) Hashtbl.t;
   ctx : Term.ctx;
+  client_gate : Tor.Membudget.Gate.t; (* all clients' frames in flight; each client has half *)
 }
 
 let status t =
@@ -81,9 +82,10 @@ let status t =
 
 let n_flows t = t.ctx.n_flows
 
-(* frames of all clients in flight: bytes charged, frames dropped at the gate *)
+(* frames of all clients in flight: bytes charged, frames dropped at the
+   gates (of clients still attached) *)
 let inflight t =
-  Ipaddr.V4.Map.fold (fun _ c (held, dropped) -> (held + c.gate.Tor.Membudget.Gate.held, dropped + c.gate.dropped)) t.clients (0, 0)
+  (t.client_gate.Tor.Membudget.Gate.held, Ipaddr.V4.Map.fold (fun _ c dropped -> dropped + c.gate.Tor.Membudget.Gate.dropped) t.clients 0)
 
 let tcp_input t ~src ~dst seg =
   Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx ~cli:src) t.tcp t.listening ~on_flow:(Term.on_flow t.ctx) ~src ~dst seg
@@ -155,8 +157,10 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
        a thread that waits in the TCP stack holds its segment: a client that
        keeps sending while it takes nothing back (its receive ring never
        refilled, so every reply waits) would pile them up without end. The
-       gate turns its frames away past its budget, as a NIC would. *)
-    let gate = Tor.Membudget.(Gate.create (client_inflight_budget (Memory_pressure.get ()).arena)) in
+       gate turns its frames away past its budget, as a NIC would: half of
+       what all clients' frames may hold together (t.client_gate), so one
+       client cannot take it all. *)
+    let gate = Tor.Membudget.Gate.create (t.client_gate.Tor.Membudget.Gate.limit / 2) in
     let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate } in
     t.clients <- Ipaddr.V4.Map.add ip client t.clients;
     Term.new_client t.ctx ip;
@@ -196,10 +200,10 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
                Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
                    let n = Cstruct.length frame in
                    Tor.Membudget.tick (Memory_pressure.get ()) n;
-                   if not (Tor.Membudget.Gate.run gate n (fun () -> on_frame frame)) && gate.dropped = 1 then
+                   if not (Tor.Membudget.Gate.run ~within:t.client_gate gate n (fun () -> on_frame frame)) && gate.dropped = 1 then
                      Log.warn (fun f ->
-                         f "%s: frames in flight past the client's budget (%d KB): dropped (logged once; counted in the memory line)"
-                           client.name (gate.limit / 1024));
+                         f "%s: frames in flight past the client's budget (%d KB, half of all clients' %d KB): dropped (logged once; counted in the memory line)"
+                           client.name (gate.limit / 1024) (t.client_gate.limit / 1024));
                    Lwt.return_unit)
              in
              Lwt.return_unit)
@@ -232,6 +236,7 @@ let create ~gw ~dns_ips ~tor =
   let* tcp = Term.connect_stack term in
   let t =
     { gw; dns_ips; clients = Ipaddr.V4.Map.empty; term; tcp; listening = Hashtbl.create 16;
+      client_gate = Tor.Membudget.(Gate.create (client_inflight_budget (Memory_pressure.get ()).arena));
       ctx =
         Term.make_ctx ~gw ~tor
           ~memory:(fun () -> match Memory_pressure.status () with `Ok -> `Ok | `Memory_critical -> `Critical)

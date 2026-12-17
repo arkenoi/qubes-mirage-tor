@@ -2151,7 +2151,8 @@ let gate_flood ~client ~limit ~frames =
   (!peak, !peak_n, !pending, !dropped, kept)
 
 let mem_gate name ~client ~frames () =
-  let limit = if client then Memshim.client_inflight_budget (88 lsl 20) else Memshim.inflight_budget (88 lsl 20) in
+  (* a client has half of all clients' budget *)
+  let limit = if client then Memshim.client_inflight_budget (88 lsl 20) / 2 else Memshim.inflight_budget (88 lsl 20) in
   let peak, peak_n, pending, dropped, kept = gate_flood ~client ~limit ~frames in
   (* what the gate charges: the frame and 1 KB for its thread *)
   check name (peak + (peak_n * 1024) <= limit && kept <= float_of_int limit /. 1048576.)
@@ -2388,7 +2389,30 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
     Cstruct.blit_from_string data 0 seg hl n;
     seg
   in
-  let deliver seg = Lwt.async (fun () -> let* () = Lwt_unix.sleep d in Term.TT.input tcp ~src:Raw.cli_ip ~dst:Raw.gw seg) in
+  (* frames reach the stack as the uplink hands them over: what arrived
+     since the last poll, as one batch (a ring batch is at most 256 pages,
+     1 MB), each frame through the gate on frames in flight (GATE=half: at
+     the halved budget of a high memory level) *)
+  let limit = Memshim.inflight_budget (88 lsl 20) / (if Sys.getenv_opt "GATE" = Some "half" then 2 else 1) in
+  let g = Memshim.gate limit in
+  let ring = Queue.create () and refused = ref 0 and held = ref 0 and peak = ref 0 in
+  let rec poll () =
+    let* () = Lwt_unix.sleep 0.001 in
+    let batch = ref 0 in
+    while (not (Queue.is_empty ring)) && !batch < 1 lsl 20 do
+      let seg = Queue.pop ring in
+      let n = Cstruct.length seg + 34 in
+      batch := !batch + n;
+      if not (Memshim.dispatch g n (fun () ->
+          held := !held + n + 1024;
+          if !held > !peak then peak := !held;
+          Lwt.finalize (fun () -> Term.TT.input tcp ~src:Raw.cli_ip ~dst:Raw.gw seg) (fun () -> held := !held - n - 1024; Lwt.return_unit)))
+      then incr refused
+    done;
+    poll ()
+  in
+  Lwt.async poll;
+  let deliver seg = Lwt.async (fun () -> let* () = Lwt_unix.sleep d in Queue.push seg ring; Lwt.return_unit) in
   let scale_of opts =
     let rec go i = if i + 2 >= String.length opts then 0 else match Char.code opts.[i] with
       | 0 -> 0 | 1 -> go (i + 1) | 3 -> Char.code opts.[i + 2] | _ -> go (i + max 2 (Char.code opts.[i + 1])) in
@@ -2476,9 +2500,9 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
         Lwt.return (float_of_int (!got - !got_start) /. (Unix.gettimeofday () -. !t_start) /. 1048576.)
   in
   let mbs = Lwt_main.run run in
-  Printf.printf "bulk uplink: %.0f Mbit/s link, %.0f ms RTT, %d-byte frames, window %d KB asked, scale %d offered: %.2f MB/s (%.1f Mbit/s)%s; %d retransmissions\n%!"
+  Printf.printf "bulk uplink: %.0f Mbit/s link, %.0f ms RTT, %d-byte frames, window %d KB asked, scale %d offered: %.2f MB/s (%.1f Mbit/s)%s; %d retransmissions; frames in flight at most %d KB of a %d KB budget, %d refused\n%!"
     rate (rtt *. 1000.) seg_max (window / 1024) !scale mbs (mbs *. 8.388608)
-    (match loss with Some f -> Printf.sprintf ", one frame lost %.0f MB in" f | None -> "") !rexmits
+    (match loss with Some f -> Printf.sprintf ", one frame lost %.0f MB in" f | None -> "") !rexmits (!peak / 1024) (limit / 1024) !refused
 
 let bulk_term ~mb =
   let r, _, _, c = tor_setup () in

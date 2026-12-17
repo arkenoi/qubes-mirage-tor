@@ -47,7 +47,9 @@ let queued_budget a = clamp (2 * mib) (8 * mib) (a / 12)
    stack stalls (output blocked, a connection's batches parked) *)
 let inflight_budget a = clamp mib (8 * mib) (a / 16)
 
-(* the same for each client vif: its frames are 1514 bytes at most *)
+(* the same for all client vifs together (2.75 MB at 96 MB), each client
+   at most half of it (Gate.run's [within]), as the other limits share:
+   their frames are 1514 bytes at most *)
 let client_inflight_budget a = clamp mib (4 * mib) (a / 32)
 
 (* the receive window offered to relays on the uplink: the bandwidth-delay
@@ -200,20 +202,24 @@ module Gate = struct
   let create limit = { limit; held = 0; frames = 0; peak = 0; dropped = 0; dropped_bytes = 0 }
   let charge n = n + overhead
 
-  (* Run [f] in a thread of its own if the frame of [n] bytes fits; false
-     (and counted) if it does not. *)
-  let run g n f =
+  let take g c = g.held <- g.held + c; g.frames <- g.frames + 1; if g.held > g.peak then g.peak <- g.held
+  let give g c = g.held <- g.held - c; g.frames <- g.frames - 1
+
+  (* Run [f] in a thread of its own if the frame of [n] bytes fits in [g]
+     (and in [within], a gate [g] is a share of); false (and counted in
+     [g]) if it does not. *)
+  let run ?within g n f =
     let c = charge n in
-    if g.held + c > g.limit then begin
+    let fits h = h.held + c <= h.limit in
+    if not (fits g && match within with Some w -> fits w | None -> true) then begin
       g.dropped <- g.dropped + 1;
       g.dropped_bytes <- g.dropped_bytes + n;
       false
     end
     else begin
-      g.held <- g.held + c;
-      g.frames <- g.frames + 1;
-      if g.held > g.peak then g.peak <- g.held;
-      let release () = g.held <- g.held - c; g.frames <- g.frames - 1 in
+      take g c;
+      Option.iter (fun w -> take w c) within;
+      let release () = give g c; Option.iter (fun w -> give w c) within in
       Lwt.async (fun () -> Lwt.finalize (fun () -> try f () with e -> Lwt.fail e) (fun () -> release (); Lwt.return_unit));
       true
     end
