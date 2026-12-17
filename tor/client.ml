@@ -803,11 +803,15 @@ let status t =
   | None, Error why -> Printf.sprintf "NOT READY (%s) %s" why tail
   | None, Ok () -> "ready " ^ tail
 
-(* Exits are chosen among those whose policy allows the port. *)
+(* Exits are chosen among those whose policy allows the port; port 0 is
+   for a RESOLVE, which any exit that allows some port takes (C tor's
+   connection_ap_can_use_exit). *)
+let exit_takes md port = if port = 0 then Netdoc.exits_somewhere md else Netdoc.policy_allows md port
+
 let build_circuit t ~port =
   let c = t.consensus in
   let g = t.guard in
-  let refuses (r : Netdoc.relay) = match md_of t r with Some m -> not (Netdoc.policy_allows m port) | None -> true in
+  let refuses (r : Netdoc.relay) = match md_of t r with Some m -> not (exit_takes m port) | None -> true in
   let rec attempt n =
     if n = 0 then Lwt.fail_with "could not find a path"
     else
@@ -820,7 +824,9 @@ let build_circuit t ~port =
               let* r = three_hops t mid ex in
               match r with
               | Some (circ, me) ->
-                  Log.info (fun m -> m "circuit built: %s -> %s -> %s (port %d)" g.nickname mid.nickname ex.nickname port);
+                  Log.info (fun m ->
+                      m "circuit built: %s -> %s -> %s (%s)" g.nickname mid.nickname ex.nickname
+                        (if port = 0 then "resolve" else Printf.sprintf "port %d" port));
                   Lwt.return { circ; exit_md = me; refused = []; owner = ""; dirty_at = circ.Circuit.created_at }
               | None -> attempt (n - 1)))
   in
@@ -1241,9 +1247,10 @@ let build_with_retries t ~port =
   in
   retry 3
 
-let usable_for t p port = fresh t p && Netdoc.policy_allows p.exit_md port && not (List.mem port p.refused)
+let usable_for t p port = fresh t p && exit_takes p.exit_md port && not (List.mem port p.refused)
 
-(* Get (or build) a circuit for [isolation] whose exit allows [port].
+(* Get (or build) a circuit for [isolation] whose exit allows [port] (0:
+   a resolve, see [exit_takes]).
    Lookups never wait for builds; builds for the same key and port are
    shared; at most [max_building] run at once and [max_waiting] wait. A
    named [owner] (every key it uses is its own) has its share of the
@@ -1728,18 +1735,65 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
       (fun e -> release (); Lwt.fail e)
   end
 
+(* RELAY_RESOLVE as C tor's client sends it for a SOCKS RESOLVE or
+   RESOLVE_PTR ([name] is then an in-addr.arpa / ip6.arpa name): the parsed
+   RESOLVED (Circuit.parse_resolved), for the caller to choose from. Like a
+   stream, it takes one of the stream slots ([owner]'s share of them) from
+   the start until it is answered, and it goes on a circuit of [isolation]
+   (any exit that allows some port will do); [keepalive] as for connect.
+   As C tor (connection_ap_expire_beginning, connection_ap_process_end_not_open):
+   no answer within 10 s (15 s from the third try) is tried again on another
+   circuit; so is an END for a retriable reason (RESOLVEFAILED, MISC and
+   NOROUTE at most 3 times);
+   the circuit dying before the RESOLVE went out is a retry. An ERROR
+   answer is an answer, never retried. The caller bounds the whole (C's
+   SocksTimeout): cancelling it gives the slot back. *)
+let resolve_retry = [ "END EXITPOLICY"; "END HIBERNATING"; "END RESOURCELIMIT" ]
+let resolve_retry_counted = [ "END RESOLVEFAILED"; "END MISC"; "END NOROUTE" ]
+let max_resolve_failures = 3
+let max_resolve_tries = 12
+
+let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") name =
+  if Hs.is_onion name then Lwt.fail (Circuit.Stream_error "onion names are not resolved")
+  else if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
+  else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
+    Lwt.fail_with "too many open streams for this client"
+  else begin
+    t.open_streams <- t.open_streams + 1;
+    if owner <> "" then bump t.client_streams owner 1;
+    let rec go tries failures =
+      let* p = circuit_for ~owner t ~isolation ~port:0 in
+      if keepalive then p.dirty_at <- Float.max p.dirty_at (t.net.now ());
+      let timeout = if tries < 2 then 10. else 15. in
+      let again ~failed =
+        (* not this circuit again for a resolve *)
+        p.refused <- 0 :: p.refused;
+        if tries + 1 >= max_resolve_tries then Lwt.fail (Circuit.Stream_error "no answer")
+        else go (tries + 1) (if failed then failures + 1 else failures)
+      in
+      Lwt.catch
+        (fun () -> Circuit.resolve_cell ~owner ~timeout p.circ name)
+        (function
+          | Circuit.Circuit_closed _ when tries + 1 < max_resolve_tries -> go (tries + 1) failures
+          | Circuit.Stream_error "timeout" -> again ~failed:false
+          | Circuit.Stream_error r when List.mem r resolve_retry -> again ~failed:false
+          | Circuit.Stream_error r when List.mem r resolve_retry_counted && failures + 1 < max_resolve_failures -> again ~failed:true
+          | e -> Lwt.fail e)
+    in
+    Lwt.finalize
+      (fun () -> go 0 0)
+      (fun () ->
+        t.open_streams <- t.open_streams - 1;
+        if owner <> "" then bump t.client_streams owner (-1);
+        Lwt.return_unit)
+  end
+
+(* The addresses of [host] (torcat): an error answer fails *)
 let resolve t ?(isolation = "") host =
-  if Hs.is_onion host then Lwt.fail (Circuit.Stream_error "onion names are not resolved")
+  let* answers, err = lookup t ~isolation host in
+  if err <> 0 then Lwt.fail (Circuit.Stream_error "resolve failed")
   else
-  let rec go n =
-    let* p = circuit_for t ~isolation ~port:443 in
-    Lwt.catch (fun () -> Circuit.resolve p.circ host)
-      (fun e ->
-        match e with
-        | Circuit.Circuit_closed _ when n > 1 -> go (n - 1)
-        | Circuit.Stream_error r when n > 1 && List.mem r retry_reasons && r <> "END RESOLVEFAILED" ->
-            p.refused <- 443 :: p.refused;
-            go (n - 1)
-        | e -> Lwt.fail e)
-  in
-  go 3
+    Lwt.return
+      (List.filter_map
+         (function Circuit.Ipv4 a, _ -> Some (Ipaddr.V4 a) | Circuit.Ipv6 a, _ -> Some (Ipaddr.V6 a) | Circuit.Hostname _, _ -> None)
+         answers)

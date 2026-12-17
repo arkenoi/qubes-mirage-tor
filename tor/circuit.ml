@@ -488,12 +488,12 @@ let finish s =
   release s;
   Lwt.return_unit
 
-let open_with ?owner t kind rcmd data =
+let open_with ?owner ?(timeout = 60.) t kind rcmd data =
   let s = new_stream ?owner t kind in
   Lwt.catch
     (fun () ->
       let* () = send_relay t ~hop:(last t) { R.rcmd; stream = s.sid; data } in
-      let* () = Io.with_timeout t.net 60. (wait_state s) in
+      let* () = Io.with_timeout t.net timeout (wait_state s) in
       Lwt.return s)
     (fun e ->
       (* never handed to anyone: END if it is still open, and whatever the
@@ -536,31 +536,64 @@ let connect_onion ?owner t ~port =
 
 let begin_dir t = open_with t `Dir R.begin_dir ""
 
-let resolve t host =
-  if onion_name host then Lwt.fail (Stream_error "onion names are never sent to an exit")
-  else if not (host_ok host) then Lwt.fail (Stream_error "invalid host")
-  else
-  let* s = open_with t `Resolve R.resolve (String.lowercase_ascii host ^ "\000") in
-  let body = Option.value ~default:"" s.reply in
-  let rec parse o acc =
-    if o + 2 > String.length body then List.rev acc
+(* ---- RELAY_RESOLVE (tor-spec 6.4) ---- *)
+
+(* One answer of a RESOLVED cell, with its TTL *)
+type answer = Ipv4 of Ipaddr.V4.t | Ipv6 of Ipaddr.V6.t | Hostname of string
+
+(* C tor's name_is_valid_for_dns: labels of 1-63 letters, digits and '-',
+   not starting or ending with '-', at most 255 bytes encoded; one trailing
+   dot allowed *)
+let dns_name_ok name =
+  let alnum c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
+  let label_ok ~final l =
+    let n = String.length l in
+    if n = 0 then final
+    else n <= 63 && alnum l.[0] && alnum l.[n - 1] && String.for_all (fun c -> alnum c || c = '-') l
+  in
+  let labels = String.split_on_char '.' name in
+  let k = List.length labels in
+  let encoded = String.length name + if String.ends_with ~suffix:"." name then 1 else 2 in
+  name <> "" && encoded <= 255 && List.for_all Fun.id (List.mapi (fun i l -> label_ok ~final:(i = k - 1) l) labels)
+
+(* A RESOLVED body as C tor's resolved_cell_parse reads it: Some (answers in
+   order, error) where error is 0, or 0xF0 / 0xF1 when there is no answer;
+   None when the cell is malformed (a record past the end, a wrong length,
+   an empty or invalid hostname), which C treats as a protocol error *)
+let parse_resolved body =
+  let n = String.length body in
+  let rec go o acc err =
+    if o = n then Some (List.rev acc, if acc = [] then err else 0)
+    else if o + 2 > n then None
     else
       let typ = Wire.u8 body o and len = Wire.u8 body (o + 1) in
-      if o + 2 + len + 4 > String.length body then List.rev acc
+      if o + 2 + len + 4 > n then None
       else
-        let v = String.sub body (o + 2) len in
-        let acc =
-          match typ with
-          | 4 when len = 4 -> `Ip (Ipaddr.V4 (Ipaddr.V4.of_octets_exn v)) :: acc
-          | 6 when len = 16 -> `Ip (Ipaddr.V6 (Ipaddr.V6.of_octets_exn v)) :: acc
-          | 0xF0 | 0xF1 -> `Error :: acc
-          | _ -> acc
-        in
-        parse (o + 2 + len + 4) acc
+        let v = String.sub body (o + 2) len and ttl = Wire.u32 body (o + 2 + len) in
+        let next = o + 2 + len + 4 in
+        match typ with
+        | 4 -> if len <> 4 then None else go next ((Ipv4 (Ipaddr.V4.of_octets_exn v), ttl) :: acc) err
+        | 6 -> if len <> 16 then None else go next ((Ipv6 (Ipaddr.V6.of_octets_exn v), ttl) :: acc) err
+        | 0 ->
+            (* C copies the name as a C string: it ends at a NUL *)
+            let v = match String.index_opt v '\000' with Some i -> String.sub v 0 i | None -> v in
+            if len = 0 || not (dns_name_ok v) then None else go next ((Hostname v, ttl) :: acc) err
+        | 0xF0 | 0xF1 -> go next acc typ
+        | _ -> go next acc err
   in
-  let answers = parse 0 [] in
-  if List.mem `Error answers then Lwt.fail (Stream_error "resolve failed")
-  else Lwt.return (List.filter_map (function `Ip ip -> Some ip | `Error -> None) answers)
+  if n > R.max_data then None else go 0 [] 0
+
+(* RELAY_RESOLVE of [name] (a host name, or an in-addr.arpa / ip6.arpa name
+   for a reverse lookup) on the last hop: the parsed RESOLVED, waiting at
+   most [timeout] seconds. *)
+let resolve_cell ?owner ?timeout t name =
+  if onion_name name then Lwt.fail (Stream_error "onion names are never sent to an exit")
+  else if not (host_ok name) then Lwt.fail (Stream_error "invalid host")
+  else
+    let* s = open_with ?owner ?timeout t `Resolve R.resolve (String.lowercase_ascii name ^ "\000") in
+    match parse_resolved (Option.value ~default:"" s.reply) with
+    | Some r -> Lwt.return r
+    | None -> Lwt.fail (Stream_error "malformed RESOLVED")
 
 (* Read: None at EOF. Sends stream-level SENDMEs as the consumer drains.
    Once it returns None or fails with nothing left, the stream is released. *)

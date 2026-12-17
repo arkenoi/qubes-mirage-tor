@@ -397,6 +397,14 @@ let policy_allows md port = allows md.policy port
    tells an exit that IPv6 is fine) *)
 let policy6_allows md port = allows md.policy6 port
 
+(* the exit allows some port: C tor sends a RESOLVE only to such an exit
+   (connection_ap_can_use_exit: node_exit_policy_rejects_all) *)
+let exits_somewhere md =
+  let rec any p = p <= 65535 && (allows md.policy p || any (p + 1)) in
+  match md.policy with
+  | `Accept l -> List.exists (fun (a, b) -> a <= b && b >= 1 && a <= 65535) l
+  | `Reject _ -> any 1
+
 (* Split concatenated microdescriptors: each begins with a line
    "onion-key". A slice is parsed only if its SHA-256 is [wanted] (a digest
    a verified consensus lists, that we asked for): other bytes are hashed,

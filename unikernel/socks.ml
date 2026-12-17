@@ -1,8 +1,10 @@
-(* SOCKS5 (RFC 1928/1929, CONNECT only) on <our IP>:9050, for liteqube's
-   existing users of core-tor's SocksPort (dom0 dnf proxy=socks5h://,
-   apt-transport-tor in core-update), and on Whonix's per-application ports
-   (see [listeners]). The SOCKS username:password, if any, is part of the
-   isolation key (IsolateSOCKSAuth). *)
+(* SOCKS5 (RFC 1928/1929: CONNECT, and Tor's RESOLVE and RESOLVE_PTR) on
+   <our IP>:9050, for liteqube's existing users of core-tor's SocksPort
+   (dom0 dnf proxy=socks5h://, apt-transport-tor in core-update), and on
+   Whonix's per-application ports (see [listeners]). The SOCKS
+   username:password, if any, is part of the isolation key
+   (IsolateSOCKSAuth). Requests are parsed, and refused, as C tor's
+   proto_socks.c does. *)
 
 open Lwt.Syntax
 
@@ -124,8 +126,117 @@ let not_an_http_proxy =
    not reset. *)
 exception Http_request of int
 
-(* Returns (isolation suffix, host, port, leftover bytes already read).
-   As in C tor, nothing is decided before two bytes are in. *)
+(* The handshake ended as C tor ends it after a SOCKS error reply (or, for
+   an empty method list, none): whatever was written is to go out, then a
+   FIN (connection_mark_unattached_ap -> connection_mark_and_flush). The
+   reason is for the log and holds no client text. *)
+exception Error_reply of string
+
+type command = Connect | Resolve | Resolve_ptr
+
+type request = {
+  command : command;
+  auth : string; (* the isolation suffix of the credentials, "" for none *)
+  atyp : int; (* 1 IPv4, 3 name, 4 IPv6 *)
+  host : string; (* "a.b.c.d", the name, or "[v6]", as C tor keeps it *)
+  port : int; (* DST.PORT as sent (torsocks sends 42 with a RESOLVE) *)
+  leftover : string; (* bytes the client sent after the request *)
+}
+
+(* A SOCKS5 error reply as C tor's socks_request_set_socks5_error makes it:
+   REP [code], ATYP 1, address and port 0 *)
+let error_reply code = Printf.sprintf "\005%c\000\001\000\000\000\000\000\000" (Char.chr code)
+
+(* ---- addresses, as C tor's lib/net/address.c reads them ---- *)
+
+(* tor_inet_pton(AF_INET): a plain dotted quad, no leading zeros *)
+let ipv4_literal s = match Ipaddr.V4.of_string s with Ok ip when Ipaddr.V4.to_string ip = s -> Some ip | _ -> None
+
+let ipv6_literal s =
+  if s = "" || not (String.for_all (fun c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c = ':' || c = '.') s)
+  then None
+  else match Ipaddr.V6.of_string s with Ok ip -> Some ip | Error _ -> None
+
+let unbracket s =
+  let n = String.length s in
+  if n >= 2 && s.[0] = '[' && s.[n - 1] = ']' then Some (String.sub s 1 (n - 2)) else None
+
+(* tor_addr_parse: IPv4, or IPv6 with or without brackets (never a
+   bracketed IPv4) *)
+let addr_parse s =
+  match unbracket s with
+  | Some v6 -> Option.map (fun a -> Ipaddr.V6 a) (ipv6_literal v6)
+  | None -> (
+      match ipv6_literal s with
+      | Some a -> Some (Ipaddr.V6 a)
+      | None -> Option.map (fun a -> Ipaddr.V4 a) (ipv4_literal s))
+
+(* string_is_valid_nonrfc_hostname: labels of letters, digits, '-' and
+   '_', none empty, none starting with '-' or '_'; one trailing dot *)
+let nonrfc_hostname s =
+  s <> "" && ipv4_literal s = None
+  &&
+  let labels = String.split_on_char '.' s in
+  let labels = match List.rev labels with "" :: rest -> List.rev rest | _ -> labels in
+  let alnum c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
+  labels <> []
+  && List.for_all
+       (fun l -> l <> "" && l.[0] <> '-' && l.[0] <> '_' && String.for_all (fun c -> alnum c || c = '-' || c = '_') l)
+       labels
+
+(* string_is_valid_dest: an IPv4 or IPv6 literal (brackets allowed) or such
+   a host name *)
+let valid_dest s =
+  let s = Option.value ~default:s (unbracket s) in
+  ipv4_literal s <> None || ipv6_literal s <> None || nonrfc_hostname s
+
+(* tor_addr_is_internal(addr, 0), the set C tor's client drops from DNS
+   answers (ClientDNSRejectInternalAddresses) and refuses reverse lookups
+   for: 10/8, 0/8, 127/8, 100.64/10, 169.254/16, 172.16/12, 192.168/16;
+   fc00::/7, fe80::/10, fec0::/10, ::/127, and an IPv4-mapped address by its
+   IPv4 address *)
+let dns_internal ip =
+  let v4 a =
+    let x = Int32.to_int (Ipaddr.V4.to_int32 a) land 0xFFFF_FFFF in
+    let top n = x lsr (32 - n) in
+    top 8 = 10 || top 8 = 0 || top 8 = 127 || top 10 = 0x191 (* 100.64/10 *) || top 16 = 0xA9FE || top 12 = 0xAC1
+    || top 16 = 0xC0A8
+  in
+  match ip with
+  | Ipaddr.V4 a -> v4 a
+  | Ipaddr.V6 a -> (
+      let o = Ipaddr.V6.to_octets a in
+      let w i = String.get_uint16_be o (2 * i) in
+      if String.sub o 0 10 = String.make 10 '\000' && w 5 = 0xffff then v4 (Ipaddr.V4.of_octets_exn (String.sub o 12 4))
+      else
+        w 0 land 0xfe00 = 0xfc00 || w 0 land 0xffc0 = 0xfe80 || w 0 land 0xffc0 = 0xfec0
+        || (String.sub o 0 15 = String.make 15 '\000' && Char.code o.[15] <= 1))
+
+(* tor_addr_to_PTR_name: the name a RESOLVE_PTR asks the exit for *)
+let ptr_name = function
+  | Ipaddr.V4 a ->
+      let o = Ipaddr.V4.to_octets a in
+      Printf.sprintf "%d.%d.%d.%d.in-addr.arpa" (Char.code o.[3]) (Char.code o.[2]) (Char.code o.[1]) (Char.code o.[0])
+  | Ipaddr.V6 a ->
+      let o = Ipaddr.V6.to_octets a in
+      let hex = "0123456789abcdef" in
+      let b = Buffer.create 72 in
+      for i = 15 downto 0 do
+        let x = Char.code o.[i] in
+        Buffer.add_char b hex.[x land 15];
+        Buffer.add_char b '.';
+        Buffer.add_char b hex.[x lsr 4];
+        Buffer.add_char b '.'
+      done;
+      Buffer.add_string b "ip6.arpa";
+      Buffer.contents b
+
+(* Returns the request; Http_request or Error_reply when it ended with a
+   reply already written. As in C tor, nothing is decided before two bytes
+   are in, and the request is judged byte by byte as trunnel parses it
+   (version, command, reserved, address type), then whole (address and
+   port in): proto_socks.c, parse_socks5_client_request and
+   process_socks5_client_request. *)
 let handshake ~read ~write =
   let r = { read; buf = "" } in
   let* hdr = take r 2 in
@@ -139,7 +250,10 @@ let handshake ~read ~write =
   else
     let* methods = take r (Char.code hdr.[1]) in
     let* auth =
-      if String.contains methods '\002' then
+      if methods = "" then
+        (* C: an empty method list is invalid and gets no reply *)
+        Lwt.fail (Error_reply "no authentication method offered")
+      else if String.contains methods '\002' then
         let* () = write "\005\002" in
         let* v = take r 2 in
         let* user = take r (Char.code v.[1]) in
@@ -149,22 +263,85 @@ let handshake ~read ~write =
         (* length-prefixed, so ("a:b","c") and ("a","b:c") are different keys *)
         Lwt.return (Printf.sprintf ":%d:%s:%d:%s" (String.length user) user (String.length pass) pass)
       else if String.contains methods '\000' then let* () = write "\005\000" in Lwt.return ""
-      else let* () = write "\005\255" in Lwt.fail_with "socks: no acceptable auth method"
+      else let* () = write "\005\255" in Lwt.fail (Error_reply "no acceptable authentication method")
     in
-    let* req = take r 4 in
-    if req.[1] <> '\001' then
-      let* () = write "\005\007\000\001\000\000\000\000\000\000" in
-      Lwt.fail_with "socks: only CONNECT is supported"
+    let refuse code why = let* () = write (error_reply code) in Lwt.fail (Error_reply why) in
+    (* again nothing before two bytes (fetch_from_buf_socks) *)
+    let* vc = take r 2 in
+    if vc.[0] <> '\005' then refuse 1 "not a SOCKS5 request"
     else
-      let* host =
-        match req.[3] with
-        | '\001' -> let* a = take r 4 in Lwt.return (Ipaddr.V4.to_string (Ipaddr.V4.of_octets_exn a))
-        | '\003' -> let* l = take r 1 in take r (Char.code l.[0])
-        | '\004' -> let* a = take r 16 in Lwt.return ("[" ^ Ipaddr.V6.to_string (Ipaddr.V6.of_octets_exn a) ^ "]")
-        | _ -> Lwt.fail_with "socks: bad address type"
-      in
-      let* p = take r 2 in
-      Lwt.return (auth, host, String.get_uint16_be p 0, r.buf)
+      let cmd = Char.code vc.[1] in
+      if not (List.mem cmd [ 0x01; 0x02; 0x03; 0xF0; 0xF1 ]) then refuse 1 (Printf.sprintf "unknown command %d" cmd)
+      else
+        let* rsv = take r 1 in
+        if rsv <> "\000" then refuse 1 "reserved octet not 0"
+        else
+          let* a = take r 1 in
+          let atyp = Char.code a.[0] in
+          let* host =
+            match atyp with
+            | 1 -> let* a = take r 4 in Lwt.return (Ipaddr.V4.to_string (Ipaddr.V4.of_octets_exn a))
+            | 3 -> let* l = take r 1 in take r (Char.code l.[0])
+            | 4 -> let* a = take r 16 in Lwt.return ("[" ^ Ipaddr.V6.to_string (Ipaddr.V6.of_octets_exn a) ^ "]")
+            | _ -> refuse 1 (Printf.sprintf "unknown address type %d" atyp)
+          in
+          let* p = take r 2 in
+          let port = String.get_uint16_be p 0 in
+          let req command host = Lwt.return { command; auth; atyp; host; port; leftover = r.buf } in
+          match cmd with
+          | 0x01 -> req Connect host
+          | 0x02 | 0x03 -> refuse 7 (Printf.sprintf "command %d (BIND or UDP ASSOCIATE) not supported" cmd)
+          | _ ->
+              (* C keeps a name as a C string: it ends at a NUL *)
+              let host = match String.index_opt host '\000' with Some i -> String.sub host 0 i | None -> host in
+              if cmd = 0xF1 && addr_parse host = None then refuse 8 "RESOLVE_PTR of something not an IP address"
+              else if not (valid_dest host) then refuse 1 "malformed host name"
+              else req (if cmd = 0xF0 then Resolve else Resolve_ptr) host
 
 let reply_ok = "\005\000\000\001\000\000\000\000\000\000"
 let reply_fail = "\005\001\000\001\000\000\000\000\000\000"
+
+(* ---- the answer to a RESOLVE or RESOLVE_PTR (C tor's
+   connection_ap_handshake_socks_resolved): BND.PORT 0, no TTL ---- *)
+
+let resolved_ipv4 a = "\005\000\000\001" ^ Ipaddr.V4.to_octets a ^ "\000\000"
+let resolved_ipv6 a = "\005\000\000\004" ^ Ipaddr.V6.to_octets a ^ "\000\000"
+let resolved_ip = function Ipaddr.V4 a -> resolved_ipv4 a | Ipaddr.V6 a -> resolved_ipv6 a
+
+let resolved_hostname n =
+  if String.length n > 255 then invalid_arg "Socks.resolved_hostname";
+  Printf.sprintf "\005\000\000\003%c%s\000\000" (Char.chr (String.length n)) n
+
+(* every failure: REP 4 (host unreachable) and the rest zero, ATYP too *)
+let resolve_failed = "\005\004\000\000\000\000\000\000\000\000"
+
+(* What C tor's client answers to a RESOLVED (connection_edge_process_resolved_cell
+   and connection_ap_handshake_socks_got_resolved_cell): Ok reply, or Error
+   why (then [resolve_failed]). Internal addresses are dropped first
+   (ClientDNSRejectInternalAddresses); an error counts only with no answer.
+   A reverse lookup takes the first host name; a lookup the first IPv4
+   answer, or the first IPv6 one if there is none, the other way round on a
+   PreferIPv6 port. Every port takes both families (IPv4Traffic and
+   IPv6Traffic are on by default on a C tor SocksPort). *)
+let resolved_reply ~ptr ~prefer_ipv6 ((answers : (Tor.Circuit.answer * int) list), err) =
+  let kept =
+    List.filter
+      (function
+        | Tor.Circuit.Ipv4 a, _ -> not (dns_internal (Ipaddr.V4 a))
+        | Tor.Circuit.Ipv6 a, _ -> not (dns_internal (Ipaddr.V6 a))
+        | Tor.Circuit.Hostname _, _ -> true)
+      answers
+  in
+  let first f = List.find_map (fun (a, _) -> f a) kept in
+  if answers <> [] && kept = [] then Error "only internal addresses in the answer"
+  else if err <> 0 then Error (Printf.sprintf "the exit's answer: error 0x%X" err)
+  else if ptr then
+    match first (function Tor.Circuit.Hostname n -> Some n | _ -> None) with
+    | Some n -> Ok (resolved_hostname n)
+    | None -> Error "no host name in the answer"
+  else
+    let v4 = first (function Tor.Circuit.Ipv4 a -> Some (resolved_ipv4 a) | _ -> None)
+    and v6 = first (function Tor.Circuit.Ipv6 a -> Some (resolved_ipv6 a) | _ -> None) in
+    match if prefer_ipv6 then (match v6 with Some _ -> v6 | None -> v4) else match v4 with Some _ -> v4 | None -> v6 with
+    | Some reply -> Ok reply
+    | None -> Error "no address in the answer"
