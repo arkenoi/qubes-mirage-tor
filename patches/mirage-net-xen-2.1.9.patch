@@ -1,0 +1,217 @@
+diff -ruN a/lib/assemble.ml b/lib/assemble.ml
+--- a/lib/assemble.ml
++++ b/lib/assemble.ml
+@@ -39,9 +39,11 @@
+   extra_ids: int list;
+ }
+ 
+-(* [Error frags] reports the fragments of a packet that could not be assembled,
+-   so the caller can release their pages and grants rather than leak them. *)
+-type assembled = (packet, fragment list) result
++(* [Error (frags, extra_ids)] reports the fragments of a packet that could not
++   be assembled, so the caller can release their pages and grants rather than
++   leak them, and (PATCH, qubes-mirage-tor) the slots its extra_info
++   descriptors took, which cost as much (see [extra_ids]). *)
++type assembled = (packet, fragment list * int list) result
+ 
+ (* The rings differ in the first message only. A transmit request announces the
+    whole packet, since the sender knows it; a receive response cannot, being
+@@ -177,6 +179,15 @@
+   let fragment_of_msg msg =
+     { id = C.id msg; offset = C.offset msg; size = 0; gref = C.gref msg }
+ 
++  (* PATCH (qubes-mirage-tor): the slots the descriptors after each of these
++     messages took (by position, see [extra_ids]), for an error packet too,
++     and for any message that announced them, not only the first: the
++     reader consumed those slots either way. *)
++  let extra_ids_of msgs =
++    List.concat_map
++      (fun msg -> List.mapi (fun k _ -> (C.id msg + k + 1) land 0xffff) (C.extras msg))
++      msgs
++
+   let rec group_into_packets = function
+     | [] -> []
+     | msg :: rest ->
+@@ -188,7 +199,7 @@
+               (* Nothing left to resynchronise on: report what we hold and stop. *)
+               Log.warn (fun f -> f "[%s] Truncated fragment chain, dropping %d messages"
+                 C.name (1 + List.length frags));
+-              [ Error (List.map fragment_of_msg (msg :: frags)) ]
++              [ Error (List.map fragment_of_msg (msg :: frags), extra_ids_of (msg :: frags)) ]
+         end else
+           make_packet msg [] :: group_into_packets rest
+ 
+@@ -212,13 +223,10 @@
+         C.name
+         (List.length es + if Result.is_error declared_size then 1 else 0)
+         (List.length rest_sizes + 1));
+-      Error (List.map fragment_of_msg (first_msg :: continuation_msgs))
++      Error (List.map fragment_of_msg (first_msg :: continuation_msgs),
++             extra_ids_of (first_msg :: continuation_msgs))
+     | Ok declared_size, (rest_sizes, []) ->
+-      let extra_ids =
+-        List.mapi
+-          (fun k _ -> (C.id first_msg + k + 1) land 0xffff)
+-          (C.extras first_msg)
+-      in
++      let extra_ids = extra_ids_of (first_msg :: continuation_msgs) in
+       let total_size, first_fragment_size =
+         C.compute_sizes_read ~declared_size ~rest_sizes in
+       (* The TX subtraction goes negative if the peer announces sizes that do
+@@ -226,7 +234,7 @@
+       if total_size < 0 || first_fragment_size < 0 then begin
+         Log.warn (fun f -> f "[%s] Dropping packet with inconsistent sizes (total=%d first=%d)"
+           C.name total_size first_fragment_size);
+-        Error (List.map fragment_of_msg (first_msg :: continuation_msgs))
++        Error (List.map fragment_of_msg (first_msg :: continuation_msgs), extra_ids)
+       end else
+         let first_fragment = {
+           id = C.id first_msg;
+diff -ruN a/lib/assemble.mli b/lib/assemble.mli
+--- a/lib/assemble.mli
++++ b/lib/assemble.mli
+@@ -39,9 +39,11 @@
+           for a backend reading ids its peer chose. *)
+ }
+ 
+-type assembled = (packet, fragment list) result
+-(** [Error frags] reports the fragments of a packet that could not be assembled,
+-    so the caller can release their pages and grants rather than leak them.
++type assembled = (packet, fragment list * int list) result
++(** [Error (frags, extra_ids)] reports the fragments of a packet that could not
++    be assembled, so the caller can release their pages and grants rather than
++    leak them, and (PATCH, qubes-mirage-tor) the slots its extra_info
++    descriptors took, as [packet.extra_ids].
+     Reading never raises on peer-controlled data. *)
+ 
+ module type IO = sig
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -512,10 +512,14 @@
+          Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
+          Lwt.fail_with (Printf.sprintf "Netif: no RX page registered for id %d" id)
+        | Some (gref, page) ->
+-         read (Io_page.to_cstruct page);
++         (* PATCH (qubes-mirage-tor): the page goes back even if [read]
++            raises; it used to stay in rx_map, out of the ring for good *)
+          Hashtbl.remove rx_map id;
+-         Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
+-         return_page nf page)
++         Lwt.finalize
++           (fun () -> read (Io_page.to_cstruct page); Lwt.return_unit)
++           (fun () ->
++              Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
++              return_page nf page))
+ 
+     | Back { tx_ring ; rx_scratch ; _ } -> (* Backend: the page is the peer's, reached through its grant *)
+       (* Only frag.size bytes move, where the mapping cost a whole page plus the
+@@ -829,16 +833,25 @@
+         );
+       Lwt.return (Ok ())
+ 
+-  let assemble_packet packet with_page_fn =
++  (* PATCH (qubes-mirage-tor): when a fragment fails, the ones after it are
++     released (frontend: their pages; backend: an answer each) before the
++     failure goes on; they used to be left behind. *)
++  let assemble_packet nf packet =
+     let open Assemble in
+     let data = Cstruct.create packet.total_size in
+     let next = ref 0 in
+-    packet.fragments |> Lwt_list.iter_s (fun frag ->
+-      with_page_fn frag (fun buf ->
+-        Cstruct.blit buf frag.offset data !next frag.size;
+-        next := !next + frag.size)
+-    ) >|= fun () ->
+-    data
++    let rec go = function
++      | [] -> Lwt.return data
++      | frag :: rest ->
++        Lwt.catch
++          (fun () ->
++             Unified_RX_Ops.with_page nf frag (fun buf ->
++               Cstruct.blit buf frag.offset data !next frag.size;
++               next := !next + frag.size))
++          (fun ex -> Unified_RX_Ops.discard_fragments nf rest >>= fun () -> Lwt.fail ex)
++        >>= fun () -> go rest
++    in
++    go packet.fragments
+ 
+   let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
+ 
+@@ -853,15 +866,28 @@
+       Lwt.return_unit
+     | packets ->
+     packets |> Lwt_list.iter_s (function
+-      | Error frags ->
++      | Error (frags, extra_ids) ->
+         Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+           (direction nf) (List.length frags));
+-        Unified_RX_Ops.discard_fragments nf frags
++        (* PATCH (qubes-mirage-tor): its descriptor slots too *)
++        Unified_RX_Ops.discard_fragments nf frags >>= fun () ->
++        Unified_RX_Ops.release_extra_slots nf extra_ids
+       | Ok packet ->
++        (* PATCH (qubes-mirage-tor): a packet that fails to assemble is
++           dropped with its pages and descriptor slots given back; the
++           callback keeps its own catch below *)
++        Lwt.catch
++          (fun () -> assemble_packet nf packet >|= Option.some)
++          (fun ex ->
++             Log.err (fun f -> f "[%s-RX] Dropping a packet that failed to assemble: %s"
++               (direction nf) (Printexc.to_string ex));
++             Lwt.return_none)
++        >>= fun data ->
++        Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids >>= fun () ->
++        match data with
++        | None -> Lwt.return_unit
++        | Some data ->
+         Lwt.catch (fun () ->
+-          assemble_packet packet (Unified_RX_Ops.with_page nf) >>= fun data ->
+-          Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids
+-          >>= fun () ->
+           Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
+           (* Lwt.async here would let the next frame start before this one has
+              finished, and would put the callback outside the catch below. The
+diff -ruN a/lib/rX.ml b/lib/rX.ml
+--- a/lib/rX.ml
++++ b/lib/rX.ml
+@@ -58,21 +58,27 @@
+   let set_resp_status c s = Cstruct.LE.set_uint16 c 6 s
+   let sizeof_resp = 8
+ 
+-  let within_page name x =
+-    if x < 0 || x > 4096
+-    then Error (Printf.sprintf "%s is corrupt: expected 0 <= %s <= 4096 but got %d" name name x)
+-    else Ok x
+-
++  (* PATCH (qubes-mirage-tor): the status is a signed 16-bit field
++     (NETIF_RSP_ERROR is -1, a failed grant copy a negative GNTST_ code); read
++     unsigned, an error came out as a size of up to 65535 and the frame was
++     assembled, out of a 4 KB page, until that raised and left the frame's
++     pages out of the ring for good. A slot with an offset or size outside
++     its page is an error too, as xen-netfront has it (rx->status < 0 ||
++     rx->offset + rx->status > XEN_PAGE_SIZE). Either is reported through
++     [size], never by refusing the slot: a refused slot's page would never
++     be found again, and its packet would lose a fragment. *)
+   let read slot =
+-    let ( let* ) = Result.bind in
+     let id = get_resp_id slot in
+     let offset = get_resp_offset slot in
+-    let* offset = within_page "RX.Response.offset" offset in
+     let flags = Flags.of_int (get_resp_flags slot) in
+-    let size =
+-      match get_resp_status slot with
+-      | status when status > 0 -> Ok status
+-      | status -> Error status in
++    let status = get_resp_status slot in
++    let status = if status >= 0x8000 then status - 0x10000 else status in
++    let netif_rsp_error = -1 in
++    let offset, size =
++      if offset > 4096 then 0, Error netif_rsp_error
++      else if status <= 0 then offset, Error status
++      else if offset + status > 4096 then offset, Error netif_rsp_error
++      else offset, Ok status in
+     Ok { id; offset; flags; size; extras = [] }
+ 
+   let write t slot =

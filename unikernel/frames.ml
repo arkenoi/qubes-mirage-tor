@@ -6,8 +6,12 @@
    65535 bytes, not 1514. Three things follow:
 
    - Nothing in the library caps the slots of one frame: a netvm can chain
-     the whole receive ring (1 MB) into one. No IPv4 packet is longer than
-     65535 bytes, so a longer frame is dropped.
+     the whole receive ring into one, which the library assembles into one
+     buffer first. With patches/mirage-net-xen-2.1.9.patch every slot holds
+     at most its 4 KB page, so that is 1 MB at most, for as long as this
+     check takes (unpatched 2.1.9 read an error status as a size of up to
+     65535 bytes: up to 16 MB). No IPv4 packet is longer than 65535 bytes,
+     so a longer frame is dropped.
    - The stack keeps every queued segment as a view of the frame it came
      in. A frame padded far past its IPv4 packet would pin all of it for
      the few bytes the stack charges, so such a packet is copied out first

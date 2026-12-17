@@ -1,0 +1,44 @@
+#!/bin/bash
+# Apply patches/mirage-net-xen-2.1.9.patch to a mirage-net-xen 2.1.9 source
+# tree (the Xen build's unikernel/duniverse/mirage-net-xen). Idempotent: a
+# tree patched with this version of the patch is left alone
+# (.qubes-mirage-tor-patch in it holds the patch's sha256). A tree that
+# carries another version of the patch is refused, never built half
+# patched: start again from a pristine one (make depend, or the release
+# tarball the lock names).
+#
+# Why: the 2.1.9 netfront reads a receive response's status unsigned, so
+# an error status from the netvm (-1, or a failed grant copy) became a
+# size of up to 65535; assembling that frame raised, and the frame's ring
+# pages (up to 18 with GSO) never went back to the ring, which then ran
+# dry with nothing noticing. The patch reads the status signed, rejects a
+# slot whose data leaves its page (as xen-netfront does), and gives back
+# every page and descriptor slot of a frame it drops. See the patch's
+# PATCH comments and README "GSO".
+set -euo pipefail
+dir=${1:?usage: patch-netxen.sh MIRAGE_NET_XEN_DIR}
+p=$(realpath "$(dirname "$0")/../patches/mirage-net-xen-2.1.9.patch")
+stamp=$dir/.qubes-mirage-tor-patch
+want=$(sha256sum < "$p" | cut -d' ' -f1)
+grep -q '^(version v2.1.9)' "$dir/dune-project" || { echo "patch-netxen: $dir is not mirage-net-xen 2.1.9" >&2; exit 1; }
+pristine="start again from a pristine mirage-net-xen 2.1.9 (make depend, or the release tarball)"
+if [ -e "$stamp" ]; then
+    if [ "$(cat "$stamp")" = "$want" ]; then
+        echo "patch-netxen: $dir already patched"
+        exit 0
+    fi
+    echo "patch-netxen: $dir carries another version of the patch: $pristine" >&2
+    exit 1
+fi
+if patch -d "$dir" -p1 -R --dry-run -s -f < "$p" >/dev/null 2>&1; then
+    # patched with this version before the stamp existed
+    echo "$want" > "$stamp"
+    echo "patch-netxen: $dir already patched"
+elif patch -d "$dir" -p1 -N --dry-run -s -f < "$p" >/dev/null 2>&1; then
+    patch -d "$dir" -p1 -N -s -f < "$p"
+    echo "$want" > "$stamp"
+    echo "patch-netxen: patched $dir"
+else
+    echo "patch-netxen: the patch does not apply to $dir (another version of it, or local changes): $pristine" >&2
+    exit 1
+fi
