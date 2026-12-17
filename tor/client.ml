@@ -1359,19 +1359,26 @@ let retry_reasons =
    circuit is extended to a hop someone else chose (an HSDir the ring
    names, an introduction point the service names), as C tor's internal
    circuits. [avoid]: relays not to use as m1 or m2. *)
+(* Our own failure to build an internal circuit at all: not ready (see
+   ready), or no path. C launches no circuit then, so nothing is noted
+   against the relay the circuit was for. Shown as the Failure it was. *)
+exception Not_ready of string
+
+let () = Printexc.register_printer (function Not_ready m -> Some (Printf.sprintf "Failure(%S)" m) | _ -> None)
+
 let internal_circuit ?(avoid = []) t =
   match ready t with
-  | Error why -> Lwt.fail_with why
+  | Error why -> Lwt.fail (Not_ready why)
   | Ok () ->
       let c = t.consensus and g = t.guard in
       let rec attempt n =
-        if n = 0 then Lwt.fail_with "could not find a path"
+        if n = 0 then Lwt.fail (Not_ready "could not find a path")
         else
           match pick c `Middle ~exclude:([ not_ g; no_md t ] @ avoid) with
-          | None -> Lwt.fail_with "no middle candidates"
+          | None -> Lwt.fail (Not_ready "no middle candidates")
           | Some m1 -> (
               match pick c `Middle ~exclude:([ not_ g; not_ m1; no_md t ] @ avoid) with
-              | None -> Lwt.fail_with "no middle candidates"
+              | None -> Lwt.fail (Not_ready "no middle candidates")
               | Some m2 -> (
                   let* r = three_hops t m1 m2 in
                   match r with
@@ -1645,10 +1652,10 @@ let proof t ~job ~pubkey ~blinded (desc : Hs.descriptor) ip =
    whether INTRODUCE1 went out (C's ACK_WAIT purpose): a timeout only once
    it did (one while the circuit is built is not noted), any other failure
    as unreachable. A NACK (Generic) is noted where it is read. Our own
-   failure to find a path is not the point's. *)
+   failure to build any circuit (Not_ready) is not the point's. *)
 let intro_failure ~sent = function
   | Circuit.Circuit_closed "timeout" | Io.Timeout -> if sent then Some Hs_pow.Intro_state.Timeout else None
-  | Failure m when m = "could not find a path" || m = "no middle candidates" -> None
+  | Not_ready _ -> None
   | _ -> Some Hs_pow.Intro_state.Unreachable
 
 (* Failures that end a join at once: no other introduction point, no second
@@ -1869,7 +1876,8 @@ let hs_join t ~job ~pubkey =
   Lwt.catch
     (fun () -> hs_rendezvous ~desc:d ~blinded:b)
     (fun e ->
-      if final_failure e then Lwt.fail e
+      (* not ready: ours, not the descriptor's *)
+      if final_failure e || (match e with Not_ready _ -> true | _ -> false) then Lwt.fail e
       else begin
         hs_descriptor_failed t.hs_descs (owner ^ "\000" ^ pubkey);
         if not cached then Lwt.fail e

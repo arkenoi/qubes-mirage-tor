@@ -2335,7 +2335,8 @@ let pow_off_slot () =
    (hs_client_circuit_cleanup_on_free, handle_introduce_ack_bad): a timeout
    while the circuit is built nothing, one after INTRODUCE1 [timed_out]; a
    NACK [error]; a DESTROY or a failed extend unreachable, before or after
-   the send; our own missing path nothing; a cancelled join nothing (and
+   the send; our own failure to build any circuit (not ready) nothing; a
+   cancelled join nothing (and
    it ends). The first two kinds make the point unusable at once, the
    third at 5; all for 120 s. *)
 let pow_intro_state () =
@@ -2358,12 +2359,15 @@ let pow_intro_state () =
   let after e = fun ~sent -> sent (); Lwt.fail e in
   let ack st = fun ~sent -> sent (); Lwt.return (Ok ((), st)) in
   let ip n = fake_ip n in
+  (* not ready: our own failure, which C would not have launched a circuit into *)
+  t.blocked <- Some "waiting for the guard's microdescriptor";
   let r =
     [ go (ip 0) (before (T.Circuit.Circuit_closed "timeout")); go (ip 1) (after (T.Circuit.Circuit_closed "timeout"));
       go (ip 2) (after T.Io.Timeout); go (ip 3) (ack 1); go (ip 4) (ack (-1)); go (ip 5) (before (T.Circuit.Circuit_closed "destroyed"));
-      go (ip 6) (after (T.Circuit.Circuit_closed "destroyed")); go (ip 7) (before (Failure "could not find a path"));
+      go (ip 6) (after (T.Circuit.Circuit_closed "destroyed")); go (ip 7) (fun ~sent:_ -> let* _ = T.Client.internal_circuit t in Lwt.fail Exit);
       go (ip 8) (before Lwt.Canceled); go (ip 9) (ack 0); go (ip 10) (fun ~sent:_ -> Lwt.return (Error "bad key")) ]
   in
+  t.blocked <- None;
   let got = String.concat " " (List.init 11 (fun n -> entry (ip n))) in
   for _ = 1 to 4 do ignore (go (ip 5) (before (Failure "extend refused"))) done;
   let five = entry (ip 5) in
@@ -2372,7 +2376,8 @@ let pow_intro_state () =
   let usable_later = List.for_all (fun n -> T.Hs_pow.Intro_state.usable t.hs_intro ~now:(Mock.now ()) (key (ip n))) (List.init 11 Fun.id) in
   check "pow_intro_state"
     (got = "- T0x T0x E0x E0x 1 1 - - - -" && five = "5x" && usable_later
-    && contains (List.nth r 8) "Canceled" && List.nth r 9 = "ok" && contains (List.nth r 3) "status 1" && List.nth r 10 = "bad key")
+    && contains (List.nth r 8) "Canceled" && List.nth r 9 = "ok" && contains (List.nth r 3) "status 1" && List.nth r 10 = "bad key"
+    && List.nth r 7 = "Failure(\"waiting for the guard's microdescriptor\")")
     "noted: %s (want - T0x T0x E0x E0x 1 1 - - - -); after 4 more failed extends: %s; 121 s later: %s, all usable %b; results: %s"
     got five later usable_later (String.concat " | " r)
 
