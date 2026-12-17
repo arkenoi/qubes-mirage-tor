@@ -650,6 +650,7 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
     { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); held = (fun () -> TT.held flow); kept = 0; since = ctx.mono ();
       socks_pending = socks }
   in
+  (* bound: max_flows (make_room in on_flow, before every tracked flow); removed once by untrack *)
   Hashtbl.replace ctx.flows fid r;
   ctx.n_flows <- ctx.n_flows + 1;
   count_flow ctx cli_ip 1;
@@ -681,6 +682,7 @@ let shed_stack ctx =
   if total > ctx.stack_budget then begin
     let per = Hashtbl.create 7 in
     let held = Hashtbl.fold (fun _ r acc -> (r, holds r) :: acc) ctx.flows [] in
+    (* bound: one entry per client with a flow; the table is dropped on return *)
     List.iter (fun (r, h) -> Hashtbl.replace per r.cli (h + Option.value ~default:0 (Hashtbl.find_opt per r.cli))) held;
     let target = ctx.stack_budget / 8 * 7 in
     let rec go total held =
@@ -702,6 +704,7 @@ let shed_stack ctx =
                 untrack ctx r;
                 r.abort ();
                 ctx.stack_shed <- ctx.stack_shed + 1;
+                (* bound: a client already in [per] *)
                 Hashtbl.replace per c (n - h);
                 go (total - h) (List.filter (fun (x, _) -> x != r) held)
             | _ -> Hashtbl.remove per c; go total held)
@@ -847,6 +850,7 @@ let clip ?(n = 64) s = if String.length s > n then String.sub s 0 n ^ "..." else
    slot back at once. *)
 exception Client_gone
 
+(* bound: [gone]'s default is one promise per call that never resolves (callers without a client to watch); unreferenced once it returns *)
 let resolve_answer ?(gone = fst (Lwt.wait ())) ctx ~cli_ip ~listener (req : Socks.request) =
   let refuse why = Lwt.return (Error why) in
   let lookup ~key_host name =

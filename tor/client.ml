@@ -1302,7 +1302,9 @@ let drop_oldest_idle t mine =
    again when asked. The proof-of-work solver's context (3.4 MB, see
    [solve_proof]) goes too unless a solve holds it (that solve stops at
    its next yield and drops it). The guard's channel stays. Returns how
-   many circuits. *)
+   many circuits.
+   bounds: one destroy per circuit closed, each within the channel's 60 s
+   write deadline *)
 let shed_idle t =
   sweep t;
   if not (Lwt_mutex.is_locked t.pow_lock) then t.pow_ctx <- None;
@@ -1655,7 +1657,11 @@ let pow_turn t owner =
    memory is short (the unikernel's Membudget at its high or critical
    level, [memory_short]) no solve starts and one under way stops at its
    next yield: the request goes without a proof, as when the budget runs
-   out, and the solver's context (3.4 MB) is dropped (see shed_idle). *)
+   out, and the solver's context (3.4 MB) is dropped (see shed_idle).
+   bounds: one solve at a time (pow_lock), joins parked at most
+   max_pow_parked; per solve one budget timer (at most pow_budget,
+   cancelled at its end), two asyncs that end after one pause, one choose
+   over protected views ending with the turn, the timer or the join *)
 let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
   let owner = job.j_owner in
   if job.pow_left <= 0. then begin
@@ -2135,7 +2141,10 @@ let off_slot t ~owner st f =
   end
 
 (* Fails with Io.Timeout once the join has taken build_deadline seconds
-   outside its solves *)
+   outside its solves.
+   bounds: one sleep at a time per join (1 s while it solves, at most 10 s
+   otherwise), never one per cell or read; the join's Lwt.pick cancels it,
+   so on Xen a cancelled one stays queued 10 s at most *)
 let rec join_deadline t ~start st =
   if st.solving then let* () = t.net.sleep 1. in join_deadline t ~start st
   else
@@ -2144,7 +2153,10 @@ let rec join_deadline t ~start st =
 
 (* A waiter for the join [job] (whose result is [result]): it leaves when
    the join is done or when [gone] resolves (its client went away), and
-   the last to leave abandons the join's proof of work *)
+   the last to leave abandons the join's proof of work.
+   bounds: one abandon promise per job at a time (a new one only once the
+   last waiter left); one choose per waiter, ending with the join (itself
+   within its deadlines) or the waiter's client going *)
 let wait_join job result ?gone () =
   if job.waiters <= 0 && not (Lwt.is_sleeping job.abandoned) then begin
     let p, u = Lwt.wait () in
@@ -2171,7 +2183,10 @@ let wait_join job result ?gone () =
    joined circuits held are capped, for each owner too. A setup gives its
    slot up while it solves a proof of work, and that time does not count
    toward its build deadline (the solve has its own, pow_budget). [gone]:
-   resolved if the caller's client goes away (see wait_join). *)
+   resolved if the caller's client goes away (see wait_join).
+   bounds: one setup per key in hs_inflight, at most max_waiting at once
+   (the owner's share each), removed when it ends; its waits: the slot
+   within build_deadline, the join within build_deadline + pow_budget + 10 s *)
 let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
   match ready t with
   | Error why -> Lwt.fail_with why
@@ -2343,6 +2358,7 @@ let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") ?(deadline = 1
          for past the deadline *)
       let* p =
         Lwt.catch
+          (* bound: one timer per try (at most max_resolve_tries, each at most [deadline]); none per cell *)
           (fun () -> Io.with_timeout t.net (left ()) (circuit_for ~owner t ~isolation ~port:0))
           (function Io.Timeout -> Lwt.fail late | e -> Lwt.fail e)
       in
@@ -2350,6 +2366,7 @@ let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") ?(deadline = 1
       let timeout = Float.max 0.01 (Float.min (if tries < 2 then 10. else 15.) (left ())) in
       let again ~failed =
         (* not this circuit again for a resolve *)
+        (* bound: one entry per try of a lookup (max_resolve_tries); the circuit is not chosen for a resolve again *)
         p.refused <- 0 :: p.refused;
         if tries + 1 >= max_resolve_tries then Lwt.fail (Circuit.Stream_error "no answer")
         else go (tries + 1) (if failed then failures + 1 else failures)
