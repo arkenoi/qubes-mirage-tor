@@ -47,6 +47,19 @@ let rec read_cell flow st ~circid_len =
       st := (Buffer.contents b, 0);
       read_cell flow st ~circid_len
 
+(* The link protocol to speak: the highest of 4 and 5 that a VERSIONS
+   body (two bytes a version, up to 65,535 bytes from a relay not yet
+   authenticated) offers, 0 if neither; read in place, not made into a
+   list first (786 KB for the largest body) *)
+let link_version body =
+  let rec go i best =
+    if i + 2 > String.length body then best
+    else
+      let x = Wire.u16 body i in
+      go (i + 2) (if (x = 4 || x = 5) && x > best then x else best)
+  in
+  go 0 0
+
 let netinfo_body peer =
   (* TIME = 0 (clients), OTHERADDR = peer IPv4, no addresses of our own *)
   String.concat ""
@@ -236,8 +249,7 @@ let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
                 let* v = read_cell flow st ~circid_len:2 in
                 if v.cmd <> Cell.versions then Lwt.return (Error "expected VERSIONS")
                 else
-                  let theirs = List.init (String.length v.body / 2) (fun i -> Wire.u16 v.body (2 * i)) in
-                  let version = List.fold_left (fun a x -> if (x = 4 || x = 5) && x > a then x else a) 0 theirs in
+                  let version = link_version v.body in
                   if version < 4 then Lwt.return (Error "no common link protocol")
                   else
                     let rec handshake ident ~auth ~pads =

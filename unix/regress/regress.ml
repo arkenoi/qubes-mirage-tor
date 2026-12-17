@@ -5425,6 +5425,66 @@ let stream_reserve () =
     "three clients attached; two ask for %d RESOLVEs each that the exit never answers: %d and %d held (a share: %d; the third's reserve: %d), %d streams in all; the third then: RESOLVE %s, CONNECT %s; two ask for 40 new circuits each: %s; %s; the third: %s; two hold silent RESOLVEs on keys of their own (a circuit each): %d and %d; the third's CONNECT: %s"
     (T.Client.max_streams_per_client + 2) na nb T.Client.max_streams_per_client reserve streams c cc (tally wa) (tally wb) wc ka kb kc
 
+(* ---------- the tor/ side of the growth audit (2026-12-18) ---------- *)
+
+(* F2: the signature section of a consensus is read before anything in it
+   is authenticated. A "directory-signature " line followed by 2 MB of
+   spaces was split into 2 million empty strings (+77 MB on 96c8196); one
+   object line of 8 MiB was copied whole and then appended to the
+   signature buffer before its size was checked *)
+let dir_sig_spaces () =
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let doc = "network-status-version 3 microdesc\nvalid-after 2026-12-18 10:00:00\ndirectory-signature " ^ String.make (2 lsl 20) ' ' ^ "\n" in
+  r.serve <- (fun ~hop:_ _ -> Some doc);
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  let res = ref "" in
+  let grown, _ =
+    heap_growth (fun () ->
+        res :=
+          Lwt_main.run
+            (Lwt.catch (fun () -> let* _ = T.Client.get_consensus_from c ~certs:[] in Lwt.return "accepted")
+               (fun e -> Lwt.return (Printexc.to_string e))))
+  in
+  let res = !res in
+  check "dir_sig_spaces" (grown < 8. && contains res "too long")
+    "\"directory-signature \" and 2 MB of spaces served as the consensus: heap +%.1f MB (%s)" grown res
+
+let dir_sig_longobj () =
+  let text =
+    "network-status-version 3 microdesc\nvalid-after 2026-12-18 10:00:00\ndirectory-signature sha256 " ^ String.make 40 'A' ^ " "
+    ^ String.make 40 'B' ^ "\n-----BEGIN SIGNATURE-----\n" ^ String.make (8 lsl 20) 'Q' ^ "\n-----END SIGNATURE-----\n"
+  in
+  (* the text is made before: what splitting it allocates *)
+  Gc.full_major ();
+  let a0 = Gc.allocated_bytes () in
+  let res = try ignore (T.Netdoc.split_consensus text); "accepted" with Failure m -> m | e -> Printexc.to_string e in
+  let alloc = (Gc.allocated_bytes () -. a0) /. 1048576. in
+  check "dir_sig_longobj" (alloc < 12. && res <> "accepted")
+    "a signature object of one 8 MiB line: %.1f MB allocated while it was split (%s)" alloc res
+
+(* F2: a VERSIONS cell's body (up to 65,535 bytes, before the relay is
+   authenticated) was made into a list of every version it offers (24
+   bytes of list a version: 786 KB) before the best one was picked *)
+let versions_big () =
+  let body = String.make 65534 '\000' in
+  let cell = T.Cell.encode ~circid_len:2 { T.Cell.circ = 0l; cmd = T.Cell.versions; body } in
+  let given = ref false in
+  let flow =
+    { T.Io.read = (fun () -> if !given then fst (Lwt.wait ()) else (given := true; Lwt.return (Some cell)));
+      write = (fun _ -> Lwt.return_unit); close = (fun () -> Lwt.return_unit); abort = ignore; peer_cert_der = Some "x" }
+  in
+  let net = { Mock.net with T.Io.connect_tls = (fun _ _ -> Lwt.return (Ok flow)) } in
+  Gc.full_major ();
+  let a0 = Gc.allocated_bytes () in
+  let r = Lwt_main.run (T.Channel.connect net ~addr:Ipaddr.V4.localhost ~port:9001 ~rsa_id:(String.make 20 'i') ()) in
+  let alloc = Gc.allocated_bytes () -. a0 in
+  let res = match r with Ok _ -> "a channel" | Error e -> e in
+  (* reading the cell itself copies its 64 KB about four times (the read
+     buffer, its contents, the body) *)
+  check "versions_big" (alloc < 384. *. 1024. && contains res "no common link protocol")
+    "a VERSIONS cell of 65,534 bytes offering no version we speak: %.0f KB allocated for the exchange (%s)" (alloc /. 1024.) res
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5467,6 +5527,7 @@ let tests =
     ("mem_gate_uplink", 1., mem_gate "mem_gate_uplink" ~client:false ~frames:1_000); ("mem_fragments", 1., mem_fragments);
     ("mem_window", 1., mem_window); ("mem_ims", 1., mem_ims); ("mem_netdoc", 1., mem_netdoc); ("mem_queued", 1., mem_queued);
     ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak);
+    ("dir_sig_spaces", 1., dir_sig_spaces); ("dir_sig_longobj", 1., dir_sig_longobj); ("versions_big", 1., versions_big);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

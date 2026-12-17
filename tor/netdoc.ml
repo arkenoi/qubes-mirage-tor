@@ -2,16 +2,45 @@
    certificates, microdescriptors (dir-spec/). *)
 
 let lines s = String.split_on_char '\n' s
-let words l = List.filter (( <> ) "") (String.split_on_char ' ' l)
+
+(* The fields of a line, separated by spaces (runs of them count as one),
+   in one scan: at most [max] of them, or the document fails. Splitting
+   first and dropping the empty strings after (what this replaced) made a
+   16-byte string and a 24-byte list cell of every space: 2 MB of spaces
+   on an unauthenticated line was +77 MB (C tor's tokenizer stops at
+   MAX_ARGS, 512, too). *)
+let max_fields = 512
+
+let fields ?(max = max_fields) l =
+  let n = String.length l in
+  let rec skip i = if i < n && l.[i] = ' ' then skip (i + 1) else i in
+  let rec word j = if j < n && l.[j] <> ' ' then word (j + 1) else j in
+  (* bound: at most [max] fields a line, then the document fails *)
+  let rec go i k acc =
+    let i = skip i in
+    if i >= n then List.rev acc
+    else if k >= max then failwith "directory document: too many fields on a line"
+    else
+      let j = word i in
+      go j (k + 1) (String.sub l i (j - i) :: acc)
+  in
+  go 0 0 []
+
+let words l = fields l
 
 (* [f] on each line of [s] from [from] up to [upto], one substring at a
    time: a document is never held as a list of all its lines (an empty
-   line costs 40 bytes of heap in such a list: 2 MB of newlines was 80 MB). *)
-let iter_lines ?(from = 0) ?upto s f =
+   line costs 40 bytes of heap in such a list: 2 MB of newlines was 80 MB).
+   A line longer than [max_line] fails the document before it is copied
+   (64 KB: the longest lines served are family lines of about 15 KB). *)
+let max_line = 65536
+
+let iter_lines ?(from = 0) ?upto ?(max_line = max_line) s f =
   let upto = match upto with Some u -> u | None -> String.length s in
   let rec go i =
     if i < upto then begin
       let j = match String.index_from_opt s i '\n' with Some j when j < upto -> j | _ -> upto in
+      if j - i > max_line then failwith "directory document: line too long";
       f (String.sub s i (j - i));
       go (j + 1)
     end
@@ -136,6 +165,7 @@ type signed = {
 
 let max_signatures = 32 (* 9 authorities, two algorithms each, and room *)
 let max_pem = 8192 (* characters in one signature object *)
+let max_sig_line = 1024 (* a line of the signature section: 64 base64 characters, or a directory-signature line of about 110 *)
 let max_relays = 50_000 (* about 10,000 today *)
 
 let split_consensus text =
@@ -153,7 +183,7 @@ let split_consensus text =
   let sigs = ref [] and n = ref 0 in
   (* state: expecting a signature line, a BEGIN line, or object lines *)
   let st = ref `Sig and pending = ref None and obj = Buffer.create 512 in
-  iter_lines ~from:body_end text (fun l ->
+  iter_lines ~from:body_end ~max_line:max_sig_line text (fun l ->
       match !st with
       | `Sig -> (
           match words l with
@@ -182,8 +212,10 @@ let split_consensus text =
             st := `Sig
           end
           else begin
-            Buffer.add_string obj (String.trim l);
-            if Buffer.length obj > max_pem then failwith "consensus: signature object too long"
+            let l = String.trim l in
+            (* bound: max_pem characters, checked before they are added; the document fails past it *)
+            if Buffer.length obj + String.length l > max_pem then failwith "consensus: signature object too long";
+            Buffer.add_string obj l
           end);
   (match !st with `Sig -> () | `Begin -> failwith "expected object" | `Obj -> failwith "unterminated object");
   { text; body_end; s_digest_sha256 = sha256_sub text 0 signed_end; s_digest_sha1 = sha1_sub text 0 signed_end;
