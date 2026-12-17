@@ -2266,6 +2266,30 @@ let mem_ims () =
     "a refresh while the cache has nothing newer: If-Modified-Since sent %b; %d bytes of replies; %s" ims r.dir_bytes
     (match res with `Same -> "nothing new" | `Newer -> "newer" | `Failed -> "failed")
 
+(* Two downloads that stalled under QEMU each began within seconds of a
+   consensus refresh answered 304 on this branch. Here six streams download
+   while refreshes answered 304 come one after another: every stream gets
+   all its data *)
+let refresh_304_streams () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 4000 (* 2 MB a stream *);
+  r.fill_end <- true;
+  r.not_modified <- true;
+  r.serve <- (fun ~hop:_ p -> if contains p "consensus" then Some (String.make (3 lsl 20) 'c') else Mock.serve_mds p);
+  let rec drain s n = let* d = T.Circuit.read s in match d with Some d -> drain s (n + String.length d) | None -> Lwt.return n in
+  let download i =
+    let* s = T.Client.connect t ~isolation:(Printf.sprintf "r/%d" i) ~host:"example.com" ~port:(300 + i) () in
+    drain s 0
+  in
+  let refreshes = ref [] in
+  let rec refresh k = if k = 0 then Lwt.return_unit else let* x = T.Client.refresh_result t in refreshes := x :: !refreshes; refresh (k - 1) in
+  let got = Lwt_main.run (let dl = Lwt_list.map_p download (List.init 6 Fun.id) in let* () = refresh 30 in dl) in
+  let same = count (fun x -> x = `Same) !refreshes in
+  check "refresh_304_streams" (List.for_all (fun n -> n = 4000 * 498) got && same = 30)
+    "six streams of %d KB each while 30 refreshes were answered 304 (%d nothing new): %s KB received" (4000 * 498 / 1024) same
+    (String.concat "/" (List.map (fun n -> string_of_int (n / 1024)) got))
+
 (* What the directory documents hold, as parsed: a consensus of 10,000
    relays with 40 distinct flag sets, and 9,500 microdescriptors with 200
    distinct exit policies (as the network has them: measured on the
@@ -2672,9 +2696,17 @@ let mem_latch () =
   let after_growth = run 1 in
   heap := (10 lsl 20, 60 lsl 20);
   let requiet = run 120 in
-  check "mem_latch" (entered = "critical" && after_10 = "critical" && after_60 <> "critical" && within <> "critical" && after_growth = "critical" && requiet = "critical")
-    "92%% of the arena in use, the OCaml heap down to 10 of 60 MB: level %s, after 10 s %s, after 60 s with no growth %s; %d MB more: %s; %d MB more: %s; 120 s quiet after that: %s"
-    entered after_10 after_60 ((arena / 32 / 1048576) - 1) within ((arena / 32 / 1048576) + 1) after_growth requiet
+  (* with less than arena/32 left there is no credit at all: nothing could end it *)
+  let used2 = ref (6 lsl 20) and heap2 = ref (1 lsl 20, 1 lsl 20) and now2 = ref 0. in
+  let poll2 = Memshim.levels ~arena ~used:(fun () -> !used2) ~heap:(fun () -> !heap2) ~now:(fun () -> !now2) in
+  used2 := int_of_float (0.98 *. float arena);
+  heap2 := (10 lsl 20, 60 lsl 20);
+  ignore (poll2 ());
+  let rec run2 k = if k = 0 then poll2 () else (now2 := !now2 +. 1.; ignore (poll2 ()); run2 (k - 1)) in
+  let full = run2 120 in
+  check "mem_latch" (entered = "critical" && after_10 = "critical" && after_60 <> "critical" && within <> "critical" && after_growth = "critical" && requiet = "critical" && full = "critical")
+    "92%% of the arena in use, the OCaml heap down to 10 of 60 MB: level %s, after 10 s %s, after 60 s with no growth %s; %d MB more: %s; %d MB more: %s; 120 s quiet after that: %s; at 98%% (less than arena/32 left), 120 s quiet: %s"
+    entered after_10 after_60 ((arena / 32 / 1048576) - 1) within ((arena / 32 / 1048576) + 1) after_growth requiet full
 
 (* The worst case a hostile client reaches on the client side, from the
    measured cost of each thing (connections, half-open ones, names) and the
@@ -2967,7 +2999,7 @@ let tests =
     ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
-    ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("client_bounds", 1., client_bounds) ]
+    ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
