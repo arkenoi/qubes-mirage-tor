@@ -21,8 +21,12 @@
 # recovery started a retransmission that waited for ever; and a peer that
 # advertised a tiny MSS (down to 88) got segments that small, so that what
 # a connection may hold, counted in payload bytes, cost several times the
-# memory (now at least 536 bytes a segment). See the patch's
-# PATCH comments, README "Audit", README "GSO" and README "Memory".
+# memory (now at least 536 bytes a segment); and a reset that came while a
+# connection was in SYN-RECEIVED closed it without its close hook, so its
+# SYN-ACK went out again and its keep-alive (started with the pcb) held it
+# for 5 minutes of probes (now the hook runs, and keep-alive starts once a
+# connection is established). See the patch's PATCH comments, README
+# "Audit", README "GSO" and README "Memory".
 set -euo pipefail
 dir=${1:?usage: patch-tcpip.sh MIRAGE_TCPIP_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-tcpip-9.0.1.patch")

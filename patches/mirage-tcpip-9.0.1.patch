@@ -111,7 +111,33 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      (* Compose the overall thread from the various tx/rx threads
         and the main listener function *)
      let tx_thread = (Tx.thread t pcb ~send_ack ~rx_ack) in
-@@ -484,10 +525,9 @@
+@@ -442,6 +483,11 @@
+     Hashtbl.add t.channels id (pcb, th);
+     Stats.incr_channel ();
+     State.tick pcb.state (State.Recv_synack ack_number);
++    (* PATCH: keep-alive starts once established (Keepalive.create no
++       longer starts it); a connection we accepted starts it with the
++       first segment it gets once established (Rx.input's refresh, from
++       process_ack) *)
++    Option.iter KEEPALIVE.refresh pcb.keepalive;
+     (* xmit ACK *)
+     TXS.output pcb.txq (Cstruct.create 0) >>= fun () ->
+     Lwt.return (pcb, th)
+@@ -468,6 +514,13 @@
+             Hashtbl.remove t.listens id;
+             Stats.decr_listen ();
+             State.tick pcb.state State.Recv_rst;
++            (* PATCH: Syn_rcvd + Recv_rst goes to Closed without on_close
++               (state.ml), so nothing woke or cleared the pcb: its
++               SYN-ACK was sent again after the reset, until the
++               retransmissions ran out, and its keep-alive held it for
++               5 minutes, probing. on_close does it all (clearpcb finds
++               the 4-tuple gone already: removed just above) *)
++            State.on_close pcb.state;
+             Lwt.cancel th;
+             Lwt.return_unit
+           | None ->
+@@ -484,10 +537,9 @@
        if is_correct_ack ~tx_isn ~ack_number then (
          Hashtbl.remove t.connects id;
          Stats.decr_connect ();
@@ -125,7 +151,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
          new_client_connection t
            { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
            id ack_number keepalive
-@@ -510,9 +550,9 @@
+@@ -510,9 +562,9 @@
      match Hashtbl.find_opt t.listeners (WIRE.src_port id) with
      | Some (keepalive, process) ->
        let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -138,7 +164,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        new_server_connection t
          { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
          id process keepalive
-@@ -607,7 +647,7 @@
+@@ -607,7 +659,7 @@
    let rec writefn pcb wfn data =
      match State.state pcb.state with
      (* but it's only appropriate to send data if the connection is ready for it *)
@@ -147,7 +173,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        let len = Cstruct.length data in
        match write_available pcb with
        | 0 -> (* no room at all; we must wait *)
-@@ -621,6 +661,7 @@
+@@ -621,6 +673,7 @@
          | Ok () -> writefn pcb wfn @@ Cstruct.sub data av_len (len - av_len)
          | Error _ as e -> Lwt.return e
        end
@@ -155,7 +181,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      | _ -> Lwt.return (Error `Not_ready)
  
    let rec iter_s f = function
-@@ -641,6 +682,69 @@
+@@ -641,6 +694,69 @@
    (* Close *)
    let close pcb = Tx.shutdown `Close pcb
  
@@ -225,7 +251,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
    let shutdown pcb mode =
      let wr, rd = match mode with | `read -> false, true | `write -> true, false | `read_write -> true, true in
      (if wr then Tx.shutdown `Shutdown pcb else Lwt.return_unit) >>= fun () ->
-@@ -703,8 +807,8 @@
+@@ -703,8 +819,8 @@
    let connect ?keepalive t ~dst ~dst_port =
      let id = getid t dst dst_port in
      let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -236,7 +262,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let options =
        Options.MSS (Ip.mtu t.ip ~dst - Tcp_wire.sizeof_tcp) :: Options.Window_size_shift rx_wnd_scaleoffer :: []
      in
-@@ -758,7 +862,8 @@
+@@ -758,7 +874,8 @@
      Log.info (fun f -> f "TCP layer connected on %a"
                   Fmt.(list ~sep:(any ", ") Ip.pp_prefix)
                   (Ip.configured_ips ip));
@@ -323,14 +349,23 @@ diff -ruN a/src/tcp/keepalive.ml b/src/tcp/keepalive.ml
      restart t
    | `SendProbe, state ->
      t.callback `SendProbe >>= fun () ->
-@@ -78,13 +89,27 @@
+@@ -74,17 +85,34 @@
+     t.callback `Close >>= fun () ->
+     Lwt.return_unit
+ 
++(* PATCH: created idle: the first [refresh] starts it, which flow.ml does
++   once the connection is established. It started with the pcb, in
++   SYN-RECEIVED, so a connection whose handshake never completed (or was
++   reset) kept a timer, and through it the pcb, for 5 minutes of probes.
++   bound: one timer per established connection; stopped by [stop] *)
+ let create configuration callback =
    let state = alive in
    let timer = Lwt.return_unit in
    let start = Mirage_mtime.elapsed_ns () in
 -  let t = { configuration; callback; state; timer; start } in
-+  let t = { configuration; callback; state; timer; start; stopped = false } in
-   t.timer <- restart t;
-   t
+-  t.timer <- restart t;
+-  t
++  { configuration; callback; state; timer; start; stopped = false }
  
 +(* PATCH: no new timer per segment. [refresh] is called for every segment
 +   the connection receives; it cancelled the timer and started another,
