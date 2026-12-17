@@ -37,24 +37,29 @@ type ctx = {
   ft : int array;
   sols : int array; (* max_sols * 8 *)
   mutable nsols : int;
+  drops : int array; (* items dropped from full buckets: stage 1, scratch, stage 2, stage 3 (for the tests) *)
 }
 
 let create () =
   let table () = Array.make (num_coarse * coarse_items) 0 in
   { s1cnt = Array.make num_coarse 0; s1idx = table (); s1data = table (); s2cnt = Array.make num_coarse 0; s2idx = table ();
     s2data = table (); s3cnt = Array.make num_coarse 0; s3idx = table (); ftcnt = Array.make num_fine 0;
-    ft = Array.make (num_fine * fine_items) 0; sols = Array.make (max_sols * 8) 0; nsols = 0 }
+    ft = Array.make (num_fine * fine_items) 0; sols = Array.make (max_sols * 8) 0; nsols = 0; drops = Array.make 4 0 }
 
 let reset ctx =
   Array.fill ctx.s1cnt 0 num_coarse 0;
+  Array.fill ctx.drops 0 4 0;
   ctx.nsols <- 0
+
+external get64 : Bytes.t -> int -> int64 = "%caml_bytes_get64u"
 
 (* solve_stage0, for indices [lo, hi) *)
 let stage0 ctx (hx : Hashx.t) lo hi =
-  let cnt = ctx.s1cnt and idx = ctx.s1idx and data = ctx.s1data in
+  let cnt = ctx.s1cnt and idx = ctx.s1idx and data = ctx.s1data and regs = hx.regs in
   for i = lo to hi - 1 do
     Hashx.eval hx i;
-    let v = Hashx.word hx in
+    (* the hash, r0 ^ r4, read here so that it is not boxed *)
+    let v = Int64.logxor (get64 regs 0) (get64 regs 32) in
     let b = Int64.to_int v land 0xff in
     let k = Array.unsafe_get cnt b in
     if k < coarse_items then begin
@@ -62,6 +67,7 @@ let stage0 ctx (hx : Hashx.t) lo hi =
       Array.unsafe_set idx ((b * coarse_items) + k) i;
       Array.unsafe_set data ((b * coarse_items) + k) (Int64.to_int (Int64.shift_right_logical v 8))
     end
+    else ctx.drops.(0) <- ctx.drops.(0) + 1
   done
 
 let[@inline] invert_bucket b = (num_coarse - b) land (num_coarse - 1)
@@ -127,6 +133,7 @@ let stage ctx n blo bhi =
               Array.unsafe_set out_idx ((b2 * coarse_items) + k) (make_item bucket item ci);
               Array.unsafe_set out_data ((b2 * coarse_items) + k) (sum lsr 8)
             end
+            else ctx.drops.(n + 1) <- ctx.drops.(n + 1) + 1
           end
           else if sum land 0x7FFF = 0 then begin
             let s =
@@ -146,6 +153,7 @@ let stage ctx n blo bhi =
           Array.unsafe_set ft ((fv * fine_items) + k) item;
           if cpl = bucket then make_pairs item
         end
+        else ctx.drops.(1) <- ctx.drops.(1) + 1
       done;
       if cpl <> bucket then
         for item = 0 to cnt.(bucket) - 1 do

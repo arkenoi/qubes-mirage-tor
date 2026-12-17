@@ -116,7 +116,12 @@ let hashx () =
   let w0 = Gc.minor_words () in
   for i = 0 to 65535 do Tor.Hashx.eval hx i done;
   let w = Gc.minor_words () -. w0 in
-  check (Printf.sprintf "65,536 hashes allocate %.0f words on the minor heap (no Int64 boxed per hash)" w) (w < 1000.)
+  check (Printf.sprintf "65,536 hashes allocate %.0f words on the minor heap (no Int64 boxed per hash)" w) (w < 1000.);
+  let ctx = Tor.Equix.create () in
+  let w0 = Gc.minor_words () in
+  Tor.Equix.stage0 ctx hx 0 Tor.Equix.index_space;
+  let w = Gc.minor_words () -. w0 in
+  check (Printf.sprintf "Equi-X stage 0 (65,536 hashes into the buckets) allocates %.0f words" w) (w < 1000.)
 
 let equix () =
   let ctx = Tor.Equix.create () in
@@ -171,6 +176,17 @@ let equix () =
       done
   in
   perm 0;
+  List.iter
+    (fun (n, sols, drops) ->
+      let c = le n in
+      let got = Option.get (Tor.Equix.solve ~ctx c) in
+      check
+        (Printf.sprintf "derived: rare path, int challenge %d: %d solutions in C's order, drops (stage 1, scratch, stage 2, stage 3) %s" n
+           (List.length sols) (String.concat "," (Array.to_list (Array.map string_of_int drops))))
+        (got = sols && ctx.drops = drops && List.for_all (fun s -> Tor.Equix.verify c s = Valid) got))
+    V.d_rare;
+  List.iter (fun n -> check (Printf.sprintf "derived: int challenge %d refused by HashX (solve and verify)" n)
+    (Tor.Equix.solve ~ctx (le n) = None && Tor.Equix.verify (le n) s0 = Fail_challenge)) V.d_refused_int;
   check (Printf.sprintf "40,320 permutations: %d valid (tests.c test_permutations), %d hash-sum errors (equix_verify.rs incorrect_order), %d order" !ok !sum !order)
     (!ok = 1 && !sum = 314 && !order = 40005 && !other = 0)
 
@@ -394,7 +410,7 @@ let bench () =
   for i = 0 to k - 1 do ignore (Tor.Hashx.make (Printf.sprintf "seed %d" i)) done;
   Printf.printf "HashX program generation: %.0f us each\n%!" ((Unix.gettimeofday () -. t0) /. float k *. 1e6);
   let ctx = Tor.Equix.create () in
-  let m = 40 in
+  let m = 100 in
   let sols = ref 0 and t_hash = ref 0. in
   let t0 = Unix.gettimeofday () in
   for i = 0 to m - 1 do
@@ -415,20 +431,56 @@ let bench () =
   let per = dt /. float m and mean = float !sols /. float m in
   Printf.printf "Equi-X: %d solves in %.2f s: %.3f s per solve (%.0f%% in the 65,536 hashes), %.2f solves/s, %.2f solutions per challenge\n%!" m dt per
     (100. *. !t_hash /. dt) (1. /. per) mean;
+  (* a challenge gives about 2 solutions (Equi-X's README), each passing
+     with probability 1/E: about E/2 challenges, at least one; the count is
+     close to exponential, so 95% of solves end within 3 times the mean *)
   List.iter
-    (fun e -> Printf.printf "  effort %5d: about %.1f Equi-X solves, expected %.1f s\n%!" e (float e /. 2.) (Float.max 1. (float e /. 2.) *. per))
-    [ 1; 8; 10; 64; 100; 1000; 10000 ];
+    (fun e ->
+      let n = Float.max 1. (float e /. 2.) in
+      Printf.printf "  effort %5d: about %.0f Equi-X challenges, %.1f s on average, 95%% within %.1f s\n%!" e n (n *. per) (3. *. n *. per))
+    [ 1; 8; 10; 64; 100; 500; 1000; 10000 ];
   List.iter
     (fun effort ->
       let s, stats, dt, gap, ticks = longest_gap ~effort ~nonce:(Tor.Wire.random 16) in
       Printf.printf "cooperative solve at effort %d: %d challenges, %.2f s, %d yields; a 1 ms ticker ran %d times, longest gap %.1f ms%s\n%!" effort
         stats.challenges dt stats.slices ticks (gap *. 1000.) (if Tor.Hs_pow.effort_ok (Tor.Hs_pow.challenge ~blinded_id:(unhex (List.hd V.pow_solve_c).id) ~seed:(unhex (List.hd V.pow_solve_c).seed) ~nonce:s.nonce ~effort) s.equix effort then "" else " BAD"))
-    [ 1; 10; 100 ]
+    [ 1; 10; 100 ];
+  (* the work between two yields, as the solver sees it *)
+  let v = List.hd V.pow_solve_c in
+  let slices = ref [] and last = ref 0. in
+  let check () = let now = Unix.gettimeofday () in if !last > 0. then slices := (now -. !last) :: !slices; None in
+  let yield () = let* () = Lwt.pause () in last := Unix.gettimeofday (); Lwt.return_unit in
+  let minor0 = Gc.minor_words () and major0 = (Gc.quick_stat ()).major_collections in
+  let _ =
+    Lwt_main.run (Tor.Hs_pow.solve ~yield ~check ~blinded_id:(unhex v.id) ~seed:(unhex v.seed) ~effort:200 ~nonce:(Tor.Wire.random 16) ())
+  in
+  let a = Array.of_list !slices in
+  Array.sort compare a;
+  let n = Array.length a in
+  let pct p = a.(min (n - 1) (int_of_float (p *. float n))) *. 1000. in
+  Printf.printf "slices of a solve at effort 200: %d; median %.2f ms, 99%% %.2f ms, 99.9%% %.2f ms, longest %.2f ms; %.0f words allocated, %d major collections\n%!" n
+    (pct 0.5) (pct 0.99) (pct 0.999) (a.(n - 1) *. 1000.) (Gc.minor_words () -. minor0) ((Gc.quick_stat ()).major_collections - major0)
+
+(* Challenges (4-byte little-endian ints from [a] to [b]) that reach the
+   solver's rare paths: 8 solutions (its early return), or items dropped
+   from a full bucket; for the model to pin *)
+let search a b =
+  let ctx = Tor.Equix.create () in
+  for n = a to b do
+    let c = let x = Bytes.create 4 in Bytes.set_int32_le x 0 (Int32.of_int n); Bytes.to_string x in
+    match Tor.Hashx.make c with
+    | None -> Printf.printf "%d refused\n%!" n
+    | Some hx ->
+        ignore (Tor.Equix.solve_hashx ctx hx);
+        if ctx.nsols >= 8 || Array.exists (fun d -> d > 0) ctx.drops then
+          Printf.printf "%d sols %d drops %s\n%!" n ctx.nsols (String.concat "," (Array.to_list (Array.map string_of_int ctx.drops)))
+  done
 
 let () =
   Mirage_crypto_rng_unix.use_default ();
   match Array.to_list Sys.argv |> List.tl with
   | [ "bench" ] -> bench ()
+  | [ "search"; a; b ] -> search (int_of_string a) (int_of_string b)
   | _ ->
       let t0 = Unix.gettimeofday () in
       blake2b ();
