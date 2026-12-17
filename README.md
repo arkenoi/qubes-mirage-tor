@@ -30,7 +30,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
 | GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
 | onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 388 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
-| onion-service proof of work v1, client side (2026-12-17, branch `feat/onion-pow`) | BLAKE2b, HashX, Equi-X and C tor's client policy in OCaml, byte-exact on every applicable C tor and Arti test vector (`unix/powtest`, 260 checks); solves accepted by two live PoW services (see [Proof of work](#proof-of-work-onion-services)); bounded where C is not; **unaudited, never run on Xen**, not in any image |
+| onion-service proof of work v1, client side (2026-12-17, branch `feat/onion-pow`) | BLAKE2b, HashX, Equi-X and C tor's client policy in OCaml, byte-exact on every applicable C tor and Arti test vector (`unix/powtest`, 264 checks); solves accepted by two live PoW services (see [Proof of work](#proof-of-work-onion-services)); bounded where C is not; **unaudited, never run on Xen**, not in any image |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -891,14 +891,28 @@ proof a request comes last.
   INTRODUCE2 with a proof it did not ask for) and the effort is not 0, so
   at a suggested effort of 0 nothing changes; the effort is the suggested
   one, raised for each failure of an introduction circuit to that
-  introduction point (not a timeout, not a NACK): doubled below 1000, times
-  1.5 above, at least 8; failures are forgotten 120 s after the first, and
-  an introduction point that failed 5 times is skipped meanwhile (for
-  every onion service, with or without proof of work: new for those
-  without). A cached descriptor whose parameters have expired is fetched
-  again; if the fetch brings nothing newer, the expired one is used and
-  solved for (C would hold the stream until a fetch succeeds; neither
-  checks expiry again just before a solve).
+  introduction point (not a timeout, not a NACK, not our own failure to
+  build any circuit): doubled below 1000, times 1.5 above, at least 8. As
+  C's `intro_point_is_usable`, an introduction point is skipped for 120 s
+  from its first failure after a NACK, after no INTRODUCE_ACK in time
+  once INTRODUCE1 was sent (a timeout while its circuit is built is not
+  noted), or after 5 other failures (C's cleanup runs every 30 s, so its
+  entries last 120 to 150 s); this holds for every onion service, with or
+  without proof of work (new for those without). A cached descriptor
+  whose parameters have expired is fetched again; if the fetch brings
+  nothing newer, the expired one is used and solved for, and not fetched
+  again for that for 15 minutes (C asks each HSDir at most once in 15
+  minutes; it would hold the stream until a fetch succeeds; neither checks
+  expiry again just before a solve; a C service still takes a proof for
+  its previous seed).
+- A failed rendezvous is tried again, as C does: when the rendezvous
+  circuit cannot be built or dies, ESTABLISH_RENDEZVOUS fails, or no good
+  RENDEZVOUS2 comes within 60 s, another rendezvous circuit is built and
+  the request is introduced again with the same descriptor, three
+  rendezvous in all within the join's deadline (C: until its SocksTimeout,
+  which it does not apply to a service with proof of work), and the
+  descriptor is not counted as failed for it. An unsent proof is used
+  again; one that went out is not (the service's replay cache).
 - Where it differs from C, on purpose:
   - **Effort capped at 800** (C: 10000). C solves on worker threads with
     compiled HashX, about ten times faster than an interpreter; here the
@@ -912,18 +926,27 @@ proof a request comes last.
     goes without one; a C service queues it at effort 0, last.
   - **One solve at a time**, each client (qube) queued behind its own first
     request, so one qube's connections cannot hold the solver for the
-    others (C: a worker per CPU, no limit). The tables take 3.4 MB during
-    a solve.
+    others (C: a worker per CPU, no limit). At most 8 connections, 4 per
+    client, wait for the solver (or solve); a request past that goes
+    without a proof at once. While they wait they hold no build slot and
+    do not count among the circuits waiting to be built, which exit
+    circuits share.
+  - **One solver context**: the Equi-X tables and the HashX generator's
+    scratch (3.4 MB) are made at the first solve and kept for the next
+    ones, dropped after 5 idle minutes; each challenge's program is
+    generated in the scratch (as C's `hashx_ctx`), so a solve leaves next
+    to nothing on the major heap (below).
   - **Cooperative**: the solver yields after each 1,024 hashes (about
     1.2 ms of work) or 16 buckets of a pairing stage; circuits, streams
     and the uplink go on between slices.
   - While it solves, a connection gives up its build slot, and the time
     does not count toward its 180 s build deadline.
   - **The solve stops when no client waits for it any more**: the
-    unikernel reads the client while its connection is set up (the data
-    is kept for the stream), and an end of file, a reset or the TCP
-    connection going ends that client's wait; C closes such a connection
-    too, but its worker keeps solving. Several clients waiting for the same
+    unikernel reads the client while its connection is set up (up to
+    16 KB, kept in order for the stream), and an end of file (even after
+    data), a reset or the TCP connection going ends that client's wait; C
+    closes such a connection too (`connection_edge_reached_eof`), but its
+    worker keeps solving. Several clients waiting for the same
     connection share one solve; the last to go stops it.
   - A proof is solved before the circuits that will carry it are built
     (C: after), and checked as the service will check it before it is
@@ -934,12 +957,13 @@ proof a request comes last.
     effort. A rendezvous that never comes, which is what a busy service
     looks like from here, does not; Arti raises the effort per service
     after any failed attempt.
-- Each solve logs one Info line: effort, time, Equi-X challenges, and the
-  longest stretch without yielding (no service or client named).
+- Each solve logs one Info line: effort, time, Equi-X challenges, the
+  longest stretch without yielding, and the OCaml heap's size (no service
+  or client named).
 - Speed, `unix/powtest bench` on this AppVM (Intel Core Ultra 9 185H, 4
   vCPUs, one used), native code, the same in the release and dev profiles
   (no flambda), from run to run: HashX 0.66-0.97 million hashes/s
-  (1.0-1.5 us each), a program generated in 0.13-0.23 ms; Equi-X
+  (1.0-1.5 us each), a program generated in 0.11-0.23 ms; Equi-X
   0.077-0.091 s per challenge (11-13 per second, 97% of it in the 65,536
   hashes), about 2 solutions per challenge (2.09 over 100). Expected
   times: effort 1 about 0.1 s; 10, 0.5 s (95% within 1.4 s); 100, 4.5 s
@@ -955,6 +979,18 @@ proof a request comes last.
   challenges on average (median 242, most 919) and 28 s (most 67 s), all
   within the budget (model: 404 on average), and the two live ones below
   72 and 90 s.
+- Memory (unix, a 20 MB ballast standing for the unikernel's live data,
+  back-to-back solves at effort 20 for about 2 minutes, no forced collection):
+  with a fresh HashX program per challenge and fresh tables per solve
+  (the first version), 44,000 words a challenge reached the major heap
+  and the heap grew from 25 to 90 MB; with the tables kept, 9,100 words
+  and 25 to 78 MB (OCaml 5.3's pacer, once ahead, does no work for the
+  next 28 MB or so, and nothing but a new client's SYN forces a
+  collection in the unikernel); with the program made in the kept
+  scratch, 65 words and 23 to 26 MB, the tables included. A powtest
+  check pins it: with a minor collection at each of a challenge's 92
+  yields, 640 words reach the major heap (the slices' continuations;
+  9,285 before).
 - **Not measured on Xen.** The unikernel is built by the same OCaml 5.3.0
   (ocaml-solo5's cross compiler, amd64, no flambda either) and runs on
   one vCPU of the same machine, so a
@@ -963,11 +999,13 @@ proof a request comes last.
   sensitive to it: at twice the time per challenge (0.18 s) a solve at
   effort 800 averages 72 s and ends within the 120 s budget 81% of the
   time, and 95% would need a cap of 400.
-- `unix/powtest` (260 checks, under a minute): every vector of C tor's
+- `unix/powtest` (264 checks, under a minute): every vector of C tor's
   and Arti's tests that a client's code can run, extracted by script from
   their test files with file and line (`unix/powvectors.ml`): C tor's
   `test_crypto.c` (9 HashX outputs), `hashx/src/tests.c` (4 outputs, 4
-  seeds), `test_crypto_slow.c` (10 Equi-X challenges, each solution set in
+  seeds), `src/ext/equix/src/lib.rs` (3: HashX with its random stream
+  read block by block, replaced by a constant, and replaced by a
+  558-block sequence that makes a refused seed accepted), `test_crypto_slow.c` (10 Equi-X challenges, each solution set in
   C's order, plus its verify variants), `equix/src/tests.c` (5:
   permutations, swaps), `test_hs_pow.c` (7 service verdicts with the
   replay cache, 7 extension bodies), `test_hs_pow_slow.c` (20 solves,
@@ -982,17 +1020,24 @@ proof a request comes last.
   runs, eight challenges found by search that reach the solver's rare
   paths (full buckets, the early return at 8 solutions), the effort test
   at its boundary up to 2^32 - 1, C's effort ladder, the cooperative solve
-  (same result, stops, cancels). `unix/hstest`: 4 more (the kept
-  parameters; the INTRODUCE1 layout with a proof, decrypted, padded and
-  past 246 bytes; expiry: fetched again, kept when nothing newer comes).
-  `unix/regress`: 12 more (`pow_*`: effort policy and its memory, the
+  (same result, stops, cancels, the major heap per challenge).
+  `unix/hstest`: 4 more (the kept parameters; the INTRODUCE1 layout with a
+  proof, decrypted, padded and past 246 bytes; expiry: fetched again, kept
+  when nothing newer comes, not fetched again for 15 minutes).
+  `unix/regress`: 20 more (`pow_*`: effort policy and its memory, the
   budget, waiting for a turn, turns, abandonment and a client coming back,
   slot and deadline, expired parameters solved for, a join cancelled while
   it waits for its turn and while it solves, a join that finds its
-  descriptor cached and reaches its solve before it first waits;
-  `socks_gone`: a SOCKS client's FIN, then another's reset, while they
-  wait). `socks_gone` and `pow_cached_join` failed on the code before
-  their fix, `pow_cancel_wait` crashed it.
+  descriptor cached and reaches its solve before it first waits, each way
+  an introduction can fail noted as C notes it, the solver context kept
+  and dropped, joins parked for the solver outside the exit circuits'
+  share; `socks_gone`: a SOCKS client's FIN, then another's reset, while
+  they wait; `gone_after_data`, `gone_transparent`: a client that sends
+  data and then a FIN, SOCKS and transparent, and `gone_transparent_fin`;
+  `connect_data_kept`: what a client sends during the connect reaches the
+  exit in order; `rendezvous_retry`: the join's rounds). `socks_gone`,
+  `pow_cached_join`, `gone_after_data` and `gone_transparent` failed on
+  the code before their fix, `pow_cancel_wait` crashed it.
 - Live, 2026-12-17 from 11:04 to 12:18 UTC, `torcat` (unix), both PoW
   onions tried, the Whonix forum (`dds6qkxp…`) and securedrop.org's
   (`sdolvtfh…`). Their suggested effort was 0 throughout (as for all 15
@@ -1056,9 +1101,9 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
     ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (388)
-    ./_build/default/unix/powtest.exe           # proof of work: C tor's and Arti's vectors and more (260; under a minute)
+    ./_build/default/unix/powtest.exe           # proof of work: C tor's and Arti's vectors and more (264; under a minute)
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
-    ./_build/default/unix/regress/regress.exe   # the regression checks (88; about 8 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (96; about 9 minutes)
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
 
