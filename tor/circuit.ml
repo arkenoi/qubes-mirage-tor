@@ -668,3 +668,16 @@ let write s str =
   chunk 0
 
 let n_streams t = Hashtbl.length t.streams
+
+(* For a debug line when a stream has had no data for a while
+   (Term.splice): its windows and its circuit's, what waits for its reader,
+   and its channel's write state. *)
+let flow_state s =
+  let c = s.circ in
+  Printf.sprintf
+    "stream %d %s: deliver %d package %d, %d bytes (%d cells) for its reader; circuit %08lx (%d hops, %d streams%s): deliver %d package %d; channel %s"
+    s.sid
+    (match s.state with `Opening -> "opening" | `Open -> "open" | `Eof r -> "ended (" ^ r ^ ")" | `Failed r -> "failed (" ^ r ^ ")")
+    s.deliver s.package s.queued (Queue.length s.data) c.id (hops c) (Hashtbl.length c.streams)
+    (match c.dead with None -> "" | Some r -> ", dead: " ^ r)
+    c.cdeliver c.cpackage (Channel.write_state c.chan)

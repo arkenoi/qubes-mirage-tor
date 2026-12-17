@@ -4921,6 +4921,31 @@ let cwnd_rule () =
     "tx cap lifted; first flight %d bytes; 2000 ACKs acknowledging nothing, the window changed by one unit each: %d bytes in flight then (at most the first flight); first flight %d bytes, 2000 ACKs each acknowledging one byte more: %d bytes in flight then (at most the first flight and 2 MSS)"
     f0 still f1 divided
 
+(* For the next unexplained stall (one download in 84 under QEMU stopped
+   right after a consensus refresh answered 304): a stream that has had no
+   data from Tor for 30 s gets one debug line with its windows, its
+   circuit's, its channel's write state and its client connection's, once
+   per quiet spell, at most 10 a minute in all, from splice's watchdog (no
+   timer of its own). Here 12 downloads whose exit goes quiet after 250
+   cells, at debug level. *)
+let stall_note () =
+  let lines = ref [] in
+  Logs.set_reporter { Logs.report = (fun src _ ~over k msgf -> msgf (fun ?header:_ ?tags:_ fmt -> Format.kasprintf (fun m -> if Logs.Src.name src = "term" then lines := m :: !lines; over (); k ()) fmt)) };
+  Logs.Src.list () |> List.iter (fun src -> if Logs.Src.name src = "term" then Logs.Src.set_level src (Some Logs.Debug));
+  let r, _, _, c = tor_setup () in
+  r.fill <- 250;
+  let flows = Lwt_main.run (Lwt_list.map_s (fun _ -> let* f = dial c 80 in let* _ = Term.TT.write f (Cstruct.of_string req80) in Lwt.return f) (List.init 12 Fun.id)) in
+  ignore (Lwt_main.run (Lwt_list.map_p (fun f -> read_n f (250 * 498) 0) flows));
+  run_wait 45.;
+  let quiet = List.filter (fun l -> String.starts_with ~prefix:"stream quiet" l) !lines in
+  let once = List.length quiet in
+  run_wait 30.;
+  let later = List.length (List.filter (fun l -> String.starts_with ~prefix:"stream quiet" l) !lines) in
+  let has w = List.for_all (fun l -> contains l w) quiet in
+  check "stall_note" (once = 10 && later = once && has "deliver" && has "package" && has "channel guard" && has "unacknowledged")
+    "12 streams quiet for 45 s: %d lines (at most 10 a minute), %d after 30 s more (once per quiet spell); e.g. %s"
+    once later (match quiet with l :: _ -> l | [] -> "-")
+
 (* The worst case a hostile client reaches on the client side, from the
    measured cost of each thing (connections, half-open ones, names) and the
    budgets, with the rest of the VM at its worst too: what has to fit the
@@ -5253,7 +5278,7 @@ let tests =
     (* the open issues of the memory budget's review, on the merged branches (2026-12-17) *)
     ("gate_latch", 1., gate_latch); ("retire_inflight", 1., retire_inflight);
     ("half_open_three", 1., half_open_three); ("ack_flood", 1., ack_flood); ("tcp_keepalive", 50., tcp_keepalive);
-    ("cwnd_rule", 1., cwnd_rule) ]
+    ("cwnd_rule", 1., cwnd_rule); ("stall_note", 10., stall_note) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

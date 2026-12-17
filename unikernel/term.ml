@@ -509,6 +509,20 @@ let resolve_timeout = 120. (* a RESOLVE's answer: C tor's SocksTimeout *)
 let drain_timeout = 60.
 let drain_check = 10.
 
+(* A stream that has had no data from Tor for this long while it is open
+   gets a debug line (splice): its windows, its circuit's, the channel's
+   write state and its client connection's, so that the next unexplained
+   stall (one download in 84 under QEMU, right after a consensus refresh
+   answered 304) says where it was. Once per quiet spell of a stream, at
+   most [stall_notes] lines a minute in all; looked at by splice's
+   watchdog, no timer of its own. A paused download (its client reads
+   nothing) shows here too. *)
+let stall_after = 30.
+let stall_notes = 10
+let stall_window = ref 0.
+let stall_count = ref 0
+
+
 type bucket = { rate : float; burst : float; mutable tokens : float; mutable last : float }
 
 (* [now] is monotonic; a step back still never takes tokens away *)
@@ -817,15 +831,37 @@ let close_within ctx secs flow =
    goes first, as client data under the same watch: with the circuit's
    window used up, its write waits like any other; then what [next] (the
    reads watch_client started, then the flow's) brings. *)
+let stall_note ctx flow s ~quiet ~up_quiet =
+  match Logs.Src.level src with
+  | Some Logs.Debug ->
+      let now = ctx.mono () in
+      if now -. !stall_window > 60. || now < !stall_window then (stall_window := now; stall_count := 0);
+      if !stall_count < stall_notes then begin
+        incr stall_count;
+        Log.debug (fun f ->
+            f "stream quiet: no data from Tor for %.0f s (from the client for %.0f s); %s; client connection: %d bytes in the stack, %d unacknowledged"
+              quiet up_quiet (Tor.Circuit.flow_state s) (TT.held flow) (TT.unacked flow))
+      end
+  | _ -> ()
+
 let splice ?(leftover = "") ?next ctx flow s =
   let next = match next with Some f -> f | None -> fun () -> TT.read flow in
   let finished = ref false and last = ref (ctx.mono ()) and client_eof = ref false in
+  (* data from Tor, data from the client; whether this quiet spell was noted *)
+  let last_down = ref (ctx.mono ()) and last_up = ref (ctx.mono ()) and noted = ref false in
   let over () = !client_eof || (match s.Tor.Circuit.state with `Eof _ | `Failed _ -> true | `Open | `Opening -> false) in
   let rec watchdog () =
     let* () = ctx.sleep drain_check in
     if !finished then Lwt.return_unit
     else if over () && ctx.mono () -. !last > drain_timeout then (TT.abort flow; Lwt.return_unit)
-    else watchdog ()
+    else begin
+      let now = ctx.mono () in
+      if (not !noted) && (not (over ())) && now -. !last_down >= stall_after then begin
+        noted := true;
+        stall_note ctx flow s ~quiet:(now -. !last_down) ~up_quiet:(now -. !last_up)
+      end;
+      watchdog ()
+    end
   in
   Lwt.async watchdog;
   (* the TCP connection going, for whatever reason, ends the stream *)
@@ -833,7 +869,7 @@ let splice ?(leftover = "") ?next ctx flow s =
   let rec up () =
     let* r = next () in
     match r with
-    | Ok (`Data b) -> last := ctx.mono (); let* () = Tor.Circuit.write s (Cstruct.to_string b) in up ()
+    | Ok (`Data b) -> last := ctx.mono (); last_up := !last; let* () = Tor.Circuit.write s (Cstruct.to_string b) in up ()
     | Ok `Eof | Error _ -> client_eof := true; Tor.Circuit.close s
   in
   let start () = if leftover = "" then up () else let* () = Tor.Circuit.write s leftover in up () in
@@ -843,6 +879,8 @@ let splice ?(leftover = "") ?next ctx flow s =
     match d with
     | None -> Lwt.return_unit
     | Some d -> (
+        last_down := ctx.mono ();
+        noted := false;
         wrote ctx (String.length d);
         let* r = TT.write flow (Cstruct.of_string d) in
         match r with Ok () -> last := ctx.mono (); down () | Error _ -> Lwt.fail Exit)

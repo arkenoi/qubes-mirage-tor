@@ -141,6 +141,14 @@ let send_with t mk =
 
 let send t c = send_with t (fun () -> c)
 
+(* For a debug line (Circuit.flow_state): writes begun, whether one is
+   under way and others wait for the lock, and whether it is closed *)
+let write_state t =
+  Printf.sprintf "%s: %d writes, %s%s%s" t.name t.writes
+    (if t.writing <> None then "one under way" else "none under way")
+    (if Lwt_mutex.is_locked t.wlock && not (Lwt_mutex.is_empty t.wlock) then ", writers waiting" else "")
+    (match t.closed with None -> "" | Some r -> ", closed: " ^ r)
+
 let register t id h = Hashtbl.replace t.circs id h
 let unregister t id = Hashtbl.remove t.circs id
 
