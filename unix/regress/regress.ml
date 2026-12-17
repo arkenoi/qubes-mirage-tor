@@ -64,11 +64,14 @@ let socks_stuck () =
     "40 stuck SOCKS clients held %d flow slots; %.0f s later: %d flow slots, %d connections in the TCP stack" held
     (Term.socks_timeout +. 90.) t.ctx.n_flows (Raw.channels t)
 
-let fake_ready : T.Client.t Lwt.t = Lwt.return (Obj.magic 0 : T.Client.t) (* never touched on these paths *)
+(* A ready Tor client for paths that refuse before reaching it: a mock
+   one, since Term now hands every client it is given the attached
+   clients (Tor.Client.set_attached), which a fake one could not take *)
+let fake_ready () : T.Client.t Lwt.t = let flow, _ = Mock.mk_link () in Lwt.return (Compat.mk_client ~chan:(Compat.mk_chan flow) ())
 
 (* RT1: a refused connection must be reset and gone, not FIN-and-forget *)
 let refused () =
-  let t = Raw.create ~tor:fake_ready ~dst:(Ipaddr.V4.of_string_exn "10.0.0.1") ~dport:80 () in
+  let t = Raw.create ~tor:(fake_ready ()) ~dst:(Ipaddr.V4.of_string_exn "10.0.0.1") ~dport:80 () in
   ignore (Raw.handshake t ~sport:20001);
   Raw.settle 0.3;
   let reset = Raw.any t 20001 (fun o -> o.flags land Raw.rst <> 0) in
@@ -3205,8 +3208,8 @@ let control_listen () =
       "gw:9051 with Tor ready: 1, the consensus' valid-after", ready Raw.gw;
       "10.152.152.10:9051 with Tor ready", ready Socks.whonix_gateway;
       "10.152.152.10:9999, Tor not ready: reset", reset Socks.whonix_gateway 9999;
-      "10.152.152.10:80, Tor ready: reset (internal address)", reset ~tor:fake_ready Socks.whonix_gateway 80;
-      "10.152.152.10:9052, Tor ready: reset", reset ~tor:fake_ready Socks.whonix_gateway 9052;
+      "10.152.152.10:80, Tor ready: reset (internal address)", reset ~tor:(fake_ready ()) Socks.whonix_gateway 80;
+      "10.152.152.10:9052, Tor ready: reset", reset ~tor:(fake_ready ()) Socks.whonix_gateway 9052;
       "93.184.216.34:9051, Tor not ready: reset (an exit's port, not ours)", reset other 9051 ]
   in
   let bad = List.filter (fun (_, ok) -> not ok) rules in
