@@ -5856,14 +5856,17 @@ let certs_dedupe () =
   let ident = key () in
   let cert fp expires = { T.Netdoc.fingerprint = fp; identity_key = ident; signing_key = key (); expires; text = "" } in
   let a1 = cert "AAAA" 100. and a2 = cert "AAAA" 200. and a3 = cert "AAAA" 300. and b1 = cert "BBBB" 100. in
-  let fresh = List.init 16 (fun _ -> a3) @ [ a2 ] and old = [ a1; b1 ] in
+  (* held: two of the first authority, one expiring later than any
+     fetched: what was fetched (for a signature naming it) is kept first *)
+  let a4 = cert "AAAA" 999. in
+  let fresh = List.init 16 (fun _ -> a3) @ [ a2 ] and old = [ a1; a4; b1 ] in
   let kept = T.Client.merge_certs ~fresh old in
   let per fp = count (fun (c : T.Netdoc.authority_cert) -> c.fingerprint = fp) kept in
   let digests = List.map (fun (c : T.Netdoc.authority_cert) -> T.Client.signing_digest c) kept in
   let dup = List.length digests <> List.length (List.sort_uniq compare digests) in
   check "certs_dedupe" (per "AAAA" <= 2 && per "BBBB" = 1 && (not dup) && List.exists (fun c -> c == a3) kept && List.exists (fun c -> c == a2) kept)
-    "a fetch brought one certificate 16 times and another of the same authority, which had one held, and another authority one: %d kept (%d of the first authority, repeats: %b)"
-    (List.length kept) (per "AAAA") dup
+    "a fetch brought one certificate 16 times and another of the same authority, which had two held (one expiring later), and another authority one: %d kept (%d of the first authority, both fetched: %b; repeats: %b)"
+    (List.length kept) (per "AAAA") (List.exists (fun c -> c == a3) kept && List.exists (fun c -> c == a2) kept) dup
 
 (* F12: microdescriptors' family lines. A family member was a list cell
    (24 bytes) and an interned string a token, nicknames kept though only

@@ -718,8 +718,9 @@ let is_trusted (ac : Netdoc.authority_cert) = List.mem ac.fingerprint trusted
 let signing_digest (ac : Netdoc.authority_cert) = Wire.hex (Crypto.Rsa.digest ac.signing_key)
 
 (* The certificates kept: those fetched, each signing key once, before the
-   ones held; at most [certs_per_authority] for each authority, the
-   latest to expire first (a signing key and the one after it, while
+   ones held; at most [certs_per_authority] for each authority, those
+   fetched first (they were fetched for a signature that names them) and
+   then those held, in order (a signing key and the one after it, while
    they rotate). A reply may hold 16 certificates, and a fetch's were all
    kept, repeats included, beside every one held. *)
 let certs_per_authority = 2
@@ -738,7 +739,6 @@ let merge_certs ~fresh old =
         end)
       (fresh @ old)
   in
-  let latest = List.stable_sort (fun (a : Netdoc.authority_cert) b -> compare b.expires a.expires) firsts in
   let per = Hashtbl.create 16 in
   List.filter
     (fun (ac : Netdoc.authority_cert) ->
@@ -746,7 +746,7 @@ let merge_certs ~fresh old =
       (* bound: one count per authority (the trusted ones only reach here) *)
       Hashtbl.replace per ac.fingerprint (n + 1);
       n < certs_per_authority)
-    latest
+    firsts
 
 (* Fetch and verify the current consensus: its signatures are checked
    before its body is parsed. Authority certificates are kept only for the
