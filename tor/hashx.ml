@@ -1,3 +1,8 @@
+(* Ported from HashX and Equi-X by tevador (Copyright (c) 2020 tevador
+   <tevador@gmail.com>), as C tor carries them in src/ext/equix, which are
+   under the GNU Lesser General Public License, version 3: so is this file
+   (see the README's License section). *)
+
 (* HashX as C tor builds it (src/ext/equix/hashx: counter mode, 8-byte
    output, interpreted): a seed gives, through BLAKE2b-512 salted
    "HashX v1", two SipHash keys; the first drives the generator of a random

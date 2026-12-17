@@ -1,3 +1,8 @@
+(* Ported from HashX and Equi-X by tevador (Copyright (c) 2020 tevador
+   <tevador@gmail.com>), as C tor carries them in src/ext/equix, which are
+   under the GNU Lesser General Public License, version 3: so is this file
+   (see the README's License section). *)
+
 (* Equi-X as C tor builds it (src/ext/equix: solver.c, solver_heap.h,
    equix.c): a solution for a challenge is eight 16-bit indices whose HashX
    values sum, pair by pair, to 0 modulo 2^15, by fours modulo 2^30 and all

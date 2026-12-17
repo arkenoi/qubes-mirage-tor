@@ -2,8 +2,10 @@
    stdlib Python script kept outside this repository (it reads local copies
    of the C tor and Arti trees as data).
    Sourced: extracted by script from the test files of C tor 7102877824d05ede173efa22c5dbe10e8109daf8
-   and Arti a05ea669a265b75cebcec4c20bc2f5fc2f6561a1 (BSD-3-Clause and MIT/Apache-2.0),
-   each with its file:line. Derived: from a stdlib Python model that
+   and Arti a05ea669a265b75cebcec4c20bc2f5fc2f6561a1, each with its file:line: C tor's own tests
+   (3-clause BSD), HashX's and Equi-X's tests in C tor's src/ext/equix and
+   Arti's hashx and equix crates (LGPL-3.0), Arti's other crates (MIT or
+   Apache-2.0). Derived: from a stdlib Python model that
    reproduces every sourced vector, and from Python's hashlib. Byte
    strings are hex. *)
 

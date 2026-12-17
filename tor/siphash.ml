@@ -1,3 +1,8 @@
+(* Ported from HashX and Equi-X by tevador (Copyright (c) 2020 tevador
+   <tevador@gmail.com>), as C tor carries them in src/ext/equix, which are
+   under the GNU Lesser General Public License, version 3: so is this file
+   (see the README's License section). *)
+
 (* The SipHash pieces HashX uses (C tor's src/ext/equix/hashx/src/siphash.c):
    SipRound on a 4-word state, SipHash-1-3 in counter mode for the program
    generator, SipHash-2-4 with a 512-bit output for a hash's registers. The
