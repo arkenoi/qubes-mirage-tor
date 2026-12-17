@@ -474,19 +474,46 @@ figure is read at boot, the arena, and the rest follows from it:
 | GC pacing | `space_overhead` 40 (OCaml's default 120; a `--space-overhead` boot option other than 120 is taken instead, by reading mirage's GC options: not tried), 25 past 55% of the arena in use, 15 past 70%; `custom_major_ratio` 20 | | | costs CPU only |
 | data queued in Tor streams for readers that do not take it | arena / 12, 2 to 8 MB | 7.3 MB | 4.7 MB | the streams whose readers waited longest are dropped (C tor's OOM handler) |
 | uplink frames whose thread has not finished | arena / 16, 1 to 8 MB, each frame charged its length + 1 KB | 5.5 MB | 3.5 MB | the frame is dropped, as a NIC drops what it has no buffer for; TCP sends it again |
-| client frames whose thread has not finished, all clients | arena / 32, 1 to 4 MB; each client at most half | 2.75 MB | 1.75 MB | the same |
+| client frames whose thread has not finished, all clients | arena / 32, 1 to 4 MB; each client at most limit / (clients + 1); a client that goes gives its share back at once and its threads are cancelled | 2.75 MB | 1.75 MB | the same |
+| what client connections hold in the TCP stack (sent and not acknowledged, written and not sent, received and not read), all together | arena / 16, 1 to 8 MB; looked at every 256 KB handed to the stack and every second | 5.5 MB | 3.5 MB | the connections of the client holding the most are reset, the biggest first, down to 7/8 of it |
+| sent and not acknowledged, per connection | 128 KB on a client connection; the receive window on the uplink | 128 KB / 2.75 MB | 128 KB / 1.75 MB | writes wait (the data stays in Tor's queue, where the queued-data budget counts it) |
+| client connections | arena / 176 KB, 64 to 512 | 512 | 325 | refused (a reset) |
+| half-open client connections (SYN-ACK sent) | arena / 344 KB, 32 to 256; a client at most half | 256 | 166 | the SYN is dropped; the client retries |
+| names in the DNS map | arena / 32 / 768 B, 1,024 to 8,192 | 3,754 | 2,389 | the least recently used name older than its TTL goes; else SERVFAIL |
+| listeners (one per destination port dialled) | 256 | | | all removed and registered again as SYNs come (connections keep theirs) |
 | receive window offered to relays (uplink) | arena / 32, 256 KB to 4 MB | 2.75 MB | 1.75 MB | (a window) |
 | out-of-order data on the uplink | the window and a quarter, at least 2 MB | 3.4 MB | 2.2 MB | the segment is dropped and sent again |
 | IPv4 fragments from the netvm | none | | | dropped (Tor's TCP never needs them) |
 
 Levels, by the share of the arena in use (what malloc has handed out,
 OCaml heap and bigarrays together, plus the stack; not the OCaml heap
-alone): past 75% the level is high: queued stream data
-is cut to half its budget, idle circuits are closed, the uplink's frame
-budget is halved, and a consensus refresh waits (the consensus held stays
-usable until valid-until + 24 h). Past 90% it is critical: queued data is
-cut to a quarter and new connections are refused (packets of existing
-connections always pass, so they can end). Under 65% it is normal again.
+alone): past 75% the level is high: queued stream data and what client
+connections hold in the TCP stack are cut to half their budgets, idle
+circuits are closed, the uplink's frame budget is halved, and a consensus
+refresh waits (the consensus held stays usable until valid-until + 24 h).
+Past 90% it is critical: queued and stack data are cut to a quarter and
+new connections are refused (packets of existing connections always
+pass, so they can end). Under 65% it is normal again.
+
+A level must also end when what holds the arena is only OCaml's free
+pools. OCaml 5.3 takes its heap from malloc in pools and never gives
+one back (a pool the GC empties goes to OCaml's free list,
+`runtime/shared_heap.c` `pool_release`; only compaction frees it), so
+after a burst the arena in use stays near its high-water mark while the
+OCaml heap shrinks, and a level entered then would have lasted until
+reboot (past 90%: every new connection refused). So when the arena in use
+has not grown by 1% for 30 s and what is in use less the estimated kept
+pools (the heap's high-water mark less the heap now, from
+`Gc.quick_stat`; at most what is in use less the heap) is under the
+level's exit mark, those pools count as free (a line says so, and
+`kept-pools-credit` shows it), until the arena in use grows by
+arena / 32 past where it was; the credit shrinks as the heap grows back
+into the pools. Levels and the pacing go by what is in use less the
+credit. The pools are free for OCaml only, not for Cstructs (malloc
+hands those out from what is left), which is why the credit lapses on
+growth. The estimate can count freed large blocks too (malloc took
+those back), so it errs towards ending a level; the lapse on growth
+bounds the error to arena / 32.
 Each crossing is logged once (`memory: past 75% of the arena: ...`). The
 guard's channel and the consensus are never shed. Nothing forces a
 collection at run time: no `Gc.full_major`, no `Gc.compact`, and no
@@ -506,19 +533,22 @@ are shared between the records that repeat them.
 (wrapped here; the first part is from a QEMU run, the rest shows the
 fields):
 
-    [mem] heap=12730KB top-heap=17788KB arena-used=20450KB/89992KB (23%) peak=21141KB gc-o=40 level=normal
-      malloc=NKB uplink-frames-inflight=NKB (N, peak NKB, budget NKB) uplink-frames-dropped=N
+    [mem] heap=12730KB top-heap=17788KB arena-used=20450KB/89992KB (23%) peak=21141KB kept-pools-credit=0KB gc-o=40
+      level=normal malloc=NKB uplink-frames-inflight=NKB (N, peak NKB, budget NKB) uplink-frames-dropped=N
       client-frames-inflight=NKB client-frames-dropped=N flows=N/N circuits=N streams=N onion-descs=N
-      onion-circs=N queued-for-clients=NKB/NKB
+      onion-circs=N queued-for-clients=NKB/NKB client-stack=NKB/NKB client-stack-resets=N
 
 `heap`, `top-heap`: the OCaml major heap now and its high-water mark;
 `arena-used`: what malloc has handed out, OCaml heap and bigarrays
 included, plus the stack, of the arena; `peak`: the most in use seen;
+`kept-pools-credit`: OCaml's kept pools counted as free (above);
 `gc-o`: the `space_overhead` in force; `malloc`: the allocator's counter
-alone; frames in flight and dropped at the gates; `flows`: Tor's TCP
+alone; frames in flight and dropped at the gates (since boot: a client
+that leaves does not take its count with it); `flows`: Tor's TCP
 connections on the uplink / client connections; circuits, streams, onion
 descriptors cached and rendezvous circuits held; data queued for clients
-and its budget now. The status line (`liteqube.TorStatus`) keeps its
+and its budget now; what client connections hold in the TCP stack, its
+budget now, and the connections reset for it. The status line (`liteqube.TorStatus`) keeps its
 start (`ready guard=FP ...`, which `lq-mirage-tor.sh pin-guard` reads)
 and ends with the memory fields, in this form: `mem=23% heap=12MB
 peak=20MB frames-dropped=0` (the arena in use, the OCaml heap, the most
@@ -534,12 +564,33 @@ fast download beside them, then 30 readers at 1 B/s with another:
 |---|---|---|---|---|---|---|
 | 96 MB | `96c8196` (o=120; the test image has no client side, so the old policy's forced collection never ran: the pacing alone) | 2% | 86.5 MB | 78.6 MB | 5.2 MB | **died** in the slow readers (`exception Out of memory`), as in two earlier runs |
 | 96 MB | `96c8196` with only o=40 (earlier runs) | 43–48% | 46.6–50.2 MB | | 6.9 MB | survived |
-| 96 MB | this branch | **64%** | **31.8 MB** | 26.3 MB | 6.9 MB | survived; no forced collection; level stayed normal |
+| 96 MB | this branch | **64%** | **31.8 MB** | 26.3 MB | 6.9 MB | survived; no forced collection; level stayed normal; one download (P5's fast one) ended early, at 6.0 of 8.3 MB, unexplained (below) |
 | 64 MB | `96c8196` with only o=40 (an earlier run) | 10% | 50.5 MB | | 6.9 MB | survived, barely |
 | 64 MB | this branch | **50%** | **28.0 MB** | 22.5 MB | 4.8 MB (budget 4.7 MB) | survived; at the budget the stalled readers' streams were dropped, as meant |
 | 40 MB | this branch (32 MB arena) | 29% | 22.7 MB | 19.3 MB | 2.6 MB (budget 2.7 MB) | survived, every download intact; 40 stalled readers' streams dropped at the budget; the pacing went to 25 past 55% |
 | 30 MB | this branch (22 MB arena) | 20% | 17.6 MB | 15.6 MB | 1.0 MB (1 MB while high) | survived, every download and onion fetch intact; high from the six downloads on (the pacing at 15); critical (90%) never reached |
-| 34 MB | this branch (26 MB arena) | 25% | 20.0 MB | 16.3 MB | 2.1 MB (budget 2 MB, 1 MB while high) | survived, every download and onion fetch intact; past 75% twice (one line each, queued data halved, idle circuits closed), normal again in between; still high at 69% after the load: that VM sits at about 67% with no load, above the 65% at which the level ends |
+| 34 MB | this branch (26 MB arena) | 25% | 20.0 MB | 16.3 MB | 2.1 MB (budget 2 MB, 1 MB while high) | survived, every download and onion fetch intact; past 75% twice (one line each, queued data halved, idle circuits closed), normal again in between; still high at 69% after the load: that VM sits at about 67% with no load, above the 65% at which the level ends (before the kept-pools credit, which ends a level held up by OCaml's kept pools; not rerun) |
+| 96 MB | this branch with the second round's budget (kept-pools credit; the test image has no client side) | 60% | 35.1 MB | 29.6 MB | 6.9 MB | survived, every download and onion fetch intact; level stayed normal, no credit taken |
+
+Downloads that broke without a cause found (this branch's test image, at
+96 MB, not out of memory): in the first load run above, P5's fast download
+ended at 6.0 of 8.3 MB; in a later run of the same image one of P2's six
+stopped at 1.8 MB for 900 s, nothing logged. Rerun as P2 and P5 alone, with
+`--max-time` and curl's stall abort, three rounds of `96c8196` and this
+branch side by side: `96c8196` ran out of memory in two of three (in P5,
+which ended one of its downloads), this branch had one P2 download stop
+at 3.2 MB (no data for 60 s; nothing logged, the uplink quiet, other
+streams fine afterwards) and, in the same round, P5's fast download end
+at 4.1 MB, after which the VM logged nothing until it was stopped 45 s
+later (the test image lacks the main-loop timer fix, so timers can starve
+under load). Five more rounds of P2 alone, with the consensus refresh
+(which lands in P2, and on this branch is a 304 where `96c8196`
+downloads the whole consensus) and without it: 60 downloads, none
+broken. Nothing on the stream path differs between the two trees (the
+branch changed the channel's write deadline into one watchdog, and a
+directory reply's idle limit). One stall in the 84 P2 downloads of these
+runs on this branch (the table's last row: all intact), none in the 18 on `96c8196`: too few to tell the trees apart, or
+either from the live network's own stalls. Unexplained.
 
 The consensus refresh protocol of `scripts/memrefresh.sh` at 96 MB (an
 8 MB download, a refresh forced 25 s after bootstrap, a second download):
@@ -595,6 +646,26 @@ microseconds: 16 KB windows stay. Tor's own windows (500 cells a stream,
 queued-data budget bite only on threads that wait or readers that stall:
 a reader that keeps up holds nothing.
 
+One buffer that carries traffic did get smaller: what a client connection
+may keep sent and not acknowledged, which was the client's to choose (up
+to 1 GB), is now 128 KB, and the uplink's is its receive window. A client
+that reads keeps far less than that in flight; the cap only stops one that
+does not from pinning more. Measured with `regress bulk term 32 policy`
+on a link with a one-way delay (`WIRE_DELAY_US`), no cap
+(`TERM_TX_KB=0`) against the cap, two runs each, interleaved, MB/s: no
+delay 26.2, 24.6 against 28.6, 28.2; 0.5 ms 21.7, 19.8 against 19.5,
+20.2; 1 ms 17.0, 18.4 against 18.1, 19.2; 2 ms 16.6, 17.4 against 15.7,
+17.8: the CPU decides, not the cap (64 KB did slow it at 2 ms, which is
+why the cap is 128 KB). A Tor stream moves a few MB/s. `regress bulk
+term 16 policy`, six runs each, interleaved with `195610c`: medians 27.5
+MB/s and 0.036 CPU s/MB before, 26.9 MB/s and 0.037 s/MB now, within
+the noise (23.9 to 30.0 now, 26.4 to 29.9 before). `regress bulk uplink`
+now: 96.4, 95.8 and 95.2 Mbit/s at 50, 100 and 200 ms on 100 Mbit/s, 95.5
+with a frame lost, 48.9 on 50 Mbit/s at 200 ms, as before. Uploads
+through the uplink's cap are not measured (`regress bulk` has no upload
+mode); the cap is the same bandwidth-delay product the download window
+was sized for.
+
 What the pacing costs is CPU: the major GC runs more often. An earlier
 measurement of the unix SOCKS path (torcat, two 8 MB downloads, three runs
 each) gave 0.064 s/MB with o=120 and 0.078 s/MB with o=40 (+20%; one core
@@ -621,27 +692,31 @@ were accepted while the level was high; only critical refuses them, and it
 ends below 85%. Critical was never reached, not even at 30 MB: refusing
 connections and leaving that level are untested on a real allocator.
 
-**The worst case under the bounds** (96 MB VM, 88 MB arena). What
-follows the arena: queued stream data 7.3 MB (about 7.9 MB with each
-cell's overhead), uplink frames in flight 5.5 MB, client frames in flight
-2.75 MB, uplink out-of-order data 3.4 MB: about 20 MB. The guard link's
-receive buffer holds nothing for long (its reader never waits). What is
-fixed: the directory, 5 MB (and for a refresh that finds a newer
-consensus about 9.5 MB more for a moment: its text, the pieces it came
-in, the second consensus); rings, circuits and onion caches, about 3 MB.
-What only hostile clients reach, still fixed rather than a share of the
-arena: 512 client connections with every window full, about 20 MB;
-half-open connections at the SYN rate (20 a second, about 170 s of SYN-ACK
-retries, 6 KB each), about 20 MB; the name table, 6 to 9 MB; a listener
-entry per destination port ever dialled, never removed, a few MB. All of
-it at once is about 80 MB of data before the GC's slack: it does not fit
-96 MB. What stops it is the levels: new connections are refused past 90%
-and queued data is cut. The heaviest honest load measured (above) peaked at
-32 MB in use.
+**The worst case under the bounds** (96 MB VM, 88 MB arena), checked
+by `regress client_bounds` from measured costs (`regress bulk costs`: a
+client connection 10.4 KB of OCaml heap with no data, a half-open one
+6.9 KB, a name 322 bytes with a 60-character name). What a hostile client
+reaches, all of it a share of the arena now: 512 connections 5.1 MB, 256
+half-open ones 1.7 MB, their data in the TCP stack 5.8 MB (the budget and
+one look's slack), 3,754 names with their place in the use queue and the
+addresses cooling off 4.6 MB, 256 listeners (nothing), client frames in
+flight 2.75 MB, queued stream data 7.9 MB (with each cell's overhead),
+Tor streams and circuits about 1 MB: 29 MB. The rest of the VM at its
+worst at the same time: the directory 5 MB and a refresh's second copy
+9.5 MB, rings and onion caches 3 MB, uplink frames in flight 5.5 MB, its
+out-of-order data 3.4 MB and its unacknowledged data 2.75 MB: 29 MB. All
+of it is 58 MB, 66% of the arena, before the GC's slack on the part in
+the OCaml heap (o=25 past 55% in use, 15 past 70%); the levels then
+shed (queued and stack data halved past 75%). Before this, the client
+side had fixed limits and one without a limit in bytes: a client could
+keep up to its advertised window (up to 1 GB) and congestion window
+unacknowledged per connection (measured: 92 MB with four connections,
+more than the arena), out of reach of the queued-data budget. At 64 MB
+(56 MB arena) the same sum is 45 MB, 80%: there the levels are part of
+the bound, not a margin. The heaviest honest load measured (above)
+peaked at 32 MB in use at 96 MB.
 
 **Next steps** (not done here):
-- give the client side's fixed limits (512 connections, half-open
-  connections, 8,192 names, the listener table) shares of the arena;
 - fewer copies on the receive path: each byte from the guard is copied
   about ten times (tls-mirage to a string, the TLS fragment buffer, the
   record, the plaintext, back to a Cstruct, to a string, the cell buffer);
@@ -656,7 +731,15 @@ and queued data is cut. The heaviest honest load measured (above) peaked at
 - a client frame's declared size is allocated before it is checked (up to
   64 KB, transient; a netback change in mirage-net-xen);
 - the virtio test image's main loop has mirage-xen's timer problem too
-  (mirage-solo5).
+  (mirage-solo5);
+- mirage-tcpip grows the congestion window by an MSS on every ACK,
+  also ACKs that acknowledge nothing (RFC 5681 grows it only on ACKs
+  that do, by at most an MSS). The per-connection caps bound what that
+  costs; the growth rule is not changed here, as it also sets the
+  uplink's upload ramp, which `regress bulk` does not measure;
+- the client side's gates (frames in flight, each client's share), the
+  stack budget, the half-open limit and the listener table are measured
+  only in the unix harness: the virtio test image has no client side.
 
 **Recommendation: 96 MB**, what `lq-mirage-tor.sh` and liteqube use; it
 leaves about two thirds of the arena free under the load above. 64 MB
