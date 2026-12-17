@@ -742,8 +742,9 @@ All of this ran on 2026-12-13 from a Qubes AppVM against the live Tor network.
    and the 1,000,000 inputs of the onion-grater + C tor model give the same
    bytes; a fuzzer run of 20,000,000 inputs found no exception, no reply
    but the fixed ones, no line buffer over 10240 bytes, and no difference
-   between chunkings. The 13 new `unix/regress` checks, built against
-   `a18016d`'s `term.ml` with stubs for the names they use, all fail there.
+   between chunkings. The first 13 of its 16 new `unix/regress` checks,
+   built against `a18016d`'s `term.ml` with stubs for the names they use,
+   all fail there; 3 more came with its review.
    Not booted on Xen.
 
 Not exercised anywhere yet:
@@ -759,6 +760,10 @@ Not exercised anywhere yet:
 ## Memory
 
 ### The memory budget (2026-12-17, branch `feat/mem-bound`)
+
+In this part, "this branch" is `feat/mem-bound` (up to `f3288bb`); what
+the branches merged into it later add, and its figures with them, are in
+[The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated).
 
 **The crash.** On 2026-12-17 a `feat/onion-gso` image (96 MB, Xen PVH,
 behind fw-net; a Whonix workstation with Tor Browser and Signal, torsocks
@@ -814,16 +819,22 @@ figure is read at boot, the arena, and the rest follows from it:
 | receive window offered to relays (uplink) | arena / 32, 256 KB to 4 MB | 2.75 MB | 1.75 MB | (a window) |
 | out-of-order data on the uplink | the window and a quarter, at least 2 MB | 3.4 MB | 2.2 MB | the segment is dropped and sent again |
 | IPv4 fragments from the netvm | none | | | dropped (Tor's TCP never needs them) |
+| the onion-service proof-of-work solver's context (Equi-X tables, HashX scratch; branch `feat/onion-pow`) | one, 3,424 KB live, from the first solve until 5 minutes after the last | 3.3 MB | 3.3 MB | none at the high and critical levels: no solve starts, one under way stops, the context is dropped |
+| control-port sessions (branch `feat/control-port`) | 32, 8 per client; a line buffer up to 10 KB each, their unacknowledged replies in the stack budget above | 0.3 MB | 0.3 MB | a FIN for a new one, or an idle one reset |
 
 Levels, by the share of the arena in use (what malloc has handed out,
 OCaml heap and bigarrays together, plus the stack; not the OCaml heap
 alone): past 75% the level is high: queued stream data and what client
 connections hold in the TCP stack are cut to half their budgets, idle
-circuits are closed, the uplink's frame budget is halved, and a consensus
-refresh waits (the consensus held stays usable until valid-until + 24 h).
-Past 90% it is critical: queued and stack data are cut to a quarter and
-new connections are refused (packets of existing connections always
-pass, so they can end). Under 65% it is normal again.
+circuits are closed, the uplink's frame budget is halved, a consensus
+refresh waits (the consensus held stays usable until valid-until + 24 h),
+and no onion-service proof of work is solved: none starts, one under way
+stops at its next yield, its request goes without a proof, and the
+solver's 3.4 MB context is dropped. Past 90% it is critical: queued and
+stack data are cut to a quarter and new connections are refused (packets
+of existing connections always pass, so they can end); a SOCKS `RESOLVE`
+or a control-port session comes as a new connection, so it is refused
+too. Under 65% it is normal again.
 
 A level must also end when what holds the arena is only OCaml's free
 pools. OCaml 5.3 takes its heap from malloc in pools and never gives
@@ -1043,14 +1054,16 @@ Tor streams and circuits about 1 MB: 29 MB. The rest of the VM at its
 worst at the same time: the directory 5 MB and a refresh's second copy
 9.5 MB, rings and onion caches 3 MB, uplink frames in flight 5.5 MB, its
 out-of-order data 3.4 MB and its unacknowledged data 2.75 MB: 29 MB. All
-of it is 58 MB, 66% of the arena, before the GC's slack on the part in
+of it is 58 MB, 66% of the arena (58.4 MB with the control port's
+sessions, and 61.7 MB, 70%, with the proof-of-work solver, which is
+dropped at 75%: see [The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated)), before the GC's slack on the part in
 the OCaml heap (o=25 past 55% in use, 15 past 70%); the levels then
 shed (queued and stack data halved past 75%). Before this, the client
 side had fixed limits and one without a limit in bytes: a client could
 keep up to its advertised window (up to 1 GB) and congestion window
 unacknowledged per connection (measured: 92 MB with four connections,
 more than the arena), out of reach of the queued-data budget. At 64 MB
-(56 MB arena) the same sum is 45 MB, 80%: there the levels are part of
+(56 MB arena) the same sum is 45 MB, 80% (48.5 MB, 87%, with the control sessions and the solver): there the levels are part of
 the bound, not a margin. The heaviest honest load measured (above)
 peaked at 32 MB in use at 96 MB.
 
@@ -1555,7 +1568,7 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
 
 Evidence, 2026-12-16 and 17, from this AppVM:
 
-    unix/hstest                    384 offline checks (244 before C tor's descriptor rules):
+    unix/hstest                    384 offline checks (244 before C tor's descriptor rules; 388 with proof of work):
                                    SHAKE-256 and SHA3-256 against Python's
                                    hashlib, Tor's ed25519 blinding vectors, Tor's address vector,
                                    the torsion check, the spec's time-period example, the SRV
