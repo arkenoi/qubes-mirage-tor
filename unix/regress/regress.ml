@@ -5822,6 +5822,23 @@ let hsdesc_param_clamp () =
     "HSV3MaxDescriptorSize 2^31 - 1 in the consensus: descriptors up to %d bytes; an HSDir serving 1 MB without a NUL: %d bytes kept (%s)"
     max_d !longest res
 
+(* TC10: the authority certificates a fetch brought (up to 16 a reply)
+   were all kept, a repeated one as often as it came, before those held:
+   now each signing key once, and at most two for each authority *)
+let certs_dedupe () =
+  let key () = T.Crypto.Rsa.of_pub (Mirage_crypto_pk.Rsa.pub_of_priv (Mirage_crypto_pk.Rsa.generate ~bits:512 ())) in
+  let ident = key () in
+  let cert fp expires = { T.Netdoc.fingerprint = fp; identity_key = ident; signing_key = key (); expires; text = "" } in
+  let a1 = cert "AAAA" 100. and a2 = cert "AAAA" 200. and a3 = cert "AAAA" 300. and b1 = cert "BBBB" 100. in
+  let fresh = List.init 16 (fun _ -> a3) @ [ a2 ] and old = [ a1; b1 ] in
+  let kept = T.Client.merge_certs ~fresh old in
+  let per fp = count (fun (c : T.Netdoc.authority_cert) -> c.fingerprint = fp) kept in
+  let digests = List.map (fun (c : T.Netdoc.authority_cert) -> T.Client.signing_digest c) kept in
+  let dup = List.length digests <> List.length (List.sort_uniq compare digests) in
+  check "certs_dedupe" (per "AAAA" <= 2 && per "BBBB" = 1 && (not dup) && List.exists (fun c -> c == a3) kept && List.exists (fun c -> c == a2) kept)
+    "a fetch brought one certificate 16 times and another of the same authority, which had one held, and another authority one: %d kept (%d of the first authority, repeats: %b)"
+    (List.length kept) (per "AAAA") dup
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5869,6 +5886,7 @@ let tests =
     ("late_build", 100., late_build); ("late_onion", 100., late_onion); ("connect_deadline", 100., connect_deadline);
     ("queue_tiny_cells", 1., queue_tiny_cells); ("make_raises", 1., make_raises); ("refused_cap", 100., refused_cap);
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
+    ("certs_dedupe", 1., certs_dedupe);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

@@ -613,6 +613,37 @@ let update_mds t =
 let is_trusted (ac : Netdoc.authority_cert) = List.mem ac.fingerprint trusted
 let signing_digest (ac : Netdoc.authority_cert) = Wire.hex (Crypto.Rsa.digest ac.signing_key)
 
+(* The certificates kept: those fetched, each signing key once, before the
+   ones held; at most [certs_per_authority] for each authority, the
+   latest to expire first (a signing key and the one after it, while
+   they rotate). A reply may hold 16 certificates, and a fetch's were all
+   kept, repeats included, beside every one held. *)
+let certs_per_authority = 2
+
+let merge_certs ~fresh old =
+  let seen = Hashtbl.create 16 in
+  let firsts =
+    List.filter
+      (fun ac ->
+        let d = signing_digest ac in
+        if Hashtbl.mem seen d then false
+        else begin
+          (* bound: one entry per certificate looked at, at most max_certs (16) fetched and those held *)
+          Hashtbl.replace seen d ();
+          true
+        end)
+      (fresh @ old)
+  in
+  let latest = List.stable_sort (fun (a : Netdoc.authority_cert) b -> compare b.expires a.expires) firsts in
+  let per = Hashtbl.create 16 in
+  List.filter
+    (fun (ac : Netdoc.authority_cert) ->
+      let n = Option.value ~default:0 (Hashtbl.find_opt per ac.fingerprint) in
+      (* bound: one count per authority (the trusted ones only reach here) *)
+      Hashtbl.replace per ac.fingerprint (n + 1);
+      n < certs_per_authority)
+    latest
+
 (* Fetch and verify the current consensus: its signatures are checked
    before its body is parsed. Authority certificates are kept only for the
    trusted authorities, matched by signing key, and fetched (by identity
@@ -642,8 +673,7 @@ let get_consensus_from ?ims circ ~certs =
       let* body = http_get ~max:max_certs_reply circ path in
       let fresh = List.filter (fun (ac : Netdoc.authority_cert) -> is_trusted ac && ac.expires > now) (Netdoc.parse_authority_certs body) in
       Log.info (fun m -> m "fetched %d authority certificates" (List.length fresh));
-      let old = List.filter (fun ac -> not (List.exists (fun f -> signing_digest f = signing_digest ac) fresh)) certs in
-      Lwt.return (fresh @ old)
+      Lwt.return (merge_certs ~fresh certs)
   in
   match Netdoc.verify_signed ~now ~trusted ~certs sg with
   | Error e -> Lwt.fail_with e
