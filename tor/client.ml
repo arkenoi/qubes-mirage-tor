@@ -663,6 +663,7 @@ let dir_alarms = ref 0
 
 let dir_bytes t =
   let fams = Hashtbl.create 64 in
+  (* bound: one entry per distinct family held, dropped when dir_bytes returns *)
   Hashtbl.iter (fun _ (m : Netdoc.microdesc) -> if m.family <> "" then Hashtbl.replace fams m.family ()) t.mds;
   (Array.length t.consensus.relays * 210) + (Hashtbl.length t.mds * 330) + Hashtbl.fold (fun f () a -> a + String.length f + 24) fams 0
 
@@ -1630,9 +1631,11 @@ let circuit_for ?(owner = "") t ~isolation ~port =
                             let work = build_with_retries t ~port ~deadline:(t.net.now () +. build_deadline) in
                             Lwt.on_termination work (fun () -> release_slot ~owner t);
                             let abandoned = ref false in
+                            (* bound: one destroy per build whose waiter left (builds: max_building at once), ending within the channel's write deadline *)
                             Lwt.on_success work (fun p -> if !abandoned then Lwt.async (fun () -> Circuit.destroy p.circ));
                             let* p =
                               Lwt.catch
+                                (* bound: one timer per build waited for (max_waiting), build_deadline at most *)
                                 (fun () -> Io.with_timeout t.net build_deadline (Lwt.protected work))
                                 (fun e -> abandoned := true; Lwt.fail e)
                             in
@@ -1657,6 +1660,7 @@ let circuit_for ?(owner = "") t ~isolation ~port =
               end))
 
 let rec janitor t =
+  (* bound: one sleep at a time, the janitor's only *)
   let* () = t.net.sleep 60. in
   sweep t;
   let* () = Lwt.catch (fun () -> check_guard t) (fun _ -> Lwt.return_unit) in
@@ -1847,6 +1851,7 @@ let max_pow_parked_per_client = max_pow_parked / Circuit.client_share
 exception Abandoned
 
 let new_job owner =
+  (* bound: one per onion setup (hs_inflight: max_waiting), dropped with its job *)
   let abandoned, abandon = Lwt.wait () in
   { j_owner = owner; waiters = 0; abandoned; abandon; pow_left = pow_budget; spare = None; off_slot = (fun f -> f ()); proofs = [];
     last_rendezvous = None }
@@ -1868,13 +1873,16 @@ let pow_effort t ~owner ~pubkey (params : Hs_pow.params) ip =
 (* The solver's turn: one solve at a time; a client's next request for a
    turn waits behind its own first. Returns the release. *)
 let pow_turn t owner =
+  (* bound: one entry per client waiting for the solver (max_pow_parked in all), removed when its queue is empty (forget) *)
   let m = match Hashtbl.find_opt t.pow_queue owner with Some m -> m | None -> let m = Lwt_mutex.create () in Hashtbl.replace t.pow_queue owner m; m in
   let forget () = if (not (Lwt_mutex.is_locked m)) && Lwt_mutex.is_empty m then Hashtbl.remove t.pow_queue owner in
   Lwt.catch
     (fun () ->
+      (* bound: waiters: the client's joins parked for the solver (max_pow_parked_per_client) *)
       let* () = Lwt_mutex.lock m in
       Lwt.catch
         (fun () ->
+          (* bound: one waiter per client (the head of its own queue), max_pow_parked in all *)
           let* () = Lwt_mutex.lock t.pow_lock in
           Lwt.return (fun () -> Lwt_mutex.unlock t.pow_lock; Lwt_mutex.unlock m; forget ()))
         (fun e -> Lwt_mutex.unlock m; forget (); Lwt.fail e))
@@ -2154,6 +2162,7 @@ let hs_rendezvous ?(late = fun () -> false) t ~job ~pubkey ~(desc : Hs.descripto
                          is never sent again (its replay cache) *)
                       job.spare <- None;
                       if desc.pow <> None then
+                        (* bound: one entry per INTRODUCE1 sent for the join: its introduction points (Hs.max_intro_points, 20) times rendezvous_rounds (3), twice with a fresh descriptor *)
                         job.proofs <- (match pow with Some s -> Printf.sprintf "effort %d" s.effort | None -> "none") :: job.proofs;
                       sent ();
                       let* ack =
@@ -2179,6 +2188,7 @@ let hs_rendezvous ?(late = fun () -> false) t ~job ~pubkey ~(desc : Hs.descripto
                   introduce ((who ^ ": " ^ e) :: errs) rest)
         in
         let* st = introduce [] ips in
+        (* bound: one timer per rendezvous round (60 s), a few per join *)
         let* m = rendezvous_side "no RENDEZVOUS2" (fun () -> Io.with_timeout t.net 60. rend2) in
         match Hs.rendezvous2 st m.data with
         | Error e -> Lwt.fail (Rendezvous_failed e)
@@ -2249,13 +2259,16 @@ let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
             | Some (k, _) -> Hashtbl.remove tbl k
             | None -> ()
           end;
+          (* bound: max_hs_descs (64), the oldest hd_at evicted just above; replaced, never added, below *)
           Hashtbl.replace tbl key { hd_tp = tp; hd_desc = d; hd_blinded = b; hd_at = now; hd_failed = false; hd_pow_retry = pow_retry ~now d };
           Lwt.return (d, b, false)
       | Ok _, Some e ->
+          (* bound: replaces the entry found for [key] (max_hs_descs) *)
           Hashtbl.replace tbl key { e with hd_pow_retry = pow_retry ~now e.hd_desc };
           Lwt.return (e.hd_desc, e.hd_blinded, true)
       | Ok _, None -> Lwt.fail_with "the HSDir's descriptor is older than the cached one"
       | Error _, Some e ->
+          (* bound: replaces the entry found for [key] (max_hs_descs) *)
           Hashtbl.replace tbl key { e with hd_at = now; hd_pow_retry = pow_retry ~now e.hd_desc };
           Lwt.return (e.hd_desc, e.hd_blinded, true)
       | Error e, None -> Lwt.fail e)
@@ -2364,9 +2377,11 @@ let hs_hold t ~key ~owner c =
     in
     match oldest with
     | Some (k, ((c, _, _) as e)) ->
+        (* bound: one destroy per circuit evicted, each within the channel's write deadline *)
         Lwt.async (fun () -> Circuit.destroy c);
         (match List.filter (fun x -> x != e) (Hashtbl.find t.hs_circs k) with
          | [] -> Hashtbl.remove t.hs_circs k
+         (* bound: replaces the key's list with a shorter one *)
          | rest -> Hashtbl.replace t.hs_circs k rest);
         true
     | None -> false
@@ -2634,7 +2649,9 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
       | None -> go 3
       | Some g ->
           let work = go 3 in
+          (* bound: one finish per stream opened after its client went (one connect, one stream) *)
           Lwt.on_success work (fun s -> if gone_now () then Lwt.async (fun () -> Circuit.finish s));
+          (* bound: one pick per connect (stream slots: max_streams), ending with the connect or its client; no timer *)
           Lwt.pick [ work; Lwt.bind (Lwt.protected g) (fun () -> Lwt.fail_with "the client went away") ]
     in
     (* .onion never goes to an exit: its own path, no fallback *)

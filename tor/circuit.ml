@@ -560,6 +560,7 @@ let open_with ?owner ?(timeout = 60.) t kind rcmd data =
   Lwt.catch
     (fun () ->
       let* () = send_relay t ~hop:(last t) { R.rcmd; stream = s.sid; data } in
+      (* bound: one timer per stream opened (at most [timeout], 60 s); streams bounded by Client.max_streams and the reserves *)
       let* () = Io.with_timeout t.net timeout (wait_state s) in
       Lwt.return s)
     (fun e ->
@@ -618,6 +619,7 @@ let dns_name_ok name =
     if n = 0 then final
     else n <= 63 && alnum l.[0] && alnum l.[n - 1] && String.for_all (fun c -> alnum c || c = '-') l
   in
+  (* bound: a name of at most 255 bytes (the caller's host_ok), so at most 128 labels *)
   let labels = String.split_on_char '.' name in
   let k = List.length labels in
   let encoded = String.length name + if String.ends_with ~suffix:"." name then 1 else 2 in
