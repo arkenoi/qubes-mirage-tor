@@ -15,7 +15,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 > (see [Fingerprinting](#what-it-does-not-do--fingerprinting)). It is fit for
 > testing the integration, not for protecting anyone.
 
-## Status (2026-12-17: onion services, client side, on the GSO uplink with mirage-net-xen 2.1.9)
+## Status (2026-12-17: the memory budget, SOCKS RESOLVE, onion-service proof of work and the control port, together on branch `feat/integrated`)
 
 | what | state |
 |---|---|
@@ -31,9 +31,10 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
 | memory budget (2026-12-17, branch `feat/mem-bound`): GC pacing and every data bound from the domain's memory, gates on frames in flight, no timer per cell, a larger uplink window, a `[mem]` line | after the out-of-memory crash on Xen (see [Memory](#memory)); the QEMU load that killed a 96 MB VM three times in three runs now leaves it more than half free; 10 new checks in `unix/regress`, each failing on `96c8196`; **the image is not booted yet** |
 | SOCKS `RESOLVE` / `RESOLVE_PTR` as C tor, and a FIN after every SOCKS error reply (2026-12-17, branch `feat/socks-resolve`) | tested on unix (`unix/regress`: 4 new checks, each failing at `96c8196`; `termtest`, offline and live), and with the Fedora package of torsocks 2.4.0 through `termtest bridge`; not booted on Xen |
-| control port for Whonix workstations (2026-12-17, branch `feat/control-port`): onion-grater's Whonix profile at 9051, NEWNYM per client | tested on unix (`unix/controltest`: 114 checks with a fuzzer, and a model of onion-grater + C tor, 1,000,000 inputs, the same bytes; `unix/regress`: 13 new checks, each failing at `a18016d`; `termtest`), and with emulations of stem's helpers, sdwdate's pre-script and Tor Browser 15 and 16 through `termtest bridge`, offline and live; not booted on Xen, never tried with a real workstation (see [Control port](#control-port-whonix-workstations)) |
+| control port for Whonix workstations (2026-12-17, branch `feat/control-port`): onion-grater's Whonix profile at 9051, NEWNYM per client | tested on unix (`unix/controltest`: 114 checks with a fuzzer, and a model of onion-grater + C tor, 1,000,000 inputs, the same bytes; `unix/regress`: 16 new checks, the first 13 each failing at `a18016d`, 3 more from its review; `termtest`), and with emulations of stem's helpers, sdwdate's pre-script and Tor Browser 15 and 16 through `termtest bridge`, offline and live; not booted on Xen, never tried with a real workstation (see [Control port](#control-port-whonix-workstations)) |
 | onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 388 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 | onion-service proof of work v1, client side (2026-12-17, branch `feat/onion-pow`) | BLAKE2b, HashX, Equi-X and C tor's client policy in OCaml, byte-exact on every applicable C tor and Arti test vector (`unix/powtest`, 265 checks); solves accepted by two live PoW services (see [Proof of work](#proof-of-work-onion-services)); bounded where C is not; **unaudited, never run on Xen**, not in any image |
+| the four together (2026-12-17, branch `feat/integrated`: `feat/mem-bound` with `feat/socks-resolve`, `feat/onion-pow` and `feat/control-port` merged) | every unix suite passes (`unix/regress` 139, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); what the merged branches hold or wait for put under the memory budget, 3 new checks each failing before its fix (see [The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated)); throughput as `feat/mem-bound`'s; the Xen image builds and links (15.2 MB); **never booted** |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -145,6 +146,10 @@ netvm of the torified qubes:
     `RESOLVE_PTR` asks for the `in-addr.arpa` or `ip6.arpa` name;
   - the answer: `05 00 00 01` + IPv4 + `00 00`, `05 00 00 04` + IPv6 +
     `00 00`, or for `RESOLVE_PTR` `05 00 00 03` + length + name + `00 00`.
+    A client that goes away while its lookup waits (its end of file, a
+    reset, its connection going) ends the lookup, which gives its stream
+    slot back at once, as C tor's `connection_edge_reached_eof` closes such
+    a connection; what it sends after its request is never read.
     Internal addresses are dropped from answers
     (`ClientDNSRejectInternalAddresses`); the first IPv4 answer goes back,
     an IPv6 one only when there is none, the other way round on 9150
@@ -192,8 +197,6 @@ netvm of the torified qubes:
       needs a new circuit (torsocks' `IsolatePID` gives every process its
       own) can spend the whole 120 s on two slow hops and get `05 04`
       before it is sent;
-    - a lookup is not cancelled when its client goes away: it ends with
-      its answer or at 120 s, as a CONNECT does;
     - CONNECT does not apply `string_is_valid_dest`: a CONNECT to a name
       such as `_x.example` is sent on, where C answers `05 01`;
     - SOCKS4 and SOCKS4a are not served (a first octet of 4 is reset),
@@ -229,12 +232,19 @@ netvm of the torified qubes:
   total (below).
   - 20 new connections a second (burst 100), 10 (burst 50) per client;
     none while memory is short;
-  - 512 open connections, 256 per client; a full table, or a client at
-    its share, makes room by resetting a SOCKS handshake older than a
-    second (the client's own, if it is at its share);
+  - open connections: a share of the memory (512 in a 96 MB VM, 325 at
+    64 MB; see [Memory](#memory)), half per client; a full table, or a
+    client at its share, makes room by resetting a SOCKS handshake older
+    than a second (the client's own, if it is at its share); control-port
+    sessions count here too, and have caps of their own (32, 8 per
+    client; see [Control port](#control-port-whonix-workstations));
   - 128 Tor streams, 64 per client, each counted from the connect until its
     user is done with it (closed, or read to its end), so a stream holding
-    data for a reader still counts;
+    data for a reader still counts; a SOCKS `RESOLVE` takes one until it
+    is answered;
+  - onion-service proof of work: one solve at a time, at most 8
+    connections waiting for the solver or solving, 4 per client, and none
+    while memory is short (see [Proof of work](#proof-of-work-onion-services));
   - data queued in Tor streams for readers that do not take it: a share
     of the memory (7.3 MB in a 96 MB VM, 4.7 MB at 64 MB; see
     [Memory](#memory)); above that the streams whose readers waited
@@ -262,8 +272,12 @@ netvm of the torified qubes:
   (retransmission timeout, or keep-alive: 5 minutes idle, then 5 probes a
   minute apart), and a stream that is over (the exit's END, or the
   client's EOF) within 60 s of the client's last progress. A stream that
-  is open is never timed out: a paused download stays. These numbers are
-  first guesses for a 96 MB VM, to tune after the first boot.
+  is open is never timed out: a paused download stays. The limits that
+  hold data in bytes, and the connection, half-open and name tables,
+  follow the domain's memory (see [Memory](#memory)); the counts of
+  streams, circuits, builds, solver waits and control sessions are fixed
+  first guesses for a 96 MB VM, to tune after the first boot (each costs
+  little, and the memory's worst case counts them at these numbers).
 - **Everything else is dropped** (other UDP, ICMP, IPv6, IP fragments, spoofed
   source addresses). It fails closed.
 
@@ -283,7 +297,8 @@ netfront's receive pages (about 1 MB) behind: mirage-net-xen does not free
 them on disconnect. The netfront accepts aggregated TCP frames of up to
 64 KB (GSO, see [GSO](#gso-aggregated-frames-on-the-uplink)).
 
-**Tor client** (`tor/`, about 1,700 lines). Nothing uses C tor's code or a C crypto
+**Tor client** (`tor/`, about 7,500 lines in the image, a third of them
+the onion-service client and its proof of work). Nothing uses C tor's code or a C crypto
 library beyond mirage-crypto.
 
 | module | what it does |
@@ -294,6 +309,9 @@ library beyond mirage-crypto.
 | `netdoc` | microdesc consensus with signature quorum (≥5 of 9 authorities, certificates matched by signing key), content read only from the signed span, and nothing of the body parsed before the signatures are good; authority key certificates (one pass, at most 16); microdescriptors parsed only when their digest is one we asked for (family and family-ids); exit-policy summaries |
 | `channel` | TLS link; VERSIONS, CERTS, NETINFO handshake (30 s); a cell write that does not complete in 60 s tears the link down; circuit ID allocation; demultiplexing |
 | `circuit` | CREATE2 (ntor) and EXTEND2 in RELAY_EARLY; streams; SENDME v1 required (authenticated, from the last hop; the consensus sets `sendme_accept_min_version=1`); BEGIN, BEGIN_DIR, RESOLVE; every END we send says MISC, as C tor's client (`connection_edge_end`) |
+| `hs`, `keccak` | onion services v3, client side: addresses, blinding, descriptors, hs-ntor, introduction and rendezvous (see [Onion services](#onion-services)) |
+| `blake2b`, `siphash`, `hashx`, `equix`, `hs_pow` | onion-service proof of work v1, the client's side (see [Proof of work](#proof-of-work-onion-services)) |
+| `membudget` | the unikernels' memory budget: every bound in bytes from the arena, the GC's pacing, levels and what they shed, gates on frames in flight, the `[mem]` line (see [Memory](#memory)) |
 | `client` | bootstrap from fallback directories; consensus refresh (newer only, with backoff) from a random cache over three hops; all microdescriptors fetched in bulk before paths are chosen, no circuits below 60% of usable paths, and every missing one requested again from random caches over three hops; guard choice, re-resolved with every consensus, replaced when unreachable (see Guards); bandwidth-weighted path selection (distinct /16, mutual family, exit policy); a circuit pool keyed by isolation key with 10-minute dirtiness and the limits above, builds bounded to 180 s; a janitor that destroys idle expired circuits, probes the guard and fetches missing microdescriptors |
 
 ## GSO: aggregated frames on the uplink
@@ -546,7 +564,8 @@ minutes after its first use, and counts in the client's 8 onion circuits
 until then, so a client that NEWNYMs while using many onion services can
 have new ones refused ("too many onion-service circuits for this client")
 for up to 10 minutes. Its cached onion-service descriptors are kept (C tor
-purges them). Streams already open go on.
+purges them), and so are its introduction points' recent failures, which
+raise a proof of work's effort for 2 minutes (C purges those too). Streams already open go on.
 `drop_client` takes the epoch and a deferred NEWNYM's timer with it; a
 qube attached later with the address starts afresh.
 
@@ -846,8 +865,9 @@ fields):
 
     [mem] heap=12730KB top-heap=17788KB arena-used=20450KB/89992KB (23%) peak=21141KB kept-pools-credit=0KB gc-o=40
       level=normal malloc=NKB uplink-frames-inflight=NKB (N, peak NKB, budget NKB) uplink-frames-dropped=N
-      client-frames-inflight=NKB client-frames-dropped=N flows=N/N circuits=N streams=N onion-descs=N
-      onion-circs=N queued-for-clients=NKB/NKB client-stack=NKB/NKB client-stack-resets=N
+      client-frames-inflight=NKB client-frames-dropped=N flows=N/N control-sessions=N circuits=N streams=N
+      onion-descs=N onion-circs=N pow-solver=none pow-parked=N queued-for-clients=NKB/NKB client-stack=NKB/NKB
+      client-stack-resets=N
 
 `heap`, `top-heap`: the OCaml major heap now and its high-water mark;
 `arena-used`: what malloc has handed out, OCaml heap and bigarrays
@@ -856,8 +876,10 @@ included, plus the stack, of the arena; `peak`: the most in use seen;
 `gc-o`: the `space_overhead` in force; `malloc`: the allocator's counter
 alone; frames in flight and dropped at the gates (since boot: a client
 that leaves does not take its count with it); `flows`: Tor's TCP
-connections on the uplink / client connections; circuits, streams, onion
-descriptors cached and rendezvous circuits held; data queued for clients
+connections on the uplink / client connections; control-port sessions;
+circuits, streams, onion descriptors cached and rendezvous circuits held;
+whether the proof-of-work solver's context is held (3.4 MB) and the
+onion connections waiting for the solver; data queued for clients
 and its budget now; what client connections hold in the TCP stack, its
 budget now, and the connections reset for it. The status line (`liteqube.TorStatus`) keeps its
 start (`ready guard=FP ...`, which `lq-mirage-tor.sh pin-guard` reads)
@@ -1069,6 +1091,68 @@ pacing went down to 10%), so it looks feasible: try it with
 several client qubes says otherwise. Xen netback buffers for each client
 vif are not in these numbers, and the figures are from QEMU: the `[mem]`
 line is there to check them on Xen.
+
+### The merged branches under the budget (2026-12-17, branch `feat/integrated`)
+
+`feat/integrated` is `feat/mem-bound` with `feat/socks-resolve`,
+`feat/onion-pow` and `feat/control-port` merged into it. Each of the three
+was written against the tree before the budget, so what each adds that
+holds memory, waits or counts against a limit was put under the budget's
+rules after the merge:
+
+| what | bound | 96 MB VM | 64 MB VM | past it |
+|---|---|---|---|---|
+| the proof-of-work solver's context (Equi-X tables, HashX scratch) | one, 3,424 KB live (`Obj.reachable_words`), made at the first solve, dropped 5 minutes after the last; at most 8 connections wait for it or solve, 4 per client | 3.3 MB | 3.3 MB | at the high and critical levels no solve starts, one under way stops at its next yield (about a millisecond), and the context is dropped (also by `shed_idle` when no solve holds it); the request goes without a proof, as when its solving budget runs out |
+| what a client sends while its stream is being set up (`watch_client`, from the proof-of-work branch) | 16 KB and a read per connection, charged to the connection in the client stack's budget while it is kept | within the 5.5 MB | within the 3.5 MB | as for the stack budget: the client holding the most is reset |
+| SOCKS `RESOLVE` lookups | a stream slot each (128, 64 per client) from the request to the answer; ended at 120 s, or at once when the client goes (its end of file, a reset) | in the 1 MB of streams | the same | refused like a stream |
+| control-port sessions | 32, 8 per client; a line buffer up to 10 KB; unacknowledged replies at most 1 KB and one reply, in the client stack's budget | 0.3 MB | 0.3 MB | a FIN for the newcomer, or the longest-idle session of a client over its fair share is reset |
+
+Before this, the client side's data read while a stream was set up left
+the stack (where the stack budget counted it) for a queue of its own, and
+the receive window it freed took as much again: several MB over 512
+connections that no budget saw (`regress watch_kept`). A `RESOLVE` whose
+client had gone kept its stream slot and its connection until the exit
+answered or 120 s passed (`regress resolve_gone`). And the solver's 3.4 MB
+stayed whatever the level (`regress pow_memory`).
+
+**The worst case**, as above but with these (`regress client_bounds`):
+everything that may be held at once at its bound is 58.4 MB, 66% of a
+96 MB VM's arena, the control sessions' 0.3 MB included. The solver exists
+only below the high level: with it, 61.7 MB, 70%, under the 75% at which
+it is dropped. At 64 MB the same sums are 45.1 and 48.5 MB of 56 (81% and
+87%): there, as before, the levels are part of the bound.
+
+**Timers and waits.** None of the merged code starts a timer per read or
+per cell. A `RESOLVE` has one deadline (120 s) and, inside
+`Client.lookup`, one timer per try for its circuit and one for its
+answer, at most 12 tries; a client going ends it through the connection's
+own promise, not a timer. A proof-of-work solve has one budget timer (at
+most 120 s); it yields with `Lwt.pause`, not a sleep; a join waiting on
+it sleeps one second at a time while it solves, at most 10 s at a time
+otherwise. A control session has one watchdog tick a second, only while a
+line is partial or a reply unacknowledged, and polls its client's
+acknowledgements every 50 ms only while the client is behind. Each such
+site carries a `bound:` note (`check-bounds.sh`, with a baseline taken at
+the merge, finds no site without one).
+
+**Fixed limits.** The counts of streams (128), pooled circuits (64),
+builds (4 at once, 32 waiting), connections waiting for the solver (8)
+and control sessions (32) do not follow the arena: each unit costs little
+beside the budgets above, and the worst case counts them at these
+numbers. In a VM smaller than 96 MB they are the same, so their share of
+the arena grows.
+
+**The `[mem]` line** shows `control-sessions`, `pow-solver` (`held` or
+`none`) and `pow-parked`.
+
+**Throughput**, the merged tree against `f3288bb` (`feat/mem-bound`),
+interleaved: `regress bulk term 16 policy` (a client dials through the
+transparent path, so its request goes through `watch_client`, and the
+download through `splice` and the stack budget), six runs each, medians
+26.4 MB/s and 0.037 CPU s/MB merged against 25.0 MB/s and 0.039 s/MB
+(23.2 to 29.5 merged, 22.6 to 27.4 before: within the noise);
+`regress bulk uplink 100 100 0 5`, five runs each, medians 95.6 Mbit/s
+merged and 95.5 before (94.8 to 95.8, 94.6 to 95.7). No regression.
 
 ### Before the budget (measurements up to 2026-12-16)
 
@@ -1586,7 +1670,8 @@ proof a request comes last.
     circuits share.
   - **One solver context**: the Equi-X tables and the HashX generator's
     scratch (3.4 MB) are made at the first solve and kept for the next
-    ones, dropped after 5 idle minutes; each challenge's program is
+    ones, dropped after 5 idle minutes, or at once when the memory budget's
+    level goes high (see [Memory](#memory)); each challenge's program is
     generated in the scratch (as C's `hashx_ctx`), so a solve leaves next
     to nothing on the major heap (below).
   - **Cooperative**: the solver yields after each 1,024 hashes (about
@@ -1638,8 +1723,8 @@ proof a request comes last.
   (the first version), 44,000 words a challenge reached the major heap
   and the heap grew from 25 to 90 MB; with the tables kept, 9,100 words
   and 25 to 78 MB (OCaml 5.3's pacer, once ahead, does no work for the
-  next 28 MB or so, and nothing but a new client's SYN forces a
-  collection in the unikernel); with the program made in the kept
+  next 28 MB or so, and the unikernel forces no collection: see
+  [Memory](#memory)); with the program made in the kept
   scratch, 65 words and 23 to 26 MB, the tables included. A powtest
   check pins it: with a minor collection at each of a challenge's 92
   yields, 640 words reach the major heap (the slices' continuations;
@@ -1781,7 +1866,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (136; about 12 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (139; about 12 minutes)
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
     ./_build/default/unix/regress/regress.exe bulk term 8 policy        # throughput: 8 MB through Term, the VM's GC pacing
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
