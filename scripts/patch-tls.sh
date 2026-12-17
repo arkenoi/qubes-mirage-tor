@@ -23,8 +23,9 @@
 # the first read (its linger): now at most 64 KB. And one read was split
 # into records by copying the rest of it once per record, the data of each
 # record joined to that of the records after it: now by offset, the data
-# joined once. See the patch's PATCH comments and README "TLS and DER
-# input".
+# joined once. And a peer's RSA key of any size was used to check its
+# signature: now over 4096 bits is refused. See the patch's PATCH comments
+# and README "TLS and DER input".
 set -euo pipefail
 dir=${1:?usage: patch-tls.sh OCAML_TLS_DIR}
 p=$(realpath "$(dirname "$0")/../patches/tls-2.0.3.patch")

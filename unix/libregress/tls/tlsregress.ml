@@ -436,6 +436,20 @@ let tls_records_fold () =
     (e1 /. 1048576.) (e2 /. 1048576.) (e2 /. e1) (e2 /. 26_214.) n1 n2 (d1 /. 1048576.) (d2 /. 1048576.) (d2 /. d1)
     (d2 /. float_of_int n2) (got1 = n1 && got2 = n2)
 
+(* CR-S4: a relay's RSA key of any size was taken (its signature checked
+   with it); now over 4096 bits is refused *)
+let tls_rsa_big () =
+  let try_bits ?version bits =
+    let cert = self_signed ~bits `RSA in
+    match handshake ?version ~cert () with
+    | _ -> "connected"
+    | exception Failure m -> if String.length m > 60 then String.sub m 0 60 else m
+  in
+  let big = try_bits 4160 and big12 = try_bits ~version:(`TLS_1_2, `TLS_1_2) 4160 in
+  let ok4096 = try_bits 4096 and ok2048 = try_bits 2048 in
+  check "tls_rsa_big" (big <> "connected" && big12 <> "connected" && ok4096 = "connected" && ok2048 = "connected")
+    "a relay's RSA key of 4160 bits: TLS 1.3 %s, TLS 1.2 %s (refused past 4096); 4096 bits: %s; 2048: %s" big big12 ok4096 ok2048
+
 (* ---- the record path's throughput (not a check) ---- *)
 
 (* [mb] MB from a server to a client, one cell (514 bytes) a write as the
@@ -463,7 +477,7 @@ let bench mb =
 let tests =
   [ ("tls_hs_len", tls_hs_len); ("tls_hs_pieces", tls_hs_pieces); ("tls_certlist", tls_certlist);
     ("tls_keyupdate", tls_keyupdate); ("der_depth", der_depth); ("tls_linger", tls_linger);
-    ("tls_records_fold", tls_records_fold) ]
+    ("tls_records_fold", tls_records_fold); ("tls_rsa_big", tls_rsa_big) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();
