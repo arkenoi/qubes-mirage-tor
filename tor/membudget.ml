@@ -191,8 +191,9 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
    refused) lasted until reboot. So after [reanchor] seconds with no
    growth the mark is set again, where [used] is then, and a credit may
    end the level once more; with less than [arena]/32 left a credit comes
-   only after [reanchor] seconds too (growth could not end it). Nothing
-   here depends on [used] falling.
+   only after [reanchor] seconds too, and lapses after half of what is
+   left (growth must be able to end it). Nothing here depends on [used]
+   falling.
 
    What the credit counts as free is free for OCaml only: Cstructs come
    from malloc, out of what is left of the arena. So with a credit the
@@ -228,7 +229,9 @@ let check t =
     let until = if t.level = Critical then critical_until else high_until in
     if kept > 0 && float_of_int (u - kept) < until *. float_of_int t.arena then begin
       t.credit <- kept;
-      if t.credit_until = 0 then t.credit_until <- u + (t.arena / 32);
+      (* the lapse mark must be one growth can reach: near the top, half
+         of what is left *)
+      if t.credit_until = 0 then t.credit_until <- u + min (t.arena / 32) ((t.arena - u) / 2);
       Log.info (fun m ->
           m "memory: %s; no growth for %.0f s, and about %.1f MB of it is OCaml's free pools (kept for the heap, never given back): counted as free until use passes %.1f MB"
             (describe t u) quiet (mb kept) (mb t.credit_until))

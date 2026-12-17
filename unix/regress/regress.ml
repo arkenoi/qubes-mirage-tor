@@ -4715,6 +4715,9 @@ let mem_latch () =
   let full = run2 120 in
   let full_599 = run2 478 in
   let full_later = run2 2 in
+  (* and growth still ends that credit: a MB more, critical at once *)
+  used2 := !used2 + (1 lsl 20);
+  let full_grown = run2 1 in
   (* the walk: from 80%, grow by arena/32 and a MB, then 10 minutes quiet,
      again and again: at no point normal with less than arena/8 left *)
   let used3 = ref (6 lsl 20) and heap3 = ref (1 lsl 20, 1 lsl 20) and now3 = ref 0. in
@@ -4735,11 +4738,11 @@ let mem_latch () =
   let walk = List.rev !walk in
   check "mem_latch"
     (entered = "critical" && after_10 = "critical" && after_60 <> "critical" && within <> "critical" && after_growth = "critical"
-     && requiet = "critical" && reanchored <> "critical" && full = "critical" && full_599 = "critical" && full_later = "high"
+     && requiet = "critical" && reanchored <> "critical" && full = "critical" && full_599 = "critical" && full_later = "high" && full_grown = "critical"
      && !bad = 0 && List.length walk >= 3)
-    "92%% of the arena in use, the OCaml heap down to 10 of 60 MB: level %s, after 10 s %s, after 60 s with no growth %s; %d MB more: %s; %d MB more: %s; 120 s quiet after that: %s; 10 minutes quiet: %s; at 98%% (less than arena/32 left), 120 s quiet: %s, 599 s: %s, 601 s: %s; growing by arena/32 + 1 MB from 80%% with 10 minutes quiet after each: %s (normal with less than arena/8 left: %d times)"
+    "92%% of the arena in use, the OCaml heap down to 10 of 60 MB: level %s, after 10 s %s, after 60 s with no growth %s; %d MB more: %s; %d MB more: %s; 120 s quiet after that: %s; 10 minutes quiet: %s; at 98%% (less than arena/32 left), 120 s quiet: %s, 599 s: %s, 601 s: %s, a MB more: %s; growing by arena/32 + 1 MB from 80%% with 10 minutes quiet after each: %s (normal with less than arena/8 left: %d times)"
     entered after_10 after_60 ((arena / 32 / 1048576) - 1) within ((arena / 32 / 1048576) + 1) after_growth requiet reanchored
-    full full_599 full_later (String.concat "; " walk) !bad
+    full full_599 full_later full_grown (String.concat "; " walk) !bad
 
 (* A client that floods a connection with segments that do not advance
    its ACK (the control port review's unpaced attack: 10^6 lines of a
