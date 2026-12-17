@@ -20,16 +20,17 @@ type t = {
 
 (* [stall]: while it is true, every segment the stack sends waits for ever
    (a client that takes nothing back) *)
-let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flows ?memory ?(stall = ref false) () =
+let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flows ?max_half_open ?stack_budget ?memory ?(stall = ref false) () =
   let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
   let tcp = Lwt_main.run (Term.connect_stack term) in
-  let ctx = Term.make_ctx ?max_flows ?memory ~gw ~tor ~now:Mock.now ~sleep:Mock.sleep () in
+  let ctx = Term.make_ctx ?max_flows ?max_half_open ?stack_budget ?memory ~gw ~tor ~now:Mock.now ~sleep:Mock.sleep () in
   let t = { ctx; tcp; listening = Hashtbl.create 4; sent = Hashtbl.create 64; dst; dport } in
   term.lookup <-
     (fun _ ->
       Some
         (fun fill ->
-          if !stall then fst (Lwt.wait ()) else
+          (* cancelable, as a netback write waiting for the client's ring is *)
+          if !stall then fst (Lwt.task ()) else
           let buf = Cstruct.create 2048 in
           let n = fill buf in
           let s = Cstruct.shift buf 20 in
@@ -59,7 +60,7 @@ let c0 = 1000l (* every raw client starts its sequence here *)
 (* one segment from the client, handled like a netback frame (its own thread) *)
 let pending = ref [] (* tcp_input threads still running, when [track] *)
 
-let seg ?(track = false) ?(cli = cli_ip) ?(on_flow : (Term.TT.flow -> unit Lwt.t) option) t ~sport ~seq ~ack:a ~flags ?(win = 65535) ?(opts = "") data =
+let seg ?(track = false) ?(cli = cli_ip) ?(on_flow : (Term.TT.flow -> unit Lwt.t) option) ?admit t ~sport ~seq ~ack:a ~flags ?(win = 65535) ?(opts = "") data =
   let hl = 20 + String.length opts in
   let frame = Cstruct.create (34 + hl + String.length data) in
   let s = Cstruct.shift frame 34 in
@@ -73,7 +74,8 @@ let seg ?(track = false) ?(cli = cli_ip) ?(on_flow : (Term.TT.flow -> unit Lwt.t
   Cstruct.blit_from_string opts 0 s 20 (String.length opts);
   Cstruct.blit_from_string data 0 s hl (String.length data);
   let on_flow = match on_flow with Some f -> f | None -> Term.on_flow t.ctx in
-  let p = Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx ~cli) t.tcp t.listening ~on_flow ~src:cli ~dst:t.dst s in
+  let admit = match admit with Some a -> a | None -> fun () -> Term.admit_syn ~tcp:t.tcp t.ctx ~cli in
+  let p = Term.tcp_input ~admit t.tcp t.listening ~on_flow ~src:cli ~dst:t.dst s in
   if track then pending := p :: !pending;
   Lwt.async (fun () -> p)
 
@@ -84,9 +86,9 @@ let syn_opts = "\002\004\005\180\001\003\003\003"
 
 (* SYN (sequence number [isn]), wait for the SYN-ACK, ACK it: true if the
    handshake completed *)
-let handshake ?cli ?on_flow ?(win = 65535) ?(isn = c0) t ~sport =
-  seg ?cli ?on_flow t ~sport ~seq:isn ~ack:0l ~flags:syn ~opts:syn_opts "";
-  settle 0.05;
+let handshake ?cli ?on_flow ?admit ?(pause = 0.05) ?(win = 65535) ?(isn = c0) t ~sport =
+  seg ?cli ?on_flow ?admit t ~sport ~seq:isn ~ack:0l ~flags:syn ~opts:syn_opts "";
+  settle pause;
   match List.find_opt (fun o -> o.flags land syn <> 0) (outs t sport) with
   | None -> false
   | Some o ->

@@ -1,7 +1,9 @@
 (* To run the memory checks (mem_ in regress.ml) on 96c8196, the tree
    before the memory budget: in an export of it (git archive 96c8196,
    scripts/vendor-tcpip.sh), copy this file over unix/regress/memshim.ml,
-   and this tree's unix/regress/regress.ml, mock.ml and raw.ml beside it.
+   and unix/regress/regress.ml, mock.ml and raw.ml beside it, all three as
+   of 195610c (git show 195610c:unix/regress/regress.ml): the later
+   checks need what 96c8196's Term and mirage-tcpip patch lack.
    Not built here (dune builds .ml files only). *)
 module T = Tor
 let mib = 1024 * 1024

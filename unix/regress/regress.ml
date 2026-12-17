@@ -1,4 +1,4 @@
-(* Regression checks for the findings of the Mythos recheck of
+(* Regression checks for the findings of the recheck of
    fix/mythos-audit (2026-12-14), built from the recheck's proofs of concept.
    Each check runs in its own process with its own time scale (the TCP
    stack's timers run TIME_SCALE times faster, see fastclock/).
@@ -158,6 +158,10 @@ let rx_parked () =
 
 let cut = ref false
 
+(* one-way delay of the link between a client qube and the terminating
+   stack (regress bulk term only: WIRE_DELAY_US) *)
+let wire_delay = ref 0.
+
 let wire deliver fill =
   let buf = Cstruct.create 2048 in
   let n = fill buf in
@@ -165,7 +169,10 @@ let wire deliver fill =
   if not !cut then (
     match Ipv4_packet.Unmarshal.of_cstruct pkt with
     | Error _ -> ()
-    | Ok (ip, payload) -> Lwt.async (fun () -> let* () = Lwt.pause () in deliver ~src:ip.Ipv4_packet.src ~dst:ip.dst payload));
+    | Ok (ip, payload) ->
+        Lwt.async (fun () ->
+            let* () = if !wire_delay > 0. then Lwt_unix.sleep !wire_delay else Lwt.pause () in
+            deliver ~src:ip.Ipv4_packet.src ~dst:ip.dst payload));
   Lwt.return_unit
 
 (* a client qube's stack wired to a terminating stack with [ctx] *)
@@ -173,6 +180,11 @@ let pair ctx =
   let srv_ip = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
   let cli = { Term.Term_ip.gw = Raw.cli_ip; lookup = (fun _ -> None) } in
   let* srv = Term.connect_stack srv_ip in
+  (* regress bulk term: another cap on what a client connection keeps
+     unacknowledged (TERM_TX_KB; 0: none) *)
+  (match Sys.getenv_opt "TERM_TX_KB" with
+   | Some k -> Term.TT.set_tx_window srv (match int_of_string k with 0 -> max_int | k -> k * 1024)
+   | None -> ());
   let* c = Term.TT.connect cli in
   let listening = Hashtbl.create 4 in
   cli.lookup <-
@@ -967,20 +979,30 @@ let tx_inflight () =
     List.fold_left (fun a (o : Raw.out) -> let e = Int32.add o.seq (Int32.of_int (String.length o.data)) in if Int32.compare e a > 0 then e else a)
       (Int32.succ isn) (Raw.outs t p)
   in
-  (* acknowledge everything promptly until 1.5 MB came *)
+  (* acknowledge every segment, as it comes, until 1.5 MB came: each ACK
+     grows the congestion window *)
+  let acked = ref (Int32.succ isn) and acks = ref 0 in
   let rec ack_loop () =
-    let tp = top () in
-    if Int32.to_int (Int32.sub tp isn) < 1_500_000 then begin
-      Raw.seg t ~sport:p ~seq:cseq ~ack:tp ~flags:Raw.ack ~win:65535 "";
-      Raw.settle 0.005;
+    if Int32.to_int (Int32.sub !acked isn) < 1_500_000 then begin
+      let ends =
+        List.sort_uniq compare
+          (List.filter_map
+             (fun (o : Raw.out) ->
+               let e = Int32.add o.seq (Int32.of_int (String.length o.data)) in
+               if String.length o.data > 0 && Int32.compare e !acked > 0 then Some e else None)
+             (Raw.outs t p))
+      in
+      List.iter (fun e -> incr acks; acked := e; Raw.seg t ~sport:p ~seq:cseq ~ack:e ~flags:Raw.ack ~win:65535 "") ends;
+      Raw.settle 0.001;
       ack_loop ()
     end
-    else tp
   in
-  let last_ack = ack_loop () in
+  ack_loop ();
+  let last_ack = !acked in
   Raw.settle 1.;
   let inflight = Int32.to_int (Int32.sub (top ()) last_ack) in
-  check "tx_inflight" (inflight <= 262144) "a client that took 1.5 MB promptly, then stopped acknowledging: %d KB in flight" (inflight / 1024)
+  check "tx_inflight" (inflight <= Term.tx_window) "a client that took 1.5 MB, acknowledging every segment (%d ACKs), then stopped acknowledging: %d KB in flight (cap %d KB)"
+    !acks (inflight / 1024) (Term.tx_window / 1024)
 
 
 (* RT4/RT8: a flood of new names from one qube (all qubes behind fw-tor
@@ -2344,6 +2366,349 @@ let mem_gc_peak () =
   check "mem_gc_peak" (top <= 30.)
     "13 MB live, 1.3 GB of 64 KB frames and their copies churned: heap peak %.1f MB (space_overhead %d)" top (Gc.get ()).space_overhead
 
+(* ---------- the client side's bounds (2026-12-17, second round) ---------- *)
+
+(* What the client side's countable things cost, measured: live words
+   after a full major, before and after making n of them *)
+let live_words () = Gc.full_major (); Gc.full_major (); (Gc.stat ()).live_words
+
+let measure_costs () =
+  let per w0 n = (live_words () - w0) * 8 / n in
+  (* established connections in their SOCKS handshake (no Tor stream yet) *)
+  let t = Raw.create ~max_flows:10_000 () in
+  let w0 = live_words () in
+  let n = 400 in
+  for i = 0 to n - 1 do ignore (Raw.handshake ~admit:(fun () -> true) ~pause:0.002 t ~sport:(20000 + i)) done;
+  Raw.settle 0.3;
+  let flow_b = per w0 n in
+  let flows = t.ctx.n_flows in
+  (* half-open: SYN-ACK sent, no ACK *)
+  let t = Raw.create () in
+  let w0 = live_words () in
+  for i = 0 to n - 1 do Raw.seg ~admit:(fun () -> true) t ~sport:(30000 + i) ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "" done;
+  Raw.settle 0.3;
+  let half_b = per w0 n and half = Term.TT.half_open t.tcp in
+  (* names *)
+  let a = Term.Automap.create ~cap:100_000 () in
+  let w0 = live_words () in
+  let m = ref 0 in
+  for c = 1 to 20 do
+    let client = Ipaddr.V4.of_string_exn (Printf.sprintf "10.137.1.%d" c) in
+    for i = 1 to 300 do
+      if Term.Automap.map a ~client (Printf.sprintf "host-%06d.some-long-subdomain.example-%d.com" i c) <> None then incr m
+    done
+  done;
+  let name_b = per w0 !m in
+  ignore (Sys.opaque_identity (Term.Automap.length a));
+  (* listeners *)
+  let t = Raw.create () in
+  let w0 = live_words () in
+  for p = 1 to 2000 do Term.TT.listen t.tcp ~port:p ~keepalive:Term.keepalive (fun _ -> Lwt.return_unit) done;
+  let lis_b = per w0 2000 in
+  ignore (Sys.opaque_identity (Term.TT.num_open_channels t.tcp));
+  Printf.printf "costs (OCaml heap, live): a connection in its SOCKS handshake %d B (%d made); a half-open connection %d B (%d made); a name %d B (%d mapped, about 60-character names); a listener %d B\n%!"
+    flow_b flows half_b half name_b !m lis_b;
+  (flow_b, half_b, name_b)
+
+let costs () = ignore (measure_costs ())
+
+
+(* highest sequence number the stack sent on [p] *)
+let top_of t isn p =
+  List.fold_left (fun a (o : Raw.out) -> let e = Int32.add o.seq (Int32.of_int (String.length o.data)) in if Int32.compare e a > 0 then e else a)
+    (Int32.succ isn) (Raw.outs t p)
+
+let req80 = "GET / HTTP/1.0\r\n\r\n"
+let cseq80 = Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length req80))
+
+(* A client connection to port 80 through the mock Tor that grows the
+   congestion window ([wiggles] ACKs whose window alternates: each one +MSS
+   in slow start, for they are not duplicates), advertises 1 GB (scale 14),
+   then stops acknowledging. Its port and our ISN. *)
+let pinner ?(cli = Raw.cli_ip) ~wiggles t p =
+  Raw.seg ~cli t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180\001\003\003\014" "";
+  Raw.settle 0.05;
+  let isn = Raw.isn t p in
+  Raw.seg ~cli t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req80;
+  Raw.settle 0.2;
+  let last = ref (top_of t isn p) in
+  for i = 1 to wiggles do
+    if i mod 50 = 0 then (last := top_of t isn p; Raw.settle 0.001);
+    Raw.seg ~cli t ~sport:p ~seq:cseq80 ~ack:!last ~flags:Raw.ack ~win:(65535 - (i land 1)) ""
+  done;
+  last := top_of t isn p;
+  Raw.seg ~cli t ~sport:p ~seq:cseq80 ~ack:!last ~flags:Raw.ack ~win:65535 "";
+  (p, isn, !last)
+
+(* The reviewer's demonstration: four connections of one client pinned
+   92 MB in our retransmission queue (more than a 96 MB VM's arena) while
+   Tor's queued-data budget saw 0.9 KB of it. Now each keeps at most the
+   cap, and the rest waits in Tor's queue, where the budget counts it. *)
+let cwnd_pin () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 80000;
+  let t = Raw.create ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let flows = List.init 4 (fun k -> pinner ~wiggles:20000 t (42000 + k)) in
+  Raw.settle 3.;
+  let per = List.map (fun (p, isn, last_ack) -> Int32.to_int (Int32.sub (top_of t isn p) last_ack)) flows in
+  let queued = !T.Circuit.queued_total in
+  check "cwnd_pin" (List.for_all (fun x -> x <= Term.tx_window) per && queued <= !T.Circuit.max_queued)
+    "4 connections of one client, 1 GB windows, congestion windows grown by 20000 ACKs each, then no more ACKs: %s KB sent and unacknowledged (cap %d KB each); Tor's queue %d KB (budget %d KB); stack %d KB"
+    (String.concat "/" (List.map (fun x -> string_of_int (x / 1024)) per)) (Term.tx_window / 1024) (queued / 1024)
+    (!T.Circuit.max_queued / 1024) (Term.stack_held t.ctx / 1024)
+
+(* What all client connections hold in the stack has a budget: past it,
+   the connections of the client holding the most are reset; a client
+   that reads promptly meanwhile gets its whole download. *)
+let stack_budget () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 2000 (* 1 MB a stream *);
+  r.fill_end <- true;
+  let budget = 1 lsl 20 in
+  let t = Raw.create ~stack_budget:budget ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  ignore (List.init 16 (fun k -> pinner ~wiggles:400 t (43000 + k)));
+  Raw.settle 2.;
+  let held_after_pins = Term.stack_held t.ctx and shed = t.ctx.stack_shed in
+  (* another qube downloads, acknowledging as it reads *)
+  let cli = qube 51 and p = 44000 in
+  Raw.seg ~cli t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "";
+  Raw.settle 0.05;
+  let isn = Raw.isn t p in
+  Raw.seg ~cli t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req80;
+  let rec reader n =
+    let tp = top_of t isn p in
+    Raw.seg ~cli t ~sport:p ~seq:cseq80 ~ack:tp ~flags:Raw.ack ~win:65535 "";
+    Raw.settle 0.005;
+    if n > 0 && not (Raw.any t p (fun o -> o.flags land (Raw.fin lor Raw.rst) <> 0)) then reader (n - 1)
+  in
+  reader 4000;
+  let got = Int32.to_int (Int32.sub (top_of t isn p) (Int32.succ isn)) in
+  let reset = Raw.any t p (fun o -> o.flags land Raw.rst <> 0) in
+  let held = Term.stack_held t.ctx in
+  check "stack_budget" (held_after_pins <= budget + (256 * 1024) && shed > 0 && got >= 2000 * 498 && not reset)
+    "16 connections of one client stopped acknowledging (1 MB each to come): the stack held %d KB of them (budget %d KB), %d reset; another qube's download meanwhile: %d KB, reset %b; the stack holds %d KB now"
+    (held_after_pins / 1024) (budget / 1024) shed (got / 1024) reset (held / 1024)
+
+(* Half-open connections: at most the client's share, and another client
+   still gets in *)
+let half_open () =
+  let t = Raw.create ~max_half_open:16 () in
+  for i = 0 to 29 do Raw.seg t ~sport:(45000 + i) ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "" done;
+  Raw.settle 0.2;
+  let synacks = count (fun i -> Raw.any t (45000 + i) (fun o -> o.flags land Raw.syn <> 0)) (List.init 30 Fun.id) in
+  let other = Raw.handshake ~cli:(qube 51) t ~sport:45100 in
+  (* once their SYN-ACKs have been retried and given up, the count is 0
+     again and the same client gets in *)
+  run_wait 300.;
+  let left = Term.TT.half_open t.tcp in
+  let again = Raw.handshake t ~sport:45200 in
+  check "half_open" (synacks <= 16 / Term.client_share && other && left = 0 && again)
+    "30 SYNs from one client, never completed, with 16 half-open connections allowed: %d answered (its share: %d); another qube then: answered %b; 300 s later %d half-open, the first client again: answered %b"
+    synacks (16 / Term.client_share) other left again
+
+(* A listener per destination port dialled: no longer without end, and a
+   connection on a port whose listener went keeps working *)
+let listeners () =
+  let t = Raw.create ~max_flows:100_000 () in
+  ignore (Raw.handshake ~admit:(fun () -> true) t ~sport:46000);
+  let first_port = t.dport in
+  for i = 1 to 1000 do
+    t.dport <- 10000 + i;
+    Raw.seg ~admit:(fun () -> true) t ~sport:(46000 + i) ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts ""
+  done;
+  Raw.settle 0.3;
+  let size = Hashtbl.length t.listening in
+  (* the first connection (its port's listener long gone) still answers *)
+  t.dport <- first_port;
+  Raw.seg t ~sport:46000 ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t 46000)) ~flags:(Raw.ack lor Raw.psh) hello;
+  Raw.settle 0.3;
+  let answered = Raw.any t 46000 (fun o -> o.data = "\005\000") in
+  (* and its port takes new connections again *)
+  let again = Raw.handshake ~admit:(fun () -> true) t ~sport:46999 in
+  check "listeners" (size <= Term.max_listeners && answered && again)
+    "SYNs to 1000 ports: %d listeners kept (at most %d); a connection made before, its listener since removed: answered %b; a new connection to its port: %b"
+    size Term.max_listeners answered again
+
+(* A client whose output stalls holds a share of the shared gate; when it
+   goes its share comes back at once, its threads end, and the count of
+   frames dropped stays (the reviewer's gate_leak) *)
+let gate_leak () =
+  let stall = ref false in
+  let t = Raw.create ~stall ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let sport = 47000 in
+  let the_flow = ref None in
+  let writer flow =
+    the_flow := Some flow;
+    let rec w () = let* _ = Term.TT.write flow (Cstruct.of_string (String.make 514 'c')) in let* () = Lwt_unix.sleep 0.005 in w () in
+    w ()
+  in
+  if not (Raw.handshake ~on_flow:writer t ~sport) then failwith "handshake";
+  Raw.settle 0.1;
+  stall := true;
+  Raw.settle 0.05;
+  let shared = Memshim.gate (Memshim.client_inflight_budget (88 lsl 20)) in
+  let mine = Memshim.gate (Memshim.share shared 1) in
+  let size = 1460 in
+  let isn = Int32.succ (Raw.isn t sport) in
+  for i = 0 to 3999 do
+    let off = if i land 1 = 0 then i / 2 * size else 0 in
+    let frame = Cstruct.create (34 + 20 + size) in
+    let seg = Cstruct.shift frame 34 in
+    Cstruct.BE.set_uint16 seg 0 sport;
+    Cstruct.BE.set_uint16 seg 2 t.dport;
+    Cstruct.BE.set_uint32 seg 4 (Int32.add (Int32.succ Raw.c0) (Int32.of_int off));
+    Cstruct.BE.set_uint32 seg 8 isn;
+    Cstruct.set_uint8 seg 12 (5 lsl 4);
+    Cstruct.set_uint8 seg 13 (Raw.ack lor Raw.psh);
+    Cstruct.BE.set_uint16 seg 14 65535;
+    let n = Cstruct.length frame in
+    ignore (Memshim.dispatch ~within:shared mine n (fun () ->
+      Term.tcp_input ~admit:(fun () -> true) t.tcp t.listening ~on_flow:writer ~src:Raw.cli_ip ~dst:t.dst seg));
+    if i mod 64 = 63 then Raw.settle 0.002
+  done;
+  Raw.settle 0.3;
+  let held_before = shared.held and frames_before = shared.frames and dropped_before = shared.dropped in
+  (* the client goes, as clients.ml's cleanup has it *)
+  Lwt_main.run (Term.drop_client t.ctx Raw.cli_ip);
+  Option.iter Term.TT.abort !the_flow;
+  Memshim.retire ~within:shared mine;
+  Raw.settle 2.;
+  let a_fresh = Memshim.gate (Memshim.share shared 1) in
+  let admitted = Memshim.dispatch ~within:shared a_fresh 1514 (fun () -> Lwt.return_unit) in
+  check "gate_leak" (shared.held = 0 && mine.frames = 0 && admitted && shared.dropped >= dropped_before && dropped_before > 0)
+    "a client whose output stalled: the shared gate held %d KB in %d threads (%d frames dropped); after it went: %d KB, its threads still waiting %d, drops counted %d; a new client's frame admitted %b"
+    (held_before / 1024) frames_before dropped_before (shared.held / 1024) mine.frames shared.dropped admitted
+
+(* Two clients stall at once (each fills its share), a third still gets
+   its frames in *)
+let gate_share () =
+  let shared = Memshim.gate (Memshim.client_inflight_budget (88 lsl 20)) in
+  let gates = List.init 3 (fun _ -> Memshim.gate (Memshim.share shared 3)) in
+  let stuck () = fst (Lwt.task ()) in
+  let fill g = let n = ref 0 in while Memshim.dispatch ~within:shared g 1514 stuck do incr n done; !n in
+  let a = fill (List.nth gates 0) in
+  let b = fill (List.nth gates 1) in
+  let c = Memshim.dispatch ~within:shared (List.nth gates 2) 1514 (fun () -> Lwt.return_unit) in
+  check "gate_share" c
+    "three clients; two stall, %d and %d frames waiting (%d of %d KB of the shared gate); the third client's frame then: admitted %b"
+    a b (shared.held / 1024) (shared.limit / 1024) c
+
+(* A client that is well (its output flows) sending at full speed on
+   many connections (each up to the 16 KB window a ring batch) through its
+   share of the shared gate, with 8 and 16 clients attached: nothing is
+   dropped *)
+let gate_batch () =
+  let t = Raw.create ~max_flows:1000 ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let n = 24 and got = ref 0 in
+  let reader flow = let rec r () = let* x = Term.TT.read flow in match x with Ok (`Data b) -> got := !got + Cstruct.length b; r () | _ -> Lwt.return_unit in r () in
+  let ports = List.init n (fun i -> 48000 + i) in
+  List.iter (fun p -> ignore (Raw.handshake ~admit:(fun () -> true) ~pause:0.002 ~on_flow:reader t ~sport:p)) ports;
+  Raw.settle 0.1;
+  let shared = Memshim.gate (Memshim.client_inflight_budget (88 lsl 20)) in
+  let run_with clients =
+    let g = Memshim.gate (Memshim.share shared clients) in
+    let sent = Hashtbl.create 16 in
+    let size = 1460 in
+    for _round = 1 to 40 do
+      List.iter
+        (fun p ->
+          let isn = Int32.succ (Raw.isn t p) in
+          let base = Option.value ~default:0 (Hashtbl.find_opt sent p) in
+          (* what the window allows: what was acknowledged plus 16 KB *)
+          let acked = match Raw.last t p with Some o -> Int32.to_int (Int32.sub o.ack (Int32.succ Raw.c0)) | None -> 0 in
+          let k = ref base in
+          while !k + size <= acked + Term.rx_window do
+            let frame = Cstruct.create (34 + 20 + size) in
+            let seg = Cstruct.shift frame 34 in
+            Cstruct.BE.set_uint16 seg 0 p;
+            Cstruct.BE.set_uint16 seg 2 t.dport;
+            Cstruct.BE.set_uint32 seg 4 (Int32.add (Int32.succ Raw.c0) (Int32.of_int !k));
+            Cstruct.BE.set_uint32 seg 8 isn;
+            Cstruct.set_uint8 seg 12 (5 lsl 4);
+            Cstruct.set_uint8 seg 13 (Raw.ack lor Raw.psh);
+            Cstruct.BE.set_uint16 seg 14 65535;
+            ignore (Memshim.dispatch ~within:shared g (Cstruct.length frame) (fun () ->
+              Term.tcp_input ~admit:(fun () -> true) t.tcp t.listening ~on_flow:reader ~src:Raw.cli_ip ~dst:t.dst seg));
+            k := !k + size
+          done;
+          Hashtbl.replace sent p !k)
+        ports;
+      Raw.settle 0.003
+    done;
+    Raw.settle 0.2;
+    (g.limit, g.peak, g.dropped)
+  in
+  let l8, p8, d8 = run_with 8 in
+  let got8 = !got in
+  let l16, p16, d16 = run_with 16 in
+  check "gate_batch" (d8 = 0 && d16 = 0)
+    "a client on %d connections, each sending its 16 KB window each round (%d KB taken in all): with 8 clients' share (%d KB) at most %d KB in flight, %d dropped; with 16 clients' share (%d KB) at most %d KB, %d dropped"
+    n (got8 / 1024) (l8 / 1024) (p8 / 1024) d8 (l16 / 1024) (p16 / 1024) d16
+
+(* The level must not latch on OCaml's kept pools: [used] (malloc's count)
+   stays at 92% of the arena after a burst while the OCaml heap falls to
+   10 MB of a 60 MB high-water mark. Critical ends once nothing grows for
+   the quiet time; growth past an arena/32 brings it back. *)
+let mem_latch () =
+  let arena = 88 lsl 20 in
+  (* at boot: 6 MB in use, 1 MB of it the heap *)
+  let used = ref (6 lsl 20) and heap = ref (1 lsl 20, 1 lsl 20) and now = ref 0. in
+  let poll = Memshim.levels ~arena ~used:(fun () -> !used) ~heap:(fun () -> !heap) ~now:(fun () -> !now) in
+  used := int_of_float (0.92 *. float arena);
+  heap := (60 lsl 20, 60 lsl 20);
+  let entered = poll () in
+  heap := (10 lsl 20, 60 lsl 20);
+  let rec run k = if k = 0 then poll () else (now := !now +. 1.; ignore (poll ()); run (k - 1)) in
+  let after_10 = run 10 in
+  let after_60 = run 50 in
+  (* growth: up to arena/32 past where the credit began it holds, beyond
+     that it lapses; more quiet spells do not move that mark *)
+  used := !used + (arena / 32) - (1 lsl 20);
+  let within = run 1 in
+  used := !used + (2 lsl 20);
+  heap := (14 lsl 20, 60 lsl 20);
+  let after_growth = run 1 in
+  heap := (10 lsl 20, 60 lsl 20);
+  let requiet = run 120 in
+  check "mem_latch" (entered = "critical" && after_10 = "critical" && after_60 <> "critical" && within <> "critical" && after_growth = "critical" && requiet = "critical")
+    "92%% of the arena in use, the OCaml heap down to 10 of 60 MB: level %s, after 10 s %s, after 60 s with no growth %s; %d MB more: %s; %d MB more: %s; 120 s quiet after that: %s"
+    entered after_10 after_60 ((arena / 32 / 1048576) - 1) within ((arena / 32 / 1048576) + 1) after_growth requiet
+
+(* The worst case a hostile client reaches on the client side, from the
+   measured cost of each thing (connections, half-open ones, names) and the
+   budgets, with the rest of the VM at its worst too: what has to fit the
+   arena before the GC's slack *)
+let client_bounds () =
+  let flow_b, half_b, name_b = measure_costs () in
+  let mb x = float_of_int x /. 1048576. in
+  let total arena =
+    let cooling = 40 * 600 * 120 (* names cooling for 600 s at two clients' rate (20/s each), 120 B each *) in
+    let parts =
+      [ ("client connections", Memshim.max_flows arena * flow_b);
+        ("half-open connections", Memshim.max_half_open arena * half_b);
+        ("their data in the TCP stack", Memshim.client_stack_budget arena + (256 * 1024));
+        ("names", (Memshim.automap_cap arena * (name_b + 200)) + cooling);
+        ("listeners", Term.max_listeners * 100);
+        ("client frames in flight", Memshim.client_inflight_budget arena);
+        ("queued stream data", Memshim.queued_budget arena * 108 / 100);
+        ("Tor streams and circuits", 1 lsl 20);
+        ("directory, and a refresh's second copy", (5 lsl 20) + (19 lsl 19));
+        ("rings and onion caches", 3 lsl 20);
+        ("uplink frames in flight", Memshim.inflight_budget arena);
+        ("uplink out-of-order data", Memshim.uplink_window arena * 5 / 4);
+        ("uplink sent and unacknowledged", Memshim.uplink_window arena) ]
+    in
+    (List.fold_left (fun a (_, b) -> a + b) 0 parts, parts)
+  in
+  let t96, parts = total (88 lsl 20) and t64, _ = total (56 lsl 20) in
+  check "client_bounds" (float_of_int t96 <= 0.70 *. float_of_int (88 lsl 20))
+    "measured: a connection %d B, a half-open one %d B, a name %d B; at 96 MB (88 MB arena) everything at its bound: %.1f MB (%.0f%%: %s); at 64 MB: %.1f MB of 56 MB (%.0f%%)"
+    flow_b half_b name_b (mb t96) (100. *. float t96 /. float (88 lsl 20))
+    (String.concat ", " (List.map (fun (n, b) -> Printf.sprintf "%s %.1f" n (mb b)) parts))
+    (mb t64) (100. *. float t64 /. float (56 lsl 20))
+
 (* ---------- throughput (not a check): regress bulk ... ----------
 
    regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS]
@@ -2505,6 +2870,7 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
     (match loss with Some f -> Printf.sprintf ", one frame lost %.0f MB in" f | None -> "") !rexmits (!peak / 1024) (limit / 1024) !refused
 
 let bulk_term ~mb =
+  wire_delay := (match Sys.getenv_opt "WIRE_DELAY_US" with Some us -> float_of_string us /. 1e6 | None -> 0.);
   let r, _, _, c = tor_setup () in
   let total = mb * 1048576 in
   r.fill <- (total / 498) + 1;
@@ -2520,9 +2886,10 @@ let bulk_term ~mb =
   let dt = Unix.gettimeofday () -. t0 and dc = cpu () -. c0 in
   let st = Gc.quick_stat () in
   let mb = float_of_int got /. 1048576. in
-  Printf.printf "bulk term: %d MB through Tor stream -> Term splice -> client TCP: %.2f MB/s (%.1f s), CPU %.3f s/MB (%.1f MB per CPU second); space_overhead %d; heap peak %.1f MB\n%!"
-    (got / 1048576) (mb /. dt) dt (dc /. mb) (mb /. dc) (Gc.get ()).space_overhead
+  Printf.printf "bulk term: %d MB through Tor stream -> Term splice -> client TCP (one-way delay %.0f us, tx cap %s): %.2f MB/s (%.1f s), CPU %.3f s/MB (%.1f MB per CPU second); space_overhead %d; heap peak %.1f MB\n%!"
+    (got / 1048576) (!wire_delay *. 1e6) (Option.value ~default:"default" (Sys.getenv_opt "TERM_TX_KB")) (mb /. dt) dt (dc /. mb) (mb /. dc) (Gc.get ()).space_overhead
     (float_of_int (st.top_heap_words * 8) /. 1048576.)
+
 
 let bulk args =
   match args with
@@ -2556,6 +2923,7 @@ let bulk args =
       Printf.printf "netdoc: consensus %d relays: %.2f MB (%d bytes each); %d microdescriptors%s: %.2f MB (%d bytes each)\n%!"
         (Array.length c.relays) (mb cw) (cw * 8 / max 1 (Array.length c.relays)) (Hashtbl.length tbl)
         (if rest = [ "nofamily" ] then " without family lines" else "") (mb mw) (mw * 8 / max 1 (Hashtbl.length tbl))
+  | [ "costs" ] -> costs ()
   | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
 
 let tests =
@@ -2596,7 +2964,10 @@ let tests =
     ("mem_timers", 1., mem_timers); ("mem_gate_client", 1., mem_gate "mem_gate_client" ~client:true ~frames:20_000);
     ("mem_gate_uplink", 1., mem_gate "mem_gate_uplink" ~client:false ~frames:1_000); ("mem_fragments", 1., mem_fragments);
     ("mem_window", 1., mem_window); ("mem_ims", 1., mem_ims); ("mem_netdoc", 1., mem_netdoc); ("mem_queued", 1., mem_queued);
-    ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak) ]
+    ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak);
+    (* the client side's bounds, and levels that end (2026-12-17, second round) *)
+    ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
+    ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("client_bounds", 1., client_bounds) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

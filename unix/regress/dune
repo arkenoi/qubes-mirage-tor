@@ -1,4 +1,4 @@
-; Regression checks for the Mythos recheck findings: see regress.ml.
+; Regression checks for the recheck findings: see regress.ml.
 ; term.ml and socks.ml are symlinks to ../../unikernel/ (like ../term.ml).
 (executable
  (name regress)
