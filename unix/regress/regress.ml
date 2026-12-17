@@ -4304,8 +4304,9 @@ let cseq80 = Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length req80))
    only an ACK of new data does, cwnd_rule), each with a window one unit
    off the last (so that none is a duplicate). Its port, our ISN, and what
    it acknowledged last. *)
-let pinner ?(cli = Raw.cli_ip) ~wiggles t p =
-  Raw.seg ~cli t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180\001\003\003\014" "";
+let pinner ?(cli = Raw.cli_ip) ?(mss = 1460) ~wiggles t p =
+  let opts = Printf.sprintf "\002\004%c%c\001\003\003\014" (Char.chr (mss lsr 8)) (Char.chr (mss land 255)) in
+  Raw.seg ~cli t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts "";
   Raw.settle 0.05;
   let isn = Raw.isn t p in
   Raw.seg ~cli t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req80;
@@ -4946,6 +4947,55 @@ let cwnd_rule () =
     "tx cap lifted; first flight %d bytes; 2000 ACKs acknowledging nothing, the window changed by one unit each: %d bytes in flight then (at most the first flight); first flight %d bytes, 2000 ACKs each acknowledging one byte more: %d bytes in flight then (at most the first flight and 2 MSS); first flight %d bytes, 2000 duplicate ACKs: %d bytes in flight then (at most twice the first flight and 4 MSS)"
     f0 still f1 divided f2 duplicated
 
+(* A client that advertises a tiny MSS (88, the least mirage-tcpip takes)
+   got segments of 88 bytes, and each segment kept for it has its
+   bookkeeping beside the payload: the transmit cap (Term.tx_window) and
+   the stack budget count payload bytes, so the same bytes pinned in our
+   retransmission queue cost several times the heap (the memory review: 1.67
+   bytes of heap per byte held at MSS 88, 0.45 at 1460). No honest client
+   on a Qubes vif (MTU 1500) advertises less than 536, IPv4's default; the
+   stack now sends segments of at least that (as FreeBSD's net.inet.tcp.minmss
+   does), whatever the peer says. Here 16 connections pinned at their caps,
+   with MSS 1460 and with MSS 88: the smallest data segment sent, and the
+   OCaml heap per byte the stack holds (what Tor's queue holds subtracted,
+   with its 8% overhead; the connections' own records are left in, about
+   0.07 of it). The payload itself is outside the heap (Cstruct), counted
+   by the budgets; this is what comes beside it, which client_bounds adds
+   to the stack's row: at most [stack_heap_per_byte]. Segments are mostly
+   a cell's 498 bytes whatever the MSS (splice writes a cell at a time). *)
+let stack_heap_per_byte = 0.45
+
+let small_mss () =
+  let run mss =
+    let flow, r = Mock.mk_link () in
+    let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+    r.fill <- 80000;
+    let t = Raw.create ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+    Raw.settle 0.1;
+    Gc.compact ();
+    let w0 = (Gc.stat ()).live_words in
+    let flows = List.init 16 (fun k -> pinner ~mss ~wiggles:3000 t (42000 + k)) in
+    Raw.settle 2.;
+    let smallest =
+      List.fold_left
+        (fun a (p, _, _) -> List.fold_left (fun a (o : Raw.out) -> if o.data = "" then a else min a (String.length o.data)) a (Raw.outs t p))
+        max_int flows
+    in
+    (* what Raw recorded is not the stack's: keep only the SYN-ACKs *)
+    Hashtbl.filter_map_inplace (fun _ l -> Some (List.filter (fun (o : Raw.out) -> o.flags land Raw.syn <> 0) l)) t.sent;
+    let held = Term.stack_held t.ctx and q = !T.Circuit.queued_total in
+    let heap = live_mb w0 in
+    Hashtbl.iter (fun _ (f : Term.flow_rec) -> f.abort ()) t.ctx.flows;
+    Raw.settle 0.3;
+    let per = ((heap *. 1048576.) -. (float_of_int q *. 1.08)) /. float_of_int (max 1 held) in
+    (smallest, held, q, heap, per)
+  in
+  let s1, h1, q1, heap1, per1 = run 1460 in
+  let s88, h88, q88, heap88, per88 = run 88 in
+  check "small_mss" (s88 >= min 536 s1 && per1 <= stack_heap_per_byte && per88 <= stack_heap_per_byte)
+    "16 pinned connections; MSS 1460: smallest segment %d bytes, the stack holds %d KB, Tor's queue %d KB, heap +%.2f MB, %.2f B of heap per byte held; MSS 88: smallest segment %d bytes (at least 536 or what 1460 gave), the stack %d KB, queue %d KB, heap +%.2f MB, %.2f B per byte held (at most %.2f each)"
+    s1 (h1 / 1024) (q1 / 1024) heap1 per1 s88 (h88 / 1024) (q88 / 1024) heap88 per88 stack_heap_per_byte
+
 (* For the next unexplained stall (one download in 84 under QEMU stopped
    right after a consensus refresh answered 304): a stream that has had no
    data from Tor for 30 s gets one debug line with its windows, its
@@ -4987,7 +5037,10 @@ let client_bounds () =
     let parts =
       [ ("client connections", Memshim.max_flows arena * flow_b);
         ("half-open connections", Memshim.max_half_open arena * half_b);
-        ("their data in the TCP stack", Memshim.client_stack_budget arena + (256 * 1024));
+        (* the payload, and what each segment and write has beside it in
+           the heap (small_mss) *)
+        ("their data in the TCP stack",
+          int_of_float (float_of_int (Memshim.client_stack_budget arena + (256 * 1024)) *. (1. +. stack_heap_per_byte)));
         ("names", (Memshim.automap_cap arena * (name_b + 200)) + cooling);
         ("listeners", Term.max_listeners * 100);
         ("client frames in flight", Memshim.client_inflight_budget arena);
@@ -5305,7 +5358,9 @@ let tests =
     (* the open issues of the memory budget's review, on the merged branches (2026-12-17) *)
     ("gate_latch", 1., gate_latch); ("retire_inflight", 1., retire_inflight);
     ("half_open_three", 1., half_open_three); ("ack_flood", 1., ack_flood); ("tcp_keepalive", 50., tcp_keepalive);
-    ("cwnd_rule", 1., cwnd_rule); ("stall_note", 10., stall_note) ]
+    ("cwnd_rule", 1., cwnd_rule); ("stall_note", 10., stall_note);
+    (* the review of the open issues' fixes (2026-12-17) *)
+    ("small_mss", 1., small_mss) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

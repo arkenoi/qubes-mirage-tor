@@ -39,7 +39,27 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        | State.Closed | State.Syn_rcvd _ | State.Syn_sent _ when ctx = `Close ->
          State.on_close pcb.state;
          Lwt.return_unit
-@@ -344,8 +353,8 @@
+@@ -331,9 +340,18 @@
+     let { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer } =
+       params
+     in
++    (* PATCH: at least 536 bytes a segment (IPv4's default MSS, RFC 879),
++       whatever the peer advertises (options.ml takes down to 88), as
++       FreeBSD's net.inet.tcp.minmss: each segment kept for retransmission
++       has its bookkeeping beside the payload, while the caps on what a
++       connection holds (set_tx_window, held) count payload bytes; a peer
++       that asked for tiny segments made the same bytes cost several times
++       the memory (and the CPU). No honest client is below 536: a Qubes vif
++       has an MTU of 1500. The uplink takes the guard's MSS the same way;
++       a path whose MTU is below 576 is not seen on today's networks. *)
+     let tx_mss = List.fold_left (fun a ->
+       function
+-      | Options.MSS m -> min m mtu_mss
++      | Options.MSS m -> min (max m 536) mtu_mss
+       | _ -> a
+     ) mtu_mss options
+     in
+@@ -344,8 +362,8 @@
      let rx_isn = sequence in
      (* Initialise the window handler *)
      let wnd =
@@ -50,7 +70,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      in
      (* When we transmit an ACK for a received segment, rx_ack is written to *)
      let rx_ack = Lwt_mvar.create_empty () in
-@@ -361,7 +370,24 @@
+@@ -361,7 +379,24 @@
      (* The window handling thread *)
      let tx_wnd_update = Lwt_mvar.create_empty () in
      (* Set up transmit and receive queues *)
@@ -76,7 +96,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let state =
        incr pcb_id;
        State.t ~id:!pcb_id ~on_close
-@@ -385,7 +411,13 @@
+@@ -385,7 +420,13 @@
          end;
          Some (KEEPALIVE.create config (keepalive_cb t id wnd state urx)) in
      (* Construct basic PCB in Syn_received state *)
@@ -91,7 +111,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      (* Compose the overall thread from the various tx/rx threads
         and the main listener function *)
      let tx_thread = (Tx.thread t pcb ~send_ack ~rx_ack) in
-@@ -484,10 +516,9 @@
+@@ -484,10 +525,9 @@
        if is_correct_ack ~tx_isn ~ack_number then (
          Hashtbl.remove t.connects id;
          Stats.decr_connect ();
@@ -105,7 +125,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
          new_client_connection t
            { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
            id ack_number keepalive
-@@ -510,9 +541,9 @@
+@@ -510,9 +550,9 @@
      match Hashtbl.find_opt t.listeners (WIRE.src_port id) with
      | Some (keepalive, process) ->
        let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -118,7 +138,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        new_server_connection t
          { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
          id process keepalive
-@@ -607,7 +638,7 @@
+@@ -607,7 +647,7 @@
    let rec writefn pcb wfn data =
      match State.state pcb.state with
      (* but it's only appropriate to send data if the connection is ready for it *)
@@ -127,7 +147,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        let len = Cstruct.length data in
        match write_available pcb with
        | 0 -> (* no room at all; we must wait *)
-@@ -621,6 +652,7 @@
+@@ -621,6 +661,7 @@
          | Ok () -> writefn pcb wfn @@ Cstruct.sub data av_len (len - av_len)
          | Error _ as e -> Lwt.return e
        end
@@ -135,7 +155,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      | _ -> Lwt.return (Error `Not_ready)
  
    let rec iter_s f = function
-@@ -641,6 +673,69 @@
+@@ -641,6 +682,69 @@
    (* Close *)
    let close pcb = Tx.shutdown `Close pcb
  
@@ -205,7 +225,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
    let shutdown pcb mode =
      let wr, rd = match mode with | `read -> false, true | `write -> true, false | `read_write -> true, true in
      (if wr then Tx.shutdown `Shutdown pcb else Lwt.return_unit) >>= fun () ->
-@@ -703,8 +798,8 @@
+@@ -703,8 +807,8 @@
    let connect ?keepalive t ~dst ~dst_port =
      let id = getid t dst dst_port in
      let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -216,7 +236,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let options =
        Options.MSS (Ip.mtu t.ip ~dst - Tcp_wire.sizeof_tcp) :: Options.Window_size_shift rx_wnd_scaleoffer :: []
      in
-@@ -758,7 +853,8 @@
+@@ -758,7 +862,8 @@
      Log.info (fun f -> f "TCP layer connected on %a"
                   Fmt.(list ~sep:(any ", ") Ip.pp_prefix)
                   (Ip.configured_ips ip));

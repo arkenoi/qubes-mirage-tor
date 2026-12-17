@@ -18,7 +18,10 @@
 # connection received started a new keep-alive timer (the cancelled one
 # stayed queued for 5 minutes), while with output stalled every segment's
 # thread waited to hand its ACK over and every partial ACK in fast
-# recovery started a retransmission that waited for ever. See the patch's
+# recovery started a retransmission that waited for ever; and a peer that
+# advertised a tiny MSS (down to 88) got segments that small, so that what
+# a connection may hold, counted in payload bytes, cost several times the
+# memory (now at least 536 bytes a segment). See the patch's
 # PATCH comments, README "Audit", README "GSO" and README "Memory".
 set -euo pipefail
 dir=${1:?usage: patch-tcpip.sh MIRAGE_TCPIP_DIR}
