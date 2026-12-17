@@ -651,6 +651,83 @@ let xs_watch_leak () =
 
 let () = add [ ("xs_watch_leak", xs_watch_leak) ]
 
+(* ==== vchan ==== *)
+
+(* ---------- ocaml-vchan (F16 LB40) ---------- *)
+
+(* a server whose shared page announces the ring orders the check sets *)
+let hostile_order = ref 34
+let shared = lazy (let p = page () in p)
+
+module Hostile_memory = struct
+  type grant = int32
+
+  let grant_of_int32 x = x
+  let int32_of_grant x = x
+
+  type share = unit
+
+  let grants_of_share () = []
+  let buf_of_share () = Lazy.force shared
+  let share ~domid:_ ~npages:_ ~rw:_ = ()
+  let unshare () = Lwt.return_unit
+
+  type mapping = Io_page.t
+
+  let buf_of_mapping m = m
+  let mapped = ref 0
+
+  let map ~domid:_ ~grant:_ ~rw:_ =
+    incr mapped;
+    let v = Io_page.to_cstruct (Lazy.force shared) in
+    Cstruct.LE.set_uint16 v 16 !hostile_order;
+    Cstruct.LE.set_uint16 v 18 10;
+    Lazy.force shared
+
+  let mapv ~grants:_ ~rw:_ = failwith "mapv"
+  let unmap _ = decr mapped
+end
+
+let evport = lazy (fst (Vchan.In_memory_events.listen 0))
+
+module Hostile_config = struct
+  type t = { ring_ref : string; event_channel : string }
+
+  let write ~client_domid:_ ~port:_ _ = Lwt.return_unit
+  let read ~server_domid:_ ~port:_ = Lwt.return { ring_ref = "1"; event_channel = Vchan.In_memory_events.string_of_port (Lazy.force evport) }
+  let delete ~client_domid:_ ~port:_ = Lwt.return_unit
+end
+
+module Hostile = Vchan.Endpoint.Make (Vchan.In_memory_events) (Hostile_memory) (Hostile_config)
+
+let vchan_order () =
+  let attempt order =
+    hostile_order := order;
+    Gc.full_major ();
+    let w0 = (Gc.quick_stat ()).Gc.major_words in
+    let r = Lwt_main.run (Lwt.catch (fun () -> Lwt.map (fun _ -> "connected") (Hostile.client ~domid:0 ~port:(vport "700") ())) (fun e -> Lwt.return (Printexc.to_string e))) in
+    let words = int_of_float ((Gc.quick_stat ()).Gc.major_words -. w0) in
+    (r, words)
+  in
+  let r34, w34 = attempt 34 in
+  let r21, w21 = attempt 21 in
+  let unmapped = !Hostile_memory.mapped = 0 in
+  (* an honest pair, 1 MB rings (order 20), still connects *)
+  let honest =
+    Lwt_main.run
+      (Lwt.catch
+         (fun () ->
+           let s = Vchan.In_memory.server ~domid:0 ~port:(vport "701") ~read_size:(1 lsl 20) ~write_size:(1 lsl 20) () in
+           Lwt.bind (Vchan.In_memory.client ~domid:0 ~port:(vport "701") ()) (fun c ->
+               Lwt.bind s (fun s -> Lwt.bind (Vchan.In_memory.close c) (fun () -> Lwt.map (fun () -> true) (Vchan.In_memory.close s)))))
+         (fun _ -> Lwt.return false))
+  in
+  check "vchan_order" (w34 < 100_000 && w21 < 100_000 && r34 <> "connected" && r21 <> "connected" && unmapped && honest)
+    "a server announcing ring order 34: %s, %d words allocated; order 21: %s, %d words; its page unmapped %b; an honest pair with 1 MB rings connects %b"
+    r34 w34 r21 w21 unmapped honest
+
+let () = add [ ("vchan_order", vchan_order) ]
+
 (* ==== driver ==== *)
 
 let main () =

@@ -1,0 +1,67 @@
+diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
+--- a/lib/endpoint.ml
++++ b/lib/endpoint.ml
+@@ -405,12 +405,25 @@
+   let mapping = M.map ~domid ~grant:(M.grant_of_int32 (Int32.of_string gntref)) ~rw:true in
+   let v = Io_page.to_cstruct (M.buf_of_mapping mapping) in
+ 
+-  Location.of_order (get_lo v)
+-  >>|= fun lo ->
+-  Location.of_order (get_ro v)
+-  >>|= fun ro ->
+-  let nb_left_pages = Location.to_length lo / 4096 in
+-  let nb_right_pages = Location.to_length ro / 4096 in
++  (* PATCH (qubes-mirage-tor): the orders are the server's word, and the
++     grant references they count follow the header in this page: an order
++     past Location.max_order, or more references than the page holds, is
++     refused (and the page unmapped) before Array.init below allocates
++     one entry per page of ring *)
++  let checked =
++    match Location.of_order (get_lo v), Location.of_order (get_ro v) with
++    | Ok lo, Ok ro ->
++      let nb_left_pages = Location.to_length lo / 4096 in
++      let nb_right_pages = Location.to_length ro / 4096 in
++      if sizeof_vchan_interface + 4 * (nb_left_pages + nb_right_pages) > Cstruct.length v
++      then Error (`Msg (Printf.sprintf "vchan: %d + %d grant references do not fit in the shared page"
++                          nb_left_pages nb_right_pages))
++      else Ok (lo, ro, nb_left_pages, nb_right_pages)
++    | Error (`Msg m), _ | _, Error (`Msg m) -> Error (`Msg m)
++  in
++  (match checked with Error _ -> M.unmap mapping | Ok _ -> ());
++  checked
++  >>|= fun (lo, ro, nb_left_pages, nb_right_pages) ->
+ 
+   (* Bind the event channel *)
+   let evtchn = E.connect domid unbound_port in
+@@ -418,6 +431,7 @@
+   (* Unmarshal grant references into a form suitable for M.mapv.
+      Note: we only call mapv on non-empty lists *)
+   let unmarshal offset nb =
++    (* bound: nb <= 256 (Location.max_order), the page checked above *)
+     Array.init nb
+       (fun i ->
+         (offset + i * 4)
+diff -ruN a/lib/location.ml b/lib/location.ml
+--- a/lib/location.ml
++++ b/lib/location.ml
+@@ -36,10 +36,19 @@
+   | Within_shared_page Second -> 11
+   | External n -> n + 12
+ 
++(* PATCH (qubes-mirage-tor): an order is the peer's word (the client reads
++   the server's from the shared page), and Endpoint.client allocated
++   2^(order - 12) grant references (Array.init) before anything checked
++   them against the page they come from: an order of 33 to 40 took 16 MB to
++   2 GB at once. 20 (1 MB rings, 256 pages) is the most this library offers
++   as a server ([all] below) and the most libxenvchan accepts
++   (MAX_RING_SHIFT). *)
++let max_order = 20
++
+ let of_order = function
+   | 10 -> Ok (Within_shared_page First)
+   | 11 -> Ok (Within_shared_page Second)
+-  | n when n >= 12 -> Ok (External (n - 12))
++  | n when n >= 12 && n <= max_order -> Ok (External (n - 12))
+   | x -> Error (`Msg (Printf.sprintf "Invalid ring order: %d" x))
+ 
+ (* in increasing order of bytes *)
