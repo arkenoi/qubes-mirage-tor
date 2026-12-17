@@ -1168,6 +1168,7 @@ let socks_resolve_fail () =
       | "bad.example" -> `Resolved "\004\005abcde\000\000\000\060"
       | "end.example" -> `End 2
       | "noaddr.example" -> `Resolved (Mock.rr 0 "x.example" 60)
+      | "x.virtual" -> `Resolved (Mock.rr 4 (v4b "93.184.215.14") 60) (* an exit would answer it *)
       | _ -> `Silent);
   let n = ref 0 in
   let via ?secs req =
@@ -1188,6 +1189,14 @@ let socks_resolve_fail () =
   let exit_name, exit_cells = via (socks_req 0xF0 3 "foo.exit") in
   let local, local_cells = via (socks_req 0xF0 3 "printer.local") in
   let unmapped, _ = via (socks_req 0xF0 3 "10.192.0.5") in
+  (* a name in C tor's virtual range (".virtual", addressmap.c
+     address_is_in_virtual_range) that nothing mapped: refused, never sent
+     to an exit, for RESOLVE (05 04) and CONNECT (05 01, C's reply for
+     END_STREAM_REASON_INTERNAL) alike *)
+  let virt, virt_cells = via (socks_req 0xF0 3 "x.virtual") in
+  let begins0 = r.begins in
+  let virt_conn, _ = via (socks_req ~port:443 1 3 "Mail.Example.VIRTUAL") in
+  let virt_begins = r.begins - begins0 in
   (* silent exit: retried on other circuits, given up after C's SocksTimeout *)
   t.dport <- 9050;
   incr n;
@@ -1218,14 +1227,16 @@ let socks_resolve_fail () =
       "END RESOLVEFAILED: tried 3 times (MAX_RESOLVE_FAILURES), then the same", replied_then_fin unreachable ended && end_tries = 3;
       "PTR of an internal address, a .exit name, a .local name, an unmapped virtual address: the same, no exit asked",
         all_fail [ ptr_inside; exit_name; local; unmapped ] && ptr_inside_cells = 0 && exit_cells = 0 && local_cells = 0;
+      "a .virtual name: RESOLVE 05 04 and CONNECT 05 01, each then a FIN, no exit asked",
+        replied_then_fin unreachable virt && virt_cells = 0 && replied_then_fin (c_error 1) virt_conn && virt_begins = 0;
       "no answer: the slot held meanwhile, retried, the same after SocksTimeout", replied_then_fin unreachable slow && !held = 1 && slow_tries >= 3;
       "no circuit: the same, the slot given back", replied_then_fin unreachable stuck && !held2 = 1 && stuck_streams = 0;
       "no stream slot left taken, every flow gone", T.Client.n_streams tor = 0 && t.ctx.n_flows = 0 ]
   in
   let bad_rules = List.filter (fun (_, ok) -> not ok) rules in
-  check "socks_resolve_fail" (bad_rules = []) "%d rules; broken: %s (ERROR answer: %s; silent exit: %s after %d RESOLVEs, slot held %d; END x%d; no circuit: %s, slot held %d, then %d)"
+  check "socks_resolve_fail" (bad_rules = []) "%d rules; broken: %s (ERROR answer: %s; silent exit: %s after %d RESOLVEs, slot held %d; END x%d; no circuit: %s, slot held %d, then %d; .virtual: RESOLVE %s, %d cells, CONNECT %s, %d BEGINs)"
     (List.length rules) (String.concat ", " (List.map fst bad_rules)) (show_side nx) (show_side slow) slow_tries !held end_tries
-    (show_side stuck) !held2 stuck_streams
+    (show_side stuck) !held2 stuck_streams (show_side virt) virt_cells (show_side virt_conn) virt_begins
 
 (* Every SOCKS error reply arrives whole and is followed by a FIN, never a
    reset; Tor is not ready, so nothing reaches it *)

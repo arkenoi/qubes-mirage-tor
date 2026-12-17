@@ -401,11 +401,14 @@ let test_hosts () =
       "has space.example"; String.make 254 'a';
       (* the recheck's RT6: mDNS/LAN names, .exit, local-use NAT64, SIIT, Teredo *)
       "printer.local"; "local"; "foo.exit"; "localhost.localdomain"; "[64:ff9b:1::7f00:1]"; "[::ffff:0:127.0.0.1]";
-      "[2001:0:7f00:1::]" ]
+      "[2001:0:7f00:1::]";
+      (* C tor's virtual names (addressmap.c address_is_in_virtual_range): none is mapped *)
+      "x.virtual"; "Mail.Example.VIRTUAL." ]
   in
   List.iter (fun h -> if Result.is_ok (Term.acceptable_host h) then fail "host %S was accepted" h) refused;
   let accepted =
-    [ ("Example.COM.", "example.com"); ("8.8.8.8", "8.8.8.8"); ("[2001:4860:4860::8888]", "[2001:4860:4860::8888]"); ("a_b-c.example", "a_b-c.example");
+    [ ("Example.COM.", "example.com"); ("8.8.8.8", "8.8.8.8"); ("virtual", "virtual") (* not ".virtual": C sends it on *);
+      ("virtual.example", "virtual.example"); ("[2001:4860:4860::8888]", "[2001:4860:4860::8888]"); ("a_b-c.example", "a_b-c.example");
       ("www.DuckDuckGoGG42XJOC72X3SJASOWOARFBGCMVFIMAFTT6TWAGSWZCZAD.onion", "www.duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion") ]
   in
   List.iter (fun (h, want) -> if Term.acceptable_host h <> Ok want then fail "host %S not accepted as %S" h want) accepted;

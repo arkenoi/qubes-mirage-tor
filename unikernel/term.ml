@@ -276,6 +276,12 @@ let acceptable_host host =
               (* mDNS and LAN names, refused as C tor does: they would tell an exit about the local network *)
               Error "local name"
             else if name = "exit" || String.ends_with ~suffix:".exit" name then Error ".exit names are not supported"
+            else if String.ends_with ~suffix:".virtual" name then
+              (* C tor's own virtual names (addressmap.c
+                 address_is_in_virtual_range), never sent to an exit; it
+                 refuses one it has no mapping for, and we map none. With a
+                 trailing dot (dropped above) C would send the name on *)
+              Error "unmapped virtual address"
             else if Tor.Hs.is_onion name then
               (* a v3 onion address goes to its service (Tor.Client.connect),
                  never to an exit; anything else ending in .onion is refused *)
