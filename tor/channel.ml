@@ -16,6 +16,11 @@ type t = {
   wlock : Lwt_mutex.t;
   circs : (int32, Cell.t -> unit) Hashtbl.t;
   mutable closed : string option;
+  (* the write under way (see [send_with]): how many were begun, whether
+     one is under way, and how to fail it; whether the watchdog runs *)
+  mutable writes : int;
+  mutable writing : unit Lwt.u option;
+  mutable watched : bool;
 }
 
 let rec read_cell flow st ~circid_len =
@@ -51,8 +56,15 @@ let alive t = t.closed = None
 
 (* A cell write that has not completed after this long means the link is
    gone (the TCP send window stays shut, or the connection died without a
-   word): the channel is torn down, so nothing waits on it for ever. *)
+   word): the channel is torn down, so nothing waits on it for ever.
+   One watchdog per channel looks every [write_deadline / watch_ticks]
+   seconds; a write still under way after [watch_ticks] looks has stalled
+   (so between 60 and 70 s). Not a timer per cell: on the Xen and solo5
+   runtimes a cancelled timer stays queued until it would have fired, so a
+   60 s timer per cell sent kept about 112 bytes per cell for a minute
+   (13 MB at 1 MB/s of upload). *)
 let write_deadline = 60.
+let watch_ticks = 6
 
 (* Tell every circuit, then end the connection: gracefully if the relay
    lets us within 5 s, aborted in any case. *)
@@ -67,18 +79,52 @@ let close t reason =
     Lwt.async (fun () -> Io.close_within t.net 5. t.flow)
   end
 
+(* The watchdog: runs while the channel is open, from its first write. A
+   write seen under way at [watch_ticks] looks in a row (the same one: the
+   count of writes begun has not moved) has stalled: it fails, and the
+   channel closes. Counting looks, not reading the clock: a wall clock
+   that steps must not end a healthy link. *)
+let watch t =
+  let tick = write_deadline /. float_of_int watch_ticks in
+  let rec go seen n =
+    let* () = t.net.Io.sleep tick in
+    if t.closed <> None then Lwt.return_unit
+    else
+      match t.writing with
+      | Some u when t.writes = seen ->
+          if n + 1 >= watch_ticks then begin
+            t.writing <- None;
+            Lwt.wakeup_later_exn u Io.Timeout;
+            Lwt.return_unit
+          end
+          else go seen (n + 1)
+      | _ -> go t.writes 0
+  in
+  go (-1) 0
+
 let send_with t mk =
   match t.closed with
   | Some r -> Lwt.fail (Closed r)
   | None ->
+      if not t.watched then begin
+        t.watched <- true;
+        Lwt.async (fun () -> watch t)
+      end;
       Lwt_mutex.with_lock t.wlock (fun () ->
           match t.closed with
           | Some r -> Lwt.fail (Closed r) (* closed while we waited for the lock *)
           | None ->
               let c = mk () in
+              let stalled, u = Lwt.wait () in
+              t.writes <- t.writes + 1;
+              t.writing <- Some u;
               Lwt.catch
-                (fun () -> Io.with_timeout t.net write_deadline (t.flow.write (Cell.encode ~circid_len:4 c)))
+                (fun () ->
+                  let* () = Lwt.pick [ t.flow.write (Cell.encode ~circid_len:4 c); stalled ] in
+                  t.writing <- None;
+                  Lwt.return_unit)
                 (fun e ->
+                  t.writing <- None;
                   let why = match e with Io.Timeout -> "write stalled" | e -> Printexc.to_string e in
                   close t why;
                   Lwt.fail (Closed why)))
@@ -201,7 +247,7 @@ let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
                         in
                         let t =
                           { net; flow; name; ident; wlock = Lwt_mutex.create ();
-                            circs = Hashtbl.create 7; closed = None }
+                            circs = Hashtbl.create 7; closed = None; writes = 0; writing = None; watched = false }
                         in
                         Log.info (fun m -> m "%s: channel open (link v%d)" name version);
                         Lwt.async (fun () -> reader t st);

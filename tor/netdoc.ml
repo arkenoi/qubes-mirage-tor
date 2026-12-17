@@ -189,10 +189,29 @@ let split_consensus text =
   { text; body_end; s_digest_sha256 = sha256_sub text 0 signed_end; s_digest_sha1 = sha1_sub text 0 signed_end;
     s_signatures = List.rev !sigs }
 
+(* Values that many records repeat are kept once and shared (interned):
+   the consensus has about 40 distinct flag sets for 10,000 relays, and
+   about 200 distinct exit policies serve 9,500 microdescriptors. Kept
+   apart, the flag lists were 2.4 MB of a 4.4 MB consensus and the policies
+   6.3 MB of 8.1 MB of microdescriptors. A table is keyed by the line as
+   served and holds at most [max_interned] entries; when full it starts
+   again (what was shared stays shared). *)
+let max_interned = 4096
+
+let interned tbl key make =
+  match Hashtbl.find_opt tbl key with
+  | Some v -> v
+  | None ->
+      let v = make () in
+      if Hashtbl.length tbl >= max_interned then Hashtbl.reset tbl;
+      Hashtbl.add tbl key v;
+      v
+
 (* The body, parsed: only for a signed span whose signatures are good. *)
 let parse_body sg =
   let va = ref 0. and fu = ref 0. and vu = ref 0. in
   let relays = ref [] and n = ref 0 and weights = ref [] and params = ref [] in
+  let flag_sets = Hashtbl.create 64 in
   let srv_prev = ref None and srv_cur = ref None in
   let srv v = match Base64.decode v with Ok d when String.length d = 32 -> Some d | _ -> None in
   let cur = ref None in
@@ -220,7 +239,7 @@ let parse_body sg =
             Some
               { nickname = nick; rsa_id = Wire.b64_decode id; ip = Ipaddr.V4.of_string_exn ip;
                 or_port = int_of_string orp; dir_port = int_of_string dirp; flags = []; bw = 0; md_digest = "" }
-      | "s" :: fl -> (match !cur with Some r -> cur := Some { r with flags = fl } | None -> ())
+      | "s" :: fl -> (match !cur with Some r -> cur := Some { r with flags = interned flag_sets l (fun () -> fl) } | None -> ())
       | "w" :: ws -> (
           match !cur, List.assoc_opt "Bandwidth" (kv_list ws) with
           | Some r, Some bw -> cur := Some { r with bw }
@@ -379,6 +398,12 @@ type microdesc = {
   family_ids : string list; (* "family-ids": shared family keys, e.g. "ed25519:..." *)
 }
 
+(* shared by every batch of microdescriptors parsed: policies by their
+   line, family-ids lists by theirs, family members one by one *)
+let policies : (string, [ `Accept of portrange list | `Reject of portrange list ]) Hashtbl.t = Hashtbl.create 512
+let id_lists : (string, string list) Hashtbl.t = Hashtbl.create 512
+let names : (string, string) Hashtbl.t = Hashtbl.create 512
+
 let parse_ports s =
   List.map
     (fun p ->
@@ -416,12 +441,12 @@ let parse_microdescs ?(wanted = fun _ -> true) text =
           match words l with
           | [ "ntor-onion-key"; k ] -> ntor := Wire.b64_decode k
           | [ "id"; "ed25519"; k ] -> ed := Some (Wire.b64_decode k)
-          | [ "p"; "accept"; ps ] -> pol := `Accept (parse_ports ps)
-          | [ "p"; "reject"; ps ] -> pol := `Reject (parse_ports ps)
-          | [ "p6"; "accept"; ps ] -> pol6 := `Accept (parse_ports ps)
-          | [ "p6"; "reject"; ps ] -> pol6 := `Reject (parse_ports ps)
-          | "family" :: f -> fam := f
-          | "family-ids" :: ids -> fids := ids
+          | [ "p"; "accept"; ps ] -> pol := interned policies l (fun () -> `Accept (parse_ports ps))
+          | [ "p"; "reject"; ps ] -> pol := interned policies l (fun () -> `Reject (parse_ports ps))
+          | [ "p6"; "accept"; ps ] -> pol6 := interned policies l (fun () -> `Accept (parse_ports ps))
+          | [ "p6"; "reject"; ps ] -> pol6 := interned policies l (fun () -> `Reject (parse_ports ps))
+          | "family" :: f -> fam := List.map (fun x -> interned names x (fun () -> x)) f
+          | "family-ids" :: ids -> fids := interned id_lists l (fun () -> ids)
           | _ -> ());
       if String.length !ntor <> 32 then None
       else Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; policy6 = !pol6; family = !fam; family_ids = !fids }

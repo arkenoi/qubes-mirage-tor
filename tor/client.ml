@@ -114,19 +114,35 @@ let max_certs_reply = 128 lsl 10
    seconds in all, and 30 s at most without data. A failure says only the
    status code: the reply's own text (chosen by the directory) never goes
    into an error, which may end up in the status line. *)
-let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
+exception Not_modified
+
+(* An HTTP date (RFC 1123), for If-Modified-Since *)
+let http_date t =
+  match Ptime.of_float_s t with
+  | None -> invalid_arg "http_date"
+  | Some p ->
+      let (y, mo, d), ((h, mi, s), _) = Ptime.to_date_time p in
+      let wd = match Ptime.weekday p with `Mon -> "Mon" | `Tue -> "Tue" | `Wed -> "Wed" | `Thu -> "Thu" | `Fri -> "Fri" | `Sat -> "Sat" | `Sun -> "Sun" in
+      let mon = [| "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec" |].(mo - 1) in
+      Printf.sprintf "%s, %02d %s %04d %02d:%02d:%02d GMT" wd d mon y h mi s
+
+(* [ims]: send If-Modified-Since with this time; a 304 reply raises
+   Not_modified (nothing newer: no body is sent) *)
+let http_get ?(max = 1 lsl 20) ?(deadline = 120.) ?ims circ path =
   let net = circ.Circuit.net in
   let* s = Circuit.begin_dir circ in
+  let guard, stop = Io.idle_guard net 30. in
   Lwt.finalize
     (fun () ->
       Io.with_timeout net deadline
-        (let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n\r\n" path) in
+        (let ims = match ims with Some t -> "If-Modified-Since: " ^ http_date t ^ "\r\n" | None -> "" in
+         let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n%s\r\n" path ims) in
          (* the head until the blank line, then the body as a list of
             pieces, joined once: the reply is copied once, not three times *)
          let head = Buffer.create 1024 and body = ref [] and total = ref 0 in
          let in_body = ref false in
          let rec loop () =
-           let* d = Io.with_timeout net 30. (Circuit.read s) in
+           let* d = guard (Circuit.read s) in
            match d with
            | None -> Lwt.return_unit
            | Some d ->
@@ -156,11 +172,12 @@ let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
              | ("HTTP/1.0" | "HTTP/1.1") :: c :: _ when String.length c = 3 && String.for_all (fun ch -> ch >= '0' && ch <= '9') c -> c
              | _ -> "unreadable"
            in
-           if code <> "200" then Lwt.fail_with (Printf.sprintf "%s: HTTP status %s" path code)
+           if code = "304" && ims <> "" then Lwt.fail Not_modified
+           else if code <> "200" then Lwt.fail_with (Printf.sprintf "%s: HTTP status %s" path code)
            else Lwt.return (String.concat "" (List.rev !body))))
     (* whatever the exit sent and we did not read goes too (a reply too
        large, a bad head, the deadline) *)
-    (fun () -> Circuit.finish s)
+    (fun () -> stop (); Circuit.finish s)
 
 (* An onion-service descriptor fetch, framed as C tor frames it
    (dirclient.c with fetch_from_buf_http, proto_http.c): the head, up to
@@ -330,20 +347,21 @@ end
 let http_get_hsdesc ~keep ?(deadline = 60.) circ path =
   let net = circ.Circuit.net in
   let* s = Circuit.begin_dir circ in
+  let guard, stop = Io.idle_guard net 30. in
   Lwt.finalize
     (fun () ->
       Io.with_timeout net deadline
         (let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n\r\n" path) in
          let st = Desc_reply.create ~keep in
          let rec loop () =
-           let* d = Io.with_timeout net 30. (Circuit.read s) in
+           let* d = guard (Circuit.read s) in
            match d with
            | None -> Lwt.return_unit
            | Some d -> ( match Desc_reply.feed st d with Ok () -> loop () | Error m -> Lwt.fail_with (path ^ ": " ^ m))
          in
          let* () = loop () in
          match Desc_reply.finish st with Ok body -> Lwt.return body | Error m -> Lwt.fail_with (path ^ ": " ^ m)))
-    (fun () -> Circuit.finish s)
+    (fun () -> stop (); Circuit.finish s)
 
 (* ---------- Path selection (path-spec) ---------- *)
 
@@ -571,10 +589,10 @@ let signing_digest (ac : Netdoc.authority_cert) = Wire.hex (Crypto.Rsa.digest ac
    and signing key) for every signature whose key we lack, so a
    signing-key rotation is followed. Returns the text too, for the cache:
    the caller stores it once it has taken the consensus. *)
-let get_consensus_from circ ~certs =
+let get_consensus_from ?ims circ ~certs =
   let net = circ.Circuit.net in
   let now = net.Io.now () in
-  let* text = http_get ~max:max_consensus ~deadline:300. circ "/tor/status-vote/current/consensus-microdesc" in
+  let* text = http_get ?ims ~max:max_consensus ~deadline:300. circ "/tor/status-vote/current/consensus-microdesc" in
   let sg = Netdoc.split_consensus text in
   let certs = List.filter (fun (ac : Netdoc.authority_cert) -> is_trusted ac && ac.expires > now) certs in
   let lacking =
@@ -1068,15 +1086,32 @@ let uplink_changed t =
    refreshes keep failing and the consensus is past its validity). Only a
    newer consensus is taken (C tor rejects older ones too); the same one
    means nothing new yet. *)
+(* If-Modified-Since for a refresh, as C tor sends it
+   (dir_consensus_request_set_additional_headers): the consensus held's
+   valid-after plus 180 s, or half its voting interval if that is shorter.
+   A cache with nothing newer answers 304 and sends nothing: a refresh
+   that finds nothing new costs a few cells, not the 3.6 MB consensus. *)
+let ims_of (c : Netdoc.consensus) =
+  let delay = if c.fresh_until > c.valid_after then Float.min 180. ((c.fresh_until -. c.valid_after) /. 2.) else 180. in
+  c.valid_after +. delay
+
 let refresh_once t =
-  let fetch circ = get_consensus_from circ ~certs:t.certs in
+  let ims = ims_of t.consensus in
+  let fetch circ =
+    Lwt.catch
+      (fun () -> Lwt.map Option.some (get_consensus_from ~ims circ ~certs:t.certs))
+      (function Not_modified -> Lwt.return_none | e -> Lwt.fail e)
+  in
   let stale = t.net.now () > t.consensus.valid_until in
-  let* c, certs, text =
+  let* got =
     if t.blocked <> None || (stale && t.refresh_failures >= 3) then
       with_fallback_circ ~connect:(fun _ -> t.connect_channel) t.net fetch
     else if ready t = Ok () then Lwt.catch (fun () -> with_dir_circ3 t fetch) (fun _ -> with_dir_circ t fetch)
     else with_dir_circ t fetch
   in
+  match got with
+  | None -> Log.info (fun m -> m "consensus refresh: not modified (304)"); Lwt.return `Same
+  | Some (c, certs, text) ->
   if c.valid_after < t.consensus.valid_after then Lwt.fail_with "directory served an older consensus"
   else if c.valid_after = t.consensus.valid_after then Lwt.return `Same
   else begin
@@ -1106,6 +1141,20 @@ let refresh_result t =
 
 let refresh t = let* _ = refresh_result t in Lwt.return_unit
 
+(* Set by the unikernel (Membudget): true while memory is short. A refresh
+   then waits, a minute at a time, while the consensus held is valid: a
+   download and parse (3.6 MB of text, a second consensus beside the
+   first) is the largest burst of allocation there is. *)
+let memory_short = ref (fun () -> false)
+
+let rec wait_for_memory t n =
+  if !memory_short () && t.net.now () < t.consensus.valid_until then begin
+    if n = 0 then Log.warn (fun m -> m "consensus refresh postponed: memory is short");
+    let* () = t.net.sleep 60. in
+    wait_for_memory t (n + 1)
+  end
+  else Lwt.return_unit
+
 (* Next refresh: after fresh-until when we got a new one; 5 to 10 minutes
    when the directory had nothing newer; backing off up to 30 minutes after
    failures, so a failing directory does not cost a full download a minute.
@@ -1124,6 +1173,7 @@ let rec refresher t =
         else max 60. (c.fresh_until -. now +. (random_float () *. max 60. ((c.valid_until -. c.fresh_until) *. 0.5)))
       in
       let* () = t.net.sleep delay in
+      let* () = wait_for_memory t 0 in
       let* r = refresh_result t in
       (match r with
        | `Newer -> t.refresh_failures <- 0
@@ -1204,6 +1254,31 @@ let drop_oldest_idle t mine =
       if rest = [] then Hashtbl.remove t.pool k else Hashtbl.replace t.pool k rest;
       true
   | [] -> false
+
+(* Memory is short (the unikernel's Membudget): every pooled or joined
+   rendezvous circuit that carries no stream is closed; the pool builds
+   again when asked. The guard's channel stays. Returns how many. *)
+let shed_idle t =
+  sweep t;
+  let n = ref 0 in
+  let idle c = Circuit.n_streams c = 0 in
+  Hashtbl.filter_map_inplace
+    (fun _ ps ->
+      let keep, drop = List.partition (fun p -> not (idle p.circ)) ps in
+      List.iter (fun p -> incr n; Lwt.async (fun () -> Circuit.destroy p.circ)) drop;
+      if keep = [] then None else Some keep)
+    t.pool;
+  Hashtbl.filter_map_inplace
+    (fun _ cs ->
+      let keep, drop = List.partition (fun (c, _, _) -> not (idle c)) cs in
+      List.iter (fun (c, _, _) -> incr n; Lwt.async (fun () -> Circuit.destroy c)) drop;
+      if keep = [] then None else Some keep)
+    t.hs_circs;
+  !n
+
+(* for the memory line: onion-service descriptors cached, joined
+   rendezvous circuits held *)
+let n_onion t = (Hashtbl.length t.hs_descs, Hashtbl.fold (fun _ cs acc -> acc + List.length cs) t.hs_circs 0)
 
 (* Make room for one more circuit of [owner]: drop dead ones; then, if the
    owner holds its share, its own oldest idle one; then, if the pool is

@@ -21,6 +21,28 @@ exception Timeout
 let with_timeout net secs p =
   Lwt.pick [ p; Lwt.bind (net.sleep secs) (fun () -> Lwt.fail Timeout) ]
 
+(* For a run of many reads, each of which may wait at most [idle] seconds:
+   [guard p] fails with Timeout once no guarded read has completed for
+   between [idle] and 4/3 [idle] seconds. One watchdog for the run, not a
+   timer per read: on the Xen and solo5 runtimes a cancelled timer stays
+   queued until it would have fired (a consensus is about 7,000 reads).
+   [stop] ends the watchdog. *)
+let idle_guard net idle =
+  let reads = ref 0 and stopped = ref false in
+  let fail_p, fail_u = Lwt.wait () in
+  let tick = idle /. 3. in
+  let rec watch seen n =
+    Lwt.bind (net.sleep tick) (fun () ->
+        if !stopped then Lwt.return_unit
+        else if !reads <> seen then watch !reads 0
+        else if n + 1 >= 3 then (Lwt.wakeup_later_exn fail_u Timeout; Lwt.return_unit)
+        else watch seen (n + 1))
+  in
+  Lwt.async (fun () -> watch 0 0);
+  let guard p = Lwt.pick [ Lwt.map (fun x -> incr reads; x) p; fail_p ] in
+  let stop () = stopped := true in
+  (guard, stop)
+
 (* Close gracefully if the peer lets us within [secs], and abort in any
    case: nothing is left waiting on the peer. *)
 let close_within net secs (f : flow) =

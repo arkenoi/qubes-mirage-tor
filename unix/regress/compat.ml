@@ -7,7 +7,7 @@ module T = Tor
 let mk_chan ?(reader = true) ?(rsa_id = Printf.sprintf "%020d" 1) ?(ed_id = T.Crypto.sha256 "1") flow =
   let chan =
     { T.Channel.net = Mock.net; flow; name = "guard"; ident = { T.Certs.rsa_id; ed_id }; wlock = Lwt_mutex.create ();
-      circs = Hashtbl.create 7; closed = None }
+      circs = Hashtbl.create 7; closed = None; writes = 0; writing = None; watched = false }
   in
   if reader then Lwt.async (fun () -> T.Channel.reader chan (ref ("", 0)));
   chan
