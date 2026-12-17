@@ -279,13 +279,11 @@ module Gate = struct
     mutable dropped : int; (* frames turned away (for a shared gate: also those its shares turned away, ever) *)
     mutable dropped_bytes : int;
     mutable dead : bool; (* retired: its owner is gone *)
-    running : (int, unit Lwt.t) Hashtbl.t; (* its threads not finished *)
-    mutable next : int;
   }
 
   let overhead = 1024
   let create limit =
-    { limit; held = 0; frames = 0; peak = 0; dropped = 0; dropped_bytes = 0; dead = false; running = Hashtbl.create 16; next = 0 }
+    { limit; held = 0; frames = 0; peak = 0; dropped = 0; dropped_bytes = 0; dead = false }
   let charge n = n + overhead
 
   let take g c = g.held <- g.held + c; g.frames <- g.frames + 1; if g.held > g.peak then g.peak <- g.held
@@ -306,16 +304,13 @@ module Gate = struct
     else begin
       take g c;
       Option.iter (fun w -> take w c) within;
-      let id = g.next in
-      g.next <- id + 1;
       (* a retired gate has given back its share of [within] already *)
       let release () =
         give g c;
-        Hashtbl.remove g.running id;
         if not g.dead then Option.iter (fun w -> give w c) within
       in
       let p = Lwt.finalize (fun () -> try f () with e -> Lwt.fail e) (fun () -> release (); Lwt.return_unit) in
-      if Lwt.is_sleeping p then Hashtbl.replace g.running id p;
+      (* bound: one thread per frame admitted, charged to [g] (and [within]) until it ends *)
       Lwt.async (fun () -> Lwt.catch (fun () -> p) (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e));
       true
     end
@@ -326,17 +321,19 @@ module Gate = struct
   let share shared n = shared.limit / (n + 1)
 
   (* The owner of [g] (a client) is gone: what its threads hold leaves
-     [within] now, and the threads are cancelled. Without this a client
-     that went while its frames' threads waited on output it would never
-     take (its receive ring not refilled: they wait on the ring's event
-     channel, which nothing signals once the vif is gone) kept its share
-     of [within] for good, and a few such clients would leave none for
-     anyone. *)
+     [within] now. Without this a client that went while its frames'
+     threads waited on output it would never take (its receive ring not
+     refilled) kept its share of [within] for good, and a few such clients
+     would leave none for anyone. The threads are not cancelled: the
+     client's writes end when it goes (Clients.send_ipv4 waits on its
+     [gone] too) and its connections are aborted (Term.drop_client), which
+     lets them finish. Cancelling them did harm: a thread inside
+     Tor.Client, writing a cell to the guard channel, failed the write, and
+     the channel closed with every circuit of every client on it
+     (regress retire_inflight). *)
   let retire ?within g =
     if not g.dead then begin
       g.dead <- true;
-      Option.iter (fun w -> w.held <- w.held - g.held; w.frames <- w.frames - g.frames) within;
-      let ps = Hashtbl.fold (fun _ p acc -> p :: acc) g.running [] in
-      List.iter Lwt.cancel ps
+      Option.iter (fun w -> w.held <- w.held - g.held; w.frames <- w.frames - g.frames) within
     end
 end

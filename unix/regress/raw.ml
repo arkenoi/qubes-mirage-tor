@@ -18,9 +18,10 @@ type t = {
   mutable dport : int;
 }
 
-(* [stall]: while it is true, every segment the stack sends waits for ever
-   (a client that takes nothing back) *)
-let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flows ?max_half_open ?stack_budget ?memory ?(stall = ref false) () =
+(* [stall]: while it is true, every segment the stack sends waits (a client
+   that takes nothing back), until [gone] resolves (the client went: its
+   writes end, as Clients.send_ipv4's do) *)
+let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flows ?max_half_open ?stack_budget ?memory ?(stall = ref false) ?gone () =
   let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
   let tcp = Lwt_main.run (Term.connect_stack term) in
   let ctx = Term.make_ctx ?max_flows ?max_half_open ?stack_budget ?memory ~gw ~tor ~now:Mock.now ~sleep:Mock.sleep () in
@@ -30,7 +31,7 @@ let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flo
       Some
         (fun fill ->
           (* cancelable, as a netback write waiting for the client's ring is *)
-          if !stall then fst (Lwt.task ()) else
+          if !stall then (match gone with Some g -> Lwt.pick [ fst (Lwt.task ()); Lwt.protected g ] | None -> fst (Lwt.task ())) else
           let buf = Cstruct.create 2048 in
           let n = fill buf in
           let s = Cstruct.shift buf 20 in

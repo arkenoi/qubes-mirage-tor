@@ -4408,11 +4408,13 @@ let listeners () =
     size Term.max_listeners answered again
 
 (* A client whose output stalls holds a share of the shared gate; when it
-   goes its share comes back at once, its threads end, and the count of
-   frames dropped stays (the reviewer's gate_leak) *)
+   goes its share comes back at once, its threads end (its writes end, as
+   Clients.send_ipv4's do, and its connections are aborted; nothing is
+   cancelled: retire_inflight), and the count of frames dropped stays (the
+   reviewer's gate_leak) *)
 let gate_leak () =
-  let stall = ref false in
-  let t = Raw.create ~stall ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let stall = ref false and gone, client_gone = Lwt.wait () in
+  let t = Raw.create ~stall ~gone ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
   let sport = 47000 in
   let the_flow = ref None in
   let writer flow =
@@ -4447,6 +4449,7 @@ let gate_leak () =
   Raw.settle 0.3;
   let held_before = shared.held and frames_before = shared.frames and dropped_before = shared.dropped in
   (* the client goes, as clients.ml's cleanup has it *)
+  Lwt.wakeup_later client_gone ();
   Lwt_main.run (Term.drop_client t.ctx Raw.cli_ip);
   Option.iter Term.TT.abort !the_flow;
   Memshim.retire ~within:shared mine;
@@ -4559,6 +4562,64 @@ let gate_latch () =
   check "gate_latch" (data_in && rst_in && answered && after = flows - 1)
     "one client, its share of a 10-client gate (%d KB): %d of %d handshakes completed, %d connections open, holding %d KB of the share (%d frames dropped meanwhile); then a SOCKS greeting: admitted %b, answered %b; a reset: admitted %b, connections %d -> %d"
     (mine.limit / 1024) made n flows (held / 1024) dropped_open data_in answered rst_in flows after
+
+(* A client that goes must not take the guard channel with it. Gate.retire
+   cancelled the threads of a departed client's frames; a cancelled thread
+   that was inside Channel.send_with, writing a cell while the uplink's
+   transmit side was busy with another frame's, failed the write, and
+   send_with's handler then closed the guard channel and every circuit of
+   every client on it. (A frame no longer reaches Tor.Client once the
+   handshake is done: gate_latch; but any cancel does, as Lwt.pick and
+   with_deadline do on a client's connection.) Here: a connect run in a
+   frame thread of a client's gate, the guard link's writes held up behind
+   another frame, the client retired; then a RESOLVE whose client sends
+   its FIN while the RESOLVE's circuit is being built behind the held link. *)
+let retire_inflight () =
+  let held_link () =
+    let flow, r = Mock.mk_link () in
+    let tx = Lwt_mutex.create () in
+    let flow = { flow with T.Io.write = (fun s -> Lwt_mutex.with_lock tx (fun () -> flow.T.Io.write s)) } in
+    let chan = Compat.mk_chan flow in
+    (r, tx, chan, Compat.mk_client ~chan ())
+  in
+  (* a connect in a client's frame thread on the client's circuit (its
+     BEGIN written in that thread), then the client goes *)
+  let _, tx, chan, tor = held_link () in
+  let shared = Memshim.gate (Memshim.client_inflight_budget (88 lsl 20)) in
+  let mine = Memshim.gate (Memshim.share shared 1) in
+  let first = Lwt_main.run (outcome (T.Client.connect tor ~owner:"a#1" ~isolation:"a#1/443" ~host:"example.com" ~port:443 ())) in
+  if first <> "ok" then failwith ("first connect: " ^ first);
+  Lwt_main.run (Lwt_mutex.lock tx) (* another frame is writing *);
+  let result = ref "running" in
+  ignore (Memshim.dispatch ~within:shared mine 1514 (fun () ->
+    let* o = outcome (T.Client.connect tor ~owner:"a#1" ~isolation:"a#1/443" ~host:"example.com" ~port:443 ()) in
+    result := o;
+    Lwt.return_unit));
+  Raw.settle 0.1;
+  let writing = Lwt_mutex.is_locked chan.T.Channel.wlock in
+  Memshim.retire ~within:shared mine;
+  Raw.settle 0.1;
+  Lwt_mutex.unlock tx;
+  Raw.settle 0.5;
+  let open_a = chan.T.Channel.closed = None and closed_a = Option.value ~default:"-" chan.T.Channel.closed in
+  let other = Lwt_main.run (outcome (T.Client.connect tor ~owner:"b#1" ~isolation:"b#1/443" ~host:"example.org" ~port:443 ())) in
+  (* a RESOLVE whose client sends its FIN while the link is held *)
+  let r, tx, chan, tor = held_link () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  (* one answered first, so that the next goes on the same circuit *)
+  r.on_resolve <- (fun ~circ:_ ~name:_ -> `Resolved (Mock.rr 4 (v4b "93.184.215.14") 60));
+  ignore (socks_raw ~secs:0. t ~sport:47099 [ hello_no_auth; (socks_req 0xF0 3 "held.example", 10) ]);
+  r.on_resolve <- (fun ~circ:_ ~name:_ -> `Silent);
+  Lwt_main.run (Lwt_mutex.lock tx);
+  let side = socks_raw ~secs:0. ~close:true t ~sport:47100 [ hello_no_auth; (socks_req 0xF0 3 "held.example", 0) ] in
+  Raw.settle 0.2;
+  Lwt_mutex.unlock tx;
+  Raw.settle 0.5;
+  let open_b = chan.T.Channel.closed = None in
+  check "retire_inflight" (writing && open_a && other = "ok" && open_b)
+    "a connect in a client's frame thread writing a cell behind another frame's (%b), the client retired: guard channel open %b (closed: %s), the connect: %s, another client's connect then: %s; a RESOLVE whose client sent its FIN while its circuit waited on the link (%s): guard channel open %b (closed: %s)"
+    writing open_a closed_a !result other (show_side side) open_b
+    (Option.value ~default:"-" chan.T.Channel.closed)
 
 (* The level must not latch on OCaml's kept pools: [used] (malloc's count)
    stays at 92% of the arena after a burst while the OCaml heap falls to
@@ -4926,7 +4987,7 @@ let tests =
     (* the merged branches together (2026-12-17) *)
     ("watch_kept", 1., watch_kept); ("resolve_gone", 20., resolve_gone); ("pow_memory", 1., pow_memory);
     (* the open issues of the memory budget's review, on the merged branches (2026-12-17) *)
-    ("gate_latch", 1., gate_latch) ]
+    ("gate_latch", 1., gate_latch); ("retire_inflight", 1., retire_inflight) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

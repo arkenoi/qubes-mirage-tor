@@ -110,24 +110,34 @@ let send_with t mk =
         t.watched <- true;
         Lwt.async (fun () -> watch t)
       end;
+      (* A writer cancelled (its client's connection went, a deadline, a
+         Lwt.pick) gives up only while it waits for the lock: once it has
+         the lock its cell goes whole, or the link has failed. A write
+         cancelled half way used to fail as if the link had, and close the
+         channel with every circuit of every client on it (regress
+         retire_inflight). *)
       Lwt_mutex.with_lock t.wlock (fun () ->
-          match t.closed with
-          | Some r -> Lwt.fail (Closed r) (* closed while we waited for the lock *)
-          | None ->
-              let c = mk () in
-              let stalled, u = Lwt.wait () in
-              t.writes <- t.writes + 1;
-              t.writing <- Some u;
-              Lwt.catch
-                (fun () ->
-                  let* () = Lwt.pick [ t.flow.write (Cell.encode ~circid_len:4 c); stalled ] in
-                  t.writing <- None;
-                  Lwt.return_unit)
-                (fun e ->
-                  t.writing <- None;
-                  let why = match e with Io.Timeout -> "write stalled" | e -> Printexc.to_string e in
-                  close t why;
-                  Lwt.fail (Closed why)))
+          Lwt.no_cancel
+            (match t.closed with
+             | Some r -> Lwt.fail (Closed r) (* closed while we waited for the lock *)
+             | None ->
+                 let c = mk () in
+                 let stalled, u = Lwt.wait () in
+                 t.writes <- t.writes + 1;
+                 t.writing <- Some u;
+                 Lwt.catch
+                   (fun () ->
+                     let* () = Lwt.pick [ t.flow.write (Cell.encode ~circid_len:4 c); stalled ] in
+                     t.writing <- None;
+                     Lwt.return_unit)
+                   (fun e ->
+                     t.writing <- None;
+                     match e with
+                     | Lwt.Canceled -> Lwt.fail e (* not the link's doing: the channel stays *)
+                     | e ->
+                         let why = match e with Io.Timeout -> "write stalled" | e -> Printexc.to_string e in
+                         close t why;
+                         Lwt.fail (Closed why))))
 
 let send t c = send_with t (fun () -> c)
 

@@ -169,8 +169,9 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
              t.clients <- Ipaddr.V4.Map.remove ip t.clients;
              Lwt.async (fun () -> Term.drop_client t.ctx ip)
            end;
-           (* its writes end, and its frames' threads give their share of
-              the shared gate back, now *)
+           (* its writes end (send_ipv4), and its frames' threads give
+              their share of the shared gate back now; they are not
+              cancelled (Gate.retire) *)
            if Lwt.is_sleeping gone_p then Lwt.wakeup_later gone_u ();
            Tor.Membudget.Gate.retire ~within:t.client_gate client.gate;
            reshare t;
@@ -219,7 +220,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
               | `IPv4 -> ipv4_input t client payload
               | `IPv6 -> Lwt.return_unit))
         (function
-          | Lwt.Canceled -> Lwt.return_unit (* the client is gone (Gate.retire) *)
+          | Lwt.Canceled -> Lwt.return_unit
           | e -> Log.warn (fun f -> f "%s: frame: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
     in
     listener :=
