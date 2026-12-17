@@ -107,6 +107,13 @@ type t = {
   mutable refresh_failures : int;
   mutable md_failures : int; (* consecutive rounds that left too few microdescriptors *)
   mutable md_retry_at : float;
+  (* the guard's own microdescriptor while it is missing (guard_md_round):
+     sources asked, rounds that ended without it, when the janitor starts
+     the next round, and the next source in gmd_cycle *)
+  mutable gmd_asked : int;
+  mutable gmd_rounds : int;
+  mutable gmd_next : float;
+  mutable gmd_pos : int;
   (* onion services: descriptors by owner and service key; joined
      rendezvous circuits by isolation key and service (circuit, first used
      at, owner), every one tracked until destroyed; setups under way *)
@@ -489,17 +496,25 @@ let guard_ed t =
 
 let default_connect net ~addr ~port ~rsa_id ~ed_id = Channel.connect net ~addr ~port ~rsa_id ?ed_id ()
 
-(* The guard channel always checks the guard's Ed25519 identity: without
-   it, no channel is opened (the microdescriptor is fetched from another
-   source first, see ensure_mds). Failures are counted: three in a row
-   make the guard unreachable (ready, check_guard). *)
-let guard_channel t =
+(* The guard channel checks the guard's Ed25519 identity from its
+   microdescriptor. Without one, it is opened only for directory requests
+   ([dir]), as C tor uses a guard as a directory guard before it has the
+   guard's descriptor (entrynodes.c: need_descriptor only for
+   GUARD_USAGE_TRAFFIC): checked by RSA identity, as a fallback's link,
+   so that the guard can serve its own microdescriptor. Such a link is
+   kept once the microdescriptor is known only if the Ed25519 identity
+   its CERTS cell proved is the one the microdescriptor names; any other
+   is closed, and the next one demands it. Failures are counted: three
+   in a row make the guard unreachable (ready, check_guard). *)
+let guard_channel ?(dir = false) t =
   Lwt_mutex.with_lock t.chan_lock (fun () ->
       let g = t.guard in
-      match guard_ed t with
-      | None -> Lwt.fail_with "guard: its microdescriptor is not known yet"
-      | Some ed -> (
-          let matches (c : Channel.t) = Crypto.ct_equal c.ident.rsa_id g.rsa_id && Crypto.ct_equal c.ident.ed_id ed in
+      let ed = guard_ed t in
+      if ed = None && not dir then Lwt.fail_with "guard: its microdescriptor is not known yet"
+      else
+          let matches (c : Channel.t) =
+            Crypto.ct_equal c.ident.rsa_id g.rsa_id && match ed with Some e -> Crypto.ct_equal c.ident.ed_id e | None -> true
+          in
           match t.guard_chan with
           | Some c when Channel.alive c && matches c ->
               t.guard_failures <- 0;
@@ -508,7 +523,8 @@ let guard_channel t =
           | old -> (
               (match old with Some c when Channel.alive c -> Channel.close c "guard changed or identity mismatch" | _ -> ());
               t.guard_chan <- None;
-              let* r = t.connect_channel ~addr:g.ip ~port:g.or_port ~rsa_id:g.rsa_id ~ed_id:(Some ed) in
+              if ed = None then Log.debug (fun m -> m "guard %s: a directory link by RSA identity (no microdescriptor yet)" g.nickname);
+              let* r = t.connect_channel ~addr:g.ip ~port:g.or_port ~rsa_id:g.rsa_id ~ed_id:ed in
               match r with
               | Ok c ->
                   t.guard_chan <- Some c;
@@ -519,22 +535,19 @@ let guard_channel t =
               | Error e ->
                   t.guard_failures <- t.guard_failures + 1;
                   if t.guard_down_since = 0. then t.guard_down_since <- t.net.now ();
-                  Lwt.fail_with ("guard: " ^ e))))
+                  Lwt.fail_with ("guard: " ^ e)))
 
 (* A one-hop dir circuit through our guard (CREATE_FAST: the TLS link
    already authenticated the guard). *)
 let with_dir_circ t f =
-  let* ch = guard_channel t in
+  let* ch = guard_channel ~dir:true t in
   let* circ = Circuit.create_fast t.net ch in
   Lwt.finalize (fun () -> f circ) (fun () -> Circuit.destroy circ)
 
-(* A one-hop dir circuit through a random fallback directory (RSA identity
-   only: the fallback list carries no Ed25519 identities). *)
-let with_fallback_circ ?(connect = default_connect) net f =
-  let fallbacks = Array.of_list Dirs_data.fallbacks in
-  let ip, port, id = fallbacks.(Wire.random_int (Array.length fallbacks)) in
-  Log.info (fun m -> m "directory: fallback %s:%d" ip port);
-  let* ch = connect net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) ~ed_id:None in
+(* A one-hop dir circuit to [addr:port] with these identities ([ed_id]
+   None: RSA only), on a link of its own, closed after [f]. *)
+let with_source_circ ?(connect = default_connect) net ~addr ~port ~rsa_id ~ed_id f =
+  let* ch = connect net ~addr ~port ~rsa_id ~ed_id in
   match ch with
   | Error e -> Lwt.fail_with e
   | Ok ch ->
@@ -544,15 +557,28 @@ let with_fallback_circ ?(connect = default_connect) net f =
           Lwt.finalize (fun () -> f circ) (fun () -> Circuit.destroy circ))
         (fun () -> Channel.close ch "done"; Lwt.return_unit)
 
+(* A random fallback directory, none of [avoid] (ip, port) while others are left *)
+let pick_fallback ?(avoid = []) () =
+  let fresh = List.filter (fun (ip, port, _) -> not (List.mem (ip, port) avoid)) Dirs_data.fallbacks in
+  let a = Array.of_list (if fresh = [] then Dirs_data.fallbacks else fresh) in
+  a.(Wire.random_int (Array.length a))
+
+(* A one-hop dir circuit through a random fallback directory (RSA identity
+   only: the fallback list carries no Ed25519 identities). *)
+let with_fallback_circ ?connect ?avoid net f =
+  let ip, port, id = pick_fallback ?avoid () in
+  Log.info (fun m -> m "directory: fallback %s:%d" ip port);
+  with_source_circ ?connect net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) ~ed_id:None f
+
 (* ---------- Directory ---------- *)
 
 (* Fetch the microdescriptors with these digests into [tbl]. Only ones whose
    digest was asked for, i.e. listed by a verified consensus, are kept. *)
-let fetch_mds_into tbl circ digests =
+let fetch_mds_into ?deadline tbl circ digests =
   if digests = [] then Lwt.return_unit
   else
     let path = "/tor/micro/d/" ^ String.concat "-" (List.map Wire.b64_encode_nopad digests) in
-    let* body = http_get ~max:max_md_batch circ path in
+    let* body = http_get ?deadline ~max:max_md_batch circ path in
     let asked = Hashtbl.create (List.length digests) in
     List.iter (fun d -> Hashtbl.replace asked d ()) digests;
     (* a piece is parsed only if its digest is one we asked for *)
@@ -761,18 +787,122 @@ let resolve_guard c ~pinned ~current =
 
 let pin_of guard_id = Option.map (fun s -> match valid_pin s with Some fp -> Ok fp | None -> Error s) guard_id
 
+(* ---------- The guard's own microdescriptor ---------- *)
+
+(* No circuit is built before the guard's microdescriptor is held (ready:
+   a traffic circuit needs its ntor key, as C tor needs a guard's
+   descriptor for GUARD_USAGE_TRAFFIC), so while it is missing it is asked
+   for first, from one source after another, as C tor retries a missing
+   descriptor at other directory sources: the guard itself (a directory
+   link, see guard_channel), random fallback directories, a directory
+   cache whose microdescriptor we hold (its Ed25519 identity checked), and
+   an authority. Sources other than the guard get it inside a batch of
+   others, so they cannot tell which relay is our guard (RD7). A round
+   asks at most [gmd_per_round] sources, one at a time, and starts none
+   after [gmd_round_time] s; each request has [gmd_deadline] s for its
+   reply. Create runs a round at once; the janitor runs the next one 30 s,
+   1, 2 and 4 minutes after a round that did not bring it, then every 5
+   minutes for as long as it is missing (never given up). *)
+let gmd_per_round = 3
+let gmd_round_time = 120.
+let gmd_deadline = 60.
+let gmd_cycle = [| `Guard; `Fallback; `Cache; `Fallback; `Authority; `Fallback |]
+let gmd_delay rounds = Float.min 300. (30. *. (2. ** float_of_int (max 0 (rounds - 1))))
+
+(* The status while it is missing: our own words only (no error text from
+   a source), as the status line goes to dom0 *)
+let guard_md_wait t =
+  if t.gmd_rounds = 0 then "waiting for the guard's microdescriptor"
+  else
+    Printf.sprintf "waiting for the guard's microdescriptor (%d sources asked, none sent it; next round in %.0f s)" t.gmd_asked
+      (Float.max 0. (t.gmd_next -. t.net.now ()))
+
+(* One source's request, as a name for the log and a thunk; [avoid]: the
+   fallbacks asked in this round *)
+let guard_md_source t ~avoid src =
+  let d = t.guard.md_digest in
+  let into circ ds = fetch_mds_into ~deadline:gmd_deadline t.mds circ ds in
+  let batch () = batch_with d (Array.fold_left (fun acc (r : Netdoc.relay) -> if usable r then r.md_digest :: acc else acc) [] t.consensus.relays) in
+  let connect _ = t.connect_channel in
+  let fallback () =
+    let ip, port, id = pick_fallback ~avoid:!avoid () in
+    (* bound: gmd_per_round entries, one round's *)
+    avoid := (ip, port) :: !avoid;
+    ( Printf.sprintf "fallback %s:%d" ip port,
+      fun () -> with_source_circ ~connect t.net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) ~ed_id:None (fun circ -> into circ (batch ())) )
+  in
+  match src with
+  | `Guard -> ("the guard", fun () -> with_dir_circ t (fun circ -> into circ [ d ]))
+  | `Cache -> (
+      let cache_ok (r : Netdoc.relay) = Netdoc.has_flag r "V2Dir" && relay_ed t r <> None in
+      match pick t.consensus `Middle ~exclude:[ not_ t.guard; (fun r -> not (cache_ok r)) ] with
+      | Some r ->
+          ( "directory cache " ^ r.nickname,
+            fun () -> with_source_circ ~connect t.net ~addr:r.ip ~port:r.or_port ~rsa_id:r.rsa_id ~ed_id:(relay_ed t r) (fun circ -> into circ (batch ())) )
+      | None -> fallback ())
+  | `Authority ->
+      let auths = Array.of_list Dirs_data.authorities in
+      let name, _, ip, port, id = auths.(Wire.random_int (Array.length auths)) in
+      ( "authority " ^ name,
+        fun () -> with_source_circ ~connect t.net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) ~ed_id:None (fun circ -> into circ (batch ())) )
+  | `Fallback -> fallback ()
+
+(* One round (see above). [skip_guard]: the guard was just asked. The
+   guard is not asked while it is unreachable either. *)
+let guard_md_round ?(skip_guard = false) t =
+  let d = t.guard.md_digest in
+  let start = t.net.now () and avoid = ref [] in
+  let rec go n =
+    if Hashtbl.mem t.mds d || n >= gmd_per_round || t.net.now () -. start > gmd_round_time then Lwt.return_unit
+    else begin
+      let src = gmd_cycle.(t.gmd_pos mod Array.length gmd_cycle) in
+      t.gmd_pos <- (t.gmd_pos + 1) mod Array.length gmd_cycle;
+      if src = `Guard && (skip_guard || t.guard_failures >= guard_down_after) then go n
+      else begin
+        let name, run = guard_md_source t ~avoid src in
+        t.gmd_asked <- t.gmd_asked + 1;
+        let* () = Lwt.catch run (fun e -> Log.info (fun m -> m "the guard's microdescriptor from %s: %s" name (Printexc.to_string e)); Lwt.return_unit) in
+        if Hashtbl.mem t.mds d then Log.info (fun m -> m "the guard's microdescriptor: from %s" name)
+        else Log.info (fun m -> m "the guard's microdescriptor: not from %s" name);
+        go (n + 1)
+      end
+    end
+  in
+  let* () = go 0 in
+  if Hashtbl.mem t.mds d then begin
+    t.gmd_asked <- 0;
+    t.gmd_rounds <- 0;
+    t.gmd_next <- 0.
+  end
+  else begin
+    t.gmd_rounds <- t.gmd_rounds + 1;
+    t.gmd_next <- t.net.now () +. gmd_delay t.gmd_rounds;
+    Log.warn (fun m -> m "the guard's microdescriptor: %d sources asked, none sent it; asking again in %.0f s" t.gmd_asked (gmd_delay t.gmd_rounds))
+  end;
+  t.paths <- path_fraction t;
+  Lwt.return_unit
+
 let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = default_connect) net =
   let pinned = pin_of guard_id in
   let* cached, certs = load_cached net cache in
   (* At bootstrap the guard's microdescriptor comes from the fallback, so
      the first guard channel already checks its Ed25519 identity; it is
      asked for inside a batch of others, so the fallback cannot tell which
-     relay is our guard (RD7). *)
+     relay is our guard (RD7). A fallback that does not send it does not
+     fail the bootstrap (the consensus is not fetched again for it): the
+     guard is asked next (update_mds, through a directory link, see
+     guard_channel), then other sources (guard_md_round). *)
   let guard_md (c : Netdoc.consensus) circ =
     let g, problem = resolve_guard c ~pinned ~current:None in
     let tbl = Hashtbl.create 512 in
     let pool = Array.fold_left (fun acc (r : Netdoc.relay) -> if usable r then r.md_digest :: acc else acc) [] c.relays in
-    let* () = if problem = None then fetch_mds_into tbl circ (batch_with g.md_digest pool) else Lwt.return_unit in
+    let* () =
+      if problem = None then
+        Lwt.catch
+          (fun () -> fetch_mds_into ~deadline:gmd_deadline tbl circ (batch_with g.md_digest pool))
+          (fun e -> Log.info (fun m -> m "the fallback's microdescriptor batch failed: %s" (Printexc.to_string e)); Lwt.return_unit)
+      else Lwt.return_unit
+    in
     if problem = None then
       Log.debug (fun m -> m "guard %s's microdescriptor %s: %s" g.nickname (Wire.b64_encode_nopad g.md_digest)
         (if Hashtbl.mem tbl g.md_digest then "received" else "NOT in the reply"));
@@ -782,15 +912,12 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
     match cached with
     | Some c ->
         Log.info (fun m -> m "using cached consensus");
-        (* the guard's microdescriptor from a fallback, inside a batch, as
-           at bootstrap: no guard channel opens without its Ed25519 identity *)
-        let* x =
-          Lwt.catch (fun () -> with_fallback_circ ~connect net (fun circ -> guard_md c circ))
-            (fun e ->
-              Log.debug (fun m -> m "the guard's microdescriptor from a fallback: %s" (Printexc.to_string e));
-              let g, problem = resolve_guard c ~pinned ~current:None in Lwt.return (g, problem, Hashtbl.create 1))
-        in
-        Lwt.return (c, certs, x)
+        (* every microdescriptor from the guard, its own first, as C tor
+           does with a cached consensus (update_mds below); no fallback is
+           needed (one that did not answer used to leave the guard's
+           microdescriptor missing, without a word) *)
+        let g, problem = resolve_guard c ~pinned ~current:None in
+        Lwt.return (c, certs, (g, problem, Hashtbl.create 512))
     | None -> bootstrap_dir ~connect net ~cache ~certs ~extra:guard_md 5
   in
   (match blocked with
@@ -804,11 +931,21 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       building = 0; waiting = 0; open_streams = 0; client_streams = Hashtbl.create 7; client_waiting = Hashtbl.create 7;
       client_building = Hashtbl.create 7; attached = (fun () -> []);
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
-      md_failures = 0; md_retry_at = 0.; hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
+      md_failures = 0; md_retry_at = 0.; gmd_asked = 0; gmd_rounds = 0; gmd_next = 0.; gmd_pos = 0;
+      hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
       pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
+  (* the guard did not send its own microdescriptor, or did not answer:
+     other sources at once (not the guard again), and if one sends it
+     while the guard answers, the rest from the guard *)
+  let* () =
+    if blocked = None && md_of t t.guard = None then
+      let* () = guard_md_round ~skip_guard:true t in
+      if md_of t t.guard <> None && t.guard_failures = 0 && t.paths < paths_needed t then update_mds t else Lwt.return_unit
+    else Lwt.return_unit
+  in
   Lwt.return t
 
 let guard_fingerprint t = Wire.hex t.guard.rsa_id
@@ -842,7 +979,7 @@ let ready t =
       else if t.offline then Error "network down (no relay answers, not even a fallback directory)"
       else if t.guard_failures >= guard_down_after then
         Error (Printf.sprintf "guard unreachable (%d connections in a row failed)" t.guard_failures)
-      else if md_of t t.guard = None then Error "waiting for the guard's microdescriptor"
+      else if md_of t t.guard = None then Error (guard_md_wait t)
       else if t.paths < paths_needed t then
         Error (Printf.sprintf "not enough directory information (%.0f%% of paths)" (100. *. t.paths))
       else Ok ()
@@ -946,32 +1083,23 @@ let fetch_missing_elsewhere t missing =
             Lwt.return_unit))
     (batches [] missing)
 
-(* The guard's own microdescriptor, when it is missing: from the guard
-   itself if we know its Ed25519 identity, else from a fallback, inside a
-   batch of others. *)
-let fetch_guard_md t =
-  let d = t.guard.md_digest in
-  if guard_ed t <> None then with_dir_circ t (fun circ -> fetch_mds_into t.mds circ [ d ])
-  else
-    let pool = Array.fold_left (fun acc (r : Netdoc.relay) -> if usable r then r.md_digest :: acc else acc) [] t.consensus.relays in
-    with_fallback_circ ~connect:(fun _ -> t.connect_channel) t.net (fun circ -> fetch_mds_into t.mds circ (batch_with d pool))
-
-(* The janitor's step: while microdescriptors are missing, fetch them (the
-   guard's own first), every minute while that brings new ones, else after
+(* The janitor's step: the guard's own microdescriptor first while it is
+   missing (guard_md_round, on its own schedule); then, while others are
+   missing, fetch them every minute while that brings new ones, else after
    1, 2, 4 ... up to 30 minutes. *)
 let ensure_mds t =
-  if t.blocked <> None || t.net.now () < t.md_retry_at then Lwt.return_unit
+  if t.blocked <> None then Lwt.return_unit
   else
+    let* () = if md_of t t.guard = None && t.net.now () >= t.gmd_next then guard_md_round t else Lwt.return_unit in
+    if md_of t t.guard = None || t.net.now () < t.md_retry_at then Lwt.return_unit
+    else
     let missing = missing_mds t (wanted_mds t) in
     if missing = [] then (t.md_failures <- 0; Lwt.return_unit)
     else begin
       let before = List.length missing in
       let* () =
         Lwt.catch
-          (fun () ->
-            if md_of t t.guard = None then fetch_guard_md t
-            else if ready t = Ok () then fetch_missing_elsewhere t missing
-            else update_mds t)
+          (fun () -> if ready t = Ok () then fetch_missing_elsewhere t missing else update_mds t)
           (fun e -> Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e)); Lwt.return_unit)
       in
       t.paths <- path_fraction t;
@@ -1000,6 +1128,9 @@ let switch_guard ?(retire = false) t (g : Netdoc.relay) ~chan =
       t.guard <- g;
       t.guard_chan <- chan;
       t.guard_ed <- relay_ed t g;
+      t.gmd_asked <- 0;
+      t.gmd_rounds <- 0;
+      t.gmd_next <- 0.;
       t.guard_failures <- 0;
       t.guard_down_since <- 0.;
       if not (List.mem g.rsa_id t.tried_guards) then t.tried_guards <- g.rsa_id :: t.tried_guards;

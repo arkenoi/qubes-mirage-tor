@@ -639,6 +639,123 @@ let md_withheld () =
     (String.sub st0 0 (min 40 (String.length st0))) have
 
 
+(* The guard's own microdescriptor, left out by the first sources asked
+   (the bootstrap's live failure: one fallback asked once, its failure
+   dropped, then a minute, 2, 4 ... up to 30 between single tries). The
+   janitor's step asks one source after another (the guard, fallbacks, a
+   directory cache, an authority) until one sends it; while none does,
+   the status says so, and a round comes 30 s, 1, 2, 4 minutes later, then
+   every 5 minutes, never given up. *)
+let guard_md_sources () =
+  let relays = Mock.relays ~guards:4 ~middles:20 () in
+  let g = relays.(0) in
+  let gd = g.md_digest in
+  let omit d = d = gd in
+  let flow, r = Mock.mk_link () in
+  (* the guard leaves its own out *)
+  r.serve <- (fun ~hop:_ p -> Mock.serve_mds ~withhold:omit p);
+  (* every other source: a link of its own; the first [honest_from - 1] leave it out too *)
+  let sources = ref 0 and honest_from = ref 2 in
+  let dial ~addr:_ ~port:_ ~rsa_id ~ed_id =
+    incr sources;
+    let n = !sources in
+    let flow, r = Mock.mk_link () in
+    r.serve <- (fun ~hop:_ p -> if n >= !honest_from then Mock.serve_mds p else Mock.serve_mds ~withhold:omit p);
+    let ed = match ed_id with Some e -> e | None -> T.Crypto.sha256 "a fallback" in
+    Lwt.return (Ok (Compat.mk_chan ~rsa_id ~ed_id:ed flow))
+  in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) ~relays ~connect:dial ~have:(fun x -> x.rsa_id <> g.rsa_id) () in
+  let st0 = T.Client.status t in
+  Lwt_main.run (T.Client.ensure_mds t);
+  let got = Hashtbl.mem t.mds gd and st1 = T.Client.status t and asked1 = !sources in
+  (* every source leaves it out now *)
+  Hashtbl.remove t.mds gd;
+  t.paths <- T.Client.path_fraction t;
+  honest_from := max_int;
+  let s0 = !sources in
+  Lwt_main.run (T.Client.ensure_mds t);
+  let st2 = T.Client.status t in
+  (* the janitor, every minute for 20 minutes *)
+  let rounds = ref 1 in
+  let rec janitor n =
+    if n = 0 then Lwt.return_unit
+    else
+      let* () = wait 60. in
+      let before = !sources in
+      let* () = T.Client.ensure_mds t in
+      if !sources <> before then incr rounds;
+      janitor (n - 1)
+  in
+  Lwt_main.run (janitor 20);
+  let asked20 = !sources - s0 and st3 = T.Client.status t in
+  (* the sources serve it again: within the next round *)
+  honest_from := !sources + 1;
+  let rec until n = if n = 0 || Hashtbl.mem t.mds gd then Lwt.return n else let* () = wait 60. in let* () = T.Client.ensure_mds t in until (n - 1) in
+  let left = Lwt_main.run (until 6) in
+  let st4 = T.Client.status t in
+  let short s = String.sub s 0 (min 110 (String.length s)) in
+  check "guard_md_sources"
+    (got && String.starts_with ~prefix:"ready" st1
+    && contains st2 "waiting for the guard's microdescriptor (3 sources asked, none sent it; next round in 30 s)"
+    && !rounds >= 6 && !rounds <= 8 && asked20 <= 3 * 8 && contains st3 "none sent it"
+    && Hashtbl.mem t.mds gd && String.starts_with ~prefix:"ready" st4)
+    "status before: %S; the guard and the first other source leave it out: after one janitor step held %b (%d other sources connected), status %S; every source leaves it out: %S; 20 minutes of janitor steps: %d rounds, %d sources connected, %S; served again: held after %d min, %S"
+    (short st0) got asked1 (short st1) (short st2) !rounds asked20 (short st3) (6 - left) (short st4)
+
+(* C tor uses its guard as a directory guard before it has the guard's
+   descriptor (entrynodes.c: need_descriptor only for traffic). Here too:
+   with no microdescriptor for the guard, the guard link opens by RSA
+   identity for directory requests, and every microdescriptor (the
+   guard's first) comes through it. A circuit then uses that link only if
+   the Ed25519 identity it proved is the microdescriptor's; an impostor
+   with the guard's RSA key and another Ed25519 key may serve documents
+   (checked against the consensus), but carries no circuit. *)
+let guard_dir_link () =
+  let relays = Mock.relays ~middles:20 () in
+  let g = relays.(0) in
+  let ged = Option.get (Mock.md_of_relay g).ed_id in
+  let proves = ref ged and links = ref [] and asked = ref [] in
+  let dial ~addr ~port:_ ~rsa_id ~ed_id =
+    if Ipaddr.V4.compare addr g.ip <> 0 then Lwt.return (Error "only the guard answers in this test")
+    else begin
+      (* bound: a few links in one check *)
+      asked := ed_id :: !asked;
+      match ed_id with
+      | Some e when not (T.Crypto.ct_equal e !proves) -> Lwt.return (Error "Ed25519 identity mismatch")
+      | _ ->
+          let flow, r = Mock.mk_link () in
+          r.serve <- (fun ~hop:_ p -> Mock.serve_mds p);
+          let c = Compat.mk_chan ~rsa_id ~ed_id:!proves flow in
+          (* bound: as [asked] *)
+          links := c :: !links;
+          Lwt.return (Ok c)
+    end
+  in
+  let all_held t = Array.for_all (fun (x : T.Netdoc.relay) -> Hashtbl.mem t.T.Client.mds x.md_digest) relays in
+  (* the real guard *)
+  let t = Compat.mk_client ~relays ~connect:dial ~have:(fun _ -> false) () in
+  Lwt_main.run (T.Client.update_mds t);
+  let held_a = all_held t and st_a = T.Client.status t in
+  let r_a = Lwt_main.run (outcome (connect t)) in
+  let links_a = List.length !links and asked_a = List.rev !asked in
+  (* an impostor *)
+  proves := T.Crypto.sha256 "impostor";
+  links := [];
+  asked := [];
+  let t = Compat.mk_client ~relays ~connect:dial ~have:(fun _ -> false) () in
+  Lwt_main.run (T.Client.update_mds t);
+  let held_b = all_held t in
+  let r_b = Lwt_main.run (outcome (connect t)) in
+  let first_closed = match !links with [ c ] -> not (T.Channel.alive c) | _ -> false in
+  let asked_b = List.rev !asked in
+  let show l = String.concat "," (List.map (function None -> "RSA only" | Some e -> if T.Crypto.ct_equal e ged then "its Ed25519" else "other") l) in
+  check "guard_dir_link"
+    (held_a && String.starts_with ~prefix:"ready" st_a && r_a = "ok" && links_a = 1 && asked_a = [ None ]
+    && held_b && r_b <> "ok" && first_closed && t.guard_chan = None
+    && (match asked_b with None :: (_ :: _ as rest) -> List.for_all (( = ) (Some ged)) rest | _ -> false))
+    "no microdescriptor for the guard: all fetched through it %b, status %S, a connect %s over %d link(s) (asked: %s); an impostor with another Ed25519 key: all fetched %b, a connect %s, its link closed %b (asked: %s)"
+    held_a (String.sub st_a 0 (min 40 (String.length st_a))) r_a links_a (show asked_a) held_b r_b first_closed (show asked_b)
+
 (* RT10/RTV1 at the table: with every slot taken by SOCKS handshakes that
    do not finish, a new connection still gets in. Each qube holds at most
    its share of the table, so two qubes fill it here. *)
@@ -5495,7 +5612,9 @@ let tests =
     ("half_open_three", 1., half_open_three); ("ack_flood", 1., ack_flood); ("tcp_keepalive", 50., tcp_keepalive);
     ("cwnd_rule", 1., cwnd_rule); ("stall_note", 10., stall_note);
     (* the review of the open issues' fixes (2026-12-17) *)
-    ("small_mss", 1., small_mss); ("stream_reserve", 1., stream_reserve) ]
+    ("small_mss", 1., small_mss); ("stream_reserve", 1., stream_reserve);
+    (* the guard's own microdescriptor at bootstrap (2026-12-17) *)
+    ("guard_md_sources", 100., guard_md_sources); ("guard_dir_link", 1., guard_dir_link) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
