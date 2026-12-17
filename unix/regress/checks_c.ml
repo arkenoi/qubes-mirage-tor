@@ -139,3 +139,78 @@ let synrcvd_rst () =
     Printf.sprintf
       "100 SYNs answered %d, then a reset each in SYN-RECEIVED: half-open %d, %d bytes of heap still held per connection (at most 256); segments sent to them in the 700 s after the resets (SYN-ACKs again, keep-alive probes): %d"
       answered half held after )
+
+(* LB14: connections Term has closed whose FIN the client never
+   acknowledges stay in the stack (FIN-WAIT-1, retransmitting about 85 s)
+   after Term has let go of them (untrack): counted nowhere, bounded only
+   by the client's SYN rate times that time. Here one client, admitted at
+   its own rate, sends a request to the SOCKS port that Term answers with
+   C tor's 501 page and a FIN, then never acknowledges anything, for
+   [secs] of the stack's time: the most such connections at any time.
+   Now, past [Term.max_lingering] (the half-open limit, scaled with the
+   arena alike) or a client's share of it, Term resets instead of closing;
+   another client's connection still gets its FIN. *)
+let closing_cap () =
+  let t = Raw.create () in
+  let secs = 120 in
+  let get = "GET / HTTP/1.0\r\n\r\n" in
+  let peak = ref 0 and opened = ref 0 and port = ref 40000 in
+  let lingering () = Raw.channels t - t.ctx.n_flows in
+  let t0 = Mock.now () in
+  let w0 = live_words () in
+  let peak_words = ref 0 in
+  for s = 1 to secs do
+    let ports = List.init 12 (fun _ -> incr port; !port) in
+    List.iter (fun sport -> Raw.seg t ~sport ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "") ports;
+    Raw.settle 0.01;
+    List.iter
+      (fun sport ->
+        match List.find_opt (fun (o : Raw.out) -> o.flags land Raw.syn <> 0) (Raw.outs t sport) with
+        | None -> ()
+        | Some o ->
+            incr opened;
+            Raw.seg t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ o.seq) ~flags:Raw.ack "";
+            Raw.seg t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ o.seq) ~flags:(Raw.ack lor Raw.psh) get)
+      ports;
+    (* the rest of this second of the stack's time *)
+    let until = t0 +. float_of_int s in
+    while Mock.now () < until do Raw.settle 0.005 done;
+    let l = lingering () in
+    if l > !peak then begin
+      peak := l;
+      (* what Raw recorded is not the stack's *)
+      Hashtbl.filter_map_inplace (fun _ l -> Some (List.filter (fun (o : Raw.out) -> o.flags land Raw.syn <> 0) l)) t.sent;
+      peak_words := max !peak_words (live_words () - w0)
+    end
+  done;
+  (* (measuring only) how long the last of them stay *)
+  (match Sys.getenv_opt "CLOSING_TAIL" with
+   | Some tail ->
+       let until = Mock.now () +. float_of_string tail in
+       let rec go last =
+         let l = lingering () in
+         if l <> last then Printf.printf "  %.0f s: %d lingering\n%!" (Mock.now () -. t0) l;
+         if l > 0 && Mock.now () < until then (Raw.settle 0.05; go l)
+       in
+       go (-1)
+   | None -> ());
+  let per = if !peak = 0 then 0 else !peak_words * (Sys.word_size / 8) / !peak in
+  let resets = List.length (List.filter (fun p -> Raw.any t p (fun o -> o.flags land Raw.rst <> 0)) (List.init (!port - 40000) (fun i -> 40001 + i))) in
+  (* another client, while the first one's are still there *)
+  let other = Raw.cli_ip |> fun _ -> Ipaddr.V4.of_string_exn "10.137.0.51" in
+  let sport = 39000 in
+  let fin =
+    if not (Raw.handshake ~cli:other t ~sport) then "no handshake"
+    else begin
+      Raw.seg ~cli:other t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t sport)) ~flags:(Raw.ack lor Raw.psh) get;
+      Raw.settle 0.2;
+      if Raw.any t sport (fun o -> o.flags land Raw.rst <> 0) then "reset"
+      else if Raw.any t sport (fun o -> o.flags land Raw.fin <> 0) then "FIN"
+      else "nothing"
+    end
+  in
+  let ok = !peak <= Term.max_lingering t.ctx && !opened >= 600 && fin = "FIN" in
+  ( ok,
+    Printf.sprintf
+      "%d connections over %d s from one client, each answered with the 501 page and a FIN it never acknowledges: at most %d lingering after Term let go of them (at most %d), about %d bytes of heap each at the peak; %d of them reset instead; another client's then: %s"
+      !opened secs !peak (Term.max_lingering t.ctx) per resets fin )
