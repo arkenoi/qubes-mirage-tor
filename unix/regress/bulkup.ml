@@ -2,14 +2,18 @@
    as the uplink does when a client uploads through Tor (a stack with the
    uplink's windows, Membudget.uplink_window at 96 MB). The link carries
    [rate] Mbit/s each way with a one-way delay of half the [rtt]; the relay
-   takes everything in order, offers 8 MB (scale 7), and acknowledges every
+   keeps what comes out of order, offers 8 MB (scale 7), and acknowledges every
    second segment, or 5 ms after an odd one (a delayed ACK). Printed: what
    the relay had acknowledged 0.25, 0.5, 1 and 2 s after the connection
-   was made (the ramp of slow start), and the rate over the rest. *)
+   was made (the ramp of slow start), and the rate over the rest. With
+   [loss] (MB), the first sending of the segment holding that offset is
+   lost, and the time until the relay has it is printed too (a fast
+   retransmission takes about a round trip; a retransmission timeout at
+   least 667 ms). *)
 
 open Lwt.Syntax
 
-let run ~rate ~rtt ~secs =
+let run ?loss ~rate ~rtt ~secs () =
   let d = rtt /. 2. and bps = rate *. 1e6 /. 8. in
   let term = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
   let tcp = Lwt_main.run (Term.connect_stack term) in
@@ -19,6 +23,9 @@ let run ~rate ~rtt ~secs =
   let relay_port = 9001 and isn = 5000l in
   let our_isn = ref 0l and our_port = ref 0 and scale = ref 0 in
   let rcv = ref 0 (* bytes the relay has in order *) and unacked_segs = ref 0 and ack_timer = ref false in
+  let loss_at = match loss with Some mb -> int_of_float (mb *. 1048576.) | None -> max_int in
+  let lost = ref None and recovered = ref None in
+  let ooo = Hashtbl.create 64 in
   let frame ~flags ?(opts = "") () =
     let hl = 20 + String.length opts in
     let seg = Cstruct.create hl in
@@ -48,9 +55,26 @@ let run ~rate ~rtt ~secs =
     Lwt.async loop;
     fun at seg -> Queue.push (at, seg) q; Lwt_condition.signal cond ()
   in
-  (* the relay's segments reach our stack a one-way delay later *)
-  let to_us_pipe = pipe (fun seg -> Lwt.async (fun () -> Term.TT.input tcp ~src:Raw.cli_ip ~dst:Raw.gw seg); Lwt.return_unit) in
-  let to_us seg = to_us_pipe (Unix.gettimeofday () +. d) seg in
+  (* the relay's segments reach our stack a one-way delay later, as the
+     uplink's netfront hands them over: what arrived since its last look,
+     every millisecond, one after another in one batch *)
+  let inbound = Queue.create () in
+  let rec ring () =
+    let* () = Lwt_unix.sleep 0.001 in
+    let now = Unix.gettimeofday () in
+    let rec batch () =
+      match Queue.peek_opt inbound with
+      | Some (at, seg) when at <= now ->
+          ignore (Queue.pop inbound);
+          Lwt.async (fun () -> Term.TT.input tcp ~src:Raw.cli_ip ~dst:Raw.gw seg);
+          batch ()
+      | _ -> ()
+    in
+    batch ();
+    ring ()
+  in
+  Lwt.async ring;
+  let to_us seg = Queue.push (Unix.gettimeofday () +. d, seg) inbound in
   let ack_now () = unacked_segs := 0; to_us (frame ~flags:Raw.ack ()) in
   let scale_of opts =
     let rec go i = if i + 2 >= String.length opts then 0 else match Char.code opts.[i] with
@@ -70,8 +94,16 @@ let run ~rate ~rtt ~secs =
     else begin
       let n = Cstruct.length seg - hl in
       let seq = Int32.to_int (Int32.sub (Cstruct.BE.get_uint32 seg 4) (Int32.succ !our_isn)) in
-      if n > 0 then begin
-        if seq = !rcv then rcv := !rcv + n;
+      if n > 0 && !lost = None && seq <= loss_at && loss_at < seq + n then lost := Some (Unix.gettimeofday ())
+      else if n > 0 then begin
+        (* in order, or kept for later, as a relay's stack does *)
+        if seq = !rcv then begin
+          rcv := !rcv + n;
+          let rec fill () = match Hashtbl.find_opt ooo !rcv with Some k -> Hashtbl.remove ooo !rcv; rcv := !rcv + k; fill () | None -> () in
+          fill ()
+        end
+        else if seq > !rcv then Hashtbl.replace ooo seq n;
+        (match !lost, !recovered with Some t0, None when !rcv > loss_at -> recovered := Some (Unix.gettimeofday () -. t0) | _ -> ());
         incr unacked_segs;
         if !unacked_segs >= 2 || seq <> !rcv - n then ack_now ()
         else if not !ack_timer then begin
@@ -109,7 +141,11 @@ let run ~rate ~rtt ~secs =
         Lwt.return (at, steady)
   in
   let at, steady = Lwt_main.run go in
-  Printf.printf "bulk upload: %.0f Mbit/s link, %.0f ms RTT, window %d KB: acknowledged %s; then %.1f Mbit/s\n%!" rate (rtt *. 1000.)
+  Printf.printf "bulk upload: %.0f Mbit/s link, %.0f ms RTT, window %d KB: acknowledged %s; then %.1f Mbit/s%s\n%!" rate (rtt *. 1000.)
     (window / 1024)
     (String.concat ", " (List.map2 (fun m b -> Printf.sprintf "%.2f MB at %.2f s" (float_of_int b /. 1048576.) m) marks at))
     (steady *. 8. /. 1e6)
+    (match loss, !recovered with
+     | None, _ -> ""
+     | Some mb, Some dt -> Printf.sprintf "; a segment lost at %.1f MB, the relay had it %.3f s later (%.2f MB acknowledged in all)" mb dt (float_of_int !rcv /. 1048576.)
+     | Some mb, None -> Printf.sprintf "; a segment lost at %.1f MB, not recovered (%.2f MB acknowledged in all)" mb (float_of_int !rcv /. 1048576.))

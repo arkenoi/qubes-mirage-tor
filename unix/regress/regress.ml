@@ -4923,10 +4923,28 @@ let cwnd_rule () =
   in
   let f0, still = run 46700 ~step:0 in
   let f1, divided = run 46701 ~step:1 in
+  (* true duplicates (the same window): fast recovery, whose inflation
+     (an MSS per duplicate, RFC 5681 3.2) is bounded by the flight at its
+     start, as many duplicates as an honest peer can send for it *)
+  let dups p =
+    Raw.seg t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180\001\003\003\014" "";
+    Raw.settle 0.05;
+    let isn = Raw.isn t p in
+    Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req80;
+    Raw.settle 0.3;
+    let first = Int32.to_int (Int32.sub (top_of t isn p) (Int32.succ isn)) in
+    for i = 1 to 2000 do
+      Raw.seg t ~sport:p ~seq:cseq80 ~ack:(Int32.succ isn) ~flags:Raw.ack ~win:65535 "";
+      if i mod 100 = 0 then Raw.settle 0.002
+    done;
+    Raw.settle 0.5;
+    (first, Int32.to_int (Int32.sub (top_of t isn p) (Int32.succ isn)))
+  in
+  let f2, duplicated = dups 46702 in
   let mss = 1460 in
-  check "cwnd_rule" (still <= f0 && divided <= f1 + (2 * mss))
-    "tx cap lifted; first flight %d bytes; 2000 ACKs acknowledging nothing, the window changed by one unit each: %d bytes in flight then (at most the first flight); first flight %d bytes, 2000 ACKs each acknowledging one byte more: %d bytes in flight then (at most the first flight and 2 MSS)"
-    f0 still f1 divided
+  check "cwnd_rule" (still <= f0 && divided <= f1 + (2 * mss) && duplicated <= (2 * f2) + (4 * mss))
+    "tx cap lifted; first flight %d bytes; 2000 ACKs acknowledging nothing, the window changed by one unit each: %d bytes in flight then (at most the first flight); first flight %d bytes, 2000 ACKs each acknowledging one byte more: %d bytes in flight then (at most the first flight and 2 MSS); first flight %d bytes, 2000 duplicate ACKs: %d bytes in flight then (at most twice the first flight and 4 MSS)"
+    f0 still f1 divided f2 duplicated
 
 (* For the next unexplained stall (one download in 84 under QEMU stopped
    right after a consensus refresh answered 304): a stream that has had no
@@ -5187,7 +5205,9 @@ let bulk args =
       let window = match int_of_string wkb with 0 -> Memshim.uplink_window (88 lsl 20) | k -> k * 1024 in
       let loss = match rest with [ l ] -> Some (float_of_string l) | _ -> None in
       bulk_uplink ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~window ~secs:(float_of_string secs) ~loss
-  | [ "upload"; rate; rtt; secs ] -> Bulkup.run ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~secs:(float_of_string secs)
+  | "upload" :: rate :: rtt :: secs :: rest ->
+      let loss = match rest with [ l ] -> Some (float_of_string l) | _ -> None in
+      Bulkup.run ?loss ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~secs:(float_of_string secs) ()
   | [ "term"; mb ] -> bulk_term ~mb:(int_of_string mb)
   | [ "term"; mb; "policy" ] ->
       (* with the memory policy the unikernel runs (its GC pacing) *)
@@ -5215,7 +5235,7 @@ let bulk args =
         (Array.length c.relays) (mb cw) (cw * 8 / max 1 (Array.length c.relays)) (Hashtbl.length tbl)
         (if rest = [ "nofamily" ] then " without family lines" else "") (mb mw) (mw * 8 / max 1 (Hashtbl.length tbl))
   | [ "costs" ] -> costs ()
-  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk upload RATE_MBIT RTT_MS SECONDS | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
+  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk upload RATE_MBIT RTT_MS SECONDS [LOSS_MB] | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
 
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
