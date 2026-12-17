@@ -5957,6 +5957,49 @@ let dir_alarm () =
     "a directory budget of 20 KB, %d relays: %d microdescriptors held, about %d KB estimated, %d alarms"
     (Array.length relays) held (est / 1024) (!T.Client.dir_alarms - a0)
 
+(* F11's two other kills: DATA on stream 0 (it was dropped), and an exit
+   past the circuit's window: three open streams that 400 cells each take
+   (each stream's window allows them) while none of our SENDMEs is
+   written. The circuit was credited as each SENDME was spawned, so the
+   1,001st cell went through *)
+let sendme_window () =
+  let flow, r = Mock.mk_link () in
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+  Mock.flood r ~circ:c.id ~stream:0 1;
+  run_wait 0.5;
+  let why0 = Option.value ~default:"alive" c.dead in
+  let stall = ref false in
+  let flow2, r2 = Mock.mk_link ~stall () in
+  let c2 = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow2)) in
+  let ss = List.init 3 (fun _ -> Lwt_main.run (T.Circuit.begin_dir c2)) in
+  stall := true;
+  List.iter (fun (s : T.Circuit.stream) -> Mock.flood r2 ~circ:c2.id ~stream:s.sid 400) ss;
+  run_wait 1.;
+  let why = Option.value ~default:"alive" c2.dead in
+  check "sendme_window" (contains why0 "stream 0" && contains why "circuit deliver window")
+    "one DATA cell on stream 0: circuit %s; 1,200 cells on three streams with our SENDMEs held back: circuit %s" why0 why
+
+(* A family of more than 512 ids makes its relay unusable; its
+   microdescriptor is kept (not fetched again), and paths skip it *)
+let md_crowded () =
+  let b64 s = Base64.encode_string ~pad:false s in
+  let md n =
+    Printf.sprintf "onion-key\nntor-onion-key %s\nid ed25519 %s\np accept 80\nfamily %s\n" (b64 Mock.b_pub)
+      (b64 (T.Crypto.sha256 (string_of_int n)))
+      (String.concat " " (List.init n (fun i -> "$" ^ T.Wire.hex (T.Crypto.sha1 ("c" ^ string_of_int i)))))
+  in
+  let one n = match T.Netdoc.parse_microdescs (md n) with [ m ] -> Some m | _ -> None in
+  let m512 = one 512 and m513 = one 513 in
+  let t = Compat.mk_client () in
+  let r = t.consensus.relays.(3) in
+  (match m513 with Some m -> Hashtbl.replace t.mds r.md_digest m | None -> ());
+  let skipped = T.Client.no_md t r in
+  let show = function Some (m : T.Netdoc.microdesc) -> Printf.sprintf "kept, %d ids, crowded %b" (String.length m.family / 20) m.crowded | None -> "not kept" in
+  check "md_crowded"
+    ((match m512 with Some m -> (not m.crowded) && String.length m.family = 512 * 20 | None -> false)
+    && (match m513 with Some m -> m.crowded | None -> false) && skipped)
+    "a family of 512 ids: %s; of 513: %s, its relay skipped by paths: %b" (show m512) (show m513) skipped
+
 (* The table that shares families keeps what it took until it starts
    again: families of up to 10 KB, where the members it shared before
    were short strings. 300 distinct families of 512 ids (3 MB) leave at
@@ -6124,7 +6167,7 @@ let tests =
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
     ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
     ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
-    ("refresh_peak", 1., refresh_peak);
+    ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
