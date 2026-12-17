@@ -5358,6 +5358,45 @@ let bulk args =
   | [ "costs" ] -> costs ()
   | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk upload RATE_MBIT RTT_MS SECONDS [LOSS_MB] | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
 
+(* Tor.Client's shares with three clients attached: each named client
+   may take half of the streams (and of the circuit waits), so two that
+   filled theirs (RESOLVEs the exit never answers hold a stream for 120 s)
+   locked a third out of both: its RESOLVE and its CONNECT were refused
+   ("too many open streams"). Now each other attached client keeps a
+   reserve (Client.reserved). Then the same for builds waiting: two clients
+   ask for 40 new circuits each. *)
+let stream_reserve () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  T.Client.set_attached t (fun () -> [ "a"; "b"; "c" ]);
+  r.on_resolve <- (fun ~circ:_ ~name:_ -> `Silent);
+  let look o i = T.Client.lookup t ~owner:o ~isolation:(o ^ "/r") (Printf.sprintf "%s%d.example" o i) in
+  let ps o = List.init (T.Client.max_streams_per_client + 2) (fun i -> outcome (look o i)) in
+  let pa = ps "a" in
+  let pb = ps "b" in
+  run_wait 1.;
+  let held o l = count (fun p -> Lwt.is_sleeping p) l |> fun n -> (o, n) in
+  let (_, na), (_, nb) = (held "a" pa, held "b" pb) in
+  let streams = T.Client.n_streams t in
+  let c = Lwt.state (outcome (look "c" 0)) in
+  let c = match c with Lwt.Return s -> s | Lwt.Fail e -> Printexc.to_string e | Lwt.Sleep -> "pending (admitted)" in
+  let cc = Lwt_main.run (outcome (T.Client.connect t ~owner:"c" ~isolation:"c/443" ~host:"example.com" ~port:443 ())) in
+  (* circuits waiting to be built *)
+  let flow2, _ = Mock.mk_link () in
+  let t2 = Compat.mk_client ~chan:(Compat.mk_chan flow2) () in
+  T.Client.set_attached t2 (fun () -> [ "a"; "b"; "c" ]);
+  let conn o i = T.Client.connect t2 ~owner:o ~isolation:(Printf.sprintf "%s/%d" o i) ~host:"example.com" ~port:443 () in
+  let wa = List.init 40 (fun i -> outcome (conn "a" i)) in
+  let wb = List.init 40 (fun i -> outcome (conn "b" i)) in
+  let wc = outcome (conn "c" 0) in
+  let wa = Lwt_main.run (Lwt.all wa) and wb = Lwt_main.run (Lwt.all wb) and wc = Lwt_main.run wc in
+  let reserve = T.Client.max_streams / 6 in
+  check "stream_reserve"
+    (na = T.Client.max_streams_per_client && nb = T.Client.max_streams - na - reserve && not (contains c "too many") && cc = "ok" && wc = "ok"
+     && count (( = ) "ok") wa >= 1 && count (( = ) "ok") wb >= 1)
+    "three clients attached; two ask for %d RESOLVEs each that the exit never answers: %d and %d held (a share: %d; the third's reserve: %d), %d streams in all; the third then: RESOLVE %s, CONNECT %s; two ask for 40 new circuits each: %s; %s; the third: %s"
+    (T.Client.max_streams_per_client + 2) na nb T.Client.max_streams_per_client reserve streams c cc (tally wa) (tally wb) wc
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5428,7 +5467,7 @@ let tests =
     ("half_open_three", 1., half_open_three); ("ack_flood", 1., ack_flood); ("tcp_keepalive", 50., tcp_keepalive);
     ("cwnd_rule", 1., cwnd_rule); ("stall_note", 10., stall_note);
     (* the review of the open issues' fixes (2026-12-17) *)
-    ("small_mss", 1., small_mss) ]
+    ("small_mss", 1., small_mss); ("stream_reserve", 1., stream_reserve) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

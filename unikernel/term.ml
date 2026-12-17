@@ -598,9 +598,13 @@ type ctx = {
 let max_half_open = 256
 let stack_budget = 5632 * 1024
 
+(* A client's name, by its address and attachment: see [client_id] *)
+let owner_name ip gen = Printf.sprintf "%s#%d" (Ipaddr.V4.to_string ip) gen
+
 let make_ctx ?(max_flows = max_flows) ?(max_half_open = max_half_open) ?(stack_budget = stack_budget) ?automap_cap
     ?(memory = fun () -> `Ok) ?mono ~gw ~tor ~now ~sleep () =
   let mono = match mono with Some m -> m | None -> now in
+  let ctx =
   { gw; tor; automap = Automap.create ?cap:automap_cap ~now:mono (); now; mono; sleep; n_streams = 0; n_flows = 0; max_flows;
     max_half_open; stack_budget; stack_written = 0; stack_shed = 0; memory;
     flows = Hashtbl.create 64; client_flows = Hashtbl.create 7; next_flow = 0;
@@ -608,6 +612,12 @@ let make_ctx ?(max_flows = max_flows) ?(max_half_open = max_half_open) ?(stack_b
     client_gen = Hashtbl.create 7; next_gen = 1;
     log_window = mono (); log_count = 0; suppressed = 0;
     control = { sessions = Hashtbl.create 8; next_sid = 0; epochs = Hashtbl.create 4; timers = 0 } }
+  in
+  (* Tor.Client keeps a reserve of its streams and circuit waits for each
+     client attached (Tor.Client.reserved) *)
+  Lwt.on_success tor (fun c ->
+      Tor.Client.set_attached c (fun () -> Hashtbl.fold (fun ip gen acc -> owner_name ip gen :: acc) ctx.client_gen []));
+  ctx
 
 let max_flows_per_client ctx = ctx.max_flows / client_share
 
@@ -787,8 +797,7 @@ let new_client ctx ip =
   ctx.next_gen <- ctx.next_gen + 1
 
 (* The client's name in isolation keys and as Tor.Client's owner *)
-let client_id ctx ip =
-  Printf.sprintf "%s#%d" (Ipaddr.V4.to_string ip) (Option.value ~default:0 (Hashtbl.find_opt ctx.client_gen ip))
+let client_id ctx ip = owner_name ip (Option.value ~default:0 (Hashtbl.find_opt ctx.client_gen ip))
 
 (* The client's name in its isolation keys: [client_id], and after a
    NEWNYM on the control port the epoch it moved to (nothing before the

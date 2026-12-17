@@ -101,6 +101,7 @@ type t = {
   client_streams : (string, int) Hashtbl.t; (* the same, per named client *)
   client_waiting : (string, int) Hashtbl.t; (* circuits queued or being built, per named client *)
   client_building : (string, int) Hashtbl.t; (* build slots held, per named client *)
+  mutable attached : unit -> string list; (* the named clients there are now (set_attached) *)
   slot : unit Lwt_condition.t;
   max_dirtiness : float;
   mutable refresh_failures : int;
@@ -794,7 +795,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       offline = false; connect_channel = connect net; pin = pinned;
       blocked; guard_chan = None; retired = []; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
       building = 0; waiting = 0; open_streams = 0; client_streams = Hashtbl.create 7; client_waiting = Hashtbl.create 7;
-      client_building = Hashtbl.create 7;
+      client_building = Hashtbl.create 7; attached = (fun () -> []);
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
       md_failures = 0; md_retry_at = 0.; hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
@@ -1332,6 +1333,26 @@ let n_onion t = (Hashtbl.length t.hs_descs, Hashtbl.fold (fun _ cs acc -> acc + 
    (3.4 MB), and the onion joins parked for the solver *)
 let pow_state t = (t.pow_ctx <> None, t.pow_parked)
 
+(* The named clients attached now (Term: the qubes whose vif is up, by
+   their [owner] names), for [reserved]. Until it is set, none. *)
+let set_attached t f = t.attached <- f
+
+(* What a named client must leave free of a [limit] for the others: each
+   other client attached keeps a reserve of [limit] / (2 x clients
+   attached), less what it holds already ([tbl]), so that at most half of
+   the [limit] is ever reserved. The half share alone let two clients
+   that filled theirs (with RESOLVEs the exit never answers, say: 120 s
+   each) lock every other client out; now a third keeps its reserve (21
+   streams of 128 with three attached, 8 with eight). A client alone, or
+   one with none attached (the unix harness), reserves nothing: its share
+   is half, as before. *)
+let reserved t tbl ~limit owner =
+  if owner = "" then 0
+  else
+    let others = List.filter (fun o -> o <> owner) (t.attached ()) in
+    let r = limit / (2 * (List.length others + 1)) in
+    List.fold_left (fun acc o -> acc + max 0 (r - count tbl o)) 0 others
+
 (* Make room for one more circuit of [owner]: drop dead ones; then, if the
    owner holds its share, its own oldest idle one; then, if the pool is
    full, the oldest idle one of anyone. *)
@@ -1391,6 +1412,8 @@ let circuit_for ?(owner = "") t ~isolation ~port =
               if t.waiting >= max_waiting then Lwt.fail_with "too many circuits waiting to be built"
               else if owner <> "" && count t.client_waiting owner >= max_waiting_per_client then
                 Lwt.fail_with "too many circuits waiting to be built for this client"
+              else if t.waiting + 1 + reserved t t.client_waiting ~limit:max_waiting owner > max_waiting then
+                Lwt.fail_with "too many circuits waiting to be built (the rest is kept for other clients)"
               else if n_circuits t - n_idle t + t.waiting >= max_circuits then
                 (* every circuit carries streams: no room, so no build *)
                 Lwt.fail_with "too many circuits"
@@ -2207,6 +2230,8 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
               if t.waiting >= max_waiting then Lwt.fail_with "too many circuits waiting to be built"
               else if owner <> "" && count t.client_waiting owner >= max_waiting_per_client then
                 Lwt.fail_with "too many circuits waiting to be built for this client"
+              else if t.waiting + 1 + reserved t t.client_waiting ~limit:max_waiting owner > max_waiting then
+                Lwt.fail_with "too many circuits waiting to be built (the rest is kept for other clients)"
               else if total >= max_hs_circuits then Lwt.fail_with "too many onion-service circuits"
               else if owner <> "" && held_by owner >= max_hs_circuits_per_client then
                 Lwt.fail_with "too many onion-service circuits for this client"
@@ -2278,6 +2303,8 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
   if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
   else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
     Lwt.fail_with "too many open streams for this client"
+  else if t.open_streams + 1 + reserved t t.client_streams ~limit:max_streams owner > max_streams then
+    Lwt.fail_with "too many open streams (the rest is kept for other clients)"
   else begin
     t.open_streams <- t.open_streams + 1;
     if owner <> "" then bump t.client_streams owner 1;
@@ -2345,6 +2372,8 @@ let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") ?(deadline = 1
   else if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
   else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
     Lwt.fail_with "too many open streams for this client"
+  else if t.open_streams + 1 + reserved t t.client_streams ~limit:max_streams owner > max_streams then
+    Lwt.fail_with "too many open streams (the rest is kept for other clients)"
   else begin
     t.open_streams <- t.open_streams + 1;
     if owner <> "" then bump t.client_streams owner 1;
