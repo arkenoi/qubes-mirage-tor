@@ -264,6 +264,9 @@ let teardown t =
   let* () = quietly (fun () -> Eth.disconnect t.eth) in
   quietly (fun () -> Netif.disconnect t.net)
 
+(* Rebuilds since boot, and the wait before the next (Relink.next_wait) *)
+let rebuilds = Relink.backoff ()
+
 (* Serve [t] until its netvm goes or changes; then take it down, wait for
    the next netvm (QubesDB config, then a Connected backend) and serve
    that. [on_change] runs when the uplink goes and when a new one is up.
@@ -280,17 +283,19 @@ let rec serve holder qubesDB ~on_change (config, t) =
             Lwt.map (fun () -> "the uplink listener ended") (listen t) ])
       (fun e -> Lwt.return (Printexc.to_string e))
   in
+  (* an uplink that lasted under a minute: 10 s before the next, doubling
+     to 5 minutes while they keep going as soon (Relink.next_wait) *)
+  let lasted = Int64.to_float (Int64.sub (Mirage_mtime.elapsed_ns ()) since) /. 1e9 in
+  let wait = Relink.next_wait rebuilds ~lasted in
   Log.warn (fun f ->
-      f "uplink lost: %s; waiting for the netvm%s" why
+      f "uplink lost after %.0f s: %s; rebuild %d%s, waiting for the netvm%s" lasted why rebuilds.Relink.rebuilds
+        (if wait > 0. then Printf.sprintf " in %.0f s" wait else "")
         (if Hashtbl.length t.dropped = 0 then "" else " (frames dropped on it: " ^ dropped t ^ ")"));
   holder.current <- None;
   on_change ();
   let* () = teardown t in
-  (* an uplink that lasted under 10 s: no faster than one reconnect in 10 s *)
-  let* () =
-    if Int64.sub (Mirage_mtime.elapsed_ns ()) since < Duration.of_sec 10 then Mirage_sleep.ns (Duration.of_sec 10)
-    else Lwt.return_unit
-  in
+  (* bound: one timer, 5 minutes at most, while no uplink is up *)
+  let* () = if wait > 0. then Mirage_sleep.ns (Duration.of_f wait) else Lwt.return_unit in
   let rec again n =
     Lwt.catch
       (fun () ->
