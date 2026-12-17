@@ -9,17 +9,19 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
    }
  
    type flow = pcb
-@@ -72,6 +73,9 @@
+@@ -72,6 +73,11 @@
          Hashtbl.t;
      (* clients in the process of connecting *)
      connects: (WIRE.t, ((connection, error) result Lwt.u * Sequence.t * Tcpip.Tcp.Keepalive.t option)) Hashtbl.t;
 +    (* PATCH: receive window offered to connections we accept *)
 +    mutable rx_window: int;
 +    mutable rx_wscale: int;
++    (* PATCH: most data a connection keeps sent and unacknowledged *)
++    mutable tx_cap: int;
    }
  
    let num_open_channels t = Hashtbl.length t.channels
-@@ -129,10 +133,13 @@
+@@ -129,10 +135,13 @@
        match State.state pcb.state with
        | State.Established | State.Close_wait ->
          UTX.wait_for_flushed pcb.utx >>= fun () ->
@@ -37,7 +39,18 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        | State.Closed | State.Syn_rcvd _ | State.Syn_sent _ when ctx = `Close ->
          State.on_close pcb.state;
          Lwt.return_unit
-@@ -361,7 +368,24 @@
+@@ -344,8 +353,8 @@
+     let rx_isn = sequence in
+     (* Initialise the window handler *)
+     let wnd =
+-      Window.t ~rx_wnd_scale ~tx_wnd_scale ~rx_wnd ~tx_wnd ~rx_isn ~tx_mss
+-        ~tx_isn
++      Window.t ~tx_cap:(Int32.of_int t.tx_cap) ~rx_wnd_scale ~tx_wnd_scale ~rx_wnd ~tx_wnd ~rx_isn ~tx_mss
++        ~tx_isn ()
+     in
+     (* When we transmit an ACK for a received segment, rx_ack is written to *)
+     let rx_ack = Lwt_mvar.create_empty () in
+@@ -361,7 +370,24 @@
      (* The window handling thread *)
      let tx_wnd_update = Lwt_mvar.create_empty () in
      (* Set up transmit and receive queues *)
@@ -63,7 +76,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let state =
        incr pcb_id;
        State.t ~id:!pcb_id ~on_close
-@@ -385,7 +409,12 @@
+@@ -385,7 +411,13 @@
          end;
          Some (KEEPALIVE.create config (keepalive_cb t id wnd state urx)) in
      (* Construct basic PCB in Syn_received state *)
@@ -73,11 +86,12 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +        User_buffer.Rx.close urx;
 +        UTX.close utx;
 +        RXS.clear rxq;
++        TXS.clear txq;
 +        Option.iter KEEPALIVE.stop keepalive);
      (* Compose the overall thread from the various tx/rx threads
         and the main listener function *)
      let tx_thread = (Tx.thread t pcb ~send_ack ~rx_ack) in
-@@ -484,10 +513,9 @@
+@@ -484,10 +516,9 @@
        if is_correct_ack ~tx_isn ~ack_number then (
          Hashtbl.remove t.connects id;
          Stats.decr_connect ();
@@ -91,7 +105,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
          new_client_connection t
            { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
            id ack_number keepalive
-@@ -510,9 +538,9 @@
+@@ -510,9 +541,9 @@
      match Hashtbl.find_opt t.listeners (WIRE.src_port id) with
      | Some (keepalive, process) ->
        let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -104,7 +118,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        new_server_connection t
          { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
          id process keepalive
-@@ -607,7 +635,7 @@
+@@ -607,7 +638,7 @@
    let rec writefn pcb wfn data =
      match State.state pcb.state with
      (* but it's only appropriate to send data if the connection is ready for it *)
@@ -113,7 +127,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        let len = Cstruct.length data in
        match write_available pcb with
        | 0 -> (* no room at all; we must wait *)
-@@ -621,6 +649,7 @@
+@@ -621,6 +652,7 @@
          | Ok () -> writefn pcb wfn @@ Cstruct.sub data av_len (len - av_len)
          | Error _ as e -> Lwt.return e
        end
@@ -121,7 +135,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      | _ -> Lwt.return (Error `Not_ready)
  
    let rec iter_s f = function
-@@ -641,6 +670,38 @@
+@@ -641,6 +673,60 @@
    (* Close *)
    let close pcb = Tx.shutdown `Close pcb
  
@@ -157,10 +171,32 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +      RXS.set_ooo_budget (bytes + bytes / 4)
 +    end
 +
++  (* PATCH: at most [bytes] sent and not acknowledged per connection, for
++     connections accepted or made from now on (default: no cap; the
++     peer's window and the congestion window decide). A peer chooses its
++     window (up to 1 GB) and, by how it acknowledges, how far the
++     congestion window grows: what it then stops acknowledging stays in
++     our retransmission queue. With a cap, writes wait instead, where the
++     application sees them. *)
++  let set_tx_window t bytes = t.tx_cap <- max 4096 (min bytes 0x3fffffff)
++
++  (* PATCH: what a connection holds in the stack: sent and unacknowledged,
++     written and not yet sent, received and not yet read (each received
++     segment charged its bookkeeping too) *)
++  let held pcb =
++    Window.tx_unacked pcb.wnd + UTX.buffered pcb.utx + Int32.to_int (User_buffer.Rx.cur_size pcb.urx)
++
++  (* PATCH: connections whose SYN-ACK we sent and that have not completed
++     the handshake yet ([from]: of these peers only) *)
++  let half_open ?from t =
++    match from with
++    | None -> Hashtbl.length t.listens
++    | Some from -> Hashtbl.fold (fun id _ n -> if from (WIRE.dst id) then n + 1 else n) t.listens 0
++
    let shutdown pcb mode =
      let wr, rd = match mode with | `read -> false, true | `write -> true, false | `read_write -> true, true in
      (if wr then Tx.shutdown `Shutdown pcb else Lwt.return_unit) >>= fun () ->
-@@ -703,8 +764,8 @@
+@@ -703,8 +789,8 @@
    let connect ?keepalive t ~dst ~dst_port =
      let id = getid t dst dst_port in
      let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -171,20 +207,20 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let options =
        Options.MSS (Ip.mtu t.ip ~dst - Tcp_wire.sizeof_tcp) :: Options.Window_size_shift rx_wnd_scaleoffer :: []
      in
-@@ -758,7 +819,8 @@
+@@ -758,7 +844,8 @@
      Log.info (fun f -> f "TCP layer connected on %a"
                   Fmt.(list ~sep:(any ", ") Ip.pp_prefix)
                   (Ip.configured_ips ip));
 -    Lwt.return { ip; listeners = Hashtbl.create 7; active = true; localport; channels; listens; connects }
 +    Lwt.return { ip; listeners = Hashtbl.create 7; active = true; localport; channels; listens; connects;
-+                 rx_window = 65535; rx_wscale = wscale_default }
++                 rx_window = 65535; rx_wscale = wscale_default; tx_cap = Int32.(to_int max_int) }
  
    let disconnect t =
      t.active <- false;
 diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 --- a/src/tcp/flow.mli
 +++ b/src/tcp/flow.mli
-@@ -23,4 +23,19 @@
+@@ -23,4 +23,34 @@
    val num_open_channels : t -> int
    (**/**)
  
@@ -202,6 +238,21 @@ diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 +      connections accepted or made from now on (default 65535, scaled by 4
 +      when the peer offers window scaling); set it before connections are
 +      made. Above 2 MB it raises the stack's out-of-order budget too. *)
++
++  val set_tx_window : t -> int -> unit
++  (** PATCH: [set_tx_window t bytes]: connections accepted or made from now
++      on keep at most [bytes] sent and unacknowledged, whatever the peer's
++      window and the congestion window allow; writes wait past it (default:
++      no cap). *)
++
++  val held : flow -> int
++  (** PATCH: [held flow] is what the connection holds in the stack, in
++      bytes: sent and unacknowledged, written and not yet sent, received and
++      not yet read. *)
++
++  val half_open : ?from:(ipaddr -> bool) -> t -> int
++  (** PATCH: [half_open t] counts the connections whose SYN-ACK was sent and
++      whose handshake has not completed ([from]: of those peers only). *)
 +
  end
 diff -ruN a/src/tcp/keepalive.ml b/src/tcp/keepalive.ml
@@ -471,10 +522,15 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        (* Signal TX side *)
        let txalert ack_svcd =
          if not ack_svcd then Lwt.return_unit
-@@ -416,6 +552,10 @@
+@@ -416,6 +552,15 @@
      let t = rto_t q tx_ack in
      T q, t
  
++  (* PATCH: the connection is gone: drop the retransmission queue now,
++     not at the retransmission timer's next expiry (up to a minute away
++     after backoffs) *)
++  let clear (T q) = reset_seq q.segs
++
 +  (* PATCH: a reset for this connection, sent now (abort) *)
 +  let send_rst (T q) =
 +    q.xmit ~flags:Rst ~wnd:q.wnd ~options:[] ~seq:(Window.tx_nxt q.wnd) Cstruct.empty >|= fun _ -> ()
@@ -505,12 +561,15 @@ diff -ruN a/src/tcp/segment.mli b/src/tcp/segment.mli
  end
  
  type tx_flags = No_flags | Syn | Fin | Rst | Psh
-@@ -82,4 +90,7 @@
+@@ -82,4 +90,10 @@
        The transmitter should check that the segment size will not
        be greater than the transmit window.  *)
  
 +  val send_rst : t -> unit Lwt.t
 +  (** PATCH: send a reset for this connection now. *)
++
++  val clear : t -> unit
++  (** PATCH: the connection is gone: drop the retransmission queue. *)
 +
  end
 diff -ruN a/src/tcp/state.ml b/src/tcp/state.ml
@@ -640,7 +699,7 @@ diff -ruN a/src/tcp/user_buffer.ml b/src/tcp/user_buffer.ml
        Lwt.return_unit
      end
      else begin
-@@ -316,6 +344,24 @@
+@@ -316,6 +344,27 @@
      clear_buffer t >>= fun () ->
      inform_app t
  
@@ -662,6 +721,9 @@ diff -ruN a/src/tcp/user_buffer.ml b/src/tcp/user_buffer.ml
 +
 +  let is_closed t = t.closed
 +
++  (* PATCH: bytes written and not yet handed to the transmit queue *)
++  let buffered t = Int32.to_int t.bufbytes
++
    let reset t =
      (* FIXME: duplicated code with Segment.reset_seq *)
      let rec reset_seq segs =
@@ -678,7 +740,7 @@ diff -ruN a/src/tcp/user_buffer.mli b/src/tcp/user_buffer.mli
  end
  
  module Tx : sig
-@@ -45,4 +48,8 @@
+@@ -45,4 +48,10 @@
    val write_nodelay: t -> Cstruct.t list -> unit Lwt.t
    val free: t -> int -> unit Lwt.t
    val reset: t -> unit Lwt.t
@@ -686,4 +748,85 @@ diff -ruN a/src/tcp/user_buffer.mli b/src/tcp/user_buffer.mli
 +  (** PATCH: the connection is gone: drop the buffer, wake every writer
 +      and every close waiting for the buffer to drain. *)
 +  val is_closed : t -> bool
++  val buffered : t -> int
++  (** PATCH: bytes written and not yet handed to the transmit queue. *)
  end
+diff -ruN a/src/tcp/window.ml b/src/tcp/window.ml
+--- a/src/tcp/window.ml
++++ b/src/tcp/window.ml
+@@ -54,6 +54,7 @@
+   mutable rttvar: time;
+   mutable rto: int64;
+   mutable backoff_count: int;
++  tx_cap: int32;                   (* PATCH: most unacknowledged data *)
+ }
+ 
+ (* To string for debugging *)
+@@ -68,7 +69,7 @@
+     t.backoff_count t.rto
+ 
+ (* Initialise the sequence space *)
+-let t ~rx_wnd_scale ~tx_wnd_scale ~rx_wnd ~tx_wnd ~rx_isn ~tx_mss ~tx_isn =
++let t ?(tx_cap = Int32.max_int) ~rx_wnd_scale ~tx_wnd_scale ~rx_wnd ~tx_wnd ~rx_isn ~tx_mss ~tx_isn () =
+   let tx_nxt = tx_isn in
+   let rx_nxt = Sequence.succ rx_isn in
+   let rx_nxt_inseq = Sequence.succ rx_isn in
+@@ -100,7 +101,7 @@
+     fast_rec_th; rx_wnd; tx_wnd_scale; rx_wnd_scale;
+     ssthresh; cwnd; tx_mss; fast_recovery;
+     rtt_timer_on; rtt_timer_reset;
+-    rtt_timer_seq; rtt_timer_starttime; srtt; rttvar; rto; backoff_count }
++    rtt_timer_seq; rtt_timer_starttime; srtt; rttvar; rto; backoff_count; tx_cap }
+ 
+ (* Check if a sequence number is in the right range *)
+ let valid t seq =
+@@ -209,9 +210,13 @@
+ let max_tx_wnd t = t.max_tx_wnd
+ let tx_una t = t.snd_una
+ let fast_rec t = t.fast_recovery
++(* PATCH: also at most [tx_cap] unacknowledged. The peer sets both the
++   window it advertises (up to 1 GB with scaling) and, through its ACKs,
++   how far cwnd grows: without a cap of our own, a peer that stops
++   acknowledging keeps whatever that allowed in our retransmission queue. *)
+ let tx_available t =
+   let inflight = Sequence.to_int32 (Sequence.sub t.tx_nxt t.snd_una) in
+-  let win = min t.cwnd t.tx_wnd in
++  let win = min (min t.cwnd t.tx_wnd) t.tx_cap in
+   let avail_win = Int32.sub win inflight in
+   match avail_win < Int32.of_int t.tx_mss with
+   | true -> 0l
+@@ -220,6 +225,9 @@
+ let tx_inflight t =
+   t.tx_nxt <> t.snd_una
+ 
++(* PATCH: bytes sent and not acknowledged yet *)
++let tx_unacked t = Sequence.to_int (Sequence.sub t.tx_nxt t.snd_una)
++
+ 
+ let alert_fast_rexmit t _ =
+   if not t.fast_recovery then begin
+diff -ruN a/src/tcp/window.mli b/src/tcp/window.mli
+--- a/src/tcp/window.mli
++++ b/src/tcp/window.mli
+@@ -18,8 +18,10 @@
+ 
+ val pp: Format.formatter -> t -> unit
+ 
+-val t : rx_wnd_scale:int -> tx_wnd_scale:int -> rx_wnd:int ->
+-  tx_wnd:int -> rx_isn:Sequence.t -> tx_mss:int -> tx_isn:Sequence.t -> t
++val t : ?tx_cap:int32 -> rx_wnd_scale:int -> tx_wnd_scale:int -> rx_wnd:int ->
++  tx_wnd:int -> rx_isn:Sequence.t -> tx_mss:int -> tx_isn:Sequence.t -> unit -> t
++(** PATCH: [tx_cap]: at most this much sent and not acknowledged, whatever
++    the peer's window and the congestion window allow (default: no cap). *)
+ 
+ val valid : t -> Sequence.t -> bool
+ 
+@@ -56,6 +58,8 @@
+ val tx_available : t -> int32
+ (* tx_inflight: is there any data in flight *)
+ val tx_inflight : t -> bool
++(* PATCH: tx_unacked: bytes sent and not acknowledged yet *)
++val tx_unacked : t -> int
+ val set_tx_wnd : t -> int -> unit
+ val max_tx_wnd : t -> int32
+ 
