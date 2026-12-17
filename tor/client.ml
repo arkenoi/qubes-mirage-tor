@@ -1630,7 +1630,8 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(
                 (fun () ->
                   let* text =
                     with_circuit_to t d (fun circ ->
-                        http_get_hsdesc ~keep:(min max_size max_dir_dl_size) ~deadline:60. circ path)
+                        (* bound: at most 128 KB of the body kept (Hs.max_descriptor_local), whatever the consensus says *)
+                        http_get_hsdesc ~keep:(min (min max_size max_dir_dl_size) Hs.max_descriptor_local) ~deadline:60. circ path)
                   in
                   on_body d text;
                   Lwt.return

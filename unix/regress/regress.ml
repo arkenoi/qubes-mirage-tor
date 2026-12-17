@@ -5797,6 +5797,31 @@ let retired_cap () =
   check "retired_cap" (n5 <= 2 && n2h = 0 && first)
     "five guards left while they worked, each channel with a circuit on it: %d channels kept; 2 hours later: %d" n5 n2h
 
+(* TC12/TR14: an onion-service descriptor fetch kept up to the consensus's
+   HSV3MaxDescriptorSize (clamped only to 2^31 - 1) or 16 MB of the body:
+   now at most 128 KB, whatever the consensus says *)
+let hsdesc_param_clamp () =
+  let pubkey = Result.get_ok (T.Hs.parse_address "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion") in
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let gf = [ "Guard"; "Stable"; "V2Dir" ] in
+  let relays =
+    Array.of_list
+      ((Mock.relay_rec 1 gf :: List.init 4 (fun i -> Mock.relay_rec (2 + i) [ "V2Dir"; "HSDir" ]))
+      @ List.init 5 (fun i -> Mock.relay_rec (1000 + i) [ "Exit"; "V2Dir" ]))
+  in
+  let t = Compat.mk_client ~chan ~relays () in
+  t.consensus <- { t.consensus with params = [ ("HSV3MaxDescriptorSize", 0x7fff_ffff); ("hsdir_n_replicas", 1); ("hsdir_spread_fetch", 1) ] };
+  let max_d = T.Hs.max_descriptor t.consensus in
+  r.serve <- (fun ~hop:_ _ -> Some (String.make (1 lsl 20) 'd'));
+  let longest = ref 0 in
+  let res =
+    Lwt_main.run (outcome (T.Client.fetch_hs_descriptor ~on_body:(fun _ b -> longest := max !longest (String.length b)) t ~pubkey))
+  in
+  check "hsdesc_param_clamp" (max_d <= 128 * 1024 && !longest <= 128 * 1024)
+    "HSV3MaxDescriptorSize 2^31 - 1 in the consensus: descriptors up to %d bytes; an HSDir serving 1 MB without a NUL: %d bytes kept (%s)"
+    max_d !longest res
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5843,7 +5868,7 @@ let tests =
     ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., drip_guard);
     ("late_build", 100., late_build); ("late_onion", 100., late_onion); ("connect_deadline", 100., connect_deadline);
     ("queue_tiny_cells", 1., queue_tiny_cells); ("make_raises", 1., make_raises); ("refused_cap", 100., refused_cap);
-    ("retired_cap", 1000., retired_cap);
+    ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
