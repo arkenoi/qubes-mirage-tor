@@ -28,7 +28,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
-| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests, 5 differences fixed; 244 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
+| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 371 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
 built from `637c1de` (later commits change only this README and
@@ -530,41 +530,129 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   rotation offset in seconds (it differed only for voting intervals that
   are not a multiple of 5 s); an Ed25519 cert with bytes after its
   signature or two signing-key extensions is refused; `onion-key` and
-  `enc-key` take further arguments (C's token rule `GE(2)`, last ntor
-  onion-key, exactly one enc-key); no descriptor rollback (above). Pinned
-  in `unix/hstest`, as `C:` (36 checks), C tor's known answers, the
-  values its tests assert (time periods and their starts, the period-1234
-  blinding parameter, blinded key and subcredential, the SRV choice at
-  both 00:00 boundaries and in the reachability scenarios, the SR run
-  start, the disaster SRV, `hs_index` and `hsdir_index`, and
-  `HS_DESC_BAD_SIG` refused as shipped). As `C fixture:` (20 checks), C
-  tor's test fixtures with what C's parsing rules give for them, which no
-  C test asserts (the auth-key, enc-key and signing-key certs with their
-  expiry boundaries and a trailing byte; `HS_DESC_BAD_SIG` from
-  `test_hs_descriptor.inc` copied intact, and with its stray space removed
-  a C-tor-signed outer descriptor that parses, with its negatives). As
-  `derived:` (53 checks), rules read in C's source that no C test
-  asserts (parameter clamping, the ring's order on several rings, the
-  intro-point key rules, the revision floor). Still not covered, all of
-  it about malformed service-signed content or test networks: the
-  `enc-key-cert` is not verified; C's token tables (descriptor-lifetime,
-  create2-formats, pow-params, a trailing `signature`) are not enforced;
-  INTRODUCE_ACK extensions are not parsed (a bare `00 00` is taken as
-  success); link specifiers are not as strict (first IPv4, known types of
-  the wrong length, private addresses); the descriptor size cap is 64 KB
-  with headers, not the consensus's `HSV3MaxDescriptorSize` (50,000 by
-  default); TestingTorNetwork's short time periods are not modelled.
+  `enc-key` take further arguments; no descriptor rollback (above).
+- Descriptors are decoded as C tor's client decodes them (2026-12-17,
+  `hs_descriptor.c`, `parsecommon.c`, `torcert.c`, `hs_common.c`): it
+  accepts what a C client accepts and refuses what it refuses, with the
+  same unit of failure (the whole descriptor, and then the next HSDir;
+  one introduction point skipped; or client authorization needed, and
+  then no other HSDir). In `tor/hs.ml`:
+  - a port of C's tokenizer (whitespace and `#` comments between items and
+    before an object, `opt`, annotations refused, arguments split at space,
+    tab, CR and `#`, at most 512, lines and objects at most 128 KiB, BEGIN
+    and END lines exactly as C reads them, C's base64, RSA keys) drives
+    C's four token tables: counts, argument counts, objects, first and last
+    items; unknown items are ignored, but their objects must be well formed;
+  - numbers as C's `strtoul` (`+3`, `007`, `-1` as 2^64-1); the version is
+    3, the lifetime C's (`n * 60 mod 2^32 <= 43200`), the revision counter
+    any `uint64`;
+  - the signature is exactly 86 base64 characters, the last item, over the
+    text up to the first `"\nsignature "`; Ed25519 signatures are checked as
+    ed25519-donna checks them (an S of L or more is reduced, not refused:
+    the signature line is unsigned, and an HSDir can rewrite it so);
+  - the descriptor is cut at its first NUL and must be shorter than the
+    consensus parameter `HSV3MaxDescriptorSize` (50,000 by default, clamped
+    to 1..INT32_MAX), headers not counted; the fetch is framed as C frames
+    it: a head under 50,000 bytes, Content-Length honoured, a body under
+    2^24 - 1 bytes, of which only what the decoder sees is kept;
+  - certificates as C: each of the signing-key cert (type 8), auth-key
+    (type 9) and enc-key-cert (type 11, until now not checked at all) is
+    good under the key it includes and not expired at the current second,
+    then good under the key expected (the blinded key computed from the
+    address, after the whole decode; the descriptor signing key); the
+    layers' secret is the blinded key the cert includes;
+  - each layer's plaintext ends at its first NUL, and an empty one fails;
+    blobs of 48 bytes or less fail; `desc-auth-type`, the ephemeral key and
+    every `auth-client` line are checked; `create2-formats` must list 2,
+    `intro-auth-required` start with `ed25519`, `flow-control` lie within
+    one of `cc_sendme_inc` (31 by default), `pow-params` v1 be well formed;
+    any fault in the inner layer, even inside an introduction-point
+    section, fails the descriptor (C's first pass);
+  - sections are split on `"\nintroduction-point "`; a section that fails
+    (its own tokens, link specifiers, keys, certs, a legacy key and its
+    cross-certificate) is skipped; more than 20 decoded fail the
+    descriptor;
+  - link specifiers are decoded as trunnel does (known types of exact
+    length); an introduction point without an IPv4 address or legacy ID,
+    with a zero, private (`10/8`, `127/8`, `100.64/10`, ...) or multicast
+    (`224/8`) address, a zero port or a zero onion key is decoded and
+    counts toward the 20, but is never used; of several IPv4 the first is
+    used, of legacy and ed25519 IDs the last; the EXTEND2 to an
+    introduction point is rebuilt as C builds it: the IPv4 address, the
+    legacy ID, and the ed25519 ID only when the consensus has
+    `ExtendByEd25519ID=1` (it has);
+  - an inner layer that does not decrypt is C's client-authorization case:
+    no other HSDir is asked;
+  - nothing raises: every failure is an `Error` or a skipped introduction
+    point, and the work is linear in the input.
+- Where this still differs from C tor, on purpose or untested:
+  - HTTP bodies are never decompressed (C decompresses a body labelled or
+    sniffed as compressed; an HSDir sends one only if asked, and we do not
+    ask): such a body fails, and the next HSDir is asked. The status line
+    must be `HTTP/1.0` or `HTTP/1.1` with a three-digit code. The fetch has
+    a 60 s deadline.
+  - Client authorization: C stores the descriptor and closes the streams;
+    here the attempt fails without asking another HSDir, nothing is cached,
+    and the next attempt fetches again.
+  - A descriptor whose introduction points are all unusable: a C client
+    keeps it and lets the stream wait until `SocksTimeout` (2 minutes);
+    here the connection fails at once. Neither asks another HSDir.
+  - RSA keys (`legacy-key`, and any `RSA PUBLIC KEY` object) are read
+    leniently: a DER `SEQUENCE { INTEGER, INTEGER }` prefix, anything
+    after it ignored, since OpenSSL and NSS builds of C tor differ at the
+    edges; a key C refuses as malformed may be accepted here (only a
+    service can write one). The cross-certificate's RSA check uses
+    mirage-crypto's PKCS#1 decoding, not OpenSSL's (not compared on
+    malformed signatures).
+  - A PoW expiration time accepts any day 1-31 and second 60, as glibc's
+    `timegm` normalises them.
+  - Ed25519 edge cases other than S >= L (non-canonical point encodings,
+    small-order keys) were not compared between mirage-crypto and
+    ed25519-donna.
+  - `ExtendAllowPrivateAddresses` is always off (C's default).
+- Pinned in `unix/hstest` (371 checks): as `C:` (66), values and outcomes
+  C tor's own tests assert (time periods, blinding, SRV choice, the ring;
+  its tokenizer tests from `test_parsecommon.c`; the descriptor tests with
+  fixed inputs: `test_decode_plaintext`'s template, the pieces of
+  `test_decode_invalid_intro_point`, the junk descriptor, supported
+  versions, encrypted lengths, `validate_sendme`, `validate_cert`,
+  `desc_sig_is_valid`, `pow-params v1 a a`); as `C fixture:` (22), C tor's
+  fixtures with what C's rules give for them (the certs, `HS_DESC_BAD_SIG`
+  as a C-signed outer document, the pieces of the invalid-intro-point test
+  with their two signers); as `derived:` (148), a check per rule enforced,
+  accept side and reject side, on descriptors generated in the test as a C
+  service builds them (C's fixtures cannot give a valid one), on
+  `HS_DESC_BAD_SIG`'s unsigned tail edited as an HSDir could edit it, and
+  no exception from 2807 truncated or bit-flipped descriptors and layers
+  and none, in bounded time, from 4 MB hostile inputs. Each rule group
+  (certs, outer layer, superencrypted layer, inner layer, introduction
+  points, link specifiers, size cap, NUL handling), reverted alone in a
+  scratch copy, fails at least one check (29 reversions). The ten
+  intro-point checks that paired C's auth-key and enc-key-cert fixtures
+  (two signers) in an inner layer without `create2-formats` now use
+  generated certs: they had pinned the enc-key-cert being ignored.
+- `torcat hsdesc --save DIR ADDR...` keeps the descriptors as decoded,
+  with a `replay.tsv`; `torcat hsparse` and `torcat hscorpus` decode them
+  again offline. 216 real descriptors from 39 operators (933 introduction
+  points, kept out of the repository), decoded with this code: all 216
+  accepted, with the same 933 introduction points as before (address,
+  port, identities and keys compared); none of them trips any of these
+  rules.
+- TestingTorNetwork's short time periods are not modelled; INTRODUCE_ACK
+  extensions are not parsed (a bare `00 00` is taken as success).
 
-Evidence, 2026-12-16, from this AppVM:
+Evidence, 2026-12-16 and 17, from this AppVM:
 
-    unix/hstest                    244 offline checks: SHAKE-256 and SHA3-256 against Python's
+    unix/hstest                    371 offline checks (244 before C tor's descriptor rules):
+                                   SHAKE-256 and SHA3-256 against Python's
                                    hashlib, Tor's ed25519 blinding vectors, Tor's address vector,
                                    the torsion check, the spec's time-period example, the SRV
                                    choice, the ring, hs-ntor against a service side from the spec
-                                   and Tor's hs_ntor_ref.py; C tor's known answers (36), its
-                                   fixtures checked by its rules (20) and model checks derived
-                                   from its source (53); each of the five fixes
-                                   above, reverted alone, fails at least one of them
+                                   and Tor's hs_ntor_ref.py; C tor's known answers and tested
+                                   outcomes (66), its fixtures checked by its rules (22) and
+                                   checks derived from its source (148); each of the five
+                                   cross-check fixes, and each descriptor rule group, reverted
+                                   alone, fails at least one of them
     torcat hsdesc <torproject.org's onion>   8 introduction points, decrypted
     torcat hsdesc <DuckDuckGo's onion>       10 introduction points, single onion service
     torcat onion <torproject.org's onion> 80 /                       HTTP 200, 25,724 bytes, all of Content-Length
@@ -579,6 +667,17 @@ Evidence, 2026-12-16, from this AppVM:
     after the C tor cross-check fixes (1bff5e0), 21:34 UTC: both hsdesc and the onion GET
                                    again (8 and 10 introduction points; HTTP 200, 25,724
                                    bytes); the guard's CERTS cell still validates
+    with C tor's descriptor rules (2026-12-17, 00:28 UTC, so with the previous SRV, a path not
+                                   tested live before): torcat hsdesc fetched and decoded 14
+                                   descriptors (torproject.org 8 introduction points, DuckDuckGo
+                                   10, BBC, Proton, Qubes, SecureDrop instances; 2 with PoW, 3
+                                   single onion); the code before the change decodes the same
+                                   14 saved bodies identically (59 introduction points, compared
+                                   field by field); torcat onion <torproject.org's
+                                   onion> 80 /: HTTP 200, 25,724 bytes, through the rebuilt link
+                                   specifiers
+    torcat hscorpus <the 216-descriptor corpus>  all 216 as before (empty diff against the
+                                   previous code's results)
 
 ## liteqube: core-tor duties
 
