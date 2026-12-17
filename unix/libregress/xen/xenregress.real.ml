@@ -337,6 +337,61 @@ let heap_compact () =
 
 let () = add [ ("heap_compact", heap_compact) ]
 
+(* ==== netback-norx ==== *)
+
+(* the client posts [n] receive buffers (one page per ring slot, reused) *)
+let post_rx c n =
+  for _ = 1 to n do
+    let id = Ring.Rpc.Front.next_req_id c.rx_front in
+    let gref = 100 + (id land 255) in
+    if not (Hashtbl.mem Xg.Import.pages gref) then Hashtbl.replace Xg.Import.pages gref (page ());
+    Nx.RX.Request.write { Nx.RX.Request.id = id land 0xffff; gref = Int32.of_int gref } (Ring.Rpc.Front.slot c.rx_front id)
+  done;
+  ignore (Ring.Rpc.Front.push_requests_and_check_notify c.rx_front)
+
+(* and takes the responses back *)
+let take_rx c = let n = ref 0 in Ring.Rpc.Front.ack_responses c.rx_front (fun _ -> incr n); !n
+
+let netback_norx () =
+  let c = client () in
+  let starved0 = match Api_netif.rx_starved with Some f -> f () | None -> 0 in
+  (* no receive buffer posted, and none ever will be: the event channel
+     stays quiet *)
+  let w1 = N.write c.dev ~size:60 (frame 60) in
+  let w2 = N.write c.dev ~size:60 (frame 60) in
+  settle ();
+  let s1 = state w1 and s2 = state w2 in
+  let done_ok p = match Lwt.state p with Lwt.Return (Ok ()) -> true | _ -> false in
+  let dropped = match Api_netif.rx_starved with Some f -> f () - starved0 | None -> -1 in
+  (* then the client posts buffers: frames go through again *)
+  post_rx c 4;
+  let w3 = N.write c.dev ~size:60 (frame 60) in
+  settle ();
+  let got = take_rx c in
+  check "netback_norx" (done_ok w1 && done_ok w2 && dropped = 2 && done_ok w3 && got = 1)
+    "a client that posts no receive buffer: a write %s, the next one (behind tx_mutex) %s, %d counted as dropped; after it posts 4, a write %s and the client has %d response"
+    s1 s2 dropped (state w3) got
+
+(* netback's transmit path to an honest client that refills: 256 receive
+   buffers posted, 256 frames of 1514 bytes written, the responses taken *)
+let bench_netback frames =
+  let c = client () in
+  let sent = ref 0 in
+  let dt =
+    time (fun () ->
+        while !sent < frames do
+          post_rx c 256;
+          let ws = List.init 256 (fun _ -> N.write c.dev ~size:1514 (frame 1514)) in
+          Lwt_main.run (Lwt.join (List.map (fun w -> Lwt.map ignore w) ws));
+          sent := !sent + take_rx c
+        done)
+  in
+  let dropped = match Api_netif.rx_starved with Some f -> string_of_int (f ()) | None -> "-" in
+  Printf.printf "bench netback: %d frames in %.3f s: %.0f frames/s, %.1f MB/s (dropped %s)\n%!" !sent dt (float !sent /. dt)
+    (float (!sent * 1514) /. dt /. 1e6) dropped
+
+let () = add [ ("netback_norx", netback_norx) ]; benches := ("netback", bench_netback) :: !benches
+
 (* ==== driver ==== *)
 
 let main () =

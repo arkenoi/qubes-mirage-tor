@@ -19,6 +19,11 @@
 # the ring protocol (Ring.Ring_overflow: it needs the shared-memory-ring
 # patch, scripts/patch-ring.sh).
 #
+# A backend no longer waits, holding tx_mutex, for its client to post
+# receive requests: with too few posted, the frame is dropped and counted
+# (Netif.rx_starved), as Linux's netback does; a client that stopped
+# posting held every later writer, and their frames, for good.
+#
 # See the patch's PATCH comments and README "GSO".
 set -euo pipefail
 dir=${1:?usage: patch-netxen.sh MIRAGE_NET_XEN_DIR}

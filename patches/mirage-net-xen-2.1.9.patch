@@ -88,7 +88,30 @@ diff -ruN a/lib/assemble.mli b/lib/assemble.mli
 diff -ruN a/lib/netif.ml b/lib/netif.ml
 --- a/lib/netif.ml
 +++ b/lib/netif.ml
-@@ -95,6 +95,11 @@
+@@ -31,6 +31,12 @@
+ 
+ exception Netback_shutdown
+ 
++(* PATCH (qubes-mirage-tor): frames a backend dropped because its peer had
++   not posted enough receive requests (see [backend_get_n_grefs]), over all
++   backends since boot. *)
++let rx_starved_count = ref 0
++let rx_starved () = !rx_starved_count
++
+ (* NETIF_RSP_ERROR: the response slot could not be filled and the peer must
+    discard the frame. *)
+ let netif_rsp_error = -1
+@@ -74,6 +80,9 @@
+ 
+   evtchn: Xen_os.Eventchn.t;
+   stats: Mirage_net.stats;
++  (* PATCH (qubes-mirage-tor): this backend's frames dropped for want of
++     receive requests (logged at 1, 10, 100, ...) *)
++  mutable starved: int;
+   (* Set once the rings have been unmapped. The backend rings are the peer's
+      pages and touching them after that is a use after free. *)
+   mutable closed: bool;
+@@ -95,6 +104,11 @@
    (* Only the frontend has anything to do here: it owns the pages behind the
       receive ring and grants fresh ones as the ring is refilled. *)
    get_rx_grants: transport -> int -> (Xen_os.Xen.Gntref.t * Io_page.t) list Lwt.t;
@@ -100,7 +123,77 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  }
  
  (* Whether this end may hand the peer a frame larger than the link, which needs
-@@ -512,10 +517,14 @@
+@@ -159,8 +173,16 @@
+   let bring = Ring.Rpc.Back.init ~sring in
+   Lwt.return (bring, mapping)
+ 
+-(* Collect [n] receive requests the peer has posted, waiting on the event
+-   channel for more if it has not posted enough yet. *)
++(* PATCH (qubes-mirage-tor): [Some reqs], the first [n] receive requests
++   the peer has posted, or [None] if it has posted fewer: then nothing is
++   taken and the caller drops the frame. 2.1.9 waited on the event channel
++   for more, holding tx_mutex, so a client that stopped posting receive
++   buffers (a full ring it never reads, or one it never refills) held
++   every later writer, and the frame each one carries, for good. A frame
++   with nowhere to go is dropped, as Linux's netback drops guest-bound
++   packets once the guest's receive ring stays full; TCP sends it again.
++   It never waits. rx_grants holds at most what the ring has slots for:
++   Ring.Rpc.Back.ack_requests refuses more requests unanswered than that. *)
+ let backend_get_n_grefs t rx_ring rx_grants n =
+   (* Bind the head before recursing. OCaml evaluates the arguments of a
+      constructor right to left, so [take_l seq :: take seq (n - 1)] drains the
+@@ -172,22 +194,30 @@
+         let head = Lwt_dllist.take_l seq in
+         head :: take seq (n - 1)
+   in
+-
+-  let rec loop after =
+-    check_open t;
+-    let n' = Lwt_dllist.length rx_grants in
+-    if n' >= n then Lwt.return (take rx_grants n)
++  check_open t;
++  (* Lwt_dllist.length walks the list: once when there are enough *)
++  let avail = Lwt_dllist.length rx_grants in
++  let avail =
++    if avail >= n then avail
+     else begin
++      (* bound: rx_grants <= the ring's slots (ack_requests refuses more) *)
+       Ring.Rpc.Back.ack_requests rx_ring (fun slot ->
+         let req = RX.Request.read slot in
+         ignore(Lwt_dllist.add_r req rx_grants)
+       );
+-      if Lwt_dllist.length rx_grants <> n'
+-      then loop after
+-      else Xen_os.Activations.after t.evtchn after >>= loop
++      Lwt_dllist.length rx_grants
+     end
+   in
+-  loop Xen_os.Activations.program_start
++  if avail >= n then Some (take rx_grants n)
++  else begin
++    incr rx_starved_count;
++    t.starved <- t.starved + 1;
++    let rec power_of_ten n = n = 1 || (n mod 10 = 0 && power_of_ten (n / 10)) in
++    if power_of_ten t.starved then
++      Log.warn (fun f -> f "[Backend-TX] domid %d vif %d posted %d receive requests, a frame needs %d: dropped (%d so far on this vif)"
++        t.peer_domid t.vif_id (Lwt_dllist.length rx_grants) n t.starved);
++    None
++  end
+ 
+ module Unified_TX_Ops = struct
+   (* Frame lengths count this, mtu does not. The two are not interchangeable. *)
+@@ -319,7 +349,9 @@
+            Writing one more response than we consume requests is what puts the
+            two streams permanently out of step. *)
+         let slots_needed = if use_gso then pages_needed + 1 else pages_needed in
+-        backend_get_n_grefs t rx_ring rx_grants slots_needed >>= fun reqs ->
++        match backend_get_n_grefs t rx_ring rx_grants slots_needed with
++        | None -> Lwt.return [] (* dropped: no fragment, nothing to wait for *)
++        | Some reqs ->
+         (* The descriptor follows the first response, so the second consumed
+            request is the one spent on it. *)
+         let reqs =
+@@ -512,10 +544,14 @@
           Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
           Lwt.fail_with (Printf.sprintf "Netif: no RX page registered for id %d" id)
         | Some (gref, page) ->
@@ -118,7 +211,25 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
      | Back { tx_ring ; rx_scratch ; _ } -> (* Backend: the page is the peer's, reached through its grant *)
        (* Only frag.size bytes move, where the mapping cost a whole page plus the
-@@ -694,6 +703,7 @@
+@@ -616,7 +652,7 @@
+       rx_gnt;
+       rx_id = 0;
+       free_pages = Io_page.to_pages (Io_page.get 256);
+-      evtchn; stats = Mirage_net.Stats.create (); closed = false;
++      evtchn; stats = Mirage_net.Stats.create (); closed = false; starved = 0;
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4 = Features.supported.gso_tcpv4;
+@@ -648,7 +684,7 @@
+       rx_gnt = Xen_os.Xen.Gntref.of_int32 rx_ring_ref;
+       rx_id = 0;
+       free_pages = [];
+-      evtchn = channel; stats = Mirage_net.Stats.create (); closed = false;
++      evtchn = channel; stats = Mirage_net.Stats.create (); closed = false; starved = 0;
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4;
+@@ -694,6 +730,7 @@
        l = Lwt_mutex.create ();
        c = Lwt_condition.create ();
        get_rx_grants;
@@ -126,7 +237,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      }
  
    let connect id =
-@@ -749,6 +759,10 @@
+@@ -749,6 +786,10 @@
        l = Lwt_mutex.create ();
        c = Lwt_condition.create ();
        get_rx_grants = (fun _t _n -> Lwt.return []);
@@ -137,8 +248,17 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      } in
      (* Last pushed, first performed: stop anyone touching the rings before they
         are unmapped. *)
-@@ -806,6 +820,12 @@
-       Stats.tx nf.t.stats (Int64.of_int total_size);
+@@ -802,10 +843,19 @@
+          if len > size then failwith "length exceeds total size";
+          Unified_TX_Ops.fragment_data nf.t ?src_page (Cstruct.sub data 0 len)
+          >|= fun fragments -> (len, fragments)) >|= fun (total_size, fragments) ->
+-      Unified_TX_Ops.notify_if_needed nf.t;
+-      Stats.tx nf.t.stats (Int64.of_int total_size);
++      (* PATCH (qubes-mirage-tor): no fragment is a frame the backend dropped *)
++      if fragments <> [] then begin
++        Unified_TX_Ops.notify_if_needed nf.t;
++        Stats.tx nf.t.stats (Int64.of_int total_size)
++      end;
        Lwt.join (List.map snd fragments))
  
 +  (* PATCH (qubes-mirage-tor): the peer broke the ring protocol *)
@@ -150,7 +270,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
    let rec write nf ~size fillf =
      match nf.t.ending with
      | Back _ ->
-@@ -815,6 +835,7 @@
+@@ -815,6 +865,7 @@
          (fun () -> write_locked nf ~size fillf >|= fun _released -> Ok ())
          (function
            | Netback_shutdown -> Lwt.return (Error `Disconnected)
@@ -158,7 +278,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            | ex -> Lwt.fail ex)
      | Front _ ->
        Lwt.catch
-@@ -829,16 +850,25 @@
+@@ -829,16 +880,25 @@
          );
        Lwt.return (Ok ())
  
@@ -191,7 +311,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
    let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
  
-@@ -847,21 +877,37 @@
+@@ -847,21 +907,37 @@
         data the peer controls. *)
      match Unified_RX_Ops.read_packets nf with
      | exception Netback_shutdown -> Lwt.fail Netback_shutdown
@@ -234,7 +354,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
            (* Lwt.async here would let the next frame start before this one has
               finished, and would put the callback outside the catch below. The
-@@ -889,6 +935,11 @@
+@@ -889,6 +965,11 @@
        (fun () -> loop Xen_os.Activations.program_start)
        (function
          | Netback_shutdown -> Lwt.return (Ok ())
@@ -246,6 +366,21 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          | ex -> Lwt.fail ex)
  
    let frontend_mac nf =
+diff -ruN a/lib/netif.mli b/lib/netif.mli
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -18,6 +18,11 @@
+ 
+ type t
+ 
++val rx_starved : unit -> int
++(** PATCH (qubes-mirage-tor): frames backends dropped because their peer had
++    not posted enough receive requests for them, since boot. A backend never
++    waits for its peer to post more. *)
++
+ include Mirage_net.S with type t := t
+ val connect : string -> t Lwt.t
+ val max_frame_size : t -> int
 diff -ruN a/lib/rX.ml b/lib/rX.ml
 --- a/lib/rX.ml
 +++ b/lib/rX.ml
