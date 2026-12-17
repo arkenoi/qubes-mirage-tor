@@ -112,6 +112,9 @@ netvm of the torified qubes:
     port. As in C tor, the BEGIN cell says IPv6 is fine (and preferred)
     only to an exit whose IPv6 policy (`p6`) allows the port.
 
+  An HTTP request on a SOCKS port gets C tor's 501 reply (Whonix's uwt
+  wrappers probe for it).
+
   As in C tor, streams from different ports never share a circuit. Not
   served: Whonix's 40 HTTP CONNECT ports (`HTTPTunnelPort`) and the
   control port. A v3 `.onion` host goes to its onion service, never to an
@@ -887,10 +890,11 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     dune build ./unix/torcat.exe ./unix/termtest.exe ./unix/timetest.exe ./unix/doctest.exe ./unix/hstest.exe ./unix/regress/regress.exe
     ./_build/default/unix/termtest.exe          # offline tests
     ./_build/default/unix/termtest.exe live     # + live Tor network
+    ./_build/default/unix/termtest.exe bridge 19050  # 127.0.0.1:19050 -> the SOCKS code, for curl and the like
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
     ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (384)
-    ./_build/default/unix/regress/regress.exe   # the regression checks (74; about 7 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (76; about 7 minutes)
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
 
