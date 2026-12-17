@@ -1066,6 +1066,23 @@ proof a request comes last.
   different descriptors of the service were out at once. `termtest live` (SOCKS and transparent, onion
   included, through `term.ml` with the client read during the connect):
   all pass.
+- Live after the review fixes, 2026-12-17 from 14:15 to 14:30 UTC,
+  `torcat` (unix): without `--pow-effort`, HTTP 200 from both onions,
+  twice each (no proof, effort 0). Forced efforts: securedrop.org at 100
+  (5 connections in three runs, two of them `--twice`, all HTTP 200;
+  solves 0.6-11.1 s) and 400 (HTTP 200, 20.6 s, 280 challenges); the forum at
+  10 (HTTP 200, 0.4 s) and 400 (HTTP 200, 41.6 s, 556 challenges: an
+  effort above one byte, accepted). One forum run's rendezvous circuit
+  timed out and the second rendezvous joined ("another rendezvous (2 of
+  3)"). A tampered proof to the forum: three rendezvous, each with a new
+  proof (the sent one is not used again), no RENDEZVOUS2 to any, and the
+  join ended at its build deadline after 3 minutes. Four forum runs got a
+  descriptor with 3 introduction points and no `pow-params` from some
+  HSDirs (so no proof, whatever was forced), joined, and their stream got
+  `END MISC`, as at 11:53; the 12-point PoW descriptor worked each time.
+  Three runs ended at start-up on "waiting for the guard's
+  microdescriptor" (the harness's known start-up race). Solver stretches
+  without yielding: 3-8 ms; the OCaml heap at a solve's end: 33-39 MB.
 
 ## liteqube: core-tor duties
 
