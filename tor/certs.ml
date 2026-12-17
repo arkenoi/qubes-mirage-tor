@@ -48,6 +48,30 @@ let check_ed ~now ~key c =
     Error "ed cert: bad signature"
   else Ok ()
 
+(* ---- Onion-service certs, as C tor checks them (torcert.c,
+   hs_descriptor.c) ---- *)
+
+(* tor_cert_parse: None where C tor fails to parse *)
+let parse_ed_opt s = try Some (parse_ed s) with _ -> None
+
+(* tor_cert_checksig: [now] is approx_time(), whole seconds; None (C's 0)
+   skips the expiry check. Expired when now > valid_until. The signature
+   as ed25519-donna checks it. *)
+let checksig ~now ~key c =
+  match now with
+  | Some t when t > c.expires_h * 3600 -> Error "ed cert expired"
+  | _ ->
+      if Crypto.Ed25519.verify_donna ~key ~msg:c.signed_part c.signature then Ok ()
+      else Error "ed cert: bad signature"
+
+(* cert_is_valid: the type, a signing key included, and the signature
+   good under that included key and not expired. The included key is
+   compared with nothing here: each caller then checks the signature under
+   the key it expects (tor_cert_checksig again), as C tor does. *)
+let is_valid ~now ~typ c =
+  if c.cert_type <> typ then Error (Printf.sprintf "cert of type %d, not %d" c.cert_type typ)
+  else match c.signed_with with None -> Error "cert without its signing key" | Some k -> checksig ~now:(Some now) ~key:k c
+
 type identity = { rsa_id : string; (* 20 bytes *) ed_id : string (* 32 bytes *) }
 
 let parse_certs_cell body =

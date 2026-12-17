@@ -270,4 +270,28 @@ module Ed25519 = struct
     match Mirage_crypto_ec.Ed25519.pub_of_octets key with
     | Error _ -> false
     | Ok k -> Mirage_crypto_ec.Ed25519.verify ~key:k sig_ ~msg
+
+  (* the group order L *)
+  let order = Z.(add (shift_left one 252) (of_string "27742317777372353535851937790883648493"))
+
+  (* As C tor checks a signature: ed25519-donna's ed25519_sign_open
+     (ed25519_tor.c), which refuses S only when one of its top three bits
+     is set and otherwise reduces it mod L (expand256_modm), where
+     mirage-crypto (BoringSSL's ED25519_verify) refuses S >= L. With S
+     reduced first the two agree: both check [S]B - [h]A against R as
+     encoded, h over R, the key's bytes as given, and the message. Used
+     for onion-service descriptors, whose signature line an HSDir can
+     rewrite as S + L. *)
+  let verify_donna ~key ~msg sig_ =
+    if String.length sig_ <> 64 || Char.code sig_.[63] land 0xe0 <> 0 then false
+    else
+      let s = Z.of_bits (String.sub sig_ 32 32) in
+      let sig_ =
+        if Z.lt s order then sig_
+        else
+          let b = Z.to_bits (Z.sub s order) in
+          let b = if String.length b >= 32 then String.sub b 0 32 else b ^ String.make (32 - String.length b) '\000' in
+          String.sub sig_ 0 32 ^ b
+      in
+      verify ~key ~msg sig_
 end
