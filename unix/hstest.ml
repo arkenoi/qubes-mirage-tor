@@ -354,6 +354,123 @@ let unhex = Tor.Wire.of_hex
 let det n salt = String.init n (fun i -> Char.chr (((i * 7) + salt) mod 251))
 let sha3 = Tor.Hs.sha3
 
+(* Generated descriptors, built as a C tor service builds them
+   (hs_descriptor.c desc_encode_v3, hs_test_helpers.c), from fixed seeds:
+   C tor's own fixtures cannot give a positive vector (their auth-key and
+   enc-key-cert have different signers, and the subcredential of
+   HS_DESC_BAD_SIG needs a key no fixture has). Every part can be
+   replaced, and the outer layer is signed after any edit. *)
+module G = struct
+  module E = Mirage_crypto_ec.Ed25519
+
+  let kp seed = match E.priv_of_octets (sha3 seed) with Ok k -> (k, E.pub_to_octets (E.pub_of_priv k)) | Error _ -> assert false
+  let blinded_kp = kp "blinded"
+  let signing_kp = kp "signing"
+  let other_kp = kp "other"
+  let blinded = snd blinded_kp
+  let signing_key = snd signing_kp
+  let pubkey = sha3 "identity" (* only in the subcredential *)
+  let subcred = Tor.Hs.subcredential ~pubkey ~blinded
+  let now = 1_800_000_000.
+  let exp_h = (1_800_000_000 / 3600) + 54
+  let b64np = Tor.Wire.b64_encode_nopad
+  let b64 = Base64.encode_string
+
+  (* an Ed25519 cert (cert-spec): version 1, type, expiry in hours, key
+     type 1, the certified key, the signing-key extension (type 4) unless
+     [~include_key:false] *)
+  let cert ?(typ = 9) ?(exp_h = exp_h) ?(include_key = true) ?ext_key ?(trailing = "") ~certified (sk, pk) =
+    let ext = if include_key then [ Tor.Wire.be16 32 ^ "\004\000" ^ Option.value ext_key ~default:pk ] else [] in
+    let body =
+      String.concat "" ([ "\001"; Tor.Wire.be8 typ; Tor.Wire.be32 exp_h; "\001"; certified; Tor.Wire.be8 (List.length ext) ] @ ext)
+    in
+    body ^ E.sign ~key:sk body ^ trailing
+
+  let pem typ body =
+    let b = b64 body in
+    let rec lines i = if i >= String.length b then [] else String.sub b i (min 64 (String.length b - i)) :: lines (i + 64) in
+    String.concat "\n" ((("-----BEGIN " ^ typ ^ "-----") :: lines 0) @ [ "-----END " ^ typ ^ "-----" ])
+
+  (* one layer: SALT | AES-256-CTR | MAC (2.5.3) *)
+  let encrypt ?(secret = blinded) ~rev ~constant ~salt plain =
+    let keys = Tor.Hs.kdf (secret ^ subcred ^ rev ^ salt ^ constant) 80 in
+    let module C = Mirage_crypto.AES.CTR in
+    let enc = C.encrypt ~key:(C.of_secret (String.sub keys 0 32)) ~ctr:(C.ctr_of_octets (String.sub keys 32 16)) plain in
+    salt ^ enc ^ sha3 (Tor.Hs.int8 32 ^ String.sub keys 48 32 ^ Tor.Hs.int8 16 ^ salt ^ enc)
+
+  (* link specifiers *)
+  let v4 ?(a = "\198\051\100\007") ?(port = 9001) () = "\000\006" ^ a ^ Tor.Wire.be16 port
+  let rsa c = "\002\020" ^ String.make 20 c
+  let ed c = "\003\032" ^ String.make 32 c
+  let v6 = "\001\018" ^ String.make 18 '\x26'
+  let lspec l = Tor.Wire.be8 (List.length l) ^ String.concat "" l
+  let onion_k i = String.make 32 (Char.chr (0x40 + i))
+  let enc_k i = String.make 32 (Char.chr (0x60 + i))
+  let auth_k i = String.make 32 (Char.chr (0x20 + i))
+  let auth_cert ?(typ = 9) ?exp_h ?include_key ?(signer = signing_kp) i = cert ~typ ?exp_h ?include_key ~certified:(auth_k i) signer
+  let enc_cert ?(typ = 11) ?exp_h ?include_key ?(signer = signing_kp) ?(certified = sha3 "enc") () =
+    cert ~typ ?exp_h ?include_key ~certified signer
+
+  (* an introduction-point section, each part replaceable *)
+  let section ?(i = 1) ?lspecs ?ip_line ?onion ?auth ?enc ?ecert ?(extra = []) () =
+    let lspecs = match lspecs with Some l -> l | None -> lspec [ v4 (); rsa 'r'; ed 'e' ] in
+    let ip_line = Option.value ip_line ~default:("introduction-point " ^ b64np lspecs) in
+    let onion = Option.value onion ~default:[ "onion-key ntor " ^ b64np (onion_k i) ] in
+    let auth = Option.value auth ~default:[ "auth-key"; pem "ED25519 CERT" (auth_cert i) ] in
+    let enc = Option.value enc ~default:[ "enc-key ntor " ^ b64 (enc_k i) ] in
+    let ecert = Option.value ecert ~default:[ "enc-key-cert"; pem "ED25519 CERT" (enc_cert ()) ] in
+    String.concat "\n" ((ip_line :: onion) @ auth @ enc @ ecert @ extra) ^ "\n"
+
+  let inner ?(head = "create2-formats 2\n") sections = head ^ String.concat "" sections
+  let default_inner = inner [ section ~i:1 (); section ~i:2 () ]
+
+  let auth_clients =
+    List.init 16 (fun i ->
+        Printf.sprintf "auth-client %s %s %s" (b64np (String.make 8 (Char.chr (65 + i)))) (b64np (String.make 16 'i'))
+          (b64np (String.make 16 'c')))
+
+  let middle ?(head = "desc-auth-type x25519\ndesc-auth-ephemeral-key " ^ b64 (sha3 "eph") ^ "\n") ?(clients = auth_clients)
+      ?(enc_kw = "encrypted") ?(otype = "MESSAGE") ?(tail = "") blob =
+    head ^ String.concat "" (List.map (fun l -> l ^ "\n") clients) ^ enc_kw ^ "\n" ^ pem otype blob ^ "\n" ^ tail
+
+  let scert = cert ~typ:8 ~certified:signing_key blinded_kp
+
+  let outer ?(version = "3") ?(lifetime = "180") ?(scert = pem "ED25519 CERT" scert) ?(rev = "42") ?(pre = "") ?(mid = "")
+      ?(super_kw = "superencrypted") super =
+    "hs-descriptor " ^ version ^ "\n" ^ pre ^ "descriptor-lifetime " ^ lifetime ^ "\ndescriptor-signing-key-cert\n" ^ scert
+    ^ "\nrevision-counter " ^ rev ^ "\n" ^ mid ^ super_kw ^ "\n" ^ pem "MESSAGE" super ^ "\n"
+
+  let sign ?(sk = fst signing_kp) body = body ^ "signature " ^ b64np (E.sign ~key:sk ("Tor onion service descriptor sig v3" ^ body)) ^ "\n"
+
+  (* the whole descriptor: [inner] -> layer 2, [middle_of] -> layer 1,
+     [outer_of] -> the signed outer document *)
+  let build ?(secret = blinded) ?(revv = 42L) ?(inner = default_inner) ?(middle_of = fun b -> middle b) ?(l2 = Fun.id) ?(l1 = Fun.id)
+      ?(outer_of = fun s -> outer s) ?(sign_of = fun b -> sign b) () =
+    let rev = Tor.Hs.revision_int8 revv in
+    let blob2 = encrypt ~secret ~rev ~constant:"hsdir-encrypted-data" ~salt:(String.make 16 '2') (l2 inner) in
+    let blob1 = encrypt ~secret ~rev ~constant:"hsdir-superencrypted-data" ~salt:(String.make 16 '1') (l1 (middle_of blob2)) in
+    sign_of (outer_of blob1)
+
+  let dec ?max_size ?sendme_inc ?(now = now) ?(blinded = blinded) t =
+    Tor.Hs.decode_descriptor ?max_size ?sendme_inc ~now ~pubkey ~blinded t
+
+  (* (usable, decoded), or None for a whole-descriptor failure *)
+  let counts ?max_size ?sendme_inc ?now ?blinded t =
+    match dec ?max_size ?sendme_inc ?now ?blinded t with Ok (d, n) -> Some (List.length d.intro_points, n) | Error _ -> None
+
+  let fails ?sendme_inc ?now t = match dec ?sendme_inc ?now t with Error e -> e <> Tor.Hs.need_client_auth | Ok _ -> false
+
+  (* the same with the inner plaintext only, the two good sections first *)
+  let with_sections ?head ?sendme_inc l = counts ?sendme_inc (build ~inner:(inner ?head l) ())
+  let two = [ section ~i:1 (); section ~i:2 () ]
+
+  (* replace the first [a] in [s] by [b] *)
+  let repl a b s =
+    match Tor.Hs.find_sub s 0 (String.length s) a with
+    | Some i -> String.sub s 0 i ^ b ^ String.sub s (i + String.length a) (String.length s - i - String.length a)
+    | None -> failwith ("repl: " ^ a)
+end
+
 let () =
   Mirage_crypto_rng_unix.use_default ();
   (* SHAKE-256 against hashlib, across the 136-byte rate boundary *)
@@ -850,33 +967,25 @@ let () =
    d_ "cert with two signing-key extensions refused (torcert.c)"
      (match Tor.Certs.parse_ed two with exception Failure _ -> true | _ -> false));
   (* an introduction point's onion-key and enc-key as hs_descriptor.c's
-     token table: GE(2) arguments, the last ntor onion-key, one enc-key *)
-  (let signing_key = unhex "f7fc11385e88c613f3766d6ff08274bdaf6aa5ae4c9d1b2b8228819ac98c7785" in
-   let lspecs =
-     Tor.Hs.lspecs_of ~ip:(Ipaddr.V4.of_string_exn "192.0.2.1") ~port:9001 ~rsa_id:(String.make 20 'i') ~ed_id:None
-   in
-   let k1 = Tor.Wire.b64_encode_nopad (String.make 32 'a') and k2 = Tor.Wire.b64_encode_nopad (String.make 32 'b') in
+     token table: GE(2) arguments, the last ntor onion-key, one enc-key.
+     Until the enc-key-cert was checked these used C's auth-key and
+     enc-key-cert fixtures, which have different signers (no signing key
+     accepts both, so C refuses them together), and an inner layer without
+     create2-formats (C refuses it whole): now generated vectors, signed
+     by one key, in a well-formed inner layer *)
+  (let signing_key = G.signing_key in
+   let k1 = G.b64np (String.make 32 'a') and k2 = G.b64np (String.make 32 'b') in
    let enc = "bpZKLsuhxP6woDQ3yVyjm5gUKSk7RjfAijT2qrzbQk0=" in
-   let pem b = "-----BEGIN ED25519 CERT-----\n" ^ b ^ "\n-----END ED25519 CERT-----" in
-   let section onion enc_lines =
-     String.concat "\n"
-       ([ "introduction-point " ^ Tor.Wire.b64_encode_nopad lspecs ]
-       @ onion
-       @ [ "auth-key"; pem auth_key_b64 ]
-       @ enc_lines
-       @ [ "enc-key-cert"; pem enc_cert_b64; "" ])
-   in
+   let section onion enc_lines = G.section ~onion ~enc:enc_lines () in
    let ips text =
-     match Tor.Hs.parse_inner ~now:1.8e9 ~signing_key text with
+     match Tor.Hs.parse_inner ~now:G.now ~signing_key (G.inner [ text ]) with
      | Ok d -> List.map (fun (ip : Tor.Hs.intro_point) -> ip.onion_key) d.intro_points
      | Error _ -> [ "error" ]
    in
    let ok1 = [ "onion-key ntor " ^ k1 ] and enc1 = [ "enc-key ntor " ^ enc ] in
-   d_ "intro point: the C fixture's auth-key and enc-key, onion-key ntor"
-     (match Tor.Hs.parse_inner ~now:1.8e9 ~signing_key (section ok1 enc1) with
-     | Ok { Tor.Hs.intro_points = [ ip ]; _ } ->
-         ip.onion_key = String.make 32 'a' && ip.enc_key = b64 enc
-         && ip.auth_key = unhex "05bc96d6193085a9cab7f213f6f82328bc08dc9b0b062ce800e4ed77c16b1b05"
+   d_ "intro point: generated auth-key and enc-key-cert (one signer), onion-key ntor"
+     (match Tor.Hs.parse_inner ~now:G.now ~signing_key (G.inner [ section ok1 enc1 ]) with
+     | Ok { Tor.Hs.intro_points = [ ip ]; _ } -> ip.onion_key = String.make 32 'a' && ip.enc_key = b64 enc && ip.auth_key = G.auth_k 1
      | _ -> false);
    d_ "intro point: onion-key and enc-key with a third argument (GE(2))"
      (ips (section [ "onion-key ntor " ^ k1 ^ " extra" ] [ "enc-key ntor " ^ enc ^ " extra" ]) = [ String.make 32 'a' ]);
@@ -889,10 +998,7 @@ let () =
    d_ "intro point dropped: two enc-keys" (ips (section ok1 [ "enc-key ntor " ^ enc; "enc-key ntor " ^ enc ]) = []);
    d_ "intro point dropped: enc-key not ntor" (ips (section ok1 [ "enc-key x25519 " ^ enc ]) = []);
    d_ "intro point dropped: auth-key cert with a trailing byte"
-     (ips
-        (String.concat "\n"
-           [ "introduction-point " ^ Tor.Wire.b64_encode_nopad lspecs; "onion-key ntor " ^ k1; "auth-key";
-             pem (Tor.Wire.b64_encode_nopad (b64 auth_key_b64 ^ "\000")); "enc-key ntor " ^ enc; "" ])
+     (ips (G.section ~auth:[ "auth-key"; G.pem "ED25519 CERT" (G.cert ~typ:9 ~certified:(G.auth_k 1) ~trailing:"\000" G.signing_kp) ] ())
      = []));
   (* the descriptor cache: never a lower revision for the same period
      (hs_cache.c cache_store_as_client), an equal one is fine; a refetch
@@ -951,4 +1057,556 @@ let () =
      && Tor.Client.hs_revision_ok ~floor:(Some 1L) Int64.min_int
      && Tor.Client.hs_revision_ok ~floor:(Some 7L) 7L
      && Tor.Client.hs_revision_ok ~floor:None 0L));
+  (* ==== C-exact descriptor decoding (hs_descriptor.c, parsecommon.c,
+     torcert.c, hs_common.c). "C:" values and outcomes C tor's tests
+     assert (test_parsecommon.c, test_hs_descriptor.c); "C fixture:" C's
+     own inputs with what C's rules give; "derived:" vectors built here
+     (module G) for each rule, accept side and reject side. Rule numbers
+     are those of the cross-check's conformance spec. ==== *)
+  (let module T = Tor.Hs.Tok in
+   let toks table s = T.tokens table s 0 (String.length s) in
+   let tokenize table s = match T.tokenize table s 0 (String.length s) with t -> Ok t | exception T.Err m -> Error m in
+   let next1 rule s = match T.next_token [ rule ] s 0 (String.length s) with t, e -> Ok (t, e) | exception T.Err m -> Error m in
+   let kinds l = List.map (fun (t : T.token) -> match t.kind with T.Kw k -> k | T.Unknown -> "?" | T.Annotation -> "@") l in
+   let r = T.rule in
+   (* test_parsecommon.c *)
+   c_ "tokenizer: \"hibernating 0\\nuptime 1024\\npublished ...\" gives 3 tokens"
+     (match tokenize T.[ r "uptime" (ge 1) No_obj t01; r "hibernating" (ge 1) No_obj t01; r ~concat:true "published" concat_args No_obj t1 ]
+              "hibernating 0\nuptime 1024\npublished 2018-10-15 10:00:00\n"
+      with
+     | Ok l -> kinds l = [ "hibernating"; "uptime"; "published" ]
+     | Error _ -> false);
+   c_ "tokenizer: uptime EQ(2) with one argument fails"
+     (Result.is_error (tokenize T.[ r "uptime" (eq 2) No_obj t01; r "hibernating" (ge 1) No_obj t01 ] "uptime 1024\nhibernating 0\n"));
+   c_ "tokenizer: uptime T01 twice fails"
+     (Result.is_error
+        (tokenize T.[ r "uptime" (eq 1) No_obj t01; r "hibernating" (ge 1) No_obj t01 ] "uptime 1024\nuptime 2048\nhibernating 0\n"));
+   c_ "tokenizer: T1_START not first fails"
+     (Result.is_error
+        (tokenize T.[ r ~at_start:true ~concat:true "client-name" concat_args No_obj t1; r "uptime" (eq 1) No_obj t01 ]
+           "uptime 1024\nclient-name Alice\n"));
+   c_ "tokenizer: T1_END not last fails"
+     (Result.is_error
+        (tokenize T.[ r ~at_end:true ~concat:true "client-name" concat_args No_obj t1; r "uptime" (eq 1) No_obj t01 ]
+           "client-name Alice\nuptime 1024\n"));
+   c_ "tokenizer: an annotation fails" (Result.is_error (tokenize [] "@last-listed 2018-09-21 15:30:03\n"));
+   c_ "tokenizer: \"uptime 1024\": one argument, no object, ends at the end"
+     (match next1 T.(r "uptime" (ge 1) No_obj t01) "uptime 1024" with
+     | Ok (t, e) -> t.args = [| "1024" |] && t.obj = None && e = 11
+     | Error _ -> false);
+   c_ "tokenizer: CR is a separator, a lone CR does not end a line: 3 tokens, then hibernating T01 fails"
+     (let table = T.[ r "uptime" (ge 1) No_obj t01; r "hibernating" (ge 1) No_obj t01 ] in
+      let s = "hibernating 0\r\nuptime 1024\nhibernating 0\ruptime 1024\n" in
+      kinds (toks table s) = [ "hibernating"; "uptime"; "hibernating" ] && Result.is_error (tokenize table s));
+   c_ "tokenizer: CONCAT_ARGS \"proto A=1 B=2\" is one argument"
+     (match next1 T.(r ~concat:true "proto" concat_args No_obj t01) "proto A=1 B=2" with
+     | Ok (t, _) -> t.args = [| "A=1 B=2" |]
+     | Error _ -> false);
+   let rsa_obj =
+     "-----BEGIN RSA PUBLIC KEY-----\n\
+      MIGJAoGBAMDdIya33BfNlHOkzoTKSTT8EjD64waMfUr372syVHiFjHhObwKwGA5u\n\
+      sHaMIe9r+Ij/4C1dKyuXkcz3DOl6gWNhTD7dZ89I+Okoh1jWe30jxCiAcywC22p5\n\
+      XLhrDkX1A63Z7XCH9ltwU2WMqWsVM98N2GR6MTujP7wtqdLExYN1AgMBAAE=\n\
+      -----END RSA PUBLIC KEY-----\n"
+   in
+   c_ "tokenizer: NEED_KEY_1024 with a 1024-bit RSA PUBLIC KEY: 140 bytes, a key"
+     (match next1 T.(r "onion-key" no_args Need_key_1024 t1) ("onion-key\n" ^ rsa_obj) with
+     | Ok ({ obj = Some ("RSA PUBLIC KEY", b); key = Some k; args = [||]; _ }, _) -> String.length b = 140 && T.bits k.n = 1024
+     | _ -> false);
+   let sig_obj =
+     "-----BEGIN SIGNATURE-----\n\
+      dLTbc1Lad/OWKBJhA/dERzDHumswTAzBFAWAz2vnQhLsebs1SOm0W/vceEsiEkiF\n\
+      A+JJSzIyfywJc6Mnk7aKMEIFjOO/MaxuAp4zv+q+JonJkF0ExjMqvKR0D6pSFmfN\n\
+      cnemnxGHxNuPDnKl0imbWKmWDsHtwgi4zWeTq3MekfMOXKi6gIh+bDFzCs9/Vquh\n\
+      uNKJI1jW/A2DEKeaSAODEv9VoCsYSvbVVEuHCBWjeNAurd5aL26BrAolW6m7pkD6\n\
+      I+cQ8dQG6Wa/Zt6gLXtBbOP2o/iDI7ahDP9diNkBI/rm4nfp9j4piTwsqpi7xz9J\n\
+      Ua9DEZB9KbJHVX1rGShrLA==\n"
+   in
+   let ds = "directory-signature 0232AF901C31A04EE9848595AF9BB7620D4C5B2E CD1FD971855430880D3C31E0331C5C55800C2F79\n" in
+   let dsr = T.(r "directory-signature" (ge 2) Need_obj t0n) in
+   c_ "tokenizer: an object: two arguments, SIGNATURE, 256 bytes, no key"
+     (match next1 dsr (ds ^ sig_obj ^ "-----END SIGNATURE-----\n") with
+     | Ok ({ obj = Some ("SIGNATURE", b); key = None; args; _ }, _) -> Array.length args = 2 && String.length b = 256
+     | _ -> false);
+   c_ "tokenizer: \"uptime 1024 1024 1024\" EQ(1): Too many arguments to uptime"
+     (next1 T.(r "uptime" (eq 1) No_obj t01) "uptime 1024 1024 1024" = Error "Too many arguments to uptime");
+   c_ "tokenizer: \"uptime\" EQ(1): Too few arguments to uptime"
+     (next1 T.(r "uptime" (eq 1) No_obj t01) "uptime" = Error "Too few arguments to uptime");
+   c_ "tokenizer: missing END line" (next1 dsr (ds ^ sig_obj) = Error "Malformed object: missing object end line");
+   c_ "tokenizer: bad BEGIN line"
+     (next1 dsr (ds ^ G.repl "-----BEGIN SIGNATURE-----" "-----BEGIN SIGNATURE-Z---" sig_obj ^ "-----END SIGNATURE-----\n")
+     = Error "Malformed object: bad begin line");
+   c_ "tokenizer: mismatched END tag"
+     (next1 dsr (ds ^ sig_obj ^ "-----END SOMETHINGELSE-----\n") = Error "Malformed object: mismatched end tag SIGNATURE");
+   c_ "tokenizer: bad base64"
+     (next1 dsr (ds ^ "-----BEGIN SIGNATURE-----\n%%@%%%%%%%!!!'\n-----END SIGNATURE-----\n")
+     = Error "Malformed object: bad base64-encoded data");
+   (* R4-R16 derived *)
+   let ur = T.(r "kw" args Obj_ok t0n) in
+   let args_of s = match next1 ur s with Ok (t, _) -> Some t.args | Error _ -> None in
+   d_ "tokenizer R11: tab, CR, '#' split arguments; '#' after whitespace is a comment; \\v is not a separator"
+     (args_of "kw a\tb\rc#d #e" = Some [| "a"; "b"; "c"; "d" |]
+     && args_of "kw #c" = Some [| ""; "c" |]
+     && args_of "kw a\011b" = Some [| "a\011b" |]);
+   d_ "tokenizer R11: 512 arguments, not 513"
+     (args_of ("kw" ^ String.concat "" (List.init 512 (fun _ -> " a"))) <> None
+     && args_of ("kw" ^ String.concat "" (List.init 513 (fun _ -> " a"))) = None);
+   d_ "tokenizer R6-R8: comments, blank lines, leading tabs, 'opt', tab after the keyword"
+     (kinds (toks [ ur ] "# c\n\n\t kw a\nopt kw b\nkw\tc\nopt\n") = [ "kw"; "kw"; "kw"; "?" ]);
+   d_ "tokenizer R6: a comment and a blank line between a keyword and its object"
+     (match toks [ ur ] ("kw\n# c\n\n" ^ sig_obj ^ "-----END SIGNATURE-----\n") with
+     | [ { obj = Some ("SIGNATURE", b); _ } ] -> String.length b = 256
+     | _ -> false);
+   d_ "tokenizer R14: BEGIN with CR or a trailing space fails; a type with '-' and spaces is kept whole"
+     (Result.is_error (next1 ur "kw\n-----BEGIN X-----\r\nAAAA\n-----END X-----\n")
+     && Result.is_error (next1 ur "kw\n-----BEGIN X----- \nAAAA\n-----END X-----\n")
+     && match next1 ur "kw\n-----BEGIN A-B C-----\nAAAA\n-----END A-B C-----" with
+        | Ok ({ obj = Some ("A-B C", "\000\000\000"); _ }, _) -> true
+        | _ -> false);
+   d_ "tokenizer R15: END found mid-line; END followed by junk on its line fails"
+     (Result.is_ok (next1 ur "kw\n-----BEGIN X-----\nAAAA-----END X-----\n")
+     && Result.is_error (next1 ur "kw\n-----BEGIN X-----\nAAAA\n-----END X-----x\n"));
+   d_ "tokenizer R16: C base64 in objects (unpadded, spaces inside, data after '=' ignored; '-' and one leftover sextet fail)"
+     (List.for_all
+        (fun (body, want) ->
+          match next1 ur ("kw\n-----BEGIN X-----\n" ^ body ^ "\n-----END X-----\n") with
+          | Ok ({ obj = Some (_, b); _ }, _) -> Some b = want
+          | Ok _ -> false
+          | Error _ -> want = None)
+        [ ("AAA", Some "\000\000"); ("AA AA", Some "\000\000\000"); ("AA==junk!", Some "\000"); ("A-A_", None); ("AAAAA", None);
+          ("", Some "") ]);
+   d_ "tokenizer R17: RSA PUBLIC KEY under NO_OBJ is refused; unparseable under an unknown keyword is refused"
+     (Result.is_error (next1 T.(r "kw" args No_obj t0n) ("kw\n" ^ rsa_obj))
+     && Result.is_error (next1 T.(r "other" args Obj_ok t0n) "kw\n-----BEGIN RSA PUBLIC KEY-----\nAAAA\n-----END RSA PUBLIC KEY-----\n"));
+   d_ "tokenizer R20: only whitespace and comments: Unexpected EOF; empty: no tokens"
+     (tokenize [] " \n# x\n" = Error "Unexpected EOF" && tokenize [] "" = Ok []);
+   d_ "tokenizer R5: a line over 128 KiB fails" (Result.is_error (tokenize [] (String.make (128 * 1024 + 1) 'a')));
+   (* base64 and integers *)
+   d_ "C base64: destlen checked per group (43 chars into 32, 44 not); '=' stops; \\v skipped"
+     (Option.map String.length (Tor.Hs.c_b64_string ~destlen:32 (String.make 43 'A')) = Some 32
+     && Tor.Hs.c_b64_string ~destlen:32 (String.make 44 'A') = None
+     && Tor.Hs.c_b64_string "AAAA=AAAA" = Some "\000\000\000"
+     && Tor.Hs.c_b64_string "AA\011AA" = Some "\000\000\000");
+   d_ "strtoull: +3, 007, -0, -1 = 2^64-1, leading \\v; 2^64 and '3 ' and '' fail"
+     (Tor.Hs.parse_u64 "+3" ~min:0L ~max:(-1L) = Some 3L
+     && Tor.Hs.parse_u64 "007" ~min:0L ~max:(-1L) = Some 7L
+     && Tor.Hs.parse_u64 "-0" ~min:0L ~max:(-1L) = Some 0L
+     && Tor.Hs.parse_u64 "-1" ~min:0L ~max:(-1L) = Some (-1L)
+     && Tor.Hs.parse_u64 "-1" ~min:0L ~max:0xFFFF_FFFFL = None
+     && Tor.Hs.parse_u64 "\0115" ~min:0L ~max:9L = Some 5L
+     && Tor.Hs.parse_u64 "18446744073709551616" ~min:0L ~max:(-1L) = None
+     && Tor.Hs.parse_u64 "-18446744073709551613" ~min:0L ~max:(-1L) = Some 3L
+     && Tor.Hs.parse_u64 "3 " ~min:0L ~max:9L = None
+     && Tor.Hs.parse_u64 "" ~min:0L ~max:9L = None);
+   (* ==== the whole descriptor, generated ==== *)
+   let good = G.build () in
+   d_ "a generated descriptor decodes end to end: 2 introduction points, their keys, first IPv4, ed25519 ID"
+     (match G.dec good with
+     | Ok (d, 2) -> (
+         match d.intro_points with
+         | [ a; b ] ->
+             a.onion_key = G.onion_k 1 && a.enc_key = G.enc_k 1 && a.auth_key = G.auth_k 1 && b.onion_key = G.onion_k 2
+             && Ipaddr.V4.to_string a.ip = "198.51.100.7" && a.port = 9001 && a.rsa_id = String.make 20 'r'
+             && a.ed_id = Some (String.make 32 'e') && d.revision = 42L && (not d.single_onion) && not d.pow
+         | _ -> false)
+     | _ -> false);
+   d_ "decrypt_descriptor (the corpus's call) agrees"
+     (match Tor.Hs.decrypt_descriptor ~now:G.now ~pubkey:G.pubkey ~blinded:G.blinded good with
+     | Ok d -> List.length d.intro_points = 2
+     | Error _ -> false);
+   (* certificates (R25, R26, R54, R56, R69-R76) *)
+   let ec ?typ ?exp_h ?include_key ?signer ?certified () =
+     [ "enc-key-cert"; G.pem "ED25519 CERT" (G.enc_cert ?typ ?exp_h ?include_key ?signer ?certified ()) ]
+   in
+   let one_bad s = G.with_sections [ G.section ~i:1 (); s ] in
+   d_ "R56 enc-key-cert missing: that introduction point skipped" (one_bad (G.section ~i:2 ~ecert:[] ()) = Some (1, 1));
+   d_ "R56 enc-key-cert of type 9: skipped" (one_bad (G.section ~i:2 ~ecert:(ec ~typ:9 ()) ()) = Some (1, 1));
+   d_ "R56 enc-key-cert signed by another key (included): skipped"
+     (one_bad (G.section ~i:2 ~ecert:(ec ~signer:G.other_kp ()) ()) = Some (1, 1));
+   d_ "R56 enc-key-cert without its signing key: skipped" (one_bad (G.section ~i:2 ~ecert:(ec ~include_key:false ()) ()) = Some (1, 1));
+   d_ "R56 enc-key-cert expired an hour ago: skipped"
+     (one_bad (G.section ~i:2 ~ecert:(ec ~exp_h:((1_800_000_000 / 3600) - 1) ()) ()) = Some (1, 1));
+   d_ "R73 enc-key-cert valid until exactly now: kept; a second later: skipped"
+     (let s = G.section ~i:2 ~ecert:(ec ~exp_h:500_000 ()) () in
+      let t = G.build ~inner:(G.inner [ G.section ~i:1 (); s ]) () in
+      G.counts ~now:1_800_000_000. t = Some (2, 2) && G.counts ~now:1_800_000_000.5 t = Some (2, 2)
+      && G.counts ~now:1_800_000_001. t = Some (1, 1));
+   d_ "R56 enc-key-cert's certified key is compared with nothing" (one_bad (G.section ~i:2 ~ecert:(ec ~certified:(String.make 32 'z') ()) ()) = Some (2, 2));
+   d_ "R56 enc-key-cert with arguments (ARGS): kept"
+     (one_bad (G.section ~i:2 ~ecert:[ "enc-key-cert x y"; G.pem "ED25519 CERT" (G.enc_cert ()) ] ()) = Some (2, 2));
+   d_ "R56 enc-key-cert as ED25519 KEY object, or twice: skipped"
+     (one_bad (G.section ~i:2 ~ecert:[ "enc-key-cert"; G.pem "ED25519 KEY" (G.enc_cert ()) ] ()) = Some (1, 1)
+     && one_bad (G.section ~i:2 ~ecert:(ec () @ ec ()) ()) = Some (1, 1));
+   let ak ?typ ?exp_h ?include_key ?signer () = [ "auth-key"; G.pem "ED25519 CERT" (G.auth_cert ?typ ?exp_h ?include_key ?signer 2) ] in
+   d_ "R54 auth-key of type 8, signed by another key, expired, without its key, with an argument: skipped"
+     (List.for_all
+        (fun a -> one_bad (G.section ~i:2 ~auth:a ()) = Some (1, 1))
+        [ ak ~typ:8 (); ak ~signer:G.other_kp (); ak ~exp_h:100 (); ak ~include_key:false ();
+          [ "auth-key x"; G.pem "ED25519 CERT" (G.auth_cert 2) ] ]);
+   let with_scert c = G.build ~outer_of:(fun s -> G.outer ~scert:(G.pem "ED25519 CERT" c) s) () in
+   d_ "R25 signing-key cert expired, of type 9, without its key, refused whole"
+     (G.counts (with_scert (G.cert ~typ:8 ~exp_h:100 ~certified:G.signing_key G.blinded_kp)) = None
+     && G.counts (with_scert (G.cert ~typ:9 ~certified:G.signing_key G.blinded_kp)) = None
+     && G.counts (with_scert (G.cert ~typ:8 ~include_key:false ~certified:G.signing_key G.blinded_kp)) = None);
+   d_ "R26 signing-key cert by another blinded key (good under its own): refused whole"
+     (G.dec (G.build ~secret:(snd G.other_kp) ~outer_of:(fun s -> G.outer ~scert:(G.pem "ED25519 CERT" (G.cert ~typ:8 ~certified:G.signing_key G.other_kp)) s) ())
+     = Error "signing key not certified by the blinded key");
+   d_ "R26 a descriptor decoded for another service's blinded key: refused"
+     (Result.is_error (G.dec ~blinded:(snd G.other_kp) good));
+   d_ "R25 the cert's included key is the layers' secret (a descriptor encrypted under another key fails)"
+     (G.counts (G.build ~secret:(snd G.other_kp) ()) = None);
+   (* donna's S: S + L accepted, S with a top bit set refused *)
+   let malleate sig64 =
+     let s = Z.of_bits (String.sub sig64 32 32) in
+     let b = Z.to_bits (Z.add s Tor.Crypto.Ed25519.order) in
+     String.sub sig64 0 32 ^ String.sub (b ^ String.make 32 '\000') 0 32
+   in
+   d_ "R74 the descriptor signature with S + L (an HSDir can rewrite the unsigned line): accepted, as ed25519-donna"
+     (let i = match Tor.Hs.find_sub good 0 (String.length good) "\nsignature " with Some i -> i + 11 | None -> 0 in
+      let sg = Tor.Hs.c_b64_string (String.sub good i 86) |> Option.get in
+      let t = String.sub good 0 i ^ G.b64np (malleate sg) ^ "\n" in
+      String.length (G.b64np (malleate sg)) = 86 && G.counts t = Some (2, 2));
+   d_ "R74 a cert with S + L: accepted; S with a top bit set: refused"
+     (let c = G.auth_cert 2 in
+      let n = String.length c in
+      let m = String.sub c 0 (n - 64) ^ malleate (String.sub c (n - 64) 64) in
+      let top = String.sub m 0 (n - 1) ^ String.make 1 (Char.chr (Char.code m.[n - 1] lor 0x80)) in
+      one_bad (G.section ~i:2 ~auth:[ "auth-key"; G.pem "ED25519 CERT" m ] ()) = Some (2, 2)
+      && one_bad (G.section ~i:2 ~auth:[ "auth-key"; G.pem "ED25519 CERT" top ] ()) = Some (1, 1));
+   c_ "test_validate_cert: wrong type, no included key refused; the right one valid"
+     (let c = G.auth_cert 1 in
+      let p = Tor.Certs.parse_ed in
+      Tor.Certs.is_valid ~now:1_800_000_000 ~typ:9 (p c) = Ok ()
+      && Result.is_error (Tor.Certs.is_valid ~now:1_800_000_000 ~typ:8 (p c))
+      && Result.is_error (Tor.Certs.is_valid ~now:1_800_000_000 ~typ:9 (p (G.auth_cert ~include_key:false 1))));
+   (* outer layer (R22-R30) *)
+   let outer_with ?version ?lifetime ?rev ?pre ?mid ?super_kw ?(revv = 42L) () =
+     G.build ~revv ~outer_of:(fun s -> G.outer ?version ?lifetime ?rev ?pre ?mid ?super_kw s) ()
+   in
+   let ok t = G.counts t = Some (2, 2) and bad t = G.counts t = None in
+   c_ "test_supported_version: 3 decodes, 42, 2 and 4 do not"
+     (ok (outer_with ~version:"3" ()) && List.for_all (fun v -> bad (outer_with ~version:v ())) [ "42"; "2"; "4" ]);
+   d_ "R23 version 03 and +3 accepted (strtoul); \"3 x\" refused (EQ(1))"
+     (ok (outer_with ~version:"03" ()) && ok (outer_with ~version:"+3" ()) && bad (outer_with ~version:"3 x" ()));
+   d_ "R24 lifetime 0, 720 and 71582789 (wraps to 0 mod 2^32 after *60) accepted; 721, -1, x refused"
+     (List.for_all (fun l -> ok (outer_with ~lifetime:l ())) [ "0"; "720"; "71582789"; "4223385227" ]
+     && List.for_all (fun l -> bad (outer_with ~lifetime:l ())) [ "721"; "-1"; "x"; "4294967296"; "4223385228" ]);
+   d_ "R27 revision +42, 000000000000000000042 and -1 (2^64-1) accepted; 2^64 refused"
+     (ok (outer_with ~rev:"+42" ()) && ok (outer_with ~rev:"000000000000000000042" ())
+     && G.counts (outer_with ~rev:"-1" ~revv:(-1L) ()) = Some (2, 2)
+     && bad (outer_with ~rev:"18446744073709551616" ~revv:0L ()));
+   d_ "R19 descriptor-lifetime missing or twice refused; an unknown item with an object accepted"
+     (bad (G.build ~outer_of:(fun s -> G.repl "descriptor-lifetime 180\n" "" (G.outer s)) ())
+     && bad (outer_with ~pre:"descriptor-lifetime 180\n" ())
+     && ok (outer_with ~mid:"unknown-thing a b\n-----BEGIN FOO-----\nAAAA\n-----END FOO-----\n" ()));
+   d_ "R6/R8 a comment before hs-descriptor, 'opt descriptor-lifetime': accepted"
+     (ok (G.build ~outer_of:(fun s -> "# c\n" ^ G.outer s) ()) && ok (G.build ~outer_of:(fun s -> G.repl "descriptor-lifetime" "opt descriptor-lifetime" (G.outer s)) ()));
+   d_ "R9 an @ line refused; R14/R15 an unknown item's bad object refused"
+     (bad (outer_with ~mid:"@foo\n" ()) && bad (outer_with ~mid:"x\n-----BEGIN A-----\nAAAA\n-----END B-----\n" ()));
+   d_ "R25/R28 descriptor-signing-key-cert or superencrypted with an argument refused"
+     (bad (G.build ~outer_of:(fun s -> G.repl "descriptor-signing-key-cert\n" "descriptor-signing-key-cert x\n" (G.outer s)) ())
+     && bad (outer_with ~super_kw:"superencrypted x" ()));
+   c_ "test_encrypted_data_len: 0 invalid, 49 valid" ((not (Tor.Hs.encrypted_length_ok 0)) && Tor.Hs.encrypted_length_ok 49);
+   d_ "R31 a 48-byte blob is invalid" (not (Tor.Hs.encrypted_length_ok 48));
+   d_ "R28 superencrypted blob of 48 bytes refused"
+     (bad (G.sign (G.outer (String.make 48 'x'))));
+   (* the signature line (R29), on the generated descriptor *)
+   let body = match Tor.Hs.find_sub good 0 (String.length good) "signature " with Some i -> String.sub good 0 i | None -> "" in
+   let sg = String.sub good (String.length body + 10) 86 in
+   let with_sig line = body ^ line in
+   d_ "R29 signature: 86 characters accepted; with '==' (88) or one more character (87) refused"
+     (ok (with_sig ("signature " ^ sg ^ "\n")) && bad (with_sig ("signature " ^ sg ^ "==\n")) && bad (with_sig ("signature " ^ sg ^ "A\n")));
+   d_ "R29 signature: '#' comment, trailing space, tab, CRLF accepted; \\v and an extra argument refused"
+     (List.for_all (fun t -> ok (with_sig ("signature " ^ sg ^ t))) [ " #x\n"; " \n"; "\t\n"; "\r\n"; "\n# c\n\n" ]
+     && List.for_all (fun t -> bad (with_sig ("signature " ^ sg ^ t))) [ "\011\n"; " extra\n" ]);
+   d_ "R29 signature must be the last item: an item after it, an object after it, @ after it refused"
+     (List.for_all (fun t -> bad (with_sig ("signature " ^ sg ^ "\n" ^ t))) [ "foo\n"; "-----BEGIN X-----\nAAAA\n-----END X-----\n"; "@foo\n" ]);
+   d_ "R29 'signature\\t' and 'opt signature' are not the signed span: refused"
+     (bad (with_sig ("signature\t" ^ sg ^ "\n")) && bad (with_sig ("opt signature " ^ sg ^ "\n")));
+   d_ "R2 a NUL then junk after the signature: accepted (the body is a C string)"
+     (ok (with_sig ("signature " ^ sg ^ "\n\000foo\n-----BEGIN")));
+   d_ "R3 size cap: a body of max-1 bytes accepted, max refused (comments after the signature)"
+     (let pad n = let k = n - String.length good - 2 in good ^ "#" ^ String.make k 'x' ^ "\n" in
+      String.length (pad 50000) = 50000
+      && G.counts (pad 49999) = Some (2, 2) && G.counts (pad 50000) = None
+      && G.counts ~max_size:50001 (pad 50000) = Some (2, 2)
+      && G.counts ~max_size:(String.length good) good = None
+      && G.counts ~max_size:(String.length good + 1) good = Some (2, 2));
+   d_ "R3 HSV3MaxDescriptorSize: absent 50000, clamped to [1, INT32_MAX]"
+     (Tor.Hs.max_descriptor (cons 1e9) = 50000
+     && Tor.Hs.max_descriptor (cons ~params:[ ("HSV3MaxDescriptorSize", 0) ] 1e9) = 1
+     && Tor.Hs.max_descriptor (cons ~params:[ ("HSV3MaxDescriptorSize", 60000) ] 1e9) = 60000);
+   d_ "R45/R67 cc_sendme_inc absent 31, clamped to [1, 254]; ExtendByEd25519ID absent off, 1 on"
+     (Tor.Hs.sendme_inc (cons 1e9) = 31
+     && Tor.Hs.sendme_inc (cons ~params:[ ("cc_sendme_inc", 300) ] 1e9) = 254
+     && (not (Tor.Hs.extend_by_ed25519 (cons 1e9)))
+     && Tor.Hs.extend_by_ed25519 (cons ~params:[ ("ExtendByEd25519ID", 1) ] 1e9));
+   (* the superencrypted layer (R33-R38) *)
+   let mid ?head ?clients ?enc_kw ?otype ?tail ?(l1 = Fun.id) () =
+     G.build ~middle_of:(fun b -> G.middle ?head ?clients ?enc_kw ?otype ?tail b) ~l1 ()
+   in
+   let eph = G.b64 (sha3 "eph") in
+   d_ "R35 desc-auth-type not first, not x25519, missing: refused; with an extra argument: accepted"
+     (bad (mid ~head:("desc-auth-ephemeral-key " ^ eph ^ "\ndesc-auth-type x25519\n") ())
+     && bad (mid ~head:("desc-auth-type x448\ndesc-auth-ephemeral-key " ^ eph ^ "\n") ())
+     && bad (mid ~head:("desc-auth-ephemeral-key " ^ eph ^ "\n") ())
+     && ok (mid ~head:("desc-auth-type x25519 y\ndesc-auth-ephemeral-key " ^ eph ^ "\n") ()));
+   d_ "R36 ephemeral key: 43 characters accepted; 42+'==', 44 letters, missing: refused"
+     (let h k = "desc-auth-type x25519\ndesc-auth-ephemeral-key " ^ k ^ "\n" in
+      ok (mid ~head:(h (G.b64np (sha3 "e"))) ())
+      && bad (mid ~head:(h (String.sub eph 0 42 ^ "==")) ())
+      && bad (mid ~head:(h (String.make 44 'A')) ())
+      && bad (mid ~head:"desc-auth-type x25519\n" ()));
+   d_ "R37 auth-client: none, two arguments, a 9-byte id: refused; one line: accepted"
+     (bad (mid ~clients:[] ()) && bad (mid ~clients:[ "auth-client AAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAA" ] ())
+     && bad (mid ~clients:[ "auth-client " ^ G.b64np (String.make 9 'x') ^ " AAAAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAA" ] ())
+     && ok (mid ~clients:[ List.hd G.auth_clients ] ()));
+   c_ "test_build_authorized_client's line (client_id EC19B7FF4D2DDA13, cookie B21222BE13F385F355BD07B2381F9F29) decodes"
+     (ok (mid ~clients:[ "auth-client " ^ G.b64np (unhex "EC19B7FF4D2DDA13") ^ " " ^ G.b64np (String.make 16 '\001') ^ " "
+                         ^ G.b64np (unhex "B21222BE13F385F355BD07B2381F9F29") ] ()));
+   d_ "R38 encrypted with an argument, as another object type, missing: refused"
+     (bad (mid ~enc_kw:"encrypted x" ()) && bad (mid ~otype:"FOO" ()) && bad (G.build ~middle_of:(fun _ -> G.middle "" |> G.repl "encrypted\n" "x\n") ()));
+   d_ "R33 layer 1: a NUL then anything is cut there (accepted); NUL padding accepted; a leading NUL refused"
+     (ok (mid ~l1:(fun s -> s ^ "\000junk\n@x") ()) && ok (mid ~l1:(fun s -> s ^ String.make 300 '\000') ())
+     && bad (mid ~l1:(fun s -> "\000" ^ s) ()));
+   (* the inner layer (R40-R50) *)
+   let inner ?head ?sendme_inc l = G.with_sections ?head ?sendme_inc l in
+   let auth_t t = G.dec t = Error Tor.Hs.need_client_auth in
+   d_ "R39 inner layer empty (all NUL, or a leading NUL) or under another key: client authorization (C stores it, no other HSDir)"
+     (auth_t (G.build ~l2:(fun _ -> String.make 40 '\000') ()) && auth_t (G.build ~l2:(fun s -> "\000" ^ s) ())
+     && auth_t (G.build ~middle_of:(fun _ -> G.middle (G.encrypt ~secret:(snd G.other_kp) ~rev:(Tor.Hs.int8 42) ~constant:"hsdir-encrypted-data" ~salt:(String.make 16 's') G.default_inner)) ()));
+   d_ "R20 inner layer of whitespace or comments, or without create2-formats: refused whole (not client auth)"
+     (G.fails (G.build ~l2:(fun _ -> "  \n\n") ()) && G.fails (G.build ~l2:(fun _ -> "# x\n") ())
+     && G.fails (G.build ~l2:(fun _ -> "single-onion-service\n") ()));
+   d_ "R42 create2-formats: '1 2', '02', ' 2', '2 ', '1 \\t2', '2 #x' accepted; '2\\r', '2\\t', '2#x', '', '1', not first: refused"
+     (List.for_all (fun h -> inner ~head:("create2-formats " ^ h ^ "\n") G.two = Some (2, 2)) [ "1 2"; "02"; " 2"; "2 "; "1 \t2"; "2 #x" ]
+     && List.for_all (fun h -> inner ~head:("create2-formats" ^ h ^ "\n") G.two = None) [ " 2\r"; " 2\t"; " 2#x"; ""; " 1" ]
+     && inner ~head:"single-onion-service\ncreate2-formats 2\n" G.two = None);
+   d_ "R43 intro-auth-required ed25519 and ed25519xyz accepted; foo, twice refused"
+     (inner ~head:"create2-formats 2\nintro-auth-required ed25519\n" G.two = Some (2, 2)
+     && inner ~head:"create2-formats 2\nintro-auth-required ed25519xyz\n" G.two = Some (2, 2)
+     && inner ~head:"create2-formats 2\nintro-auth-required foo ed25519\n" G.two = None
+     && inner ~head:"create2-formats 2\nintro-auth-required ed25519\nintro-auth-required ed25519\n" G.two = None);
+   d_ "R44 single-onion-service once (with arguments) accepted and flagged; twice, even inside a section, refused"
+     ((match G.dec (G.build ~inner:(G.inner ~head:"create2-formats 2\nsingle-onion-service a\n" G.two) ()) with
+      | Ok (d, _) -> d.single_onion
+      | Error _ -> false)
+     && inner ~head:"create2-formats 2\nsingle-onion-service\n" [ G.section ~i:1 ~extra:[ "single-onion-service" ] (); G.section ~i:2 () ] = None);
+   c_ "test_validate_sendme: with 31, 30 and 32 valid, 29 and 33 not; with 254, 255 and 253 valid, 252 not; with 1, 0 not"
+     (let v c x = Tor.Hs.sendme_inc_ok ~cc_sendme_inc:c x in
+      v 31 30 && v 31 32 && (not (v 31 29)) && (not (v 31 33)) && v 254 255 && v 254 253 && (not (v 254 252)) && not (v 1 0));
+   d_ "R45 flow-control '1-2 31' accepted; 33, 256, one argument refused; 255 with cc_sendme_inc 254 accepted"
+     (inner ~head:"create2-formats 2\nflow-control 1-2 31\n" G.two = Some (2, 2)
+     && inner ~head:"create2-formats 2\nflow-control 1-2 33\n" G.two = None
+     && inner ~head:"create2-formats 2\nflow-control 1-2 256\n" G.two = None
+     && inner ~head:"create2-formats 2\nflow-control 1-2\n" G.two = None
+     && inner ~sendme_inc:254 ~head:"create2-formats 2\nflow-control x 255\n" G.two = Some (2, 2));
+   let pw = "pow-params v1 " ^ G.b64 (String.make 32 's') ^ " 0 2027-01-01T00:00:00\n" in
+   c_ "pow-params 'v1 a a' refused (test_hs_descriptor.c)" (inner ~head:("create2-formats 2\npow-params v1 a a\n") G.two = None);
+   d_ "R46 pow-params v1 (padded seed) accepted and flagged; other types skipped; v1 twice, a 31-byte seed, a bad date refused; 31 Feb and second 60 accepted"
+     ((match G.dec (G.build ~inner:(G.inner ~head:("create2-formats 2\n" ^ pw) G.two) ()) with Ok (d, _) -> d.pow | Error _ -> false)
+     && (match G.dec (G.build ~inner:(G.inner ~head:"create2-formats 2\npow-params v2 x\n" G.two) ()) with Ok (d, _) -> not d.pow | Error _ -> false)
+     && inner ~head:("create2-formats 2\n" ^ pw ^ pw) G.two = None
+     && inner ~head:("create2-formats 2\n" ^ G.repl (G.b64 (String.make 32 's')) (G.b64 (String.make 31 's')) pw) G.two = None
+     && List.for_all (fun d -> inner ~head:("create2-formats 2\n" ^ G.repl "2027-01-01T00:00:00" d pw) G.two = None)
+          [ "2027-01-01 00:00:00"; "2027-13-01T00:00:00"; "2027-01-01T00:00:00Z"; "1969-01-01T00:00:00"; "2027-01-01T24:00:00" ]
+     && List.for_all (fun d -> inner ~head:("create2-formats 2\n" ^ G.repl "2027-01-01T00:00:00" d pw) G.two = Some (2, 2))
+          [ "2027-02-31T00:00:00"; "2027-1-1T0:0:60" ]);
+   d_ "R40 a bad object inside a section fails the whole descriptor (first pass), not one section"
+     (inner [ G.section ~i:1 (); G.section ~i:2 ~extra:[ "foo"; "-----BEGIN X-----"; "AA!A"; "-----END X-----" ] () ] = None);
+   d_ "R47 an indented or tab-separated introduction-point is no separator: the section before it is skipped"
+     (inner [ G.section ~i:1 (); " " ^ G.section ~i:2 () ] = Some (0, 0)
+     && inner [ G.section ~i:1 (); G.repl "introduction-point " "introduction-point\t" (G.section ~i:2 ()) ] = Some (0, 0));
+   d_ "R50 21 sections of which one fails: 20 decoded, accepted; 21 decoded: refused"
+     (inner (List.init 20 (fun i -> G.section ~i ()) @ [ G.section ~i:21 ~ecert:[] () ]) = Some (20, 20)
+     && inner (List.init 21 (fun i -> G.section ~i ())) = None);
+   d_ "R50 unusable introduction points count toward the 20 (21 decoded, one without IPv4): refused"
+     (inner (List.init 20 (fun i -> G.section ~i ()) @ [ G.section ~i:21 ~lspecs:(G.lspec [ G.rsa 'r' ]) () ]) = None);
+   d_ "R48 zero introduction points: accepted (the client then fails without another HSDir)" (inner [] = Some (0, 0));
+   (* the introduction-point section (R51-R61) *)
+   d_ "R52 introduction-point with two arguments or an object: skipped"
+     (one_bad (G.section ~i:2 ~ip_line:("introduction-point " ^ G.b64np (G.lspec [ G.v4 (); G.rsa 'r' ]) ^ " x") ()) = Some (1, 1)
+     && one_bad (G.section ~i:2 ~ip_line:("introduction-point " ^ G.b64np (G.lspec [ G.v4 (); G.rsa 'r' ]) ^ "\n-----BEGIN X-----\nAAAA\n-----END X-----") ()) = Some (1, 1));
+   d_ "R51 sections in any order after introduction-point, unknown items ignored, objects after onion-key and enc-key allowed"
+     (one_bad
+        (String.concat "\n"
+           [ "introduction-point " ^ G.b64np (G.lspec [ G.v4 (); G.rsa 'r' ]); "enc-key-cert"; G.pem "ED25519 CERT" (G.enc_cert ());
+             "whatever 1 2"; "auth-key"; G.pem "ED25519 CERT" (G.auth_cert 2); "enc-key ntor " ^ G.b64 (G.enc_k 2);
+             "-----BEGIN FOO-----"; "AAAA"; "-----END FOO-----"; "onion-key ntor " ^ G.b64np (G.onion_k 2); "" ])
+     = Some (2, 2));
+   (* legacy keys (R57, R58) *)
+   let rsa_priv bits = Mirage_crypto_pk.Rsa.generate ~bits () in
+   let rsa_der (k : Mirage_crypto_pk.Rsa.priv) =
+     let pub = Mirage_crypto_pk.Rsa.pub_of_priv k in
+     (Tor.Crypto.Rsa.of_pub pub).der
+   in
+   let crosscert ?(ed = G.signing_key) ?(exp_h = G.exp_h) k =
+     let signed = ed ^ Tor.Wire.be32 exp_h in
+     let sg = Mirage_crypto_pk.Rsa.PKCS1.sig_encode ~key:k (Tor.Crypto.sha256 (Tor.Certs.crosscert_prefix ^ signed)) in
+     signed ^ Tor.Wire.be8 (String.length sg) ^ sg
+   in
+   let k1024 = rsa_priv 1024 in
+   let legacy ?(k = k1024) ?(der = rsa_der k) ?cc () =
+     [ "legacy-key"; G.pem "RSA PUBLIC KEY" der; "legacy-key-cert"; G.pem "CROSSCERT" (Option.value cc ~default:(crosscert k)) ]
+   in
+   d_ "R57 a legacy key with a good cross-certificate: kept" (one_bad (G.section ~i:2 ~extra:(legacy ()) ()) = Some (2, 2));
+   d_ "R57 legacy key 2048 bits, cross-cert for another ed key, expired 54 h + 1 h ago, no legacy-key-cert: skipped"
+     (let k2048 = rsa_priv 2048 in
+      List.for_all
+        (fun ex -> one_bad (G.section ~i:2 ~extra:ex ()) = Some (1, 1))
+        [ legacy ~k:k2048 ();
+          legacy ~cc:(crosscert ~ed:(String.make 32 'q') k1024) ();
+          legacy ~cc:(crosscert ~exp_h:((1_800_000_000 / 3600) - 55) k1024) ();
+          [ "legacy-key"; G.pem "RSA PUBLIC KEY" (rsa_der k1024) ] ]);
+   d_ "R57 a cross-cert expired 53 h ago is still within C's 54 h: kept"
+     (one_bad (G.section ~i:2 ~extra:(legacy ~cc:(crosscert ~exp_h:((1_800_000_000 / 3600) - 53) k1024) ()) ()) = Some (2, 2));
+   d_ "R17 legacy-key whose object does not parse as RSA: refused whole (first pass)"
+     (inner [ G.section ~i:1 (); G.section ~i:2 ~extra:[ "legacy-key"; G.pem "RSA PUBLIC KEY" "\001\002\003" ] () ] = None);
+   d_ "R17 RSA DER read leniently (trailing bytes, long-form lengths): kept"
+     (let der = rsa_der k1024 in
+      one_bad (G.section ~i:2 ~extra:(legacy ~der:(der ^ "\000\000junk") ()) ()) = Some (2, 2));
+   d_ "R58 legacy-key-cert twice, or without an object: skipped"
+     (one_bad (G.section ~i:2 ~extra:(legacy () @ [ "legacy-key-cert"; G.pem "CROSSCERT" (crosscert k1024) ]) ()) = Some (1, 1)
+     && one_bad (G.section ~i:2 ~extra:[ "legacy-key-cert" ] ()) = Some (1, 1));
+   (* link specifiers (R52, R62-R67) *)
+   let ls l = G.section ~i:2 ~lspecs:l () in
+   let first_ip l = match G.dec (G.build ~inner:(G.inner [ ls l ]) ()) with
+     | Ok ({ intro_points = [ ip ]; _ }, 1) -> Some (Ipaddr.V4.to_string ip.ip, ip.port, ip.rsa_id, ip.ed_id)
+     | Ok (_, n) -> if n = 1 then None else Some ("decoded " ^ string_of_int n, 0, "", None)
+     | Error _ -> Some ("error", 0, "", None)
+   in
+   d_ "R64 the FIRST IPv4 wins, the LAST legacy ID and ed25519 ID, IPv6 and unknown types ignored"
+     (first_ip (G.lspec [ G.v4 ~a:"\001\002\003\004" (); G.rsa 'a'; G.v4 ~a:"\005\006\007\008" (); G.rsa 'b'; G.ed 'x'; G.ed 'y'; G.v6; "\009\003abc" ])
+     = Some ("1.2.3.4", 9001, String.make 20 'b', Some (String.make 32 'y')));
+   d_ "R64 an all-zero ed25519 ID counts as none"
+     (first_ip (G.lspec [ G.v4 (); G.rsa 'a'; "\003\032" ^ String.make 32 '\000' ]) = Some ("198.51.100.7", 9001, String.make 20 'a', None));
+   d_ "R62-R66 decoded but never used: no IPv4, IPv6 only, no legacy ID, no specifier, address 0, port 0, 10/8, 127/8, 100.64/10, 169.254/16, 172.16/12, 192.168/16, 224/8"
+     (List.for_all
+        (fun l -> first_ip l = None)
+        [ G.lspec [ G.rsa 'r' ]; G.lspec [ G.v6; G.rsa 'r' ]; G.lspec [ G.v4 () ]; G.lspec [];
+          G.lspec [ G.v4 ~a:"\000\000\000\000" (); G.rsa 'r' ]; G.lspec [ G.v4 ~port:0 (); G.rsa 'r' ];
+          G.lspec [ G.v4 ~a:"\010\001\001\001" (); G.rsa 'r' ]; G.lspec [ G.v4 ~a:"\127\000\000\001" (); G.rsa 'r' ];
+          G.lspec [ G.v4 ~a:"\100\100\000\001" (); G.rsa 'r' ]; G.lspec [ G.v4 ~a:"\169\254\001\001" (); G.rsa 'r' ];
+          G.lspec [ G.v4 ~a:"\172\031\000\001" (); G.rsa 'r' ]; G.lspec [ G.v4 ~a:"\192\168\001\001" (); G.rsa 'r' ];
+          G.lspec [ G.v4 ~a:"\224\000\000\001" (); G.rsa 'r' ] ]);
+   d_ "R66 100.128.0.1, 172.32.0.1, 225.0.0.1 are usable (only 224/8 is multicast to C)"
+     (List.for_all
+        (fun a -> match first_ip (G.lspec [ G.v4 ~a (); G.rsa 'r' ]) with Some (_, 9001, _, _) -> true | _ -> false)
+        [ "\100\128\000\001"; "\172\032\000\001"; "\225\000\000\001" ]);
+   d_ "R62 an all-zero ntor onion key: decoded, never used"
+     (G.with_sections [ G.section ~i:1 (); G.section ~i:2 ~onion:[ "onion-key ntor " ^ G.b64np (String.make 32 '\000') ] () ] = Some (1, 2));
+   d_ "R52 known types of the wrong length, trailing bytes, a truncated list, a lone sextet: skipped at decode"
+     (List.for_all
+        (fun l -> G.with_sections [ G.section ~i:1 (); G.section ~i:2 ~ip_line:("introduction-point " ^ l) () ] = Some (1, 1))
+        [ G.b64np (G.lspec [ "\000\007" ^ String.make 7 'a'; G.rsa 'r' ]); G.b64np (G.lspec [ G.v4 (); "\002\021" ^ String.make 21 'r' ]);
+          G.b64np (G.lspec [ G.v4 (); G.rsa 'r' ] ^ "x"); G.b64np "\002\000\006"; "AAAAA" ]);
+   d_ "R52 base64 '=' inside the argument ends the data (C base64): decoded"
+     (let l = G.lspec [ G.v4 (); G.rsa 'r' ] in
+      G.with_sections [ G.section ~i:1 (); G.section ~i:2 ~ip_line:("introduction-point " ^ G.b64 l ^ "=AAAA") () ] = Some (2, 2));
+   d_ "R67 the specifiers sent to the intro point: IPv4, legacy ID, then ed25519 only when ExtendByEd25519ID=1"
+     (Tor.Hs.lspecs_of ~ip:(Ipaddr.V4.of_string_exn "1.2.3.4") ~port:9001 ~rsa_id:(String.make 20 'r') ~ed_id:None
+     = G.lspec [ G.v4 ~a:"\001\002\003\004" (); G.rsa 'r' ]
+     && Tor.Hs.lspecs_of ~ip:(Ipaddr.V4.of_string_exn "1.2.3.4") ~port:9001 ~rsa_id:(String.make 20 'r') ~ed_id:(Some (String.make 32 'e'))
+        = G.lspec [ G.v4 ~a:"\001\002\003\004" (); G.rsa 'r'; G.ed 'e' ]);
+   (* C's fixtures: test_decode_invalid_intro_point's pieces (X4), each
+      refused by C (decode_introduction_point returns NULL) *)
+   let x4_ip = "introduction-point AQIUMDI5OUYyNjhGQ0E5RDU1Q0QxNTc=" in
+   let x4_auth = "auth-key\n" ^ G.pem "ED25519 CERT" (b64 auth_key_b64) in
+   let x4_enc = "enc-key ntor bpZKLsuhxP6woDQ3yVyjm5gUKSk7RjfAijT2qrzbQk0=" in
+   let x4_ecert = "enc-key-cert\n" ^ G.pem "ED25519 CERT" (b64 enc_cert_b64) in
+   let fx_key = unhex "f7fc11385e88c613f3766d6ff08274bdaf6aa5ae4c9d1b2b8228819ac98c7785" in
+   let x4 lines = match Tor.Hs.decode_intro_point ~now:1.8e9 ~signing_key:fx_key (String.concat "\n" lines) with _ -> false | exception _ -> true in
+   c_ "test_decode_invalid_intro_point: junk refused" (x4 [ "this is not a descriptor" ]);
+   c_ "test_decode_invalid_intro_point: bad link specifiers refused" (x4 [ "introduction-point blah"; x4_auth; x4_enc; x4_ecert ]);
+   c_ "test_decode_invalid_intro_point: auth-key as UNICORN CERT refused"
+     (x4 [ x4_ip; "auth-key\n-----BEGIN UNICORN CERT-----\nMIGJAoGBAO4bATcW8kW4h6RQQAKEgg+aXCpF4JwbcO6vGZtzXTDB+HdPVQzwqkbh\nXzFM6VGArhYw4m31wcP1Z7IwULir7UMnAFd7Zi62aYfU6l+Y1yAoZ1wzu1XBaAMK\nejpwQinW9nzJn7c2f69fVke3pkhxpNdUZ+vplSA/l9iY+y+v+415AgMBAAE=\n-----END UNICORN CERT-----"; x4_enc; x4_ecert ]);
+   c_ "test_decode_invalid_intro_point: enc-key unicorn, 'enc-key ntor', 'enc-key ntor blah===', 'legacy-key blah===' refused"
+     (x4 [ x4_ip; x4_auth; "enc-key unicorn bpZKLsuhxP6woDQ3yVyjm5gUKSk7RjfAijT2qrzbQk0="; x4_ecert ]
+     && x4 [ x4_ip; x4_auth; "enc-key ntor"; x4_ecert ] && x4 [ x4_ip; x4_auth; "enc-key ntor blah==="; x4_ecert ]
+     && x4 [ x4_ip; x4_auth; "legacy-key blah==="; x4_ecert ]);
+   f_ "X4's pieces with an onion-key are still refused: its auth-key and enc-key-cert have different signers"
+     (x4 [ x4_ip; "onion-key ntor " ^ G.b64np (String.make 32 'a'); x4_auth; x4_enc; x4_ecert ]);
+   f_ "X4's auth-key alone is good under f7fc..., its enc-key-cert under 4539... (each cert verified as C does)"
+     (let ca = Tor.Certs.parse_ed (b64 auth_key_b64) and ce = Tor.Certs.parse_ed (b64 enc_cert_b64) in
+      Tor.Certs.is_valid ~now:1_800_000_000 ~typ:9 ca = Ok () && Tor.Certs.checksig ~now:None ~key:fx_key ca = Ok ()
+      && Tor.Certs.is_valid ~now:1_800_000_000 ~typ:11 ce = Ok () && Result.is_error (Tor.Certs.checksig ~now:None ~key:fx_key ce));
+   (* test_decode_plaintext's template (X3): each instance PLAINTEXT_ERROR *)
+   let x3 v l r o =
+     Printf.sprintf
+       "hs-descriptor %s\ndescriptor-lifetime %s\ndescriptor-signing-key-cert\n-----BEGIN ED25519 CERT-----\nAQgABjvPAQaG3g+dc6oV/oJV4ODAtkvx56uBnPtBT9mYVuHVOhn7AQAgBABUg3mQ\nmyBr4bu5LCr53wUEbW2EXui01CbUgU7pfo9LvJG3AcXRojj6HlfsUs9BkzYzYdjF\nA69Apikgu0ewHYkFFASt7Il+gB3w6J8YstQJZT7dtbtl+doM7ug8B68Qdg8=\n-----END ED25519 CERT-----\nrevision-counter %s\nencrypted\n-----BEGIN %s-----\nUNICORN\n-----END MESSAGE-----\nsignature m20WJH5agqvwhq7QeuEZ1mYyPWQDO+eJOZUjLhAiKu8DbL17DsDfJE6kXbWyHimbNj2we0enV3cCOOAsmPOaAw\n"
+       v l r o
+   in
+   let pe t = Result.is_error (Tor.Hs.parse_outer ~now:1470697199. ~blinded:(unhex "548379909b206be1bbb92c2af9df05046d6d845ee8b4d426d4814ee97e8f4bbc") t) in
+   c_ "test_decode_plaintext: version unicorn, 'hs-descriptor 3' alone, 63999 bytes, lifetime unicorn and 7181615, object unicorn, revision unicorn: all refused"
+     (pe (x3 "unicorn" "180" "42" "MESSAGE") && pe "hs-descriptor 3\n" && pe (String.make 63999 'a')
+     && pe (x3 "3" "unicorn" "42" "MESSAGE") && pe (x3 "3" "7181615" "42" "MESSAGE") && pe (x3 "3" "180" "42" "unicorn")
+     && pe (x3 "3" "180" "unicorn" "MESSAGE"));
+   c_ "test_hs_descriptor.c: hs_desc_decode_descriptor(\"hladfjlkjadf\") refused"
+     (Result.is_error (G.dec "hladfjlkjadf"));
+   c_ "desc_sig_is_valid(\"JUNK\") is 0" (Tor.Hs.signature_of_b64 "JUNK" = None);
+   (* HS_DESC_BAD_SIG fixed, its unsigned tail edited (X2b-X2o): what C's
+      rules give for each *)
+   let tail_edit f = match Tor.Netdoc.find_after fixed ~from:0 "\nsignature " with
+     | Some i -> let sg = String.sub fixed i 86 in String.sub fixed 0 i ^ f sg
+     | None -> ""
+   in
+   let po t = Result.is_ok (Tor.Hs.parse_outer ~now:1502661599. ~blinded t) in
+   d_ "X2: HS_DESC_BAD_SIG fixed, as a whole, accepted at 1502661599" (po fixed);
+   d_ "X2b-d, g-i, o: '==' padded, one character more, an item after, @ after, an extra argument, an object after, \\v: refused"
+     (List.for_all (fun f -> not (po (tail_edit f)))
+        [ (fun s -> s ^ "==\n"); (fun s -> s ^ "A\n"); (fun s -> s ^ "\nfoo\n"); (fun s -> s ^ "\n@foo\n"); (fun s -> s ^ " extra\n");
+          (fun s -> s ^ "\n-----BEGIN X-----\nAAAA\n-----END X-----\n"); (fun s -> s ^ "\011\n") ]);
+   d_ "X2e, f, j-n: a comment after, blank lines, a NUL then junk, CRLF, ' #x', a tab, a space: accepted"
+     (List.for_all (fun f -> po (tail_edit f))
+        [ (fun s -> s ^ "\n# x\n"); (fun s -> s ^ "\n\n  \n"); (fun s -> s ^ "\n\000foo\n"); (fun s -> s ^ "\r\n"); (fun s -> s ^ " #x\n");
+          (fun s -> s ^ "\t\n"); (fun s -> s ^ " \n") ]);
+   d_ "X6: HS_DESC_BAD_SIG fixed padded to 49999 bytes accepted, to 50000 refused"
+     (let pad n = fixed ^ "#" ^ String.make (n - String.length fixed - 2) 'x' ^ "\n" in
+      po (pad 49999) && not (po (pad 50000)));
+   (* no exception and bounded work on hostile input *)
+   let total = ref 0 and raised = ref 0 in
+   let probe f = incr total; match f () with _ -> () | exception e -> incr raised; print_endline ("raised: " ^ Printexc.to_string e) in
+   let l2 = G.default_inner in
+   for i = 0 to 400 do
+     let cut s = String.sub s 0 (i * String.length s / 400) in
+     let flip s = let k = (i * 7919) mod max 1 (String.length s) in String.mapi (fun j c -> if j = k then Char.chr (Char.code c lxor (1 lsl (i mod 8))) else c) s in
+     probe (fun () -> G.dec (cut good));
+     probe (fun () -> G.dec (flip good));
+     probe (fun () -> G.dec (G.build ~l2:(fun _ -> cut l2) ()));
+     probe (fun () -> G.dec (G.build ~l2:(fun _ -> flip l2) ()));
+     probe (fun () -> G.dec (G.build ~l1:(fun s -> cut s) ()));
+     probe (fun () -> Tor.Hs.parse_inner ~now:G.now ~signing_key:G.signing_key (flip l2));
+     probe (fun () -> Tor.Hs.parse_outer ~now:G.now ~blinded:G.blinded (flip (cut good)))
+   done;
+   d_ (Printf.sprintf "no exception from %d truncated or bit-flipped descriptors and layers" !total) (!raised = 0 && !total = 2807);
+   let timed name text =
+     let t0 = Unix.gettimeofday () in
+     let r = G.dec ~max_size:(1 lsl 24) text in
+     let dt = Unix.gettimeofday () -. t0 in
+     d_ (Printf.sprintf "%s (%d bytes): refused in %.2f s, no exception" name (String.length text) dt) (Result.is_error r && dt < 5.)
+   in
+   let mb = 4 * 1024 * 1024 in
+   timed "4 MB of newlines" (String.make mb '\n');
+   timed "4 MB of one line of spaces" ("hs-descriptor" ^ String.make mb ' ');
+   timed "4 MB of '#' comments" (String.concat "" (List.init (mb / 4) (fun _ -> "#x\n")));
+   timed "4 MB of BEGIN lines without END" (String.concat "" (List.init (mb / 20) (fun _ -> "a\n-----BEGIN X-----\n")));
+   timed "4 MB of lines of 500 arguments" (String.concat "" (List.init (mb / 1003) (fun _ -> "flow-control" ^ String.concat "" (List.init 495 (fun _ -> " a")) ^ "\n")));
+   timed "4 MB of signature-like lines" (String.concat "" (List.init (mb / 12) (fun _ -> "\nsignature ")));
+   timed "4 MB of objects" (String.concat "" (List.init (mb / 40) (fun _ -> "x\n-----BEGIN A-----\nAAAA\n-----END A-----\n")));
+   (* the inner layer has no cap of its own (the outer one bounds it) *)
+   let timed_inner name text want =
+     let t0 = Unix.gettimeofday () in
+     let r = Tor.Hs.parse_inner ~now:G.now ~signing_key:G.signing_key text in
+     let dt = Unix.gettimeofday () -. t0 in
+     d_ (Printf.sprintf "inner layer, %s (%d bytes): %.2f s, no exception" name (String.length text) dt)
+       (want (Result.map (fun (d : Tor.Hs.descriptor) -> List.length d.intro_points) r) && dt < 10.)
+   in
+   timed_inner "4 MB of empty sections" ("create2-formats 2" ^ String.concat "" (List.init (mb / 20) (fun _ -> "\nintroduction-point ")))
+     (( = ) (Ok 0));
+   timed_inner "4 MB of pow-params lines of 500 arguments"
+     ("create2-formats 2\n" ^ String.concat "" (List.init (mb / 1010) (fun _ -> "pow-params v2" ^ String.concat "" (List.init 498 (fun _ -> " a")) ^ "\n")))
+     (( = ) (Ok 0));
+   let failing = G.section ~i:3 ~ecert:[ "enc-key-cert"; G.pem "ED25519 CERT" (G.enc_cert ~signer:G.other_kp ()) ] () in
+   timed_inner "1 MB of sections that fail at their last cert" (G.inner (List.init (1048576 / String.length failing) (fun _ -> failing)))
+     (( = ) (Ok 0)));
   if !failures > 0 then (Printf.printf "%d FAILED\n" !failures; exit 1) else print_endline "all passed"
