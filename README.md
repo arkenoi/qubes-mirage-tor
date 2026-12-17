@@ -37,6 +37,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the four together (2026-12-17, branch `feat/integrated`: `feat/mem-bound` with `feat/socks-resolve`, `feat/onion-pow` and `feat/control-port` merged) | every unix suite passes (`unix/regress` 139, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); what the merged branches hold or wait for put under the memory budget, 3 new checks each failing before its fix (see [The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated)); throughput as `feat/mem-bound`'s; the Xen image builds and links (15.2 MB); **never booted** |
 | the memory budget's open issues, on the four together (2026-12-17, branch `feat/integrated`) | 7 new `unix/regress` checks: `gate_latch`, `retire_inflight`, `half_open_three`, `ack_flood` and `cwnd_rule` each failing on the commit before its fix, `tcp_keepalive` showing keep-alive unchanged and `stall_note` a debug line; `mem_latch` rewritten, failing before its fix; every unix suite passes (`unix/regress` 146, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before, uploads ramp faster; the Xen image builds and links (15.2 MB); **never booted** (see [The memory budget's open issues](#the-memory-budgets-open-issues-fixed-2026-12-17-branch-featintegrated)) |
 | the review of those fixes (2026-12-17, branch `feat/integrated`) | segments of at least 536 bytes whatever MSS a client gives, a reserve of Tor streams, circuit waits and pooled circuits for each attached client, a real fast-recovery case in `ack_flood`, comments and counts made true; 2 new `unix/regress` checks (`small_mss`, `stream_reserve`), each failing before its fix, and `ack_flood`'s new case failing with the patch's guard taken out; every unix suite passes (`unix/regress` 148, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before; the Xen image builds and links (15.2 MB); **never booted** (see [The review of the fixes](#the-review-of-the-fixes-2026-12-17-branch-featintegrated)) |
+| the guard's microdescriptor at bootstrap (2026-12-17, branch `feat/integrated`) | the live failures "waiting for the guard's microdescriptor" found and fixed: the guard serves its own microdescriptor over a directory link checked by RSA identity (as C tor uses a directory guard without its descriptor), other sources in turn on a bounded schedule that never gives up, a status that says what it waits for; 2 new `unix/regress` checks (`guard_md_sources`, `guard_dir_link`), each failing at `660c9c7`; 80 live bootstraps with `torcat boot` (20 cold and 20 warm before, the same after): every one ready, warm ones no longer stall on a dead fallback; every unix suite passes (`unix/regress` 150, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline, `timetest`, `doctest`); `termtest live` passed all 18 in 3 of 6 runs; the other 3 stopped at the transparent TLS step (`attempted to write to a closed flow`), as the binary from before the change did in 3 of 4 runs alongside them; the Xen image not rebuilt; **never booted** (see [The guard's microdescriptor at bootstrap](#the-guards-microdescriptor-at-bootstrap-2026-12-17-branch-featintegrated)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -1301,8 +1302,9 @@ congestion avoidance, unchanged here.
 NEWNYM (`Tor.Client.newnym ~owner`); a probe or latch for the control
 port's `status/circuit-established`; an adaptive circuit build timeout;
 proof-of-work joins holding a build slot through rendezvous rounds;
-`Client.create` falling back silently when the guard's microdescriptor
-cannot be fetched; CONNECT hosts parsed through `Ipaddr`.
+CONNECT hosts parsed through `Ipaddr`. (`Client.create` falling back
+silently when the guard's microdescriptor could not be fetched: fixed,
+see [The guard's microdescriptor at bootstrap](#the-guards-microdescriptor-at-bootstrap-2026-12-17-branch-featintegrated).)
 
 ### The review of the fixes (2026-12-17, branch `feat/integrated`)
 
@@ -1392,6 +1394,104 @@ halves, and onion-service circuits keep their fixed share (8 of
 most 180 s each; joins that hold a slot through rendezvous rounds are on
 the list above), and a request past the parked limit goes without a
 proof.
+
+### The guard's microdescriptor at bootstrap (2026-12-17, branch `feat/integrated`)
+
+**The failure.** Live bootstraps sometimes stopped at `waiting for the
+guard's microdescriptor` (`torcat`), or `guard: its microdescriptor is not
+known yet` (`termtest live`), about one run in four. Not the guards named
+in those runs: pinned to them, they bootstrap every time. The logs of the
+failures all start with `using cached consensus` and one fallback
+directory that never answers (198.58.117.187:9001, 94.142.244.24:22).
+14 of the 200 fallbacks do not answer today. With a cached consensus,
+`Client.create` asked one random fallback for the guard's microdescriptor
+and dropped its failure without a word. No guard link opened without the
+guard's Ed25519 identity, so nothing else was fetched either. The janitor
+then asked one fallback a minute later, and backed off up to 30 minutes
+between tries. `torcat` (no janitor) failed at once; `termtest live`
+waited 300 s. The Xen image has no cache and always bootstraps cold:
+there the guard's microdescriptor comes in the fallback's batch with the
+consensus (it did in all 40 cold runs below), but a fallback that left it
+out, or failed on that request, led to the same single tries.
+
+**C tor** (`entrynodes.c`) needs a guard's descriptor only for traffic
+(`need_descriptor = (usage == GUARD_USAGE_TRAFFIC)`): a directory guard
+is used without it, and a missing descriptor is fetched again from other
+directory sources. Now here too:
+- Without the guard's microdescriptor, the guard link opens for directory
+  requests only, checked by RSA identity as a fallback's link is, and every
+  microdescriptor comes through it, the guard's own first. The CERTS cell
+  still proves an Ed25519 identity (cross-certified by the RSA key). A
+  circuit uses that link only if that identity is the one the
+  microdescriptor names; any other link is closed and the next one demands
+  it. What such a link serves is checked against the consensus.
+- With a cached consensus, the guard is asked directly (no fallback).
+- A fallback whose microdescriptor batch fails at a cold bootstrap no
+  longer fails the bootstrap (the 3.6 MB consensus is not fetched again
+  for it).
+- While it is missing, the guard's microdescriptor is asked for first,
+  from one source after another: the guard, fallbacks (never one twice in
+  a round), a directory cache whose microdescriptor we hold (Ed25519
+  checked), an authority. Sources other than the guard get it inside a
+  batch of 500, so they cannot tell which relay is our guard. A round asks
+  at most 3 sources, one at a time, starts none after 120 s, and gives each
+  reply 60 s. `create` runs a round at once; the janitor runs the next ones
+  30 s, 1, 2 and 4 minutes later, then every 5 minutes, for as long as it
+  is missing. It never gives up.
+- The status says what it waits for, in our own words only: `NOT READY
+  (waiting for the guard's microdescriptor (N sources asked, none sent it;
+  next round in S s))`.
+- Every microdescriptor batch logs at debug what was asked and received
+  (`DEBUG=1`).
+
+Two new `unix/regress` checks, each failing at `660c9c7` (the log is kept
+with the work):
+- `guard_md_sources`: the guard and the first other source leave the
+  guard's microdescriptor out, and one janitor step gets it. Then every
+  source leaves it out for 20 minutes: 7 rounds of at most 3 sources, with
+  the status saying so. Then they serve it again, and it is held at the
+  next round.
+- `guard_dir_link`: with no microdescriptor for the guard, everything
+  comes through it on one RSA-only link, and a circuit then uses that link.
+  An impostor with the guard's RSA key and another Ed25519 key may serve
+  microdescriptors, but its link is closed and no circuit goes through it.
+
+**Measured**, live, `torcat boot` (new: `create`, the janitor running,
+`ready` polled every second for at most 300 s, then one request to
+check.torproject.org). Each run had a fresh `HOME`; warm runs had a copy
+of a cached consensus less than two hours old. Before: `660c9c7` plus the
+debug lines (`d2e49d7`); after: `f3deefa`. 20 runs each:
+
+| series | ready | time to ready, median / 90th percentile / max | over 60 s |
+|---|---|---|---|
+| cold, before | 20 of 20 | 11.4 / 18.3 / 39.5 s | 0 |
+| cold, after | 20 of 20 | 12.4 / 24.2 / 54.8 s | 0 |
+| warm, before | 20 of 20 (the janitor's) | 8.6 / 32.8 / 135.5 s | 2 |
+| warm, after | 20 of 20 | 7.0 / 10.4 / 188.9 s | 1 |
+
+- Warm, before: two runs drew a dead fallback (198.58.117.187:9001,
+  99.9.12.152:9002) and were ready only after the janitor's fallback, at
+  128 and 135 s. `torcat fetch` fails outright there.
+- Warm, after: no run waited on a fallback. The 189 s run is a guard
+  (FastnerRelay1) whose link opened but whose first batch stalled until the
+  deadline (100 s). The guard's microdescriptor then came from the next
+  source, a fallback, 2 s later, and the rest from the guard.
+- Cold: the same before and after. The slowest after run had a dead first
+  fallback (31 s).
+- Pinned, after, warm: as215248tor9f three times in 6.5 to 6.9 s;
+  ForPrivacyNET (42896CF6...) three times in 5.3 to 5.8 s.
+
+**Not yet**:
+- `termtest live` stops now and then at its transparent TLS step
+  (`tls: attempted to write to a closed flow`) after a few seconds, with
+  this change or without it (3 of 6 runs after it, 3 of 4 before it, the
+  same cached consensus). HTTPS through `torcat socks` with curl worked
+  each time. Not looked into yet.
+- A slow guard still slows the first bulk fetch. In one run
+before the change, sh97FR101R took 35 s per batch and 590 s in all. C tor
+spreads microdescriptor requests over several directory sources, and
+counts paths before it has them all; here one guard serves every batch,
+and `create` waits for the round (at most 600 s).
 
 ### Before the budget (measurements up to 2026-12-16)
 
@@ -1496,7 +1596,7 @@ Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get
   - It picks one guard (Guard + Stable + V2Dir, bandwidth-weighted) when it bootstraps, and re-resolves it against every new consensus: a guard that leaves or loses its flags is replaced.
   - A guard that cannot be reached three times in a row makes the status `NOT READY (guard unreachable ...)`, and the janitor probes it every minute. An unpinned guard unreachable for 10 minutes is replaced: by another guard used since boot that answers (in the order they were taken), else by a new usable one while fewer than three were used (like C tor's three primary guards). The first guard is tried again on a backoff (30 minutes to 4 hours) and taken back once it answers; the streams on the guard left go on, and its link is closed once nothing is left on it. (Before, an unreachable guard was never replaced, and the status kept saying `ready`; until the review of round 2, a client that had used three guards stayed on an unreachable first one, and going back to it reset every stream on the replacement.)
   - Before replacing a guard it asks a fallback directory: if that does not answer either, the network is down, not the guard; the guard is kept, the status says `NOT READY (network down ...)`, and the question is asked again 10 minutes later. A machine offline for an hour does not walk through guards. A pinned guard is never probed this way.
-  - No guard channel is opened without the guard's Ed25519 identity from its microdescriptor. At boot the fallback directory is asked for that microdescriptor inside a batch of 500, so it cannot tell which relay is the guard.
+  - No circuit goes through the guard without its Ed25519 identity from its microdescriptor. At boot the fallback directory is asked for that microdescriptor inside a batch of 500, so it cannot tell which relay is the guard. Without it (a fallback that leaves it out or does not answer, a cached consensus), the guard link opens by RSA identity for directory requests only, as C tor uses a directory guard; a circuit uses that link only if the Ed25519 identity its CERTS cell proved is the microdescriptor's. Other sources are asked in turn while it is missing (see [The guard's microdescriptor at bootstrap](#the-guards-microdescriptor-at-bootstrap-2026-12-17-branch-featintegrated)).
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
   - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise). A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - No prop-271 sampled or filtered guard sets, and no vanguards.
@@ -2105,12 +2205,13 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (148; about 14 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (150; about 14 minutes)
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
     ./_build/default/unix/regress/regress.exe bulk upload 100 100 8      # upload: our stack to a relay, the slow-start ramp
     ./_build/default/unix/regress/regress.exe bulk term 8 policy        # throughput: 8 MB through Term, the VM's GC pacing
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
+    ./_build/default/unix/torcat.exe boot 300   # bootstrap as the unikernel (janitor running): time to ready, one request
 
     cd unikernel                                # Xen/Qubes image
     mirage configure -t xen --extra-repos=opam-overlays:https://github.com/dune-universe/opam-overlays.git#3320932b74afc1d049ceeaf60dfe501d664bb143,mirage-overlays:https://github.com/dune-universe/mirage-opam-overlays.git#797cb363df3ff763c43c8fbec5cd44de2878757e
