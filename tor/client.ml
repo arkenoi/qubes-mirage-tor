@@ -2221,6 +2221,49 @@ let hs_join ?late t ~job ~pubkey =
 let max_hs_circuits = 32 (* joined rendezvous circuits held *)
 let max_hs_circuits_per_client = max_hs_circuits / Circuit.client_share / 2
 
+(* Keep the joined circuit [c] for [key]. Admission (hs_circuit_for) does
+   not count the setups under way, so the caps are checked again here:
+   past the owner's share or the total, the oldest joined circuit without
+   streams goes (the owner's own first); if there is none, [c] is not kept
+   (false: the caller destroys it). An older one for this key stays listed
+   until its streams are done (sweep_hs). *)
+let hs_hold t ~key ~owner c =
+  let total () = Hashtbl.fold (fun _ l acc -> acc + List.length l) t.hs_circs 0 in
+  let held_by o = Hashtbl.fold (fun _ l acc -> acc + List.length (List.filter (fun (_, _, o') -> o' = o) l)) t.hs_circs 0 in
+  let owner_over () = owner <> "" && held_by owner >= max_hs_circuits_per_client in
+  (* the oldest idle one of those [mine] accepts, closed *)
+  let evict mine =
+    let oldest =
+      Hashtbl.fold
+        (fun k l acc ->
+          List.fold_left
+            (fun acc ((c, at, o) as e) ->
+              if mine o && Circuit.n_streams c = 0 then match acc with Some (_, (_, at', _)) when at' <= at -> acc | _ -> Some (k, e)
+              else acc)
+            acc l)
+        t.hs_circs None
+    in
+    match oldest with
+    | Some (k, ((c, _, _) as e)) ->
+        Lwt.async (fun () -> Circuit.destroy c);
+        (match List.filter (fun x -> x != e) (Hashtbl.find t.hs_circs k) with
+         | [] -> Hashtbl.remove t.hs_circs k
+         | rest -> Hashtbl.replace t.hs_circs k rest);
+        true
+    | None -> false
+  in
+  let rec room () =
+    if owner_over () then evict (fun o -> o = owner) && room ()
+    else if total () >= max_hs_circuits then (evict (fun o -> o = owner) || evict (fun _ -> true)) && room ()
+    else true
+  in
+  if room () then begin
+    (* bound: max_hs_circuits in all, max_hs_circuits_per_client each, checked just above *)
+    Hashtbl.replace t.hs_circs key ((c, t.net.now (), owner) :: Option.value ~default:[] (Hashtbl.find_opt t.hs_circs key));
+    true
+  end
+  else false
+
 (* A join's build slot while it may solve proofs of work: whether it holds
    it, whether it is solving now, and the time spent solving so far *)
 type slot_state = { mutable holding : bool; mutable solving : bool; mutable excluded : float }
@@ -2366,11 +2409,11 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
                                     (Lwt.pick [ join; join_deadline t ~start st ]))
                                 (fun e -> abandoned := true; Lwt.fail (match e with Late -> Io.Timeout | e -> e))
                             in
-                            (* an older one for this key stays listed until its streams are done (sweep_hs) *)
-                            Hashtbl.replace t.hs_circs key
-                              ((c, t.net.now (), owner) :: Option.value ~default:[] (Hashtbl.find_opt t.hs_circs key));
-                            Lwt.wakeup_later u c;
-                            Lwt.return_unit)
+                            if hs_hold t ~key ~owner c then (Lwt.wakeup_later u c; Lwt.return_unit)
+                            else begin
+                              Lwt.async (fun () -> Circuit.destroy c);
+                              Lwt.fail_with "too many onion-service circuits"
+                            end)
                           (fun e ->
                             let e =
                               match (e, job.last_rendezvous) with
