@@ -29,6 +29,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
 | GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
+| SOCKS `RESOLVE` / `RESOLVE_PTR` as C tor, and a FIN after every SOCKS error reply (2026-12-17, branch `feat/socks-resolve`) | tested on unix (`unix/regress`: 4 new checks, each failing at `96c8196`; `termtest`, offline and live), and with the Fedora package of torsocks 2.4.0 through `termtest bridge`; not booted on Xen |
 | onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 384 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
@@ -41,12 +42,13 @@ never booted. Do not boot the first `feat/gso` image, `41b6c597…`
 from the netvm, and its stack kept old segments without limit once a
 connection's sequence numbers passed 2^31.
 
-Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
-built from `637c1de` (later commits change only this README and
-`liteqube/lq-mirage-tor.sh`, neither of which is in the image), with the
-patched mirage-tcpip. sha256
-`f76c36516aea00773c4790f98bd10e18e837352f28ef8b6b0966d923b5fdbe1c`. It is
-release v0.2.0. The previous image, release v0.1.0 (`82ff8c67…`, built
+Release v0.2.0 is the Xen image `unikernel/dist/qubes-tor.xen`, 15.2 MB
+on disk (with debug info), built from `637c1de` with the patched
+mirage-tcpip, sha256
+`f76c36516aea00773c4790f98bd10e18e837352f28ef8b6b0966d923b5fdbe1c`. Later
+commits change the image's sources (onion services, GSO, the SOCKS
+changes), so an image built from any of them is a different one. The
+previous image, release v0.1.0 (`82ff8c67…`, built
 from `0c180ca`), has every limit as a total over all qubes and SOCKS on
 9050 only.
 Do not boot the earlier images: `5bd3aedb…` (`4cb2acd`) has what the
@@ -100,10 +102,11 @@ netvm of the torified qubes:
     gets NXDOMAIN. AAAA gets NODATA. A v3 `.onion` name is mapped like any
     name and the connection goes to the onion service; any other `.onion`
     name (v2, a bad checksum) gets NXDOMAIN.
-- **SOCKS5** supports CONNECT with domain, IPv4 or IPv6 addresses, and
-  user/password isolation (`IsolateSOCKSAuth`). It answers on the ports
-  liteqube's `core-tor` serves (`unikernel/socks.ml`), at its own address
-  and at Whonix's gateway address `10.152.152.10`:
+- **SOCKS5** supports CONNECT with domain, IPv4 or IPv6 addresses, Tor's
+  `RESOLVE` (0xF0) and `RESOLVE_PTR` (0xF1), and user/password isolation
+  (`IsolateSOCKSAuth`). It answers on the ports liteqube's `core-tor`
+  serves (`unikernel/socks.ml`), at its own address and at Whonix's
+  gateway address `10.152.152.10`:
   - 9050, for liteqube's existing users: the dom0 `dnf` proxy and Tor
     Browser in an AppVM;
   - Whonix's 59 per-application ports (9100 to 9189), with their torrc
@@ -114,6 +117,50 @@ netvm of the torified qubes:
 
   An HTTP request on a SOCKS port gets C tor's 501 reply (Whonix's uwt
   wrappers probe for it).
+
+  `RESOLVE` and `RESOLVE_PTR` behave as in C tor's client
+  (`proto_socks.c`, `connection_ap_handshake_rewrite_and_attach`,
+  `connection_ap_handshake_socks_resolved`, `relay.c`'s
+  `resolved_cell_parse`). torsocks uses them for every host name (Whonix's
+  uwtwrapper runs git, wget, ssh and others under it) and fails the lookup
+  on anything but success:
+  - the request is parsed and judged as C tor's `proto_socks.c` does: an
+    unknown command, a reserved octet that is not 0, an unknown address
+    type, or a malformed name gets `05 01`; BIND and UDP ASSOCIATE get
+    `05 07` once the whole request is in; `RESOLVE_PTR` of anything but
+    an IP address gets `05 08`;
+  - an IP literal is answered with itself, without an exit; any other name
+    goes in `RELAY_RESOLVE` to an exit, on a circuit of the key the same
+    request would have as a CONNECT (the port's isolation, with the
+    address and DST.PORT as sent, so torsocks' lookup and its following
+    CONNECT share a circuit), and holds a stream slot like a stream;
+    `RESOLVE_PTR` asks for the `in-addr.arpa` or `ip6.arpa` name;
+  - the answer: `05 00 00 01` + IPv4 + `00 00`, `05 00 00 04` + IPv6 +
+    `00 00`, or for `RESOLVE_PTR` `05 00 00 03` + length + name + `00 00`.
+    Internal addresses are dropped from answers
+    (`ClientDNSRejectInternalAddresses`); the first IPv4 answer goes back,
+    an IPv6 one only when there is none, the other way round on 9150
+    (`PreferIPv6`). The TTL is not sent (SOCKS has no field for it);
+  - every failure, whether the exit's error, no usable answer, a malformed
+    `RESOLVED`, no answer within C tor's `SocksTimeout` (120 s; an exit
+    silent for 10 s, 15 s from the third try, is replaced, and an `END` is
+    retried as C does), a refused name (`.exit`, `.local`, `localhost`, a
+    reverse lookup of an internal address), or Tor not ready, gets C tor's
+    `05 04 00 00 00 00 00 00 00 00` (the address type is 0 there too).
+    Host names a qube looks up are logged at debug level only.
+  - Two differences: a `.onion` name is answered with the client's own
+    virtual IPv4 address from `10.192.0.0/10` (the DNS responder's map,
+    which a SOCKS CONNECT maps back), where C tor, with
+    `PreferIPv6Automap` on by default, answers with one from `FE80::/10`;
+    and on 9050 the BEGIN cell still does not say that IPv6 is fine,
+    while C tor turns `IPv6Traffic` on for every SOCKS port since 0.3.0
+    (a `RESOLVE` there does take IPv6 answers, as in C).
+
+  Every SOCKS error reply (`05 01`, `05 07`, `05 08`, `05 FF`, a failed
+  lookup) is sent whole and followed by a FIN, as C tor's
+  `connection_mark_and_flush` does; so is every lookup's answer. A
+  connection that gets no reply (an unknown first octet, a handshake that
+  stalls) is still reset.
 
   As in C tor, streams from different ports never share a circuit. Not
   served: Whonix's 40 HTTP CONNECT ports (`HTTPTunnelPort`) and the
@@ -413,6 +460,23 @@ All of this ran on 2026-12-13 from a Qubes AppVM against the live Tor network.
    600 KB up through `torcat`, `termtest live`, 957 dropped
    microdescriptors fetched again from two random caches over three hops,
    and a consensus refresh over three hops (also under QEMU).
+
+5. **SOCKS `RESOLVE` and `RESOLVE_PTR`** (2026-12-17, this AppVM, branch
+   `feat/socks-resolve`). `termtest live`: `RESOLVE` of
+   check.torproject.org, then a CONNECT to the address it gave with the
+   same torsocks credentials, TLS by name: `IsTor:true`; `RESOLVE` of
+   www.torproject.org; `RESOLVE_PTR` of 1.1.1.1: `one.one.one.one`; each
+   answer followed by a FIN. Through `termtest bridge PORT N live`, the
+   Fedora package of torsocks (2.4.0; it calls itself 2.3.0) with
+   `IsolatePID 1`: `torsocks curl` and `torsocks wget` of
+   `https://check.torproject.org/api/ip` gave `IsTor:true` (torsocks' debug
+   log shows its `RESOLVE`, then its CONNECT to the address), and a name
+   that does not exist gave torsocks `05 04` and curl "Could not resolve
+   host"; a script sending torsocks' exact bytes got the `RESOLVE_PTR` of
+   `2606:4700:4700::1111` (`one.one.one.one`). The 4 new `unix/regress`
+   checks (`socks_resolve_parse`, `socks_resolve`, `socks_resolve_fail`,
+   `socks_error_fin`) and the new offline `termtest` check fail at
+   `96c8196`. Not booted on Xen.
 
 Not exercised anywhere yet:
 - Xen netfront and netback
@@ -891,10 +955,12 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/termtest.exe          # offline tests
     ./_build/default/unix/termtest.exe live     # + live Tor network
     ./_build/default/unix/termtest.exe bridge 19050  # 127.0.0.1:19050 -> the SOCKS code, for curl and the like
+    ./_build/default/unix/termtest.exe bridge 19050 4 live  # the same for 4 connections, with the live Tor network
+                                                # (e.g. torsocks with TorPort 19050: its RESOLVE, then its CONNECT)
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
     ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (384)
-    ./_build/default/unix/regress/regress.exe   # the regression checks (76; about 7 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (80; about 8 minutes)
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
 
@@ -1085,9 +1151,13 @@ Nothing here has run on Xen yet.
 
     tor/                 Tor client library (no Mirage or Unix dependency; I/O through Tor.Io.net);
                          timesync: relay clock measurement (not packed into the Xen image yet)
-    unix/                torcat (CLI + SOCKS + time), termtest (tests of unikernel/term.ml),
+    tor/hs.ml            onion services v3, client side: addresses, blinding, descriptors, hs-ntor;
+    tor/keccak.ml        SHA3-256 and SHAKE-256 for it
+    unix/                torcat (CLI + SOCKS + time + onion services), termtest (tests of unikernel/term.ml,
+                         and `bridge`: a host port in front of its SOCKS code),
                          timetest (offline checks of Timesync), doctest (directory documents;
-                         netdoc_old.ml: the parser before round 2, for comparison), hostnet (Lwt.Unix glue)
+                         netdoc_old.ml: the parser before round 2, for comparison),
+                         hstest (offline checks of the onion-service client), hostnet (Lwt.Unix glue)
     unix/regress/        the audit's regression checks: mock Tor network, raw TCP client, fast clocks
     patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it),
                          mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh)
