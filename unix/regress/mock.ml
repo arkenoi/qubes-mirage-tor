@@ -46,6 +46,7 @@ type relay = {
   mutable begins : int;
   mutable begin_data : (int32 * string) list; (* BEGIN cells: circuit id and body, newest first *)
   mutable ends_from_client : int;
+  mutable end_reasons : (int32 * int * int) list; (* ENDs from the client: circuit, stream, reason byte (-1: none), newest first *)
   mutable data_from_client : int;
   (* what a BEGIN gets: [`Connected], [`End reason] or [`Silent]; [n] counts BEGINs on this circuit *)
   mutable on_begin : circ:int32 -> n:int -> [ `Connected | `End of int | `Silent ];
@@ -198,7 +199,11 @@ let on_cell r (c : T.Cell.t) =
                       end
                 end
                 else if m.rcmd = R.sendme && m.stream <> 0 then send_fill r c.circ ci ~hop m.stream 50
-                else if m.rcmd = R.end_ then r.ends_from_client <- r.ends_from_client + 1))
+                else if m.rcmd = R.end_ then begin
+                  r.ends_from_client <- r.ends_from_client + 1;
+                  (* bound: one entry per END of one test's streams; freed with the mock at exit *)
+                  r.end_reasons <- (c.circ, m.stream, if m.data = "" then -1 else Char.code m.data.[0]) :: r.end_reasons
+                end))
 
 (* the exit ends the last stream it connected *)
 let end_last r =
@@ -217,7 +222,7 @@ let mk_link ?(stall = ref false) () =
   in
   let r =
     { circs = Hashtbl.create 7; to_client = (fun s -> r2c_push (Some s)); creates = 0; destroys = 0; begins = 0; begin_data = [];
-      ends_from_client = 0; data_from_client = 0; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
+      ends_from_client = 0; end_reasons = []; data_from_client = 0; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
       begins_per_circ = Hashtbl.create 7; fill = 0; sent_cells = Hashtbl.create 7; fill_end = false; last_begin = None; serve = (fun ~hop:_ _ -> None); dir_requests = [];
       trickle = None; error_status = "HTTP/1.0 404 Not found"; on_resolve = (fun ~circ:_ ~name:_ -> `Silent); resolves = [];
       resolve_data = 0 }

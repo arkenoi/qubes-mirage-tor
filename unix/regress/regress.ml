@@ -1238,12 +1238,15 @@ let socks_resolve () =
   let creds = [ ("\005\001\002", 2); (up, 2) ] in
   let iso_res, iso_cells = via ~pre:creds (socks_req 0xF0 3 "a.example") in
   let begins = List.length r.begin_data in
+  let ends0 = List.length r.end_reasons in
   t.dport <- 9050;
   incr n;
   let _ = socks_raw ~secs:0.5 ~close:true t ~sport:(41000 + !n) (creds @ [ (socks_req ~port:443 1 1 (v4b "93.184.215.14"), 10) ]) in
   let conn_circ = if List.length r.begin_data > begins then Some (fst (List.hd r.begin_data)) else None in
   let same_circuit = match iso_cells, conn_circ with [ (c, _) ], Some c' -> c = c' | _ -> false in
   run_wait 3.;
+  (* the ENDs we sent since, all for the CONNECT the client closed *)
+  let conn_ends = List.filteri (fun i _ -> i < List.length r.end_reasons - ends0) r.end_reasons in
   let rules =
     [ "IPv4 first (9050)", replied_then_fin (v4_reply "93.184.215.14") v4;
       "the exit asked for the lowercased name, NUL-terminated", names v4_cells = [ "www.example.com\000" ];
@@ -1264,15 +1267,17 @@ let socks_resolve () =
         replied_then_fin (v4_reply "93.184.215.14") dat && List.length dat_cells = 1 && held1 = held0;
       "an onion name: the client's virtual address for it, no exit asked", oni_ok && oni_cells = [];
       "torsocks' RESOLVE and CONNECT share one circuit (9050, same credentials)", replied_then_fin (v4_reply "93.184.215.14") iso_res && same_circuit;
+      "the CONNECT its client closed: one END to the exit, reason MISC (1), as C's client sends on its circuits",
+        (match conn_ends, conn_circ with [ (c, _, 1) ], Some c' -> c = c' | _ -> false);
       "no stream slot left taken, every flow gone", T.Client.n_streams tor = 0 && t.ctx.n_flows = 0 ]
   in
   let bad = List.filter (fun (_, ok) -> not ok) rules in
   let show_held (q, b, o) = Printf.sprintf "%d bytes, %d streams, %d owners" q b o in
-  check "socks_resolve" (bad = []) "%d rules; broken: %s (IPv4 RESOLVE on 9050: %s; RESOLVE cells: %d; streams %d, flows %d; DATA before RESOLVED: %s, queued %s -> %s; torsocks pair: RESOLVE on %s, CONNECT on %s; '::ffff:01.2.3.4': %s; '00001::': %s)" (List.length rules)
+  check "socks_resolve" (bad = []) "%d rules; broken: %s (IPv4 RESOLVE on 9050: %s; RESOLVE cells: %d; streams %d, flows %d; DATA before RESOLVED: %s, queued %s -> %s; torsocks pair: RESOLVE on %s, CONNECT on %s, END reasons [%s]; '::ffff:01.2.3.4': %s; '00001::': %s)" (List.length rules)
     (String.concat ", " (List.map fst bad)) (show_side v4) (List.length r.resolves) (T.Client.n_streams tor) t.ctx.n_flows
     (show_side dat) (show_held held0) (show_held held1)
     (String.concat "," (List.map (fun (c, _) -> Int32.to_string c) iso_cells)) (match conn_circ with Some c -> Int32.to_string c | None -> "-")
-    (show_side lit_mapped) (show_side lit_long)
+    (String.concat "," (List.map (fun (_, _, x) -> string_of_int x) conn_ends)) (show_side lit_mapped) (show_side lit_long)
 
 (* A RESOLVE that fails, in each way C tor knows: the same 10 bytes (REP 4,
    ATYP 0), then a FIN; the exit retried as C does; the stream slot given
@@ -1324,11 +1329,14 @@ let socks_resolve_fail () =
   incr n;
   let sport = 42000 + !n in
   let slow_before = List.length r.resolves in
+  let slow_ends0 = List.length r.end_reasons in
   let held = ref (-1) in
   Lwt.async (fun () -> let* () = wait 5. in held := T.Client.n_streams tor; Lwt.return_unit);
   let slow_data, slow_fin, slow_rst = socks_raw ~secs:(c_socks_timeout +. 10.) t ~sport [ hello_no_auth; (socks_req 0xF0 3 "slow.example", 1) ] in
   let slow = (String.sub slow_data 2 (String.length slow_data - 2), slow_fin - 2, slow_rst) in
   let slow_tries = List.length r.resolves - slow_before in
+  (* the ENDs we sent the silent exits, one per RESOLVE given up *)
+  let slow_ends = List.map (fun (_, _, x) -> x) (List.filteri (fun i _ -> i < List.length r.end_reasons - slow_ends0) r.end_reasons) in
   (* a guard link that takes nothing (every write blocks): no circuit is
      ever built; the lookup still ends by SocksTimeout, slot given back *)
   let flow2, _ = Mock.mk_link ~stall:(ref true) () in
@@ -1352,12 +1360,15 @@ let socks_resolve_fail () =
       "a .virtual name: RESOLVE 05 04 and CONNECT 05 01, each then a FIN, no exit asked",
         replied_then_fin unreachable virt && virt_cells = 0 && replied_then_fin (c_error 1) virt_conn && virt_begins = 0;
       "no answer: the slot held meanwhile, retried, the same after SocksTimeout", replied_then_fin unreachable slow && !held = 1 && slow_tries >= 3;
+      "each RESOLVE given up: an END to its exit, reason MISC (1), as C's client sends (not TIMEOUT or DONE)",
+        slow_ends <> [] && List.length slow_ends = slow_tries && List.for_all (( = ) 1) slow_ends;
       "no circuit: the same, the slot given back", replied_then_fin unreachable stuck && !held2 = 1 && stuck_streams = 0;
       "no stream slot left taken, every flow gone", T.Client.n_streams tor = 0 && t.ctx.n_flows = 0 ]
   in
   let bad_rules = List.filter (fun (_, ok) -> not ok) rules in
-  check "socks_resolve_fail" (bad_rules = []) "%d rules; broken: %s (ERROR answer: %s; silent exit: %s after %d RESOLVEs, slot held %d; END x%d; no circuit: %s, slot held %d, then %d; .virtual: RESOLVE %s, %d cells, CONNECT %s, %d BEGINs)"
-    (List.length rules) (String.concat ", " (List.map fst bad_rules)) (show_side nx) (show_side slow) slow_tries !held end_tries
+  check "socks_resolve_fail" (bad_rules = []) "%d rules; broken: %s (ERROR answer: %s; silent exit: %s after %d RESOLVEs, slot held %d, our END reasons [%s]; END x%d; no circuit: %s, slot held %d, then %d; .virtual: RESOLVE %s, %d cells, CONNECT %s, %d BEGINs)"
+    (List.length rules) (String.concat ", " (List.map fst bad_rules)) (show_side nx) (show_side slow) slow_tries !held
+    (String.concat "," (List.map string_of_int slow_ends)) end_tries
     (show_side stuck) !held2 stuck_streams (show_side virt) virt_cells (show_side virt_conn) virt_begins
 
 (* Every SOCKS error reply arrives whole and is followed by a FIN, never a
@@ -1871,9 +1882,12 @@ let queue_share () =
   let a = Lwt_main.run (Lwt_list.map_s (fun i -> conn "attacker" (i / 2)) (List.init 40 Fun.id)) in
   run_wait 2.;
   let dropped = count (fun s -> match s.T.Circuit.state with `Failed _ -> true | _ -> false) a in
-  check "queue_share" (st v = "open" && dropped > 0 && !T.Circuit.queued_total <= !T.Circuit.max_queued)
-    "a paused stream of one qube (%s, %d bytes queued); another qube opens 40 streams and reads none: the first is %s, %d of the 40 dropped; %d bytes queued in all"
-    before vq (st v) dropped !T.Circuit.queued_total
+  (* a dropped stream's END: MISC, as C's client sends on its circuits *)
+  let reasons = List.map (fun (_, _, x) -> x) r.end_reasons in
+  check "queue_share" (st v = "open" && dropped > 0 && !T.Circuit.queued_total <= !T.Circuit.max_queued
+                       && List.length reasons = dropped && List.for_all (( = ) 1) reasons)
+    "a paused stream of one qube (%s, %d bytes queued); another qube opens 40 streams and reads none: the first is %s, %d of the 40 dropped (END reasons to the exit: %s); %d bytes queued in all"
+    before vq (st v) dropped (tally (List.map string_of_int reasons)) !T.Circuit.queued_total
 
 (* U2: one qube's queued builds hold at most its share of the build slots *)
 let slot_share () =

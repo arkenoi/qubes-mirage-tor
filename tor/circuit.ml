@@ -170,8 +170,19 @@ let end_stream t s reason =
   Lwt_condition.broadcast t.ccond ();
   ignore reason
 
+(* The END we send to an exit, whatever our reason (done, a timeout, a
+   stalled reader): MISC, as C tor's client sends on every client circuit
+   (connection_edge_end: "don't send the server an informative reason
+   code"). Every circuit here is a client circuit. *)
+let end_reason_misc = "\001"
+
+let send_end t s =
+  Lwt.catch
+    (fun () -> send_relay t ~hop:(last t) { R.rcmd = R.end_; stream = s.sid; data = end_reason_misc })
+    (fun _ -> Lwt.return_unit)
+
 (* Drop a stream whose reader stalled: its data goes, its reader gets an
-   error (and resets its client), the exit gets END RESOURCELIMIT. *)
+   error (and resets its client), the exit gets an END (MISC). *)
 let drop s why =
   let t = s.circ in
   queue_clear s;
@@ -180,10 +191,7 @@ let drop s why =
    | `Failed _ -> ());
   if Hashtbl.mem t.streams s.sid then begin
     Hashtbl.remove t.streams s.sid;
-    if alive t then
-      Lwt.async (fun () ->
-          Lwt.catch (fun () -> send_relay t ~hop:(hops t - 1) { R.rcmd = R.end_; stream = s.sid; data = "\011" })
-            (fun _ -> Lwt.return_unit))
+    if alive t then Lwt.async (fun () -> send_end t s)
   end;
   Lwt_condition.broadcast s.cond ();
   Lwt_condition.broadcast t.ccond ()
@@ -481,9 +489,7 @@ let close s =
       s.state <- `Eof "closed by us";
       end_stream t s "closed by us";
       Lwt_condition.broadcast s.cond () (* wake a reader/writer blocked on this stream *);
-      Lwt.catch
-        (fun () -> send_relay t ~hop:(last t) { R.rcmd = R.end_; stream = s.sid; data = "\006" })
-        (fun _ -> Lwt.return_unit)
+      send_end t s
   | _ -> Lwt.return_unit
 
 (* The holder is done: the stream is ended (END if still open), its data
