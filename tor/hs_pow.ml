@@ -200,19 +200,28 @@ let solve ?(ctx = Equix.create ()) ?(stats = new_stats ()) ~yield ~check ~blinde
    expired before [now] is not used for a new stream; it is fetched again *)
 let expired ~now (p : params) = p.expiration < now
 
-(* C's client intro-state cache (hs_cache.c), as far as proof of work uses
-   it: per introduction point, the failures of its introduction circuits
-   that were not timeouts (unreachable_count), forgotten 120 s after the
-   first (HS_CACHE_CLIENT_INTRO_STATE_MAX_AGE); at 5
-   (MAX_INTRO_POINT_REACHABILITY_FAILURES) the point is not used. Keys
-   name the client, the service and the point's auth key; at most
-   [max_entries] are kept, the oldest dropped first. *)
+(* C's client intro-state cache (hs_cache.c, hs_client.c's
+   intro_point_is_usable): per introduction point, the failures of its
+   introduction circuits, of three kinds (rend_intro_point_failure_t):
+   - Generic: a NACK, or INTRODUCE1 could not be sent (the point is not
+     used again: C's [error]);
+   - Timeout: no INTRODUCE_ACK in time once INTRODUCE1 was sent (not used
+     again: [timed_out]); a timeout while the circuit is built is not noted;
+   - Unreachable: the circuit failed otherwise, while built or waiting for
+     the ACK (unreachable_count; not used at 5,
+     MAX_INTRO_POINT_REACHABILITY_FAILURES, and it raises the effort).
+   The entry is made at the first failure of any kind and forgotten 120 s
+   later (HS_CACHE_CLIENT_INTRO_STATE_MAX_AGE; C's cleanup runs every 30 s,
+   so its entries last 120 to 150 s). Keys name the client, the service and
+   the point's auth key; at most [max_entries] are kept, the oldest dropped
+   first. *)
 module Intro_state = struct
   let max_age = 120.
   let max_failures = 5
   let max_entries = 1024
 
-  type entry = { created : float; mutable unreachable : int }
+  type failure = Generic | Timeout | Unreachable
+  type entry = { created : float; mutable unreachable : int; mutable error : bool; mutable timed_out : bool }
   type t = (string, entry) Hashtbl.t
 
   let create () : t = Hashtbl.create 16
@@ -220,19 +229,34 @@ module Intro_state = struct
 
   let expire (t : t) ~now = Hashtbl.filter_map_inplace (fun _ e -> if fresh ~now e then Some e else None) t
 
-  let unreachable (t : t) ~now key = match Hashtbl.find_opt t key with Some e when fresh ~now e -> e.unreachable | _ -> 0
+  let find (t : t) ~now key = match Hashtbl.find_opt t key with Some e when fresh ~now e -> Some e | _ -> None
 
-  let usable t ~now key = unreachable t ~now key < max_failures
+  let unreachable t ~now key = match find t ~now key with Some e -> e.unreachable | None -> 0
 
-  let note_unreachable (t : t) ~now key =
-    match Hashtbl.find_opt t key with
-    | Some e when fresh ~now e -> e.unreachable <- e.unreachable + 1
-    | _ ->
-        expire t ~now;
-        if Hashtbl.length t >= max_entries then begin
-          match Hashtbl.fold (fun k e acc -> match acc with Some (_, c) when c <= e.created -> acc | _ -> Some (k, e.created)) t None with
-          | Some (k, _) -> Hashtbl.remove t k
-          | None -> ()
-        end;
-        Hashtbl.replace t key { created = now; unreachable = 1 }
+  let usable t ~now key =
+    match find t ~now key with
+    | Some e -> (not e.error) && (not e.timed_out) && e.unreachable < max_failures
+    | None -> true
+
+  let note (t : t) ~now key failure =
+    let e =
+      match find t ~now key with
+      | Some e -> e
+      | None ->
+          expire t ~now;
+          if Hashtbl.length t >= max_entries then begin
+            match Hashtbl.fold (fun k e acc -> match acc with Some (_, c) when c <= e.created -> acc | _ -> Some (k, e.created)) t None with
+            | Some (k, _) -> Hashtbl.remove t k
+            | None -> ()
+          end;
+          let e = { created = now; unreachable = 0; error = false; timed_out = false } in
+          Hashtbl.replace t key e;
+          e
+    in
+    match failure with
+    | Generic -> e.error <- true
+    | Timeout -> e.timed_out <- true
+    | Unreachable -> e.unreachable <- e.unreachable + 1
+
+  let note_unreachable t ~now key = note t ~now key Unreachable
 end

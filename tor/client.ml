@@ -1640,23 +1640,53 @@ let proof t ~job ~pubkey ~blinded (desc : Hs.descriptor) ip =
             job.spare <- Option.map (fun s -> (key, s)) s;
             Lwt.return s)
 
-(* What C notes as an unreachable introduction point: its introduction
-   circuit failed, other than by a timeout, before an INTRODUCE_ACK came
-   (a NACK is not one; neither is our own failure to find a path) *)
-let unreachable_failure = function
-  | Circuit.Circuit_closed "timeout" | Io.Timeout -> false
-  | Failure m when m = "could not find a path" || m = "no middle candidates" -> false
-  | _ -> true
+(* What C notes for an introduction point whose introduction circuit
+   failed with [e] (hs_client_circuit_cleanup_on_free), [sent] telling
+   whether INTRODUCE1 went out (C's ACK_WAIT purpose): a timeout only once
+   it did (one while the circuit is built is not noted), any other failure
+   as unreachable. A NACK (Generic) is noted where it is read. Our own
+   failure to find a path is not the point's. *)
+let intro_failure ~sent = function
+  | Circuit.Circuit_closed "timeout" | Io.Timeout -> if sent then Some Hs_pow.Intro_state.Timeout else None
+  | Failure m when m = "could not find a path" || m = "no middle candidates" -> None
+  | _ -> Some Hs_pow.Intro_state.Unreachable
 
 (* Failures that end a join at once: no other introduction point, no second
    round with a fresh descriptor *)
 let final_failure = function Lwt.Canceled | Abandoned | Hs_pow.Stopped _ -> true | _ -> false
 
+(* One request through the introduction point [ip]: [attempt ~sent] builds
+   its circuit and sends INTRODUCE1 (calling [sent] just before), and gives
+   the introduction keys and the INTRODUCE_ACK status, or an error of ours
+   before anything was sent (C notes nothing for that: its introduction
+   circuit is not the one closed). The point's failures are noted as C
+   notes them; a NACK (or a status C cannot read, handle_introduce_ack_bad)
+   as Generic. *)
+let introduce_through t ~owner ~pubkey ip attempt =
+  let sent = ref false in
+  let note f = Hs_pow.Intro_state.note t.hs_intro ~now:(t.net.now ()) (intro_key ~owner ~pubkey ip) f in
+  Lwt.catch
+    (fun () ->
+      let* r = attempt ~sent:(fun () -> sent := true) in
+      match r with
+      | Error e -> Lwt.return (Error e)
+      | Ok (st, 0) -> Lwt.return (Ok st)
+      | Ok (_, status) ->
+          note Hs_pow.Intro_state.Generic;
+          Lwt.return (Error (Printf.sprintf "INTRODUCE_ACK status %d" status)))
+    (fun e ->
+      if final_failure e then Lwt.fail e
+      else begin
+        Option.iter note (intro_failure ~sent:!sent e);
+        Lwt.return (Error (Printexc.to_string e))
+      end)
+
 (* A joined rendezvous circuit to the onion service with identity key
    [pubkey] and its descriptor: an internal circuit whose last hop is the
    rendezvous point, ESTABLISH_RENDEZVOUS with a fresh cookie; INTRODUCE1
-   through the introduction points in random order (those that failed 5
-   times in the last 2 minutes left out, as C does), each over its own
+   through the introduction points in random order (those C would not use:
+   a NACK or an ACK timeout, or 5 other failures, in the last 2 minutes;
+   see Intro_state), each over its own
    internal circuit extended to it, until one acknowledges; RENDEZVOUS2
    completes hs-ntor and the hop to the service is added. With proof of
    work, each INTRODUCE1 carries a proof (see above), the first solved
@@ -1667,7 +1697,7 @@ let hs_rendezvous t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
   let now = t.net.now () in
   let ips = List.filter (fun ip -> Hs_pow.Intro_state.usable t.hs_intro ~now (intro_key ~owner ~pubkey ip)) desc.intro_points in
   if desc.intro_points = [] then Lwt.fail_with "the service publishes no introduction points"
-  else if ips = [] then Lwt.fail_with "every introduction point failed 5 times in the last 2 minutes"
+  else if ips = [] then Lwt.fail_with "no usable introduction point (each failed in the last 2 minutes)"
   else
     let ips = shuffle ips in
     let subcred = Hs.subcredential ~pubkey ~blinded in
@@ -1686,8 +1716,7 @@ let hs_rendezvous t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
         let rp_lspecs = Hs.lspecs_of ~ip:rp.ip ~port:rp.or_port ~rsa_id:rp.rsa_id ~ed_id:rp_md.ed_id in
         let try_intro (ip : Hs.intro_point) =
           let* pow = proof t ~job ~pubkey ~blinded desc ip in
-          Lwt.catch
-            (fun () ->
+          introduce_through t ~owner ~pubkey ip (fun ~sent ->
               let* icirc, _, _ = internal_circuit ~avoid:[ (fun (x : Netdoc.relay) -> x.rsa_id = ip.rsa_id) ] t in
               Lwt.finalize
                 (fun () ->
@@ -1718,20 +1747,13 @@ let hs_rendezvous t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
                       job.spare <- None;
                       if desc.pow <> None then
                         job.proofs <- (match pow with Some s -> Printf.sprintf "effort %d" s.effort | None -> "none") :: job.proofs;
+                      sent ();
                       let* ack =
                         Circuit.control_exchange icirc ~hop:(Circuit.last icirc) ~rcmd:Cell.Relay.introduce1 ~data:body
                           ~expect:[ Cell.Relay.introduce_ack ] ~deadline:30.
                       in
-                      let status = if String.length ack.data >= 2 then Wire.u16 ack.data 0 else -1 in
-                      if status = 0 then Lwt.return (Ok st)
-                      else Lwt.return (Error (Printf.sprintf "INTRODUCE_ACK status %d" status)))
+                      Lwt.return (Ok (st, if String.length ack.data >= 2 then Wire.u16 ack.data 0 else -1)))
                 (fun () -> Circuit.destroy icirc))
-            (fun e ->
-              if final_failure e then Lwt.fail e
-              else begin
-                if unreachable_failure e then Hs_pow.Intro_state.note_unreachable t.hs_intro ~now:(t.net.now ()) (intro_key ~owner ~pubkey ip);
-                Lwt.return (Error (Printexc.to_string e))
-              end)
         in
         let rec introduce errs = function
           | [] -> Lwt.fail_with ("no introduction point took the request (" ^ String.concat "; " (List.rev errs) ^ ")")

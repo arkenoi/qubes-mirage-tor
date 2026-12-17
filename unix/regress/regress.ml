@@ -2330,6 +2330,52 @@ let pow_off_slot () =
     "slots during the solve: %d, after: %d (holding %b), %.1f s excluded; deadline at 175 s: %s, fired at %.0f s; an abandoned solve leaves %d slots"
     !during b h x early !fired_at t.building
 
+(* Each way a request through an introduction point can fail, through the
+   client's own handling (introduce_through), noted as C notes it
+   (hs_client_circuit_cleanup_on_free, handle_introduce_ack_bad): a timeout
+   while the circuit is built nothing, one after INTRODUCE1 [timed_out]; a
+   NACK [error]; a DESTROY or a failed extend unreachable, before or after
+   the send; our own missing path nothing; a cancelled join nothing (and
+   it ends). The first two kinds make the point unusable at once, the
+   third at 5; all for 120 s. *)
+let pow_intro_state () =
+  let t = Compat.mk_client () in
+  let key ip = T.Client.intro_key ~owner:"a" ~pubkey:"P" ip in
+  let entry ip =
+    match Hashtbl.find_opt t.hs_intro (key ip) with
+    | None -> "-"
+    | Some e ->
+        Printf.sprintf "%s%s%d%s" (if e.error then "E" else "") (if e.timed_out then "T" else "") e.unreachable
+          (if T.Hs_pow.Intro_state.usable t.hs_intro ~now:(Mock.now ()) (key ip) then "" else "x")
+  in
+  let go ip f =
+    Lwt_main.run
+      (Lwt.catch
+         (fun () -> Lwt.map (function Ok () -> "ok" | Error e -> e) (T.Client.introduce_through t ~owner:"a" ~pubkey:"P" ip f))
+         (fun e -> Lwt.return (Printexc.to_string e)))
+  in
+  let before e = fun ~sent:_ -> Lwt.fail e in
+  let after e = fun ~sent -> sent (); Lwt.fail e in
+  let ack st = fun ~sent -> sent (); Lwt.return (Ok ((), st)) in
+  let ip n = fake_ip n in
+  let r =
+    [ go (ip 0) (before (T.Circuit.Circuit_closed "timeout")); go (ip 1) (after (T.Circuit.Circuit_closed "timeout"));
+      go (ip 2) (after T.Io.Timeout); go (ip 3) (ack 1); go (ip 4) (ack (-1)); go (ip 5) (before (T.Circuit.Circuit_closed "destroyed"));
+      go (ip 6) (after (T.Circuit.Circuit_closed "destroyed")); go (ip 7) (before (Failure "could not find a path"));
+      go (ip 8) (before Lwt.Canceled); go (ip 9) (ack 0); go (ip 10) (fun ~sent:_ -> Lwt.return (Error "bad key")) ]
+  in
+  let got = String.concat " " (List.init 11 (fun n -> entry (ip n))) in
+  for _ = 1 to 4 do ignore (go (ip 5) (before (Failure "extend refused"))) done;
+  let five = entry (ip 5) in
+  run_wait 121.;
+  let later = String.concat " " (List.init 11 (fun n -> entry (ip n))) in
+  let usable_later = List.for_all (fun n -> T.Hs_pow.Intro_state.usable t.hs_intro ~now:(Mock.now ()) (key (ip n))) (List.init 11 Fun.id) in
+  check "pow_intro_state"
+    (got = "- T0x T0x E0x E0x 1 1 - - - -" && five = "5x" && usable_later
+    && contains (List.nth r 8) "Canceled" && List.nth r 9 = "ok" && contains (List.nth r 3) "status 1" && List.nth r 10 = "bad key")
+    "noted: %s (want - T0x T0x E0x E0x 1 1 - - - -); after 4 more failed extends: %s; 121 s later: %s, all usable %b; results: %s"
+    got five later usable_later (String.concat " | " r)
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -2370,7 +2416,9 @@ let tests =
     ("pow_effort", 100., pow_effort); ("pow_budget", 1., pow_budget); ("pow_abandoned", 1., pow_abandoned);
     ("pow_turns", 1., pow_turns); ("pow_wait", 1., pow_wait); ("pow_off_slot", 100., pow_off_slot);
     ("socks_gone", 1., socks_gone); ("pow_expired", 1., pow_expired); ("pow_rejoin", 1., pow_rejoin);
-    ("pow_cached_join", 1., pow_cached_join); ("pow_cancel_wait", 1., pow_cancel_wait); ("pow_cancel_solve", 1., pow_cancel_solve) ]
+    ("pow_cached_join", 1., pow_cached_join); ("pow_cancel_wait", 1., pow_cancel_wait); ("pow_cancel_solve", 1., pow_cancel_solve);
+    (* the review of the proof of work (2026-12-17) *)
+    ("pow_intro_state", 100., pow_intro_state) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
