@@ -572,15 +572,20 @@ sessions each holding a 10240-byte partial line, heap +0.73 MB and RSS
 none) and its input unread, heap +0.63 MB and RSS +1.52 MB; the same with
 the consensus times, the only replies made per write (every other reply
 is one buffer all sessions share), heap +0.35 MB and RSS +0.91 MB: about
-55 KB per session and under 2 MB at the caps, about 2% of the 96 MB VM. These
+55 KB per session and under 2 MB at the caps, about 2% of the 96 MB VM,
+for what the control port itself holds; the stack's cost per segment a
+client floods in (below) comes on top, as for any connection. These
 are measurements of the worst states found, on unix, not a proof; the
 arithmetic behind them is 10240 bytes of line, one 1460-byte segment in
 hand, up to 16 KB unread in the receive window and 1 KB of replies plus
-one. Separately, the stack keeps about 0.5 KB for each segment a client
-sends while its replies wait unacknowledged, until the connection's
-timers have ended (a minute or two after the session is reset): the
-same for any connection, not only the control port. An idle Tor Browser
-session costs its TCP connection and well under 1 KB more.
+one. Not bounded here, and the same for any connection (SOCKS at gw:9050
+alike, before Tor is ready too): a client that floods a connection with
+segments that never advance its ACK, while something we sent is
+unacknowledged, leaves about 340 bytes of heap in mirage-tcpip per
+segment (7.3 MB for 21,740 segments sent in 0.9 s, 29 MB over 4
+connections), held until the connection's timers end (within about 150 s
+after it is gone). It needs a fix in the stack. An idle Tor Browser session
+costs its TCP connection and well under 1 KB more.
 
 **Logs.** One line per session when it ends (client address, duration,
 commands, how many got 510), rate limited with the other connection

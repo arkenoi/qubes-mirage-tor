@@ -2754,9 +2754,11 @@ let control_memory () =
    for retransmission. A session answers the next line only while what its
    client has not acknowledged is at most Control.max_unacked, so what it
    holds is that plus one reply, at every window scale, and the session is
-   reset Control.write_timeout after it stopped. (The heap it leaves is the
-   stack's, for each segment the client sent meanwhile, until the
-   connection's timers end: README "Memory".) *)
+   reset Control.write_timeout after it stopped. The client's segments are
+   paced by the stack's ACK (in its receive window). Heap and RSS are
+   printed, not checked: what they show beyond the replies is the stack's,
+   for each segment the client sent meanwhile (any connection, until its
+   timers end: README "Memory"), and it depends on how many were sent. *)
 let control_inflight () =
   let reply = String.length Control.filtered (* "x\n": 510 Command filtered *) in
   let per_seg = 1400 / 2 in
@@ -2779,6 +2781,7 @@ let control_inflight () =
     in
     (* each round, a segment of lines from where the stack's ACK says the
        client is (in its receive window, never ahead of it) *)
+    let t_loop = Unix.gettimeofday () in
     for round = 1 to rounds do
       List.iter
         (fun (sport, isn, off) ->
@@ -2791,6 +2794,7 @@ let control_inflight () =
             (match Raw.last t sport with Some o -> off := max !off (Int32.to_int (Int32.sub o.ack Raw.c0)) | None -> ());
             Hashtbl.remove t.sent sport) sess
     done;
+    let loop_s = Unix.gettimeofday () -. t_loop in
     Raw.settle 0.5;
     Hashtbl.reset t.sent;
     let most = Hashtbl.fold (fun _ (s : Term.control_session) acc -> max acc (Control.commands s.machine)) t.ctx.control.sessions 0 in
@@ -2803,24 +2807,24 @@ let control_inflight () =
     Raw.settle 0.2;
     Hashtbl.reset t.sent;
     let after = live_mb w0 in
-    (alive, most, heap, rss, reset && gone, after)
+    (alive, most, heap, rss, reset && gone, after, loop_s)
   in
   let cases = [ (0, 1, 60300); (3, 1, 60310); (14, 1, 60320); (14, 4, 60330) ] in
   let results = List.map (fun (wscale, nsess, base) -> (wscale, nsess, run ~wscale ~nsess ~rounds:600 ~base)) cases in
   let bound = Control.max_unacked + reply in
   let ok =
     List.for_all
-      (fun (_, nsess, (alive, most, heap, rss, ended, after)) ->
-        ignore after;
-        alive = nsess && most * reply <= bound && heap < 0.5 *. float nsess && rss < 4. && ended)
+      (fun (_, nsess, (alive, most, heap, rss, ended, after, _)) ->
+        ignore (heap, rss, after);
+        alive = nsess && most > 0 && most * reply <= bound && ended)
       results
   in
   check "control_inflight" ok "ACK never advanced, 600 segments of 700 lines per session; replies answered by the busiest session against %d bytes: %s" bound
     (String.concat "; "
        (List.map
-          (fun (ws, n, (alive, most, heap, rss, ended, after)) ->
-            Printf.sprintf "window 65535<<%d, %d session(s) (alive %d): %d replies (%d bytes), heap +%.2f MB, RSS +%.2f MB, reset and gone %.0f s later %b (heap then +%.2f MB)"
-              ws n alive most (most * reply) heap rss (Control.write_timeout +. 5.) ended after)
+          (fun (ws, n, (alive, most, heap, rss, ended, after, loop_s)) ->
+            Printf.sprintf "window 65535<<%d, %d session(s) (alive %d, segments sent in %.1f s real): %d replies (%d bytes), heap +%.2f MB, RSS +%.2f MB, reset and gone %.0f s later %b (heap then +%.2f MB)"
+              ws n alive loop_s most (most * reply) heap rss (Control.write_timeout +. 5.) ended after)
           results))
 
 (* Every reply that is the same for every session is one buffer that all
@@ -3163,7 +3167,7 @@ let tests =
     ("newnym_keys", 5., newnym_keys); ("newnym_rate", 5., newnym_rate); ("newnym_drop", 5., newnym_drop);
     ("newnym_other", 1., newnym_other); ("newnym_spam", 20., newnym_spam);
     (* the control port's review (2026-12-17) *)
-    ("control_inflight", 10., control_inflight); ("control_shared", 1., control_shared); ("newnym_drop_race", 5., newnym_drop_race) ]
+    ("control_inflight", 5., control_inflight); ("control_shared", 1., control_shared); ("newnym_drop_race", 5., newnym_drop_race) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
