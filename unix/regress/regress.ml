@@ -4523,6 +4523,43 @@ let gate_batch () =
     "a client on %d connections, each sending its 16 KB window each round (%d KB taken in all): with 8 clients' share (%d KB) at most %d KB in flight, %d dropped; with 16 clients' share (%d KB) at most %d KB, %d dropped"
     n (got8 / 1024) (l8 / 1024) (p8 / 1024) d8 (l16 / 1024) (p16 / 1024) d16
 
+(* A client's connections must not hold its share of the gate for their
+   whole life. mirage-tcpip hands a new connection to its listener inside
+   the thread of the ACK that completes the handshake (process_ack waits on
+   the callback), so a callback that ran for the connection's life kept that
+   frame's charge (about 1.08 KB) for as long: with 10 clients attached
+   (a share of 256 KB) about 240 open connections filled it, and from then
+   on every frame of that client was dropped, its data, ACKs, FINs and
+   resets alike, until connections ended on our side. Here one client opens
+   300 SOCKS connections through its share of a 10-client gate (the default
+   limits of Raw.create: Term.on_flow, max_flows, max_half_open; only the
+   SYN rate is waived, so they come within SOCKS's 10 s), leaves them in the
+   handshake, then sends a SOCKS greeting on one and a reset on another,
+   through the gate. *)
+let gate_latch () =
+  let t = Raw.create () in
+  let shared = Memshim.gate (Memshim.client_inflight_budget (88 lsl 20)) in
+  let mine = Memshim.gate (Memshim.share shared 10) in
+  let dropped = ref 0 in
+  let dispatch n f = if not (Memshim.dispatch ~within:shared mine n f) then incr dropped in
+  let n = 300 in
+  let made = count (fun i -> Raw.handshake ~dispatch ~admit:(fun () -> true) ~pause:0.002 t ~sport:(49000 + i)) (List.init n Fun.id) in
+  Raw.settle 0.2;
+  let flows = t.ctx.n_flows and held = mine.held and dropped_open = !dropped in
+  (* a greeting on the first, a reset on the second *)
+  let d0 = !dropped in
+  Raw.seg ~dispatch t ~sport:49000 ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t 49000)) ~flags:(Raw.ack lor Raw.psh) hello;
+  let data_in = !dropped = d0 in
+  let d1 = !dropped in
+  Raw.seg ~dispatch t ~sport:49001 ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t 49001)) ~flags:Raw.rst "";
+  let rst_in = !dropped = d1 in
+  Raw.settle 0.3;
+  let answered = Raw.any t 49000 (fun o -> o.data = "\005\000") in
+  let after = t.ctx.n_flows in
+  check "gate_latch" (data_in && rst_in && answered && after = flows - 1)
+    "one client, its share of a 10-client gate (%d KB): %d of %d handshakes completed, %d connections open, holding %d KB of the share (%d frames dropped meanwhile); then a SOCKS greeting: admitted %b, answered %b; a reset: admitted %b, connections %d -> %d"
+    (mine.limit / 1024) made n flows (held / 1024) dropped_open data_in answered rst_in flows after
+
 (* The level must not latch on OCaml's kept pools: [used] (malloc's count)
    stays at 92% of the arena after a burst while the OCaml heap falls to
    10 MB of a 60 MB high-water mark. Critical ends once nothing grows for
@@ -4887,7 +4924,9 @@ let tests =
     (* the control port's review (2026-12-17) *)
     ("control_inflight", 5., control_inflight); ("control_shared", 1., control_shared); ("newnym_drop_race", 5., newnym_drop_race);
     (* the merged branches together (2026-12-17) *)
-    ("watch_kept", 1., watch_kept); ("resolve_gone", 20., resolve_gone); ("pow_memory", 1., pow_memory) ]
+    ("watch_kept", 1., watch_kept); ("resolve_gone", 20., resolve_gone); ("pow_memory", 1., pow_memory);
+    (* the open issues of the memory budget's review, on the merged branches (2026-12-17) *)
+    ("gate_latch", 1., gate_latch) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

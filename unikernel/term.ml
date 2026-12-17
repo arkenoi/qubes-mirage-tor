@@ -430,6 +430,30 @@ let max_segment = Term_ip.mtu () ~dst:Ipaddr.V4.any
    nothing is lost. *)
 let max_listeners = 256
 
+(* mirage-tcpip hands a new connection to its listener inside the thread of
+   the segment that completed the handshake, and that segment's processing
+   waits until the callback returns (process_ack). Our callback lives as
+   long as the connection (a splice, a SOCKS handshake, a control session),
+   so the frame that brought that ACK stayed in flight for as long, holding
+   its charge (about 1.08 KB) of its client's gate: with 10 clients
+   attached, about 240 open connections filled a client's share and every
+   further frame of it (data, ACKs, FINs, resets) was dropped
+   (regress gate_latch). So the callback runs in a thread of its own and the
+   frame's thread ends with the handshake. What it does up to its first wait
+   still runs before the next segment is handled. An exception outside
+   Term.tracked (which catches its own) resets the connection.
+   bound: one thread per connection, ended by the connection's end (every
+   wait in on_flow ends on TT.abort or TT.gone); connections are bounded by
+   max_flows (make_room) *)
+let run_flow on_flow flow =
+  Lwt.async (fun () ->
+      Lwt.catch (fun () -> on_flow flow)
+        (fun e ->
+          Log.warn (fun f -> f "connection callback: %s" (Printexc.to_string e));
+          TT.abort flow;
+          Lwt.return_unit));
+  Lwt.return_unit
+
 let tcp_input ?(admit = fun () -> true) tcp listening ~on_flow ~src ~dst seg =
   if Cstruct.length seg >= 14 && Cstruct.length seg <= max_segment then begin
     let seg = Cstruct.sub_copy seg 0 (Cstruct.length seg) in
@@ -445,7 +469,7 @@ let tcp_input ?(admit = fun () -> true) tcp listening ~on_flow ~src ~dst seg =
             Hashtbl.reset listening
           end;
           Hashtbl.replace listening port ();
-          TT.listen tcp ~port ~keepalive on_flow
+          TT.listen tcp ~port ~keepalive (run_flow on_flow)
         end;
         TT.input tcp ~src ~dst seg
       end
