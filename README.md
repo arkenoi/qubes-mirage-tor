@@ -29,13 +29,14 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
 | GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
-| memory budget (2026-12-17, branch `feat/mem-bound`): GC pacing and every data bound from the domain's memory, gates on frames in flight, no timer per cell, a larger uplink window, a `[mem]` line | after the out-of-memory crash on Xen (see [Memory](#memory)); the QEMU load that killed a 96 MB VM three times in three runs now leaves it more than half free; 10 new checks in `unix/regress`, each failing on `96c8196`; **the image is not booted yet** |
+| memory budget (2026-12-17, branch `feat/mem-bound`): GC pacing and every data bound from the domain's memory, gates on frames in flight, no timer per cell, a larger uplink window, a `[mem]` line | after the out-of-memory crash on Xen (see [Memory](#memory)); the QEMU load that killed a 96 MB VM three times in three runs now leaves it more than half free; 20 new checks in `unix/regress`: the first round's 10 (`mem_*`) each failing on `96c8196`, as their commit (`6a43d04`) says (`unix/regress/memshim_96c8196.ml.in`), the second round's 9 (`cwnd_pin`, `stack_budget`, `half_open`, `listeners`, `gate_leak`, `gate_share`, `gate_batch`, `mem_latch`, `client_bounds`) each failing with its fix turned off, as its commit (`866292a`) says, and `refresh_304_streams`, which checks behaviour kept; **the image is not booted yet** |
 | SOCKS `RESOLVE` / `RESOLVE_PTR` as C tor, and a FIN after every SOCKS error reply (2026-12-17, branch `feat/socks-resolve`) | tested on unix (`unix/regress`: 4 new checks, each failing at `96c8196`; `termtest`, offline and live), and with the Fedora package of torsocks 2.4.0 through `termtest bridge`; not booted on Xen |
 | control port for Whonix workstations (2026-12-17, branch `feat/control-port`): onion-grater's Whonix profile at 9051, NEWNYM per client | tested on unix (`unix/controltest`: 114 checks with a fuzzer, and a model of onion-grater + C tor, 1,000,000 inputs, the same bytes; `unix/regress`: 16 new checks, the first 13 each failing at `a18016d`; the 3 from its review each shown failing against the commit before its fix, `180bea2` (`control_inflight`, `newnym_drop_race`) or `5fc7328` (`control_shared`); `termtest`), and with emulations of stem's helpers, sdwdate's pre-script and Tor Browser 15 and 16 through `termtest bridge`, offline and live; not booted on Xen, never tried with a real workstation (see [Control port](#control-port-whonix-workstations)) |
 | onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 388 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 | onion-service proof of work v1, client side (2026-12-17, branch `feat/onion-pow`) | BLAKE2b, HashX, Equi-X and C tor's client policy in OCaml, byte-exact on every applicable C tor and Arti test vector (`unix/powtest`, 265 checks); solves accepted by two live PoW services (see [Proof of work](#proof-of-work-onion-services)); bounded where C is not; **unaudited, never run on Xen**, not in any image |
 | the four together (2026-12-17, branch `feat/integrated`: `feat/mem-bound` with `feat/socks-resolve`, `feat/onion-pow` and `feat/control-port` merged) | every unix suite passes (`unix/regress` 139, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); what the merged branches hold or wait for put under the memory budget, 3 new checks each failing before its fix (see [The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated)); throughput as `feat/mem-bound`'s; the Xen image builds and links (15.2 MB); **never booted** |
-| the memory budget's open issues, on the four together (2026-12-17, branch `feat/integrated`) | each fix with a `unix/regress` check failing on the commit before it (7 new: `gate_latch`, `retire_inflight`, `half_open_three`, `ack_flood`, `cwnd_rule`, `stall_note`, and `tcp_keepalive` that shows keep-alive unchanged; `mem_latch` rewritten); every unix suite passes (`unix/regress` 146, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before, uploads ramp faster; the Xen image builds and links (15.2 MB); **never booted** (see [The memory budget's open issues](#the-memory-budgets-open-issues-fixed-2026-12-17-branch-featintegrated)) |
+| the memory budget's open issues, on the four together (2026-12-17, branch `feat/integrated`) | 7 new `unix/regress` checks: `gate_latch`, `retire_inflight`, `half_open_three`, `ack_flood` and `cwnd_rule` each failing on the commit before its fix, `tcp_keepalive` showing keep-alive unchanged and `stall_note` a debug line; `mem_latch` rewritten, failing before its fix; every unix suite passes (`unix/regress` 146, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before, uploads ramp faster; the Xen image builds and links (15.2 MB); **never booted** (see [The memory budget's open issues](#the-memory-budgets-open-issues-fixed-2026-12-17-branch-featintegrated)) |
+| the review of those fixes (2026-12-17, branch `feat/integrated`) | segments of at least 536 bytes whatever MSS a client gives, a reserve of Tor streams, circuit waits and pooled circuits for each attached client, a real fast-recovery case in `ack_flood`, comments and counts made true; 2 new `unix/regress` checks (`small_mss`, `stream_reserve`), each failing before its fix, and `ack_flood`'s new case failing with the patch's guard taken out; every unix suite passes (`unix/regress` 148, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before; the Xen image builds and links (15.2 MB); **never booted** (see [The review of the fixes](#the-review-of-the-fixes-2026-12-17-branch-featintegrated)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -1058,16 +1059,19 @@ by `regress client_bounds` from measured costs (`regress bulk costs`: a
 client connection 10.4 KB of OCaml heap with no data, a half-open one
 6.9 KB, a name 322 bytes with a 60-character name). What a hostile client
 reaches, all of it a share of the arena now: 512 connections 5.1 MB, 256
-half-open ones 1.7 MB, their data in the TCP stack 5.8 MB (the budget and
-one look's slack), 3,754 names with their place in the use queue and the
+half-open ones 1.7 MB, their data in the TCP stack 8.3 MB (the budget and
+one look's slack, 5.8 MB, and what each segment and write has beside it
+in the heap, at most 0.45 bytes a byte: `regress small_mss`), 3,754 names with their place in the use queue and the
 addresses cooling off 4.6 MB, 256 listeners (nothing), client frames in
 flight 2.75 MB, queued stream data 7.9 MB (with each cell's overhead),
-Tor streams and circuits about 1 MB: 29 MB. The rest of the VM at its
+Tor streams and circuits about 1 MB: 31 MB. The rest of the VM at its
 worst at the same time: the directory 5 MB and a refresh's second copy
 9.5 MB, rings and onion caches 3 MB, uplink frames in flight 5.5 MB, its
-out-of-order data 3.4 MB and its unacknowledged data 2.75 MB: 29 MB. All
-of it is 58 MB, 66% of the arena (58.4 MB with the control port's
-sessions, and 61.7 MB, 70%, with the proof-of-work solver, which is
+out-of-order data 3.4 MB and its unacknowledged data 2.75 MB, 4.0 MB with
+its bookkeeping (one TLS record a cell, so segments of about 543 bytes,
+taken at the client side's 0.45; not measured on the uplink): 30 MB. All
+of it is 61.8 MB, 70% of the arena (62.1 MB, 71%, with the control port's
+sessions, and 65.4 MB, 74%, with the proof-of-work solver, which is
 dropped at 75%: see [The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated)), before the GC's slack on the part in
 the OCaml heap (o=25 past 55% in use, 15 past 70%); the levels then
 shed (queued and stack data halved past 75%). Before this, the client
@@ -1075,7 +1079,7 @@ side had fixed limits and one without a limit in bytes: a client could
 keep up to its advertised window (up to 1 GB) and congestion window
 unacknowledged per connection (measured: 92 MB with four connections,
 more than the arena), out of reach of the queued-data budget. At 64 MB
-(56 MB arena) the same sum is 45 MB, 80% (48.5 MB, 87%, with the control sessions and the solver): there the levels are part of
+(56 MB arena) the same sum is 47.2 MB, 84% (50.8 MB, 91%, with the control sessions and the solver, which the high level drops): there the levels are part of
 the bound, not a margin. The heaviest honest load measured (above)
 peaked at 32 MB in use at 96 MB.
 
@@ -1124,7 +1128,7 @@ rules after the merge:
 |---|---|---|---|---|
 | the proof-of-work solver's context (Equi-X tables, HashX scratch) | one, 3,424 KB live (`Obj.reachable_words`), made at the first solve, dropped 5 minutes after the last; at most 8 connections wait for it or solve, 4 per client | 3.3 MB | 3.3 MB | at the high and critical levels no solve starts, one under way stops at its next yield (about a millisecond), and the context is dropped (also by `shed_idle` when no solve holds it); the request goes without a proof, as when its solving budget runs out |
 | what a client sends while its stream is being set up (`watch_client`, from the proof-of-work branch) | 16 KB and a read per connection, charged to the connection in the client stack's budget while it is kept | within the 5.5 MB | within the 3.5 MB | as for the stack budget: the client holding the most is reset |
-| SOCKS `RESOLVE` lookups | a stream slot each (128, 64 per client) from the request to the answer; ended at 120 s, or at once when the client goes (its end of file, a reset) | in the 1 MB of streams | the same | refused like a stream |
+| SOCKS `RESOLVE` lookups | a stream slot each (128, 64 per client, less the reserves of the other clients attached: see [The review of the fixes](#the-review-of-the-fixes-2026-12-17-branch-featintegrated)) from the request to the answer; ended at 120 s, or at once when the client goes (its end of file, a reset) | in the 1 MB of streams | the same | refused like a stream |
 | control-port sessions | 32, 8 per client; a line buffer up to 10 KB; unacknowledged replies at most 1 KB and one reply, in the client stack's budget | 0.3 MB | 0.3 MB | a FIN for the newcomer, or the longest-idle session of a client over its fair share is reset |
 
 Before this, the client side's data read while a stream was set up left
@@ -1136,11 +1140,13 @@ answered or 120 s passed (`regress resolve_gone`). And the solver's 3.4 MB
 stayed whatever the level (`regress pow_memory`).
 
 **The worst case**, as above but with these (`regress client_bounds`):
-everything that may be held at once at its bound is 58.4 MB, 66% of a
-96 MB VM's arena, the control sessions' 0.3 MB included. The solver exists
-only below the high level: with it, 61.7 MB, 70%, under the 75% at which
-it is dropped. At 64 MB the same sums are 45.1 and 48.5 MB of 56 (81% and
-87%): there, as before, the levels are part of the bound.
+everything that may be held at once at its bound is 62.1 MB, 71% of a
+96 MB VM's arena, the control sessions' 0.3 MB included (58.4 MB, 66%,
+before the stack's bookkeeping was counted: see [The review of the
+fixes](#the-review-of-the-fixes-2026-12-17-branch-featintegrated)). The
+solver exists only below the high level: with it, 65.4 MB, 74%, under the
+75% at which it is dropped. At 64 MB the same sums are 47.5 and 50.8 MB of
+56 (85% and 91%): there, as before, the levels are part of the bound.
 
 **Timers and waits.** None of the merged code starts a timer per read or
 per cell. A `RESOLVE` has one deadline (120 s) and, inside
@@ -1229,17 +1235,21 @@ fails before):
   moves the keep-alive's start; the timer that sleeps wakes when due and
   sleeps for what remains (probe times unchanged, `regress
   tcp_keepalive`: first probe 6 minutes after the last segment, gone at
-  11). With the client's output stalled the probe found two more: each
-  such segment's thread waited to hand its ACK to the transmit side (one
+  11). With the client's output stalled the probe found one more, and
+  the code another: each such segment's thread waited to hand its ACK to the transmit side (one
   thread per segment in the client's gate, until the gate dropped all its
-  frames), and each partial ACK in fast recovery started a retransmission
+  frames, as did ACKs of data never sent, each answered by a challenge
+  ACK), and each partial ACK in fast recovery started a retransmission
   that waited for ever, outside any gate. One ACK now waits for the
   transmit side at a time (later ones fold into it, as it reads the
   window when taken), challenge ACKs go out one at a time, and one fast
   retransmission is on its way at most. Measured: +0.02 MB of heap for
-  the same flood (was +7.3 MB); 30,000 duplicate or partial ACKs with the
-  output stalled, through a 10-client share: no frame dropped (was 29,753
-  and 28,756). On Xen the holder would be mirage-xen's sleep queue, which
+  the same flood (was +7.3 MB); 30,000 duplicate ACKs, and 30,000 ACKs of
+  data never sent, with the output stalled, through a 10-client share: no
+  frame dropped (was 29,753 and 28,756); in fast recovery with the output
+  stalled, 20,000 partial ACKs leave 2 writes waiting (20,002 with the
+  patch's guard taken out; this case came with the review of these fixes,
+  see below). On Xen the holder would be mirage-xen's sleep queue, which
   keeps a cancelled sleep until it reaches the front; that is read from
   its source, not measured.
 - **The congestion window grew on every ACK** (`regress cwnd_rule`): also
@@ -1293,6 +1303,95 @@ port's `status/circuit-established`; an adaptive circuit build timeout;
 proof-of-work joins holding a build slot through rendezvous rounds;
 `Client.create` falling back silently when the guard's microdescriptor
 cannot be fetched; CONNECT hosts parsed through `Ipaddr`.
+
+### The review of the fixes (2026-12-17, branch `feat/integrated`)
+
+A review of the fixes above found seven issues. Two are fixed with a new
+`unix/regress` check each that fails before its fix (`small_mss`,
+`stream_reserve`); one with a new case in `ack_flood` that fails with the
+patch's guard taken out; four were comments, a log line, code placement
+and counts in this README (the logs of the runs kept with the work):
+
+- **A client that advertised a tiny MSS** (`regress small_mss`): the
+  stack takes an MSS down to 88, and sent such a client segments of 88
+  bytes (58 at a cell's end). The tx cap (128 KB) and the stack budget
+  count payload bytes, while each segment kept for retransmission has
+  its bookkeeping beside the payload: 1.64 bytes of OCaml heap per byte
+  held at MSS 88, against 0.35 at 1460 (16 pinned connections). The
+  patch to mirage-tcpip now sends segments of at least 536 bytes (IPv4's
+  default MSS, as FreeBSD's `minmss`) whatever the peer advertises: 0.40.
+  No honest client on a Qubes vif (MTU 1500) is below that; the uplink
+  takes the guard's MSS the same way. The worst case now counts that
+  bookkeeping, at most 0.45 bytes a byte, which `small_mss` asserts, on
+  the client side's data in the stack and on the uplink's unacknowledged
+  data (one TLS record a cell, segments of about 543 bytes; not measured
+  there): 62.1 MB at 96 MB, 71% (was 58.4 MB, 66%), and 65.4 MB, 74%,
+  with the solver, below the 75% at which it is dropped (see the worst
+  case above; `client_bounds`' margin is now 72%, was 70%).
+- **Two clients could take every Tor stream** (`regress
+  stream_reserve`): `Tor.Client` gave each named client half of the 128
+  streams, of the 32 circuit waits and of the 64 pooled circuits, the
+  pattern `half_open_three` fixed for half-open connections. Two clients that filled theirs locked
+  every other out, and `RESOLVE` made it cheap: a lookup the exit never
+  answers holds its stream for 120 s. With three clients attached, a
+  third's `RESOLVE` and `CONNECT` were refused. Now each other attached
+  client keeps a reserve of limit / (2 x clients attached), less what it
+  holds, so that at most half of a limit is reserved: with three attached
+  the two take 64 and 43 streams and the third gets its 21 (8 each with
+  eight attached); circuit waits and pooled circuits that carry streams
+  the same (two clients holding silent `RESOLVE`s on 32 keys each had
+  every circuit of the pool, and a third's `CONNECT` was refused "too many
+  circuits"; now they hold 32 and 22 and the third gets in). A client
+  alone, or none attached, keeps half as before, and an honest client among idle ones loses nothing (64 of 128
+  with seven others reserving 56). Term hands `Tor.Client` the attached
+  clients' names once it is up.
+- **`ack_flood` did not test fast recovery**: its case "partial ACKs in
+  fast recovery" acknowledged a download that was all acknowledged, so
+  every ACK was for data never sent and took the challenge-ACK path. That
+  case is relabelled, and a real one added: a download's last segments
+  unacknowledged, the output stalled, three duplicates (fast recovery and
+  its retransmission), then 20,000 partial ACKs, one byte into the first
+  unacknowledged segment (which mirage-tcpip keeps whole, so each such ACK
+  retransmits again): 2 writes left waiting on the stalled output, and
+  20,002 with the patch's one-fast-retransmission guard taken out.
+- **Comments and a log line**: `stall_note` had come between `splice`
+  and its comment; the memory credit's log line printed the 30 s quiet
+  time where the wait near the top is 600 s; the keep-alive's bound note
+  now says that a stopped connection's cancelled sleep stays queued up to
+  5 minutes (the SYN rate times 5 minutes bounds them); a client's share
+  of the frame gate is limit / (clients + 1), not half; a solve at effort
+  800 takes 36 s on average (400 x 0.09 s), not 28.
+- **Counts in this README**: `feat/mem-bound` added 20 checks, not 10 (its
+  status row now says which were shown failing where);
+  `memshim_96c8196.ml.in` builds the first round's ten `mem_` checks with
+  `regress.ml`, `mock.ml` and `raw.ml` of `195610c`, as its header says,
+  not every memory check.
+
+**Throughput**, interleaved (the order alternated each round), `46d38cd`
+(before this round) against the new tree, medians (ranges):
+
+| harness | `46d38cd` | new (`4d750d9`) |
+|---|---|---|
+| `bulk term 16 policy` (6 runs), MB/s | 25.2 (20.4 to 29.1) | 26.2 (19.2 to 27.7) |
+| the same, CPU s/MB | 0.039 | 0.037 |
+| `bulk uplink 100 100 0 5` (5 runs), Mbit/s | 95.3 (95.1 to 95.7) | 95.5 (95.4 to 95.6) |
+| `bulk upload 100 100 8`: MB acknowledged at 1 s / 2 s; Mbit/s after | 0.28 / 2.15; 88.6 | 0.29 / 2.29; 88.6 |
+| `bulk upload 100 20 5`: at 1 s / 2 s; Mbit/s after | 8.07 / 19.66; 97.2 | 8.30 / 19.89; 97.2 |
+| `bulk upload 100 100 8 4` (a segment lost at 4 MB): the relay has it after, s; MB in all | 0.104; 20.5 | 0.104 (0.102 to 0.152); 20.1 |
+
+No regression: every figure within the other's range (the MSS floor and
+the reserves do nothing to an honest client with a 1460-byte MSS).
+
+**Not yet**, besides the list above: a client that attaches after two
+others filled their shares waits for their streams to end (a `RESOLVE`
+within 120 s; an open stream lasts while it is used): nothing is taken
+back from a client over its share. Build slots (4) and proof-of-work
+joins parked for the solver (8) are too few for a reserve and keep their
+halves, and onion-service circuits keep their fixed share (8 of
+32 each): two clients can hold every build slot until their builds end (at
+most 180 s each; joins that hold a slot through rendezvous rounds are on
+the list above), and a request past the parked limit goes without a
+proof.
 
 ### Before the budget (measurements up to 2026-12-16)
 
@@ -2006,7 +2105,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (146; about 14 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (148; about 14 minutes)
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
     ./_build/default/unix/regress/regress.exe bulk upload 100 100 8      # upload: our stack to a relay, the slow-start ramp
     ./_build/default/unix/regress/regress.exe bulk term 8 policy        # throughput: 8 MB through Term, the VM's GC pacing
@@ -2217,7 +2316,8 @@ Nothing here has run on Xen yet.
                          vectors, generated from C tor's and Arti's test files), controltest (the control port)
     unix/regress/        the audit's regression checks: mock Tor network, raw TCP client, fast clocks;
                          memshim (what the memory checks need from the budget; memshim_96c8196.ml.in
-                         runs them on 96c8196, where they fail); regress bulk (throughput;
+                         runs the first round's ten mem_ checks on 96c8196, where they fail, with
+                         regress.ml, mock.ml and raw.ml of 195610c); regress bulk (throughput;
                          bulkup.ml: uploads)
     patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it),
                          mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh),
