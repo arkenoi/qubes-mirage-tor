@@ -1345,11 +1345,23 @@ No license has been chosen yet for the rest of this repository.
 `tor/hashx.ml`, `tor/equix.ml` and `tor/siphash.ml` are ports of HashX and
 Equi-X by tevador, as C tor carries them in `src/ext/equix` (C tor builds
 them only when configured `--enable-gpl`); those are under the GNU Lesser
-General Public License, version 3, and so are these three files. Any
-binary that links them, the Xen image included, must meet the LGPL-3.0's
-terms for a combined work, and the license's text (with the GPL-3.0's,
-which it incorporates) must go with this code before it is distributed:
-**not done yet**. `tor/blake2b.ml` follows RFC 7693 (whose reference code is
+General Public License, version 3, and so are these three files. The
+license's text is in [LICENSE.LGPL-3.0](LICENSE.LGPL-3.0), with the
+GNU General Public License, version 3, which it incorporates, in
+[LICENSE.GPL-3.0](LICENSE.GPL-3.0).
+
+**Combined work.** Every binary built from this repository links those
+three files, so `torcat`, the test programs and the Xen image
+`qubes-tor.xen` are each a combined work under section 4 of the LGPL-3.0.
+This notice is the prominent notice its section 4(a) asks for: the image
+uses HashX and Equi-X, which are covered by the LGPL-3.0. Copies of the
+image must go with the two license texts above (section 4(b)), and with
+this repository's source at the commit the image was built from, or a
+written offer of it. That source is the Corresponding Application Code:
+it rebuilds the image with `scripts/pack-tor.sh` and dune, as described
+above, with these three files modified or replaced (section 4(d)(0)).
+Whoever ships the image, liteqube's installer included, ships these
+terms with it. `tor/blake2b.ml` follows RFC 7693 (whose reference code is
 CC0) and `tor/hs_pow.ml` C tor's `hs_pow.c` and `hs_client.c` (3-clause
 BSD). The vectors in `unix/powvectors.ml` come from C tor's tests (3-clause
 BSD), HashX's and Equi-X's tests and Arti's `hashx` and `equix` crates
