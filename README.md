@@ -28,7 +28,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
-| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 371 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
+| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 377 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
 built from `637c1de` (later commits change only this README and
@@ -514,9 +514,10 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   hop of onion-service circuits from a small, slowly rotating set, against
   guard discovery through many onion circuits; here every middle is chosen
   anew, as for exit circuits.
-- Tested live only after 12:00 UTC so far: the SRV used for fetching is the
-  previous one from 00:00 to 12:00 UTC, the current one after (checked
-  offline in `unix/hstest`).
+- The SRV used for fetching is the previous one from 00:00 to 12:00 UTC,
+  the current one after (checked offline in `unix/hstest`); tested live
+  after 12:00 UTC (2026-12-16) and before (2026-12-17, 00:28 and 00:53
+  UTC).
 - The time-period length parameter is `hsdir_interval`, as C tor reads it
   (`hs_common.c`); rend-spec-v3's text says `hsdir-interval`. Its bounds
   are C tor's, 5 to 14400 minutes (the spec text says at least 30), and
@@ -582,7 +583,7 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
     legacy ID, and the ed25519 ID only when the consensus has
     `ExtendByEd25519ID=1` (it has);
   - an inner layer that does not decrypt is C's client-authorization case:
-    no other HSDir is asked;
+    no other HSDir is asked (but see below);
   - nothing raises: every failure is an `Error` or a skipped introduction
     point, and the work is linear in the input.
 - Where this still differs from C tor, on purpose or untested:
@@ -593,7 +594,13 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
     a 60 s deadline.
   - Client authorization: C stores the descriptor and closes the streams;
     here the attempt fails without asking another HSDir, nothing is cached,
-    and the next attempt fetches again.
+    and the next attempt fetches again. C concludes "client authorization"
+    before it checks the signing-key cert under the blinded key computed
+    from the address; since the subcredential is public to whoever knows
+    the address, an HSDir could forge such a descriptor under a blinded
+    key of its own, and C would then ask no other HSDir. Here that key is
+    checked first, and a forgery is a bad descriptor (the next HSDir is
+    asked): milder than C, never refusing what C accepts.
   - A descriptor whose introduction points are all unusable: a C client
     keeps it and lets the stream wait until `SocksTimeout` (2 minutes);
     here the connection fails at once. Neither asks another HSDir.
@@ -610,24 +617,28 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
     small-order keys) were not compared between mirage-crypto and
     ed25519-donna.
   - `ExtendAllowPrivateAddresses` is always off (C's default).
-- Pinned in `unix/hstest` (371 checks): as `C:` (66), values and outcomes
-  C tor's own tests assert (time periods, blinding, SRV choice, the ring;
-  its tokenizer tests from `test_parsecommon.c`; the descriptor tests with
-  fixed inputs: `test_decode_plaintext`'s template, the pieces of
-  `test_decode_invalid_intro_point`, the junk descriptor, supported
-  versions, encrypted lengths, `validate_sendme`, `validate_cert`,
-  `desc_sig_is_valid`, `pow-params v1 a a`); as `C fixture:` (22), C tor's
-  fixtures with what C's rules give for them (the certs, `HS_DESC_BAD_SIG`
-  as a C-signed outer document, the pieces of the invalid-intro-point test
-  with their two signers); as `derived:` (148), a check per rule enforced,
-  accept side and reject side, on descriptors generated in the test as a C
-  service builds them (C's fixtures cannot give a valid one), on
-  `HS_DESC_BAD_SIG`'s unsigned tail edited as an HSDir could edit it, and
-  no exception from 2807 truncated or bit-flipped descriptors and layers
-  and none, in bounded time, from 4 MB hostile inputs. Each rule group
-  (certs, outer layer, superencrypted layer, inner layer, introduction
-  points, link specifiers, size cap, NUL handling), reverted alone in a
-  scratch copy, fails at least one check (29 reversions). The ten
+- Pinned in `unix/hstest` (377 checks): as `C:` (62), values and outcomes
+  C tor's own tests assert on the same input and function (time periods,
+  blinding, SRV choice, the ring; its tokenizer tests from
+  `test_parsecommon.c`; the descriptor tests with fixed inputs:
+  `test_decode_plaintext`'s template, the pieces of
+  `test_decode_invalid_intro_point`, the junk descriptor, encrypted
+  lengths, `validate_sendme`, `desc_sig_is_valid`); as `C fixture:` (25),
+  C tor's own inputs with what C's rules give for them (the certs,
+  `HS_DESC_BAD_SIG` as a C-signed outer document, the pieces of the
+  invalid-intro-point test with their two signers, the versions of
+  `test_supported_version`, the values of `test_build_authorized_client`
+  and the line `pow-params v1 a a` inside generated descriptors); as
+  `derived:` (155), a check per rule enforced, accept side and reject
+  side, on descriptors generated in the test as a C service builds them
+  (C's fixtures cannot give a valid one), on `HS_DESC_BAD_SIG`'s unsigned
+  tail edited as an HSDir could edit it, on the fetch's framing fed one
+  byte at a time and in pieces (`Client.Desc_reply`), and no exception
+  from 2807 truncated or bit-flipped descriptors and layers and none, in
+  bounded time, from 4 MB hostile inputs. Each rule group (certs, outer
+  layer, superencrypted layer, inner layer, introduction points, link
+  specifiers, size cap, NUL handling, the fetch's framing), reverted alone
+  in a scratch copy, fails at least one check (32 reversions). The ten
   intro-point checks that paired C's auth-key and enc-key-cert fixtures
   (two signers) in an inner layer without `create2-formats` now use
   generated certs: they had pinned the enc-key-cert being ignored.
@@ -640,21 +651,22 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   rules.
 - TestingTorNetwork's short time periods are not modelled; INTRODUCE_ACK
   extensions are not parsed (a bare `00 00` is taken as success).
-- A test Xen image with these rules (`tor/` as of `7d2e5fd`, the rest as
-  `637c1de`, release profile): 15,468,624 bytes, sha256
-  `543ddfa6864489f5850430ea10b21668edc49a1a7fbb163d31ac241ebaf7ff22`.
+- A test Xen image with these rules, built from this branch at `201f8ad`
+  (`tor/` and `unikernel/` as committed there, release profile):
+  15,471,816 bytes, sha256
+  `9437d512f79c3d167650918ef97ee7f4a64eb2308b36485b2b60d284c9ff712c`.
   **Never booted**; not a release.
 
 Evidence, 2026-12-16 and 17, from this AppVM:
 
-    unix/hstest                    371 offline checks (244 before C tor's descriptor rules):
+    unix/hstest                    377 offline checks (244 before C tor's descriptor rules):
                                    SHAKE-256 and SHA3-256 against Python's
                                    hashlib, Tor's ed25519 blinding vectors, Tor's address vector,
                                    the torsion check, the spec's time-period example, the SRV
                                    choice, the ring, hs-ntor against a service side from the spec
                                    and Tor's hs_ntor_ref.py; C tor's known answers and tested
-                                   outcomes (66), its fixtures checked by its rules (22) and
-                                   checks derived from its source (148); each of the five
+                                   outcomes (62), its fixtures checked by its rules (25) and
+                                   checks derived from its source (155); each of the five
                                    cross-check fixes, and each descriptor rule group, reverted
                                    alone, fails at least one of them
     torcat hsdesc <torproject.org's onion>   8 introduction points, decrypted
@@ -682,6 +694,9 @@ Evidence, 2026-12-16 and 17, from this AppVM:
                                    specifiers
     torcat hscorpus <the 216-descriptor corpus>  all 216 as before (empty diff against the
                                    previous code's results)
+    after the fetch's framing became Client.Desc_reply (c58b88e), 00:53 UTC: the same 14
+                                   descriptors fetched and decoded again, the onion GET again
+                                   HTTP 200, 25,724 bytes
 
 ## liteqube: core-tor duties
 
