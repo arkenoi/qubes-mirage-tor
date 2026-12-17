@@ -11,8 +11,9 @@
    Pure: bytes and a snapshot of the answers go in, one reply and what to
    do next come out. No Lwt, no network; Term runs a session, and
    unix/controltest checks it on its own. "og:N" is a line of the pinned
-   onion-grater, "C" tor 0.4.8.25; /home/user/scratch-control/notes/spec.md
-   has the bytes and sources line by line. *)
+   onion-grater (usr/lib/onion-grater in Whonix/onion-grater 347c8f0); a
+   .c file's line is C tor 0.4.8.25's (control_cmd.c, control_getinfo.c,
+   networkstatus.c, mainloop.c), version.py's is stem 1.8.2's. *)
 
 let port = 9051
 

@@ -1176,9 +1176,9 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/termtest.exe live     # + live Tor network
     ./_build/default/unix/termtest.exe bridge 19050  # 127.0.0.1:19050 -> the SOCKS code, for curl and the like
     ./_build/default/unix/termtest.exe bridge 19050 4 live  # the same for 4 connections, with the live Tor network
+                                                # (e.g. torsocks with TorPort 19050: its RESOLVE, then its CONNECT)
     ./_build/default/unix/termtest.exe bridge 19050 0 live 19051=10.152.152.10:9051
                                                 # also the control port, same client and stack; 0: no limit
-                                                # (e.g. torsocks with TorPort 19050: its RESOLVE, then its CONNECT)
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
     ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (384)
