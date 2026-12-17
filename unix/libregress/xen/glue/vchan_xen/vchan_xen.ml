@@ -56,10 +56,19 @@ let writev t bufs =
 let write t buf = writev t [ buf ]
 let shutdown _ _ = Lwt.return_unit
 
+(* while [close_gate] is a pending promise, a close takes until it
+   resolves, as a server end's close waits until the peer has unmapped its
+   page *)
+let close_gate : unit Lwt.t option ref = ref None
+
 let close t =
-  t.closed <- true;
-  Lwt_condition.broadcast t.arrived ();
-  Lwt.return_unit
+  let finish () =
+    t.closed <- true;
+    Lwt_condition.broadcast t.arrived ()
+  in
+  match !close_gate with
+  | None -> finish (); Lwt.return_unit
+  | Some gate -> Lwt.map finish gate
 
 (* the checks' side *)
 let find ~port = List.find_opt (fun t -> t.port = port) !all

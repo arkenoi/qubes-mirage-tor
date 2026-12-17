@@ -50,23 +50,29 @@ let printable why =
    The call's vchan is closed when it ends (RExec.Client_flow.read does on
    the exit code) and at the 30 s, whether dom0 connected the call before
    or connects it later: mirage-qubes 2.1.0 never closed it, and each call
-   kept a grant reference, a page and an event channel. One call at a time
+   kept a grant reference, a page and an event channel. The close is never
+   waited for: it waits for dom0 to unmap the page (Export.unshare tries
+   every 10 s), and the next notice must not. One call at a time
    (Torsignal.send). *)
 let signal_tor qrexec n =
   let service = Torsignal.service n in
   let flow = ref None and abandoned = ref false in
+  let close f =
+    (* bound: one per call, ends once dom0 has unmapped the call's page *)
+    Lwt.dont_wait (fun () -> RExec.Client_flow.close f) (fun e -> Log.warn (fun m -> m "%s: closing: %s" service (Printexc.to_string e)))
+  in
   let close_flow () =
     match !flow with
     | Some f ->
         flow := None;
-        RExec.Client_flow.close f
-    | None -> Lwt.return_unit
+        close f
+    | None -> ()
   in
   let call =
     let finished, u = Lwt.wait () in
     let over () = if Lwt.is_sleeping finished then Lwt.wakeup_later u () in
     let client = function
-      | `Ok f when !abandoned -> RExec.Client_flow.close f (* connected after the 30 s *)
+      | `Ok f when !abandoned -> close f; Lwt.return_unit (* connected after the 30 s *)
       | `Ok f ->
           flow := Some f;
           Lwt.finalize
@@ -80,7 +86,7 @@ let signal_tor qrexec n =
                   in
                   drain ())
                 (fun e -> Log.warn (fun m -> m "%s: %s" service (Printexc.to_string e)); Lwt.return_unit))
-            (fun () -> over (); close_flow ())
+            (fun () -> over (); close_flow (); Lwt.return_unit)
       | `Permission_denied ->
           Log.warn (fun f -> f "dom0 refused %s: no qrexec policy for this qube? (lq-mirage-tor.sh install adds one)" service);
           over ();
@@ -100,7 +106,8 @@ let signal_tor qrexec n =
         (fun e -> Log.warn (fun f -> f "%s: %s" service (Printexc.to_string e)); Lwt.return_unit))
     (fun () ->
       abandoned := true;
-      close_flow ())
+      close_flow ();
+      Lwt.return_unit)
 
 (* Every 5 s: the state now, and a notice when core-tor's rule says so. *)
 let rec watch_tor signals ~current ~last =

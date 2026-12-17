@@ -86,7 +86,7 @@ diff -ruN a/lib/msg_chan.ml b/lib/msg_chan.ml
 diff -ruN a/lib/rExec.ml b/lib/rExec.ml
 --- a/lib/rExec.ml
 +++ b/lib/rExec.ml
-@@ -140,11 +140,25 @@
+@@ -140,11 +140,33 @@
      mutable stdout_buf : string;
      mutable stderr_buf : string;
      version : Formats.Qrexec.version;
@@ -110,40 +110,51 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
 +      t.closed <- true;
 +      QV.disconnect t.dstream
 +    end
++
++  (* [read]'s close is not waited for: closing our server end waits for the
++     peer to unmap the shared page (Export.unshare tries again every 10 s),
++     and the caller has its answer already *)
++  let close_soon t =
++    (* bound: one per call, ends once the peer has unmapped its pages *)
++    Lwt.dont_wait (fun () -> close t)
++      (fun ex -> Log.warn (fun f -> f "closing a qrexec call's vchan: %s" (Printexc.to_string ex)))
  
    let write t data = send ~version:t.version ~ty:`Data_stdin t.dstream data
  
-@@ -165,13 +179,13 @@
+@@ -165,13 +187,13 @@
      | `Ok (ty, _) ->
        Log.err Formats.Qrexec.(fun f -> f "unexpected message of type %ld (%s) received; \
                                            closing connection" (int_of_type ty) (string_of_type ty));
 -      QV.disconnect t.dstream >>= fun () ->
-+      close t >>= fun () ->
++      close_soon t;
        Lwt.return `Eof
      | `Eof -> Lwt.return `Eof
  
    let read t =
      let rec aux = function
 -      | `Eof | `Exit_code _ as s -> Lwt.return s
-+      | `Eof | `Exit_code _ as s -> close t >>= fun () -> Lwt.return s
++      | `Eof | `Exit_code _ as s -> close_soon t; Lwt.return s
        | `Ok t ->
          let drain_stdout () =
            let output = t.stdout_buf in
 diff -ruN a/lib/rExec.mli b/lib/rExec.mli
 --- a/lib/rExec.mli
 +++ b/lib/rExec.mli
-@@ -19,7 +19,13 @@
+@@ -19,7 +19,16 @@
  
    val read : t -> [`Stdout of string | `Stderr of string
                    | `Eof | `Exit_code of int32] Lwt.t
 -  (** Read from stdout and stderr *)
 +  (** Read from stdout and stderr. PATCH (qubes-mirage-tor): once it has
-+      returned [`Exit_code] or [`Eof], the flow is closed. *)
++      returned [`Exit_code] or [`Eof], the flow is being closed, in the
++      background (the close waits for the peer to unmap its pages). *)
 +
 +  val close : t -> unit Lwt.t
 +  (** PATCH (qubes-mirage-tor): close the call's vchan (shared page, grant,
 +      event channel). [read] does once the call has ended; a caller that
-+      gives up before then must. Closing twice does nothing. *)
++      gives up before then must. Closing twice does nothing. Our end being
++      the server, this waits until the peer has unmapped the page (retried
++      every 10 s): a caller that must not wait should not wait for it. *)
  end
  
  type handler = user:string -> string -> Flow.t -> int Lwt.t

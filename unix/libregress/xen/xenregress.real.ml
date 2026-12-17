@@ -506,7 +506,52 @@ let rexec_close () =
     "%d qrexec calls to dom0, each ended with its exit code (%d ended): %d vchans opened, %d still open (the agent's own is 1)" calls
     !ended !V.opened open_now
 
-let () = add [ ("rexec_close", rexec_close) ]
+(* dom0 still maps a finished call's page: our close (the server end's)
+   waits for it to unmap, every 10 s on Xen; neither the caller's answer
+   nor the next call may wait for that *)
+let rexec_close_slow () =
+  let gate, release = Lwt.wait () in
+  V.close_gate := Some gate;
+  let conn = Qubes.RExec.connect ~domid:0 () in
+  settle ();
+  let base = Option.get (V.find ~port:"512") in
+  V.peer_write base hello;
+  settle ();
+  let t = match Lwt.state conn with Lwt.Return t -> t | _ -> failwith ("connect " ^ state conn) in
+  let _listener = Qubes.RExec.listen t () in
+  let answered = ref 0 in
+  let client = function
+    | `Ok flow ->
+        Lwt.bind (Qubes.RExec.Client_flow.write flow "") (fun _ ->
+            let rec drain () =
+              Lwt.bind (Qubes.RExec.Client_flow.read flow) (function
+                | `Stdout _ | `Stderr _ -> drain ()
+                | `Eof | `Exit_code _ -> incr answered; Lwt.return_unit)
+            in
+            drain ())
+    | _ -> Lwt.return_unit
+  in
+  let calls = 3 in
+  for i = 0 to calls - 1 do
+    ignore (Qubes.RExec.qrexec t ~vm:"dom0" ~service:"liteqube.SignalTor+100" client);
+    settle ();
+    V.peer_write base (qmsg 0x202 (le32 0 ^ le32 (513 + i) ^ Printf.sprintf "MIRAGE%025u\000" i));
+    settle ();
+    let data = Option.get (V.find ~port:(string_of_int (513 + i))) in
+    V.peer_write data hello;
+    settle ();
+    V.peer_write data (qmsg 0x193 (le32 0));
+    settle ()
+  done;
+  let while_mapped = V.open_now () and answered_while = !answered in
+  Lwt.wakeup release ();
+  settle ();
+  let after = V.open_now () in
+  check "rexec_close_slow" (answered_while = calls && while_mapped = calls + 1 && after = 1)
+    "%d calls, dom0 still mapping each one's page: %d answered (exit code read) meanwhile; %d vchans open while dom0 maps, %d once it unmaps"
+    calls answered_while while_mapped after
+
+let () = add [ ("rexec_close", rexec_close); ("rexec_close_slow", rexec_close_slow) ]
 
 (* ==== msgchan ==== *)
 
