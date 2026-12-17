@@ -916,6 +916,8 @@ let splice ?(leftover = "") ?next ctx flow s =
     | Ok `Eof | Error _ -> client_eof := true; Tor.Circuit.close s
   in
   let start () = if leftover = "" then up () else let* () = Tor.Circuit.write s leftover in up () in
+  (* bound: one per spliced flow (n_streams, at most max_flows); ends with
+     the client's EOF or error, or when the stream's writes fail *)
   Lwt.async (fun () -> Lwt.catch start (fun _ -> Tor.Circuit.close s));
   let rec down () =
     let* d = Tor.Circuit.read s in
