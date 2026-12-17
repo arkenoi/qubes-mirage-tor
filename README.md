@@ -31,10 +31,11 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
 | memory budget (2026-12-17, branch `feat/mem-bound`): GC pacing and every data bound from the domain's memory, gates on frames in flight, no timer per cell, a larger uplink window, a `[mem]` line | after the out-of-memory crash on Xen (see [Memory](#memory)); the QEMU load that killed a 96 MB VM three times in three runs now leaves it more than half free; 10 new checks in `unix/regress`, each failing on `96c8196`; **the image is not booted yet** |
 | SOCKS `RESOLVE` / `RESOLVE_PTR` as C tor, and a FIN after every SOCKS error reply (2026-12-17, branch `feat/socks-resolve`) | tested on unix (`unix/regress`: 4 new checks, each failing at `96c8196`; `termtest`, offline and live), and with the Fedora package of torsocks 2.4.0 through `termtest bridge`; not booted on Xen |
-| control port for Whonix workstations (2026-12-17, branch `feat/control-port`): onion-grater's Whonix profile at 9051, NEWNYM per client | tested on unix (`unix/controltest`: 114 checks with a fuzzer, and a model of onion-grater + C tor, 1,000,000 inputs, the same bytes; `unix/regress`: 16 new checks, the first 13 each failing at `a18016d`, 3 more from its review; `termtest`), and with emulations of stem's helpers, sdwdate's pre-script and Tor Browser 15 and 16 through `termtest bridge`, offline and live; not booted on Xen, never tried with a real workstation (see [Control port](#control-port-whonix-workstations)) |
+| control port for Whonix workstations (2026-12-17, branch `feat/control-port`): onion-grater's Whonix profile at 9051, NEWNYM per client | tested on unix (`unix/controltest`: 114 checks with a fuzzer, and a model of onion-grater + C tor, 1,000,000 inputs, the same bytes; `unix/regress`: 16 new checks, the first 13 each failing at `a18016d`; the 3 from its review each shown failing against the commit before its fix, `180bea2` (`control_inflight`, `newnym_drop_race`) or `5fc7328` (`control_shared`); `termtest`), and with emulations of stem's helpers, sdwdate's pre-script and Tor Browser 15 and 16 through `termtest bridge`, offline and live; not booted on Xen, never tried with a real workstation (see [Control port](#control-port-whonix-workstations)) |
 | onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 388 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 | onion-service proof of work v1, client side (2026-12-17, branch `feat/onion-pow`) | BLAKE2b, HashX, Equi-X and C tor's client policy in OCaml, byte-exact on every applicable C tor and Arti test vector (`unix/powtest`, 265 checks); solves accepted by two live PoW services (see [Proof of work](#proof-of-work-onion-services)); bounded where C is not; **unaudited, never run on Xen**, not in any image |
 | the four together (2026-12-17, branch `feat/integrated`: `feat/mem-bound` with `feat/socks-resolve`, `feat/onion-pow` and `feat/control-port` merged) | every unix suite passes (`unix/regress` 139, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); what the merged branches hold or wait for put under the memory budget, 3 new checks each failing before its fix (see [The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated)); throughput as `feat/mem-bound`'s; the Xen image builds and links (15.2 MB); **never booted** |
+| the memory budget's open issues, on the four together (2026-12-17, branch `feat/integrated`) | each fix with a `unix/regress` check failing on the commit before it (7 new: `gate_latch`, `retire_inflight`, `half_open_three`, `ack_flood`, `cwnd_rule`, `stall_note`, and `tcp_keepalive` that shows keep-alive unchanged; `mem_latch` rewritten); every unix suite passes (`unix/regress` 146, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before, uploads ramp faster; the Xen image builds and links (15.2 MB); **never booted** (see [The memory budget's open issues](#the-memory-budgets-open-issues-fixed-2026-12-17-branch-featintegrated)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -604,8 +605,9 @@ mirage-tcpip). Without that, a client that never acknowledges and
 advertises a scaled window was sent every reply, each kept for
 retransmission: at window scale 14 one session held 893 KB of replies
 after 600 segments of lines, more with every segment, and four sessions
-of one qube could pass 96 MB within seconds (the stack grows its
-congestion window on every segment that carries an ACK, moving or not). `regress control_inflight` checks the bound at
+of one qube could pass 96 MB within seconds (the stack grew its
+congestion window on every segment that carried an ACK, moving or not,
+until `feat/integrated`'s fixes: `regress cwnd_rule`). `regress control_inflight` checks the bound at
 window scales 0, 3 and 14. Measured (`regress control_memory`): 32
 sessions each holding a 10240-byte partial line, heap +0.73 MB and RSS
 +1.76 MB; 32 sessions each with replies piled up (a client that takes
@@ -618,13 +620,12 @@ client floods in (below) comes on top, as for any connection. These
 are measurements of the worst states found, on unix, not a proof; the
 arithmetic behind them is 10240 bytes of line, one 1460-byte segment in
 hand, up to 16 KB unread in the receive window and 1 KB of replies plus
-one. Not bounded here, and the same for any connection (SOCKS at gw:9050
-alike, before Tor is ready too): a client that floods a connection with
-segments that never advance its ACK, while something we sent is
-unacknowledged, leaves about 340 bytes of heap in mirage-tcpip per
-segment (7.3 MB for 21,740 segments sent in 0.9 s, 29 MB over 4
-connections), held until the connection's timers end (within about 150 s
-after it is gone). It needs a fix in the stack. An idle Tor Browser session
+one. A client that floods a connection with segments that never advance
+its ACK left about 340 bytes of heap in mirage-tcpip per segment, on any
+connection (7.3 MB for 21,740 segments sent in 0.9 s, 29 MB over 4
+connections): each segment started a new keep-alive timer. Fixed in the
+stack on `feat/integrated` (`regress ack_flood`: +0.02 MB; see [The
+review's open issues](#the-memory-budgets-open-issues-fixed-2026-12-17-branch-featintegrated)). An idle Tor Browser session
 costs its TCP connection and well under 1 KB more.
 
 **Logs.** One line per session when it ends (client address, duration,
@@ -744,7 +745,10 @@ All of this ran on 2026-12-13 from a Qubes AppVM against the live Tor network.
    but the fixed ones, no line buffer over 10240 bytes, and no difference
    between chunkings. The first 13 of its 16 new `unix/regress` checks,
    built against `a18016d`'s `term.ml` with stubs for the names they use,
-   all fail there; 3 more came with its review.
+   all fail there; the 3 that came with its review were each shown failing
+   against the commit before their fix: `control_inflight` and
+   `newnym_drop_race` against `180bea2`, `control_shared` against
+   `5fc7328`.
    Not booted on Xen.
 
 Not exercised anywhere yet:
@@ -809,11 +813,11 @@ figure is read at boot, the arena, and the rest follows from it:
 | GC pacing | `space_overhead` 40 (OCaml's default 120; a `--space-overhead` boot option other than 120 is taken instead, by reading mirage's GC options: not tried), 25 past 55% of the arena in use, 15 past 70%; `custom_major_ratio` 20 | | | costs CPU only |
 | data queued in Tor streams for readers that do not take it | arena / 12, 2 to 8 MB | 7.3 MB | 4.7 MB | the streams whose readers waited longest are dropped (C tor's OOM handler) |
 | uplink frames whose thread has not finished | arena / 16, 1 to 8 MB, each frame charged its length + 1 KB | 5.5 MB | 3.5 MB | the frame is dropped, as a NIC drops what it has no buffer for; TCP sends it again |
-| client frames whose thread has not finished, all clients | arena / 32, 1 to 4 MB; each client at most limit / (clients + 1); a client that goes gives its share back at once and its threads are cancelled | 2.75 MB | 1.75 MB | the same |
+| client frames whose thread has not finished, all clients | arena / 32, 1 to 4 MB; each client at most limit / (clients + 1); a client that goes gives its share back at once (its threads are not cancelled: its writes end and its connections are aborted) | 2.75 MB | 1.75 MB | the same |
 | what client connections hold in the TCP stack (sent and not acknowledged, written and not sent, received and not read), all together | arena / 16, 1 to 8 MB; looked at every 256 KB handed to the stack and every second | 5.5 MB | 3.5 MB | the connections of the client holding the most are reset, the biggest first, down to 7/8 of it |
 | sent and not acknowledged, per connection | 128 KB on a client connection; the receive window on the uplink | 128 KB / 2.75 MB | 128 KB / 1.75 MB | writes wait (the data stays in Tor's queue, where the queued-data budget counts it) |
 | client connections | arena / 176 KB, 64 to 512 | 512 | 325 | refused (a reset) |
-| half-open client connections (SYN-ACK sent) | arena / 344 KB, 32 to 256; a client at most half | 256 | 166 | the SYN is dropped; the client retries |
+| half-open client connections (SYN-ACK sent) | arena / 344 KB, 32 to 256; a client at most limit / (clients + 1) | 256 | 166 | the SYN is dropped; the client retries |
 | names in the DNS map | arena / 32 / 768 B, 1,024 to 8,192 (8,192 before: a client at the full rate, 20 new names a second for the 60 s TTL plus a burst of 300, holds about 1,500, so three such clients now fill it where six did) | 3,754 | 2,389 | the least recently used name older than its TTL goes; else SERVFAIL |
 | listeners (one per destination port dialled) | 256 | | | all removed and registered again as SYNs come (connections keep theirs) |
 | receive window offered to relays (uplink) | arena / 32, 256 KB to 4 MB | 2.75 MB | 1.75 MB | (a window) |
@@ -854,7 +858,14 @@ credit. The pools are free for OCaml only, not for Cstructs (malloc
 hands those out from what is left), which is why the credit lapses on
 growth. The estimate can count freed large blocks too (malloc took
 those back), so it errs towards ending a level; the lapse on growth
-bounds the error to arena / 32.
+bounds the error to arena / 32. After 10 minutes with no growth the mark
+is set again where use is then, so a lapsed credit cannot leave a level
+for good either (it did: no new credit came until use fell under 65%,
+which with the pools kept may be never); with less than arena / 32 left
+a credit comes only after those 10 minutes. And with a credit the level
+is never below high while less than arena / 8 is left to malloc: quiet
+spells cannot walk malloc's use to the top at the normal level (`regress
+mem_latch`).
 Each crossing is logged once (`memory: past 75% of the arena: ...`). The
 guard's channel and the consensus are never shed. Nothing forces a
 collection at run time: no `Gc.full_major`, no `Gc.compact`, and no
@@ -1083,11 +1094,6 @@ peaked at 32 MB in use at 96 MB.
   64 KB, transient; a netback change in mirage-net-xen);
 - the virtio test image's main loop has mirage-xen's timer problem too
   (mirage-solo5);
-- mirage-tcpip grows the congestion window by an MSS on every ACK,
-  also ACKs that acknowledge nothing (RFC 5681 grows it only on ACKs
-  that do, by at most an MSS). The per-connection caps bound what that
-  costs; the growth rule is not changed here, as it also sets the
-  uplink's upload ramp, which `regress bulk` does not measure;
 - the client side's gates (frames in flight, each client's share), the
   stack budget, the half-open limit and the listener table are measured
   only in the unix harness: the virtio test image has no client side. A
@@ -1166,6 +1172,107 @@ download through `splice` and the stack budget), six runs each, medians
 (23.2 to 29.5 merged, 22.6 to 27.4 before: within the noise);
 `regress bulk uplink 100 100 0 5`, five runs each, medians 95.6 Mbit/s
 merged and 95.5 before (94.8 to 95.8, 94.6 to 95.7). No regression.
+
+### The memory budget's open issues, fixed (2026-12-17, branch `feat/integrated`)
+
+The final review of `feat/mem-bound` left eight issues open, two of them
+found by the control port's review; all are fixed here, after the
+merges, each with a `unix/regress` check that fails on the commit before
+its fix (logs of both runs kept with the work):
+
+- **A connection held its handshake frame for its whole life**
+  (`regress gate_latch`). mirage-tcpip hands a new connection to its
+  listener inside the thread of the ACK that completes the handshake, and
+  waits for the callback; ours lives as long as the connection. Each open
+  connection so kept about 1.08 KB of its client's frame gate, and with 10
+  clients attached 243 open connections latched a client's share: every
+  later frame of it (data, ACKs, FINs, resets) was dropped until
+  connections ended on our side. `Term.tcp_input` now runs the callback in
+  a thread of its own; every wait under it (SOCKS, `RESOLVE`, transparent,
+  proof of work, control sessions) ends on the connection's abort or end,
+  as their checks show.
+- **A departed client could close the guard channel** (`regress
+  retire_inflight`). `Gate.retire` cancelled the threads of a departed
+  client's frames, and a cancelled thread inside `Channel.send_with`,
+  writing a cell while the uplink was busy with another, failed the write:
+  the channel closed with every circuit of every client. Any cancel did
+  the same: a client's FIN during a `RESOLVE` whose cell waited on the
+  link closed the guard channel (found while checking this; the check
+  shows both). `Gate.retire` cancels nothing now (the client's writes end
+  when it goes, and its connections are aborted), and `send_with` writes
+  under `Lwt.no_cancel`: a cancelled writer gives up only while it waits
+  for the lock, and a cancel never closes the channel.
+- **Half-open connections** (`regress half_open_three`): each client had a
+  fixed half, so two clients that never completed their handshakes locked
+  every other out. A share is now limit / (clients attached + 1), as the
+  frame gate shares.
+- **A level could still last until reboot** (`regress mem_latch`): see the
+  levels above (a new mark after 10 minutes without growth; high, not
+  normal, with less than arena / 8 left to malloc).
+- **340 bytes per segment for 5 minutes, on every client connection**
+  (`regress ack_flood`). The control port's review measured 7.3 MB of
+  heap for 21,740 segments that did not advance their ACK (29 MB over four
+  connections, the same at SOCKS 9050) and guessed at the stack's ACK
+  handling. A `Gc.Memprof` probe found the real holder: every segment a
+  connection received refreshed its TCP keep-alive, which cancelled the
+  timer and started another, and a cancelled sleep stays queued until it
+  would have fired (5 minutes). Honest traffic paid it too: each ACK of a
+  download, each segment of an upload. The patch to mirage-tcpip now only
+  moves the keep-alive's start; the timer that sleeps wakes when due and
+  sleeps for what remains (probe times unchanged, `regress
+  tcp_keepalive`: first probe 6 minutes after the last segment, gone at
+  11). With the client's output stalled the probe found two more: each
+  such segment's thread waited to hand its ACK to the transmit side (one
+  thread per segment in the client's gate, until the gate dropped all its
+  frames), and each partial ACK in fast recovery started a retransmission
+  that waited for ever, outside any gate. One ACK now waits for the
+  transmit side at a time (later ones fold into it, as it reads the
+  window when taken), challenge ACKs go out one at a time, and one fast
+  retransmission is on its way at most. Measured: +0.02 MB of heap for
+  the same flood (was +7.3 MB); 30,000 duplicate or partial ACKs with the
+  output stalled, through a 10-client share: no frame dropped (was 29,753
+  and 28,756). On Xen the holder would be mirage-xen's sleep queue, which
+  keeps a cancelled sleep until it reaches the front; that is read from
+  its source, not measured.
+- **The congestion window grew on every ACK** (`regress cwnd_rule`): also
+  on ACKs that acknowledged nothing; with the cap lifted, 2000 ACKs that
+  only changed the window put 2.9 MB in flight on one connection. Now, as
+  RFC 5681: only an ACK of new data grows it, in slow start by at most
+  what it acknowledges (no ACK division either), from RFC 5681's initial
+  window (3 MSS; it was 2, and the ACK of our SYN used to add an MSS).
+  Fast recovery's inflation is unchanged. The caps stay: 128 KB per
+  client connection (control sessions included), the uplink window on the
+  uplink (set on the stack before any connection); the image has no other
+  stack. Measured against the tree just
+  before, interleaved, five runs each (`regress bulk upload`, new: our
+  stack sends to a relay over a simulated link): at 100 Mbit/s and
+  100 ms, 8.4 MB acknowledged 2 s in (7.96 to 9.02) against 7.3 (6.78 to
+  7.67); at 20 ms, 21.2 MB against 20.9; 97.2 Mbit/s after either way;
+  `regress bulk term 16 policy` 28.3 MB/s against 29.1 (25.2 to 32.0
+  against 25.6 to 31.8): no cost.
+- **A stalled stream says why** (`regress stall_note`): a stream with no
+  data from Tor for 30 s gets one debug line from splice's watchdog (no
+  timer of its own), at most 10 a minute: its windows and its circuit's,
+  the channel's write state, its client connection's bytes in the stack.
+  It is for the next unexplained stall like the one in 84 downloads under
+  QEMU right after a 304 refresh; the 304 checks pass.
+- The control port's counts in this README (above).
+
+**Throughput**, the fixed tree against the merge (`cde5df5`), interleaved:
+`regress bulk term 16 policy` six runs each, medians 25.9 MB/s and
+0.037 CPU s/MB fixed against 25.4 MB/s and 0.038 (23.6 to 28.2 against
+24.2 to 28.4: within the noise); `regress bulk uplink 100 100 0 5`, five
+runs each, 95.6 Mbit/s both (95.3 to 95.8 both); `regress bulk upload 100
+100 8`, five runs each, 8.96 MB acknowledged 2 s in against 7.9 (8.7 to
+9.35 against 7.33 to 8.21), 97.2 Mbit/s after both. No regression; the
+upload ramp is faster (the initial window).
+
+**Not yet** (known, deferred): retiring a client's old circuits at
+NEWNYM (`Tor.Client.newnym ~owner`); a probe or latch for the control
+port's `status/circuit-established`; an adaptive circuit build timeout;
+proof-of-work joins holding a build slot through rendezvous rounds;
+`Client.create` falling back silently when the guard's microdescriptor
+cannot be fetched; CONNECT hosts parsed through `Ipaddr`.
 
 ### Before the budget (measurements up to 2026-12-16)
 
@@ -1879,8 +1986,9 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (139; about 12 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (146; about 14 minutes)
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
+    ./_build/default/unix/regress/regress.exe bulk upload 100 100 8      # upload: our stack to a relay, the slow-start ramp
     ./_build/default/unix/regress/regress.exe bulk term 8 policy        # throughput: 8 MB through Term, the VM's GC pacing
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
@@ -2089,7 +2197,8 @@ Nothing here has run on Xen yet.
                          vectors, generated from C tor's and Arti's test files), controltest (the control port)
     unix/regress/        the audit's regression checks: mock Tor network, raw TCP client, fast clocks;
                          memshim (what the memory checks need from the budget; memshim_96c8196.ml.in
-                         runs them on 96c8196, where they fail); regress bulk (throughput)
+                         runs them on 96c8196, where they fail); regress bulk (throughput;
+                         bulkup.ml: uploads)
     patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it),
                          mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh),
                          mirage-xen-9.0.1.patch (scripts/patch-xen.sh)
