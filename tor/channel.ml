@@ -111,12 +111,18 @@ let send_with t mk =
         Lwt.async (fun () -> watch t)
       end;
       (* A writer cancelled (its client's connection went, a deadline, a
-         Lwt.pick) gives up only while it waits for the lock: once it has
-         the lock its cell goes whole, or the link has failed. A write
-         cancelled half way used to fail as if the link had, and close the
-         channel with every circuit of every client on it (regress
-         retire_inflight). *)
+         Lwt.pick) gives up at once, but its cell is not cut: while it
+         waits for the lock the write is cancelled, and once it has the
+         lock the cell goes whole (or the link has failed) while the
+         writer has its Canceled already. A write cancelled half way used
+         to fail as if the link had, and close the channel with every
+         circuit of every client on it; a write that ignored the cancel
+         left its caller (a RESOLVE whose client had gone) holding its
+         stream slot and sending more cells (regress retire_inflight). *)
+      let started = ref false in
+      let inner =
       Lwt_mutex.with_lock t.wlock (fun () ->
+          started := true;
           Lwt.no_cancel
             (match t.closed with
              | Some r -> Lwt.fail (Closed r) (* closed while we waited for the lock *)
@@ -138,6 +144,12 @@ let send_with t mk =
                          let why = match e with Io.Timeout -> "write stalled" | e -> Printexc.to_string e in
                          close t why;
                          Lwt.fail (Closed why))))
+      in
+      let w, u = Lwt.task () in
+      Lwt.on_cancel w (fun () -> if not !started then Lwt.cancel inner);
+      (* resolving [w] once it is cancelled does nothing *)
+      Lwt.on_any inner (fun () -> Lwt.wakeup_later u ()) (fun e -> Lwt.wakeup_later_exn u e);
+      w
 
 let send t c = send_with t (fun () -> c)
 

@@ -4637,13 +4637,17 @@ let retire_inflight () =
   Lwt_main.run (Lwt_mutex.lock tx);
   let side = socks_raw ~secs:0. ~close:true t ~sport:47100 [ hello_no_auth; (socks_req 0xF0 3 "held.example", 0) ] in
   Raw.settle 0.2;
+  let cells_held = List.length r.resolves in
   Lwt_mutex.unlock tx;
-  Raw.settle 0.5;
+  run_wait 2.;
   let open_b = chan.T.Channel.closed = None in
-  check "retire_inflight" (writing && open_a && other = "ok" && open_b)
-    "a connect in a client's frame thread writing a cell behind another frame's (%b), the client retired: guard channel open %b (closed: %s), the connect: %s, another client's connect then: %s; a RESOLVE whose client sent its FIN while its circuit waited on the link (%s): guard channel open %b (closed: %s)"
+  (* and the lookup gave up when its client went: the cell it was writing
+     went whole, nothing more, its slot and its connection are free *)
+  let cells_after = List.length r.resolves and left = (T.Client.n_streams tor, t.ctx.n_flows) in
+  check "retire_inflight" (writing && open_a && other = "ok" && open_b && left = (0, 0) && cells_after <= cells_held + 1)
+    "a connect in a client's frame thread writing a cell behind another frame's (%b), the client retired: guard channel open %b (closed: %s), the connect: %s, another client's connect then: %s; a RESOLVE whose client sent its FIN while its circuit waited on the link (%s): guard channel open %b (closed: %s); 2 s after the link went on: %d streams, %d flows, RESOLVE cells %d -> %d"
     writing open_a closed_a !result other (show_side side) open_b
-    (Option.value ~default:"-" chan.T.Channel.closed)
+    (Option.value ~default:"-" chan.T.Channel.closed) (fst left) (snd left) cells_held cells_after
 
 (* Half-open connections are shared as the gate is: with three clients
    attached each may have max_half_open / 4, so two that never complete

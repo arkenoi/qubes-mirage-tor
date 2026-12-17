@@ -145,10 +145,14 @@ let arp_input client payload =
         { Arp_packet.operation = Arp_packet.Reply; source_mac = ClientEth.mac client.eth; source_ip = arp.target_ip;
           target_mac = arp.source_mac; target_ip = arp.source_ip }
       in
+      (* as send_ipv4: the write ends when the client goes (its frame's
+         thread is never cancelled: Gate.retire) *)
       Lwt.catch
         (fun () ->
-          let* _ = ClientEth.write client.eth client.mac `ARP ~size:Arp_packet.size (fun b -> Arp_packet.encode_into reply b; Arp_packet.size) in
-          Lwt.return_unit)
+          Lwt.pick
+            [ (let* _ = ClientEth.write client.eth client.mac `ARP ~size:Arp_packet.size (fun b -> Arp_packet.encode_into reply b; Arp_packet.size) in
+               Lwt.return_unit);
+              client.gone ])
         (fun _ -> Lwt.return_unit)
   | Ok _ -> Lwt.return_unit
 
