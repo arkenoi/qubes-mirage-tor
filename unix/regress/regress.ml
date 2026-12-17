@@ -5721,6 +5721,21 @@ let connect_deadline () =
     "an exit that never answers BEGIN: at 121 s the connect has %s (%d BEGINs, %d stream slots held), %d BEGINs after; the client gone at 5 s: at 6 s %s, %d slots held, %d BEGINs after"
     at121 b121 streams121 b_after at6 streams6 b2_after
 
+(* TR10: what streams hold for their readers is charged by the payload's
+   length alone, so 500 cells of one byte counted 500 bytes, when each
+   holds about 48 more (the string's header and padding, its queue cell):
+   now len + 48 a cell *)
+let queue_tiny_cells () =
+  let flow, r = Mock.mk_link () in
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+  let s = Lwt_main.run (T.Circuit.begin_dir c) in
+  let q0 = !T.Circuit.queued_total in
+  Mock.flood ~data:"x" r ~circ:c.id ~stream:s.sid 500;
+  run_wait 1.;
+  let counted = !T.Circuit.queued_total - q0 in
+  check "queue_tiny_cells" (Queue.length s.data = 500 && counted >= 24_000 && s.queued = counted)
+    "500 DATA cells of one byte nobody reads: %d cells held, counted %d bytes (the stream: %d)" (Queue.length s.data) counted s.queued
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5766,6 +5781,7 @@ let tests =
     ("dir_sig_spaces", 1., dir_sig_spaces); ("dir_sig_longobj", 1., dir_sig_longobj); ("versions_big", 1., versions_big);
     ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., drip_guard);
     ("late_build", 100., late_build); ("late_onion", 100., late_onion); ("connect_deadline", 100., connect_deadline);
+    ("queue_tiny_cells", 1., queue_tiny_cells);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

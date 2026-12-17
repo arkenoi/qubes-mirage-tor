@@ -113,13 +113,13 @@ let reply r id (c : circ) ~hop (m : R.msg) =
 
 (* [n] DATA cells from the last hop of circuit [id] to stream [sid],
    whatever the windows: a hostile exit *)
-let flood r ~circ:id ~stream:sid n =
+let flood ?(data = String.make 498 'F') r ~circ:id ~stream:sid n =
   match Hashtbl.find_opt r.circs id with
   | None -> ()
   | Some ci ->
       let hop = Array.length ci.layers - 1 in
       for _ = 1 to n do
-        reply r id ci ~hop { R.rcmd = R.data; stream = sid; data = String.make 498 'F' }
+        reply r id ci ~hop { R.rcmd = R.data; stream = sid; data }
       done
 
 let rec http_reply ?(req = "") ?(delayed = false) r id c ~hop sid path =
