@@ -4298,19 +4298,39 @@ let req80 = "GET / HTTP/1.0\r\n\r\n"
 let cseq80 = Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length req80))
 
 (* A client connection to port 80 through the mock Tor that grows the
-   congestion window ([wiggles] ACKs whose window alternates: each one +MSS
-   in slow start, for they are not duplicates), advertises 1 GB (scale 14),
-   then stops acknowledging. Its port and our ISN. *)
+   congestion window, advertises 1 GB (scale 14), then stops
+   acknowledging. It grows the window as a fast reader does: [wiggles]
+   ACKs, one for each segment that came (each grows the window by an MSS:
+   only an ACK of new data does, cwnd_rule), each with a window one unit
+   off the last (so that none is a duplicate). Its port, our ISN, and what
+   it acknowledged last. *)
 let pinner ?(cli = Raw.cli_ip) ~wiggles t p =
   Raw.seg ~cli t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180\001\003\003\014" "";
   Raw.settle 0.05;
   let isn = Raw.isn t p in
   Raw.seg ~cli t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req80;
   Raw.settle 0.2;
-  let last = ref (top_of t isn p) in
-  for i = 1 to wiggles do
-    if i mod 50 = 0 then (last := top_of t isn p; Raw.settle 0.001);
-    Raw.seg ~cli t ~sport:p ~seq:cseq80 ~ack:!last ~flags:Raw.ack ~win:(65535 - (i land 1)) ""
+  let last = ref (Int32.succ isn) and sent = ref 0 and idle = ref 0 in
+  while !sent < wiggles && !idle < 20 do
+    let ends =
+      List.sort_uniq compare
+        (List.filter_map
+           (fun (o : Raw.out) ->
+             let e = Int32.add o.seq (Int32.of_int (String.length o.data)) in
+             if o.data <> "" && Int32.compare (Int32.sub e !last) 0l > 0 then Some (Int32.to_int (Int32.sub e !last)) else None)
+           (Raw.outs t p))
+    in
+    if ends = [] then incr idle else idle := 0;
+    let base = !last in
+    List.iter
+      (fun off ->
+        if !sent < wiggles then begin
+          incr sent;
+          last := Int32.add base (Int32.of_int off);
+          Raw.seg ~cli t ~sport:p ~seq:cseq80 ~ack:!last ~flags:Raw.ack ~win:(65535 - (!sent land 1)) ""
+        end)
+      ends;
+    Raw.settle 0.002
   done;
   last := top_of t isn p;
   Raw.seg ~cli t ~sport:p ~seq:cseq80 ~ack:!last ~flags:Raw.ack ~win:65535 "";
@@ -4864,6 +4884,43 @@ let tcp_keepalive () =
     "200 segments over 200 s, then silence: first probe %.0f s after the last segment, the second at %.0f s; a segment then, the next probe %.0f s after it, the connection gone %.0f s after it (open connections %d)"
     first second next reset_at (Raw.channels t)
 
+(* The congestion window grows only for an ACK that acknowledges new
+   data, in slow start by at most what it acknowledges (RFC 5681). It grew
+   by an MSS for every segment that carried an ACK, moving or not: a
+   client that never acknowledged anything but kept changing its window
+   by one unit grew it without end, and only the cap on what a connection
+   keeps unacknowledged (Term.tx_window) bounded what that pinned. Here the
+   cap is lifted: 2000 such ACKs, nothing acknowledged; then 2000 ACKs
+   that each acknowledge one byte more (ACK division). *)
+let cwnd_rule () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 80000;
+  let t = Raw.create ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  Term.TT.set_tx_window t.tcp (1 lsl 30);
+  let run p ~step =
+    Raw.seg t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180\001\003\003\014" "";
+    Raw.settle 0.05;
+    let isn = Raw.isn t p in
+    Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req80;
+    Raw.settle 0.3;
+    let first = Int32.to_int (Int32.sub (top_of t isn p) (Int32.succ isn)) in
+    for i = 1 to 2000 do
+      Raw.seg t ~sport:p ~seq:cseq80 ~ack:(Int32.add (Int32.succ isn) (Int32.of_int (step * i))) ~flags:Raw.ack ~win:(65535 - (i land 1)) "";
+      if i mod 100 = 0 then Raw.settle 0.002
+    done;
+    Raw.settle 0.5;
+    let acked = step * 2000 in
+    let inflight = Int32.to_int (Int32.sub (top_of t isn p) (Int32.succ isn)) - acked in
+    (first, inflight)
+  in
+  let f0, still = run 46700 ~step:0 in
+  let f1, divided = run 46701 ~step:1 in
+  let mss = 1460 in
+  check "cwnd_rule" (still <= f0 && divided <= f1 + (2 * mss))
+    "tx cap lifted; first flight %d bytes; 2000 ACKs acknowledging nothing, the window changed by one unit each: %d bytes in flight then (at most the first flight); first flight %d bytes, 2000 ACKs each acknowledging one byte more: %d bytes in flight then (at most the first flight and 2 MSS)"
+    f0 still f1 divided
+
 (* The worst case a hostile client reaches on the client side, from the
    measured cost of each thing (connections, half-open ones, names) and the
    budgets, with the rest of the VM at its worst too: what has to fit the
@@ -5098,6 +5155,7 @@ let bulk args =
       let window = match int_of_string wkb with 0 -> Memshim.uplink_window (88 lsl 20) | k -> k * 1024 in
       let loss = match rest with [ l ] -> Some (float_of_string l) | _ -> None in
       bulk_uplink ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~window ~secs:(float_of_string secs) ~loss
+  | [ "upload"; rate; rtt; secs ] -> Bulkup.run ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~secs:(float_of_string secs)
   | [ "term"; mb ] -> bulk_term ~mb:(int_of_string mb)
   | [ "term"; mb; "policy" ] ->
       (* with the memory policy the unikernel runs (its GC pacing) *)
@@ -5125,7 +5183,7 @@ let bulk args =
         (Array.length c.relays) (mb cw) (cw * 8 / max 1 (Array.length c.relays)) (Hashtbl.length tbl)
         (if rest = [ "nofamily" ] then " without family lines" else "") (mb mw) (mw * 8 / max 1 (Hashtbl.length tbl))
   | [ "costs" ] -> costs ()
-  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
+  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk upload RATE_MBIT RTT_MS SECONDS | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
 
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
@@ -5194,7 +5252,8 @@ let tests =
     ("watch_kept", 1., watch_kept); ("resolve_gone", 20., resolve_gone); ("pow_memory", 1., pow_memory);
     (* the open issues of the memory budget's review, on the merged branches (2026-12-17) *)
     ("gate_latch", 1., gate_latch); ("retire_inflight", 1., retire_inflight);
-    ("half_open_three", 1., half_open_three); ("ack_flood", 1., ack_flood); ("tcp_keepalive", 50., tcp_keepalive) ]
+    ("half_open_three", 1., half_open_three); ("ack_flood", 1., ack_flood); ("tcp_keepalive", 50., tcp_keepalive);
+    ("cwnd_rule", 1., cwnd_rule) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

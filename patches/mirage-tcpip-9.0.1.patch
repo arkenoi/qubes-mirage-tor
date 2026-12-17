@@ -876,7 +876,19 @@ diff -ruN a/src/tcp/window.ml b/src/tcp/window.ml
    let tx_nxt = tx_isn in
    let rx_nxt = Sequence.succ rx_isn in
    let rx_nxt_inseq = Sequence.succ rx_isn in
-@@ -100,7 +101,7 @@
+@@ -84,7 +85,10 @@
+   (* ssthresh is initialized per RFC 2581 to a large value so slow-start
+      can be used all the way till first loss *)
+   let ssthresh = tx_wnd in
+-  let cwnd = Int32.of_int (tx_mss * 2) in
++  (* PATCH: the initial window of RFC 5681 3.1 (3 MSS for 1460 bytes):
++     with cwnd grown only by what an ACK acknowledges, the ACK of our SYN
++     adds one byte, where it added an MSS *)
++  let cwnd = Int32.of_int (min (4 * tx_mss) (max (2 * tx_mss) 4380)) in
+   let fast_recovery = false in
+   let rtt_timer_on = false in
+   let rtt_timer_reset = true in
+@@ -100,7 +104,7 @@
      fast_rec_th; rx_wnd; tx_wnd_scale; rx_wnd_scale;
      ssthresh; cwnd; tx_mss; fast_recovery;
      rtt_timer_on; rtt_timer_reset;
@@ -885,7 +897,40 @@ diff -ruN a/src/tcp/window.ml b/src/tcp/window.ml
  
  (* Check if a sequence number is in the right range *)
  let valid t seq =
-@@ -209,9 +210,13 @@
+@@ -174,6 +178,7 @@
+     end
+   end else begin
+     if Sequence.gt r t.snd_una then begin
++      let acked = Sequence.to_int32 (Sequence.sub r t.snd_una) in
+       t.backoff_count <- 0;
+       t.snd_una <- r;
+       if t.rtt_timer_on && Sequence.gt r t.rtt_timer_seq then begin
+@@ -195,12 +200,18 @@
+         end;
+         t.rto <- max (Duration.of_ms 667) Int64.(add t.srtt (mul t.rttvar 4L));
+       end;
+-    end;
+-    let cwnd_incr = match t.cwnd < t.ssthresh with
+-      | true -> Int32.of_int t.tx_mss
+-      | false -> max (Int32.div (Int32.of_int (t.tx_mss * t.tx_mss)) t.cwnd) 1l
+-    in
+-    t.cwnd <- Int32.add t.cwnd cwnd_incr
++      (* PATCH: cwnd grows only for an ACK that acknowledges new data, in
++         slow start by at most the bytes it acknowledges (RFC 5681 3.1).
++         It grew by an MSS for every segment that carried an ACK, moving
++         or not, so a peer that acknowledged nothing but changed its
++         window grew it without end; and one that acknowledged a byte at
++         a time (ACK division) as fast. *)
++      let cwnd_incr = match t.cwnd < t.ssthresh with
++        | true -> min acked (Int32.of_int t.tx_mss)
++        | false -> max (Int32.div (Int32.of_int (t.tx_mss * t.tx_mss)) t.cwnd) 1l
++      in
++      t.cwnd <- Int32.add t.cwnd cwnd_incr
++    end
+   end
+ 
+ let tx_nxt t = t.tx_nxt
+@@ -209,9 +220,13 @@
  let max_tx_wnd t = t.max_tx_wnd
  let tx_una t = t.snd_una
  let fast_rec t = t.fast_recovery
@@ -900,7 +945,7 @@ diff -ruN a/src/tcp/window.ml b/src/tcp/window.ml
    let avail_win = Int32.sub win inflight in
    match avail_win < Int32.of_int t.tx_mss with
    | true -> 0l
-@@ -220,6 +225,9 @@
+@@ -220,6 +235,9 @@
  let tx_inflight t =
    t.tx_nxt <> t.snd_una
  
