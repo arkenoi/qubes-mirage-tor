@@ -41,3 +41,37 @@ let uplink_backoff () =
   ( ok,
     Printf.sprintf "uplinks lasting 5,5,30,5,5,5,5,5,59,3600,5 s: waits %s s; rebuilds counted %d"
       (String.concat "," (List.map (fun w -> Printf.sprintf "%.0f" w) waits)) b.Relink.rebuilds )
+
+(* UK17/CR-S3: a TLS handshake that raises leaves no flow behind, and no
+   more than 32 relay connections are in progress or open at once *)
+let uplink_flows_raise () =
+  let aborted = ref 0 in
+  let forever () = fst (Lwt.wait ()) in
+  let f = Relink.flows () in
+  let raising =
+    Lwt_main.run
+      (Lwt.catch
+         (fun () ->
+           Lwt.map
+             (function Ok () -> "connected" | Error e -> "error: " ^ e)
+             (Relink.connect f ~deadline:forever
+                ~tcp_connect:(fun () -> Lwt.return (Ok "tcp"))
+                ~tls:(fun _ -> failwith "handshake raised")
+                ~abort:(fun _ -> incr aborted)
+                ~ready:(fun ~forget:_ _ _ -> ())))
+         (fun e -> Lwt.return ("raised " ^ Printexc.to_string e)))
+  in
+  let left = Relink.n_flows f and admitted = Relink.n_admitted f in
+  (* 40 connects whose TCP connect never completes *)
+  let g = Relink.flows () in
+  let ps =
+    List.init 40 (fun _ ->
+        Relink.connect g ~deadline:forever ~tcp_connect:forever ~tls:(fun _ -> forever ()) ~abort:ignore
+          ~ready:(fun ~forget:_ _ _ -> ()))
+  in
+  settle ();
+  let refused = List.length (List.filter (fun p -> match Lwt.state p with Lwt.Return (Error _) -> true | _ -> false) ps) in
+  let ok = String.starts_with ~prefix:"error" raising && left = 0 && admitted = 0 && !aborted = 1 && refused = 8 && Relink.n_admitted g = 32 in
+  ( ok,
+    Printf.sprintf "a TLS handshake that raises: %s, flows left %d, admitted %d, TCP aborted %d; 40 connects that hang: %d refused, %d admitted"
+      raising left admitted !aborted refused (Relink.n_admitted g) )

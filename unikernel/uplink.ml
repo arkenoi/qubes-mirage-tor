@@ -24,8 +24,7 @@ type t = {
   ip : I.t;
   tcp : T.t;
   backend : string; (* xenstore path of our vif's backend, in the netvm *)
-  flows : (int, T.flow) Hashtbl.t; (* TCP connections of Tor's, aborted when the uplink goes *)
-  mutable next_flow : int;
+  flows : T.flow Relink.flows; (* TCP connections of Tor's, aborted when the uplink goes (at most 32) *)
   mutable big_seen : bool; (* a frame longer than the link has come (logged once) *)
   dropped : (string, int) Hashtbl.t; (* frames Frames.check dropped, by reason *)
 }
@@ -84,7 +83,7 @@ let connect (config : Dao.network_config) =
   let* line = Lwt.catch (fun () -> negotiated net backend) (fun e -> Lwt.return ("uplink netfront: " ^ Printexc.to_string e)) in
   Log.info (fun f -> f "%s" line);
   Lwt.return
-    { net; eth; arp; ip; tcp; backend; flows = Hashtbl.create 8; next_flow = 0; big_seen = false;
+    { net; eth; arp; ip; tcp; backend; flows = Relink.flows (); big_seen = false;
       dropped = Hashtbl.create 4 }
 
 (* Resolves once the netvm behind our vif is gone or replaced: the vif's
@@ -123,7 +122,7 @@ type holder = { mutable current : t option }
 let holder () = { current = None }
 
 (* Tor's TCP connections on the uplink in use, for the memory line *)
-let n_flows holder = match holder.current with Some t -> Hashtbl.length t.flows | None -> 0
+let n_flows holder = match holder.current with Some t -> Relink.n_flows t.flows | None -> 0
 
 (* Frames Frames.check dropped: the first of each reason is logged, the
    rest only counted (the count is logged when the uplink goes). *)
@@ -180,81 +179,45 @@ let tls_config =
   | Ok c -> c
   | Error (`Msg m) -> failwith m
 
-(* A TLS connection to a relay within Io.connect_deadline. Whatever goes
-   wrong (TCP connect or TLS handshake failing, the deadline passing, a
-   connect that completes only after the deadline) the TCP connection is
-   aborted, never left open with nobody to close it. *)
+(* A TLS connection to a relay within Io.connect_deadline (Relink.connect:
+   whatever goes wrong, a TLS handshake that raises included, the TCP
+   connection is aborted and forgotten; at most 32 at once). *)
 let connect_tls t ip port =
-  let timed_out = ref false and tcp_flow = ref None in
-  let id = t.next_flow in
-  t.next_flow <- t.next_flow + 1;
-  let forget () = Hashtbl.remove t.flows id in
-  let give_up fl e = forget (); T.abort fl; Lwt.return (Error e) in
-  let attempt =
-    let* r = T.create_connection t.tcp (ip, port) in
-    match r with
-    | Error e -> Lwt.return (Error (Fmt.str "%a" T.pp_error e))
-    | Ok fl when !timed_out -> give_up fl "timeout"
-    | Ok fl -> (
-        tcp_flow := Some fl;
-        Hashtbl.replace t.flows id fl;
-        let* r = Tls_t.client_of_flow tls_config fl in
+  Relink.connect t.flows
+    (* bound: one timer per connection attempt (32 at most), cancelled with the pick *)
+    ~deadline:(fun () -> Mirage_sleep.ns (Duration.of_f Tor.Io.connect_deadline))
+    ~tcp_connect:(fun () ->
+      let* r = T.create_connection t.tcp (ip, port) in
+      Lwt.return (Result.map_error (Fmt.str "%a" T.pp_error) r))
+    ~tls:(fun fl ->
+      let* r = Tls_t.client_of_flow tls_config fl in
+      Lwt.return (Result.map_error (Fmt.str "%a" Tls_t.pp_write_error) r))
+    ~abort:T.abort
+    ~ready:(fun ~forget fl tls ->
+      let peer_cert_der =
+        match Tls_t.epoch tls with
+        | Ok e -> Option.map X509.Certificate.encode_der e.Tls.Core.peer_certificate
+        | Error () -> None
+      in
+      let read () =
+        let* r = Tls_t.read tls in
         match r with
-        | Error e -> give_up fl (Fmt.str "%a" Tls_t.pp_write_error e)
-        | Ok _ when !timed_out -> give_up fl "timeout"
-        | Ok tls ->
-            let peer_cert_der =
-              match Tls_t.epoch tls with
-              | Ok e -> Option.map X509.Certificate.encode_der e.Tls.Core.peer_certificate
-              | Error () -> None
-            in
-            let read () =
-              let* r = Tls_t.read tls in
-              match r with
-              | Ok (`Data b) -> Lwt.return (Some (Cstruct.to_string b))
-              | Ok `Eof | Error _ -> Lwt.return_none
-            in
-            let write s =
-              let* r = Tls_t.write tls (Cstruct.of_string s) in
-              match r with Ok () -> Lwt.return_unit | Error e -> Lwt.fail_with (Fmt.str "%a" Tls_t.pp_write_error e)
-            in
-            Lwt.return
-              (Ok
-                 { Tor.Io.read; write;
-                   close = (fun () -> Lwt.finalize (fun () -> Tls_t.close tls) (fun () -> forget (); Lwt.return_unit));
-                   abort = (fun () -> forget (); T.abort fl); peer_cert_der }))
-  in
-  (* the timer may outlive a successful attempt (if it cannot be
-     cancelled): then it does nothing *)
-  let finished = ref false in
-  let attempt = Lwt.map (fun r -> finished := true; r) attempt in
-  let deadline =
-    let* () = Mirage_sleep.ns (Duration.of_f Tor.Io.connect_deadline) in
-    if not !finished then begin
-      timed_out := true;
-      Option.iter T.abort !tcp_flow
-    end;
-    Lwt.return (Error "timeout")
-  in
-  let p = Lwt.pick [ attempt; deadline ] in
-  (* A caller that gives up first (its own deadline cancels this) counts as
-     the deadline passing. The attempt cannot be cancelled (TCP connect and
-     reads wait on Lwt.wait), and the deadline's timer is cancelled with
-     the pick: without this, a connection completed afterwards would go to
-     nobody and stay open. *)
-  Lwt.on_cancel p (fun () ->
-      if not !finished then begin
-        timed_out := true;
-        Option.iter T.abort !tcp_flow
-      end);
-  p
+        | Ok (`Data b) -> Lwt.return (Some (Cstruct.to_string b))
+        | Ok `Eof | Error _ -> Lwt.return_none
+      in
+      let write s =
+        let* r = Tls_t.write tls (Cstruct.of_string s) in
+        match r with Ok () -> Lwt.return_unit | Error e -> Lwt.fail_with (Fmt.str "%a" Tls_t.pp_write_error e)
+      in
+      { Tor.Io.read; write;
+        close = (fun () -> Lwt.finalize (fun () -> Tls_t.close tls) (fun () -> forget (); Lwt.return_unit));
+        abort = (fun () -> forget (); T.abort fl); peer_cert_der })
 
 (* Take an uplink down: every Tor connection on it aborted first (their
    timers stop; on a shut-down netfront they would raise), then the
    netfront, so that the next Netif.connect makes a new one. *)
 let teardown t =
-  Hashtbl.iter (fun _ fl -> T.abort fl) t.flows;
-  Hashtbl.reset t.flows;
+  Relink.abort_all t.flows T.abort;
   (* top down, as qubes-mirage-firewall does on a netvm change: the layers'
      timers stop before the netfront is gone *)
   let quietly f = Lwt.catch f (fun _ -> Lwt.return_unit) in
