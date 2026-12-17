@@ -135,7 +135,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      | _ -> Lwt.return (Error `Not_ready)
  
    let rec iter_s f = function
-@@ -641,6 +673,60 @@
+@@ -641,6 +673,69 @@
    (* Close *)
    let close pcb = Tx.shutdown `Close pcb
  
@@ -154,6 +154,16 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +
 +  (* PATCH: resolved when the connection goes, for whatever reason *)
 +  let gone pcb = pcb.gone
++
++  (* PATCH: what the application wrote that is still held for the peer:
++     sent and not acknowledged (a SYN or FIN in flight counts one), and
++     written and not yet sent *)
++  let tx_held pcb = Window.tx_unacked pcb.wnd + UTX.buffered pcb.utx
++
++  (* PATCH: what the application wrote that the peer has not acknowledged:
++     still in the buffer, or sent and kept for retransmission. Nothing once
++     the connection is gone. *)
++  let unacked pcb = if UTX.is_closed pcb.utx then 0 else tx_held pcb
 +
 +  (* PATCH: the receive window offered to connections accepted or made
 +     from now on: up to 65535 bytes unscaled, more with window scaling:
@@ -183,8 +193,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +  (* PATCH: what a connection holds in the stack: sent and unacknowledged,
 +     written and not yet sent, received and not yet read (each received
 +     segment charged its bookkeeping too) *)
-+  let held pcb =
-+    Window.tx_unacked pcb.wnd + UTX.buffered pcb.utx + Int32.to_int (User_buffer.Rx.cur_size pcb.urx)
++  let held pcb = tx_held pcb + Int32.to_int (User_buffer.Rx.cur_size pcb.urx)
 +
 +  (* PATCH: connections whose SYN-ACK we sent and that have not completed
 +     the handshake yet ([from]: of these peers only) *)
@@ -196,7 +205,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
    let shutdown pcb mode =
      let wr, rd = match mode with | `read -> false, true | `write -> true, false | `read_write -> true, true in
      (if wr then Tx.shutdown `Shutdown pcb else Lwt.return_unit) >>= fun () ->
-@@ -703,8 +789,8 @@
+@@ -703,8 +798,8 @@
    let connect ?keepalive t ~dst ~dst_port =
      let id = getid t dst dst_port in
      let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -207,7 +216,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let options =
        Options.MSS (Ip.mtu t.ip ~dst - Tcp_wire.sizeof_tcp) :: Options.Window_size_shift rx_wnd_scaleoffer :: []
      in
-@@ -758,7 +844,8 @@
+@@ -758,7 +853,8 @@
      Log.info (fun f -> f "TCP layer connected on %a"
                   Fmt.(list ~sep:(any ", ") Ip.pp_prefix)
                   (Ip.configured_ips ip));
@@ -220,7 +229,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 --- a/src/tcp/flow.mli
 +++ b/src/tcp/flow.mli
-@@ -23,4 +23,34 @@
+@@ -23,4 +23,41 @@
    val num_open_channels : t -> int
    (**/**)
  
@@ -232,6 +241,13 @@ diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 +  val gone : flow -> unit Lwt.t
 +  (** PATCH: [gone flow] resolves when the connection goes, for whatever
 +      reason (close, reset, timeout, keep-alive, abort). *)
++
++  val unacked : flow -> int
++  (** PATCH: [unacked flow] is how many bytes written to [flow] the peer
++      has not acknowledged yet: buffered, or sent and kept for
++      retransmission. 0 once the connection is gone. Whatever window the
++      peer advertises, a writer that waits until this is small holds only
++      that much. *)
 +
 +  val set_rx_window : t -> int -> unit
 +  (** PATCH: [set_rx_window t bytes] sets the receive window offered to
