@@ -1718,6 +1718,28 @@ let introduce_through t ~owner ~pubkey ip attempt =
         Lwt.return (Error (Printexc.to_string e))
       end)
 
+(* A failure on the rendezvous side of a join: the rendezvous circuit
+   could not be built or died, ESTABLISH_RENDEZVOUS failed, or no good
+   RENDEZVOUS2 came. Not the descriptor's: C tor builds another rendezvous
+   circuit and introduces again with the same descriptor. *)
+exception Rendezvous_failed of string
+
+let () = Printexc.register_printer (function Rendezvous_failed m -> Some (Printf.sprintf "Failure(%S)" m) | _ -> None)
+
+let reason = function
+  | Failure m | Not_ready m | Rendezvous_failed m | Circuit.Circuit_closed m -> m
+  | Io.Timeout -> "timeout"
+  | e -> Printexc.to_string e
+
+(* [f], its failures as Rendezvous_failed (with [what]), except a join's
+   end (final_failure) and our own not being ready *)
+let rendezvous_side what f =
+  Lwt.catch f (fun e ->
+      match e with
+      | Not_ready _ | Rendezvous_failed _ -> Lwt.fail e
+      | e when final_failure e -> Lwt.fail e
+      | e -> Lwt.fail (Rendezvous_failed (what ^ ": " ^ reason e)))
+
 (* A joined rendezvous circuit to the onion service with identity key
    [pubkey] and its descriptor: an internal circuit whose last hop is the
    rendezvous point, ESTABLISH_RENDEZVOUS with a fresh cookie; INTRODUCE1
@@ -1739,15 +1761,16 @@ let hs_rendezvous t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
     let ips = shuffle ips in
     let subcred = Hs.subcredential ~pubkey ~blinded in
     let* _ = proof t ~job ~pubkey ~blinded desc (List.hd ips) in
-    let* rcirc, rp, rp_md = internal_circuit t in
+    let* rcirc, rp, rp_md = rendezvous_side "rendezvous circuit" (fun () -> internal_circuit t) in
     let joined = ref false in
     Lwt.finalize
       (fun () ->
         let cookie = Wire.random 20 in
         let rp_hop = Circuit.last rcirc in
         let* _ =
-          Circuit.control_exchange rcirc ~hop:rp_hop ~rcmd:Cell.Relay.establish_rendezvous ~data:cookie
-            ~expect:[ Cell.Relay.rendezvous_established ] ~deadline:30.
+          rendezvous_side "ESTABLISH_RENDEZVOUS" (fun () ->
+              Circuit.control_exchange rcirc ~hop:rp_hop ~rcmd:Cell.Relay.establish_rendezvous ~data:cookie
+                ~expect:[ Cell.Relay.rendezvous_established ] ~deadline:30.)
         in
         let rend2 = Circuit.await_control rcirc ~hop:rp_hop ~expect:[ Cell.Relay.rendezvous2 ] in
         let rp_lspecs = Hs.lspecs_of ~ip:rp.ip ~port:rp.or_port ~rsa_id:rp.rsa_id ~ed_id:rp_md.ed_id in
@@ -1793,6 +1816,9 @@ let hs_rendezvous t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
                 (fun () -> Circuit.destroy icirc))
         in
         let rec introduce errs = function
+          | _ when not (Circuit.alive rcirc) ->
+              (* not through a dead rendezvous circuit (nor its proof) *)
+              Lwt.fail (Rendezvous_failed "the rendezvous circuit closed")
           | [] -> Lwt.fail_with ("no introduction point took the request (" ^ String.concat "; " (List.rev errs) ^ ")")
           | (ip : Hs.intro_point) :: rest -> (
               let* r = try_intro ip in
@@ -1804,13 +1830,9 @@ let hs_rendezvous t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
                   introduce ((who ^ ": " ^ e) :: errs) rest)
         in
         let* st = introduce [] ips in
-        let* m =
-          Lwt.catch
-            (fun () -> Io.with_timeout t.net 60. rend2)
-            (fun e -> Lwt.fail_with ("no RENDEZVOUS2: " ^ (match e with Io.Timeout -> "timeout" | e -> Printexc.to_string e)))
-        in
+        let* m = rendezvous_side "no RENDEZVOUS2" (fun () -> Io.with_timeout t.net 60. rend2) in
         match Hs.rendezvous2 st m.data with
-        | Error e -> Lwt.fail_with e
+        | Error e -> Lwt.fail (Rendezvous_failed e)
         | Ok layer ->
             Circuit.add_hop rcirc layer;
             joined := true;
@@ -1886,35 +1908,68 @@ let hs_descriptor ?(fresh = false) t ~owner ~pubkey =
     ~fetch:(fun ~accept -> fetch_hs_descriptor ~accept t ~pubkey)
     t.hs_descs (owner ^ "\000" ^ pubkey)
 
+(* Rendezvous attempts with one descriptor: C tor never gives a stream up
+   for a failed rendezvous circuit, it builds another (within its
+   SocksTimeout, which it does not apply to a service with proof of work);
+   here three in all, within the join's deadline *)
+let rendezvous_rounds = 3
+
+(* The rounds of a join, [attempt d] for a descriptor [d]: again with the
+   same one while its rendezvous side fails, [rendezvous_rounds] in all;
+   on any other failure but a join's end or our own not being ready, the
+   descriptor counts as failed ([failed ()]), and if it came from the cache
+   ([cached]) a fresh one ([fresh ()]) gets the same rounds. A rendezvous
+   failure never counts against the descriptor. *)
+let join_rounds ~cached ~failed ~fresh attempt d =
+  let rounds d =
+    let rec go n =
+      Lwt.catch
+        (fun () -> attempt d)
+        (function
+          | Rendezvous_failed why when n < rendezvous_rounds ->
+              Log.info (fun m -> m "onion service: %s; another rendezvous (%d of %d)" why (n + 1) rendezvous_rounds);
+              go (n + 1)
+          | e -> Lwt.fail e)
+    in
+    go 1
+  in
+  Lwt.catch
+    (fun () -> rounds d)
+    (fun e ->
+      match e with
+      | Not_ready _ | Rendezvous_failed _ -> Lwt.fail e
+      | e when final_failure e -> Lwt.fail e
+      | e ->
+          failed ();
+          if not cached then Lwt.fail e
+          else
+            let* d = fresh () in
+            rounds d)
+
 (* A joined circuit for [pubkey]: with a cached descriptor first, and if
-   that fails, once more with a fresh one (the service may have moved its
-   introduction points), never older than the one that failed. A cached
-   descriptor whose proof-of-work parameters have expired is fetched again
-   first, as C does. A join that is cancelled, or that no client waits for
-   any more, ends at once. *)
+   that fails (other than on the rendezvous side), once more with a fresh
+   one (the service may have moved its introduction points), never older
+   than the one that failed; each descriptor gets up to three rendezvous
+   (join_rounds). A cached descriptor whose proof-of-work parameters have
+   expired is fetched again first, as C does. A join that is cancelled, or
+   that no client waits for any more, ends at once. *)
 let hs_join t ~job ~pubkey =
   let owner = job.j_owner in
   let* d, b, cached = hs_descriptor t ~owner ~pubkey in
-  let hint e =
+  let shown e =
+    let e = match e with Rendezvous_failed m | Not_ready m -> Failure m | e -> e in
     match e with
     | Failure m when job.proofs <> [] -> Failure (m ^ " (proof of work sent: " ^ String.concat ", " (List.rev job.proofs) ^ ")")
     | e -> e
   in
-  let hs_rendezvous ~desc ~blinded =
-    Lwt.catch (fun () -> hs_rendezvous t ~job ~pubkey ~desc ~blinded) (fun e -> Lwt.fail (hint e))
-  in
   Lwt.catch
-    (fun () -> hs_rendezvous ~desc:d ~blinded:b)
-    (fun e ->
-      (* not ready: ours, not the descriptor's *)
-      if final_failure e || (match e with Not_ready _ -> true | _ -> false) then Lwt.fail e
-      else begin
-        hs_descriptor_failed t.hs_descs (owner ^ "\000" ^ pubkey);
-        if not cached then Lwt.fail e
-        else
-          let* d, b, _ = hs_descriptor ~fresh:true t ~owner ~pubkey in
-          hs_rendezvous ~desc:d ~blinded:b
-      end)
+    (fun () ->
+      join_rounds ~cached
+        ~failed:(fun () -> hs_descriptor_failed t.hs_descs (owner ^ "\000" ^ pubkey))
+        ~fresh:(fun () -> let* d, b, _ = hs_descriptor ~fresh:true t ~owner ~pubkey in Lwt.return (d, b))
+        (fun (desc, blinded) -> hs_rendezvous t ~job ~pubkey ~desc ~blinded)
+        (d, b))
+    (fun e -> Lwt.fail (shown e))
 
 let max_hs_circuits = 32 (* joined rendezvous circuits held *)
 let max_hs_circuits_per_client = max_hs_circuits / Circuit.client_share / 2

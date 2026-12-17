@@ -2549,6 +2549,51 @@ let pow_parked_share () =
     "16 onion joins of client a, the solver busy: parked %d (a: %d), a's build waits %d; a's exit circuit: %s; 16 more of client b: parked %d (b: %d), build waits %d; client c's exit circuit: %s; at the end parked %d, %d clients, build waits %d; the joins: %s"
     p1 pa1 wa exit_a p2 pb2 w2 exit_c (let x, _, _ = after in x) (let _, y, _ = after in y) (let _, _, z = after in z) states
 
+(* A join's rounds (join_rounds): a rendezvous-side failure is retried with
+   the same descriptor, three rendezvous in all, and never marks it failed;
+   an introduction failure marks it and, if it was cached, a fresh one gets
+   its own rounds; a join's end and our own not being ready stop at once *)
+let rendezvous_retry () =
+  let run ~cached script =
+    let calls = ref [] and failed = ref 0 and fetched = ref 0 in
+    let attempt d =
+      let n = List.length !calls in
+      calls := d :: !calls;
+      match List.nth_opt script n with
+      | Some (Ok v) -> Lwt.return v
+      | Some (Error e) -> Lwt.fail e
+      | None -> Lwt.fail (Failure "script over")
+    in
+    let r =
+      Lwt_main.run
+        (Lwt.catch
+           (fun () ->
+             let* v =
+               T.Client.join_rounds ~cached ~failed:(fun () -> incr failed)
+                 ~fresh:(fun () -> incr fetched; Lwt.return "fresh") attempt "cached"
+             in
+             Lwt.return ("ok " ^ v))
+           (fun e -> Lwt.return (Printexc.to_string e)))
+    in
+    Printf.sprintf "%s [%s] failed %d fetched %d" r (String.concat "," (List.rev !calls)) !failed !fetched
+  in
+  let rv = T.Client.Rendezvous_failed "no RENDEZVOUS2: timeout" and intro = Failure "no introduction point took the request" in
+  let a = run ~cached:true [ Error rv; Error rv; Ok "joined" ] in
+  let b = run ~cached:true [ Error rv; Error rv; Error rv; Ok "joined" ] in
+  let c = run ~cached:true [ Error rv; Error intro; Error rv; Ok "joined" ] in
+  let d = run ~cached:false [ Error intro; Ok "joined" ] in
+  let e = run ~cached:true [ Error rv; Error T.Client.Abandoned ] in
+  let f = run ~cached:true [ Error (T.Client.Not_ready "network down") ] in
+  check "rendezvous_retry"
+    (a = "ok joined [cached,cached,cached] failed 0 fetched 0"
+    && b = "Failure(\"no RENDEZVOUS2: timeout\") [cached,cached,cached] failed 0 fetched 0"
+    && c = "ok joined [cached,cached,fresh,fresh] failed 1 fetched 1"
+    && contains d "no introduction point" && contains d "[cached] failed 1 fetched 0"
+    && e = "Tor.Client.Abandoned [cached,cached] failed 0 fetched 0"
+    && f = "Failure(\"network down\") [cached] failed 0 fetched 0")
+    "two rendezvous failures, then joined: %s; three: %s; one, an introduction failure, one: %s; not cached, an introduction failure: %s; abandoned: %s; not ready: %s"
+    a b c d e f
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -2594,7 +2639,7 @@ let tests =
     ("pow_intro_state", 100., pow_intro_state); ("pow_ctx", 100., pow_ctx);
     ("gone_after_data", 1., gone_after_data); ("gone_transparent", 1., fun () -> gone_transparent ());
     ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 100., connect_data_kept);
-    ("pow_parked_share", 100., pow_parked_share) ]
+    ("pow_parked_share", 100., pow_parked_share); ("rendezvous_retry", 1., rendezvous_retry) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
