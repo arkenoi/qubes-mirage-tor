@@ -64,9 +64,10 @@ let parse_time date time =
       | Some t -> Ptime.to_float_s t
       | None -> failwith "bad time")
 
-(* Find the index just after [needle] starting at [from]. *)
-let find_after s ~from needle =
-  let nl = String.length needle and sl = String.length s in
+(* Find the index just after [needle] starting at [from], in the first
+   [upto] bytes of [s] (all of it by default). *)
+let find_after ?upto s ~from needle =
+  let nl = String.length needle and sl = match upto with Some u -> u | None -> String.length s in
   let rec matches i j = j = nl || (s.[i + j] = needle.[j] && matches i (j + 1)) in
   let rec go i =
     if i + nl > sl then None
@@ -166,13 +167,18 @@ type signed = {
 let max_signatures = 32 (* 9 authorities, two algorithms each, and room *)
 let max_pem = 8192 (* characters in one signature object *)
 let max_sig_line = 1024 (* a line of the signature section: 64 base64 characters, or a directory-signature line of about 110 *)
-let max_relays = 50_000 (* about 10,000 today *)
+let max_relays = 20_000 (* about 10,000 today *)
 
-let split_consensus text =
-  if not (Wire.starts_with ~prefix:"network-status-version 3 microdesc" text) then
+(* [len]: the document is the first [len] bytes of [text] (a reply read
+   into a buffer larger than it, see Client.http_get_buf); nothing past it
+   is read *)
+let split_consensus ?len text =
+  let len = match len with Some l -> min l (String.length text) | None -> String.length text in
+  let prefix = "network-status-version 3 microdesc" in
+  if len < String.length prefix || not (Wire.starts_with ~prefix text) then
     failwith "not a microdesc consensus";
   let signed_end =
-    match find_after text ~from:0 "\ndirectory-signature " with
+    match find_after ~upto:len text ~from:0 "\ndirectory-signature " with
     | Some i -> i
     | None -> failwith "no signatures"
   in
@@ -183,7 +189,7 @@ let split_consensus text =
   let sigs = ref [] and n = ref 0 in
   (* state: expecting a signature line, a BEGIN line, or object lines *)
   let st = ref `Sig and pending = ref None and obj = Buffer.create 512 in
-  iter_lines ~from:body_end ~max_line:max_sig_line text (fun l ->
+  iter_lines ~from:body_end ~upto:len ~max_line:max_sig_line text (fun l ->
       match !st with
       | `Sig -> (
           match words l with

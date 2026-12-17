@@ -5954,6 +5954,108 @@ let dir_alarm () =
     "a directory budget of 20 KB, %d relays: %d microdescriptors held, about %d KB estimated, %d alarms"
     (Array.length relays) held (est / 1024) (!T.Client.dir_alarms - a0)
 
+(* the process's resident set, and its high-water mark since [vm_reset]
+   (Linux: clear_refs 5 starts the mark again from now) *)
+let vm_status key =
+  let ic = open_in "/proc/self/status" in
+  let rec go () =
+    match input_line ic with
+    | l when String.starts_with ~prefix:key l ->
+        close_in ic;
+        Scanf.sscanf (String.sub l (String.length key) (String.length l - String.length key)) " %d" (fun kb -> float_of_int kb /. 1024.)
+    | _ -> go ()
+    | exception End_of_file -> close_in ic; 0.
+  in
+  go ()
+
+let vm_reset () = try Out_channel.with_open_bin "/proc/self/clear_refs" (fun oc -> output_string oc "5") with _ -> ()
+
+(* A consensus of [n] relays as the network has them (as mem_netdoc's),
+   made in a file and read whole into a string of its exact size, so that
+   making it leaves no peak behind *)
+let consensus_text n =
+  let b64 s = Base64.encode_string ~pad:false s in
+  let flagsets = Array.init 40 (fun i ->
+      String.concat " " (List.filteri (fun j _ -> (i lsr (j mod 7)) land 1 = 1 || j < 3)
+        [ "Fast"; "Running"; "Valid"; "Guard"; "HSDir"; "Stable"; "V2Dir"; "Exit"; "StaleDesc" ])) in
+  let file = Filename.temp_file "consensus" ".txt" in
+  Out_channel.with_open_bin file (fun oc ->
+      output_string oc "network-status-version 3 microdesc\nvalid-after 2026-12-17 10:00:00\nfresh-until 2026-12-17 11:00:00\nvalid-until 2026-12-17 13:00:00\n";
+      for i = 0 to n - 1 do
+        Printf.fprintf oc "r relay%d %s 2026-12-17 09:00:00 %d.%d.%d.%d 9001 0\nm %s\ns %s\nv Tor 0.4.8.21\npr Conflux=1 Cons=1-2 Desc=1-2 DirCache=2 FlowCtrl=1-2 HSDir=2 HSIntro=4-5 HSRend=1-2 Link=1-5 LinkAuth=1,3 Microdesc=1-2 Padding=2 Relay=1-4\nw Bandwidth=%d\n"
+          i (b64 (T.Crypto.sha1 (string_of_int i))) (1 + i mod 200) (i / 200 mod 256) (i mod 256) (1 + i mod 250)
+          (b64 (T.Crypto.sha256 (string_of_int i))) flagsets.(i mod 40) (i * 7)
+      done;
+      output_string oc
+        ("directory-footer\ndirectory-signature sha256 " ^ String.make 40 'A' ^ " " ^ String.make 40 'B'
+       ^ "\n-----BEGIN SIGNATURE-----\n" ^ Base64.encode_string (String.make 256 's') ^ "\n-----END SIGNATURE-----\n"));
+  let text = In_channel.with_open_bin file (fun ic -> really_input_string ic (Int64.to_int (In_channel.length ic))) in
+  Sys.remove file;
+  text
+
+(* F13: the consensus refresh is the largest burst of allocation: the
+   reply was kept as a list of cell-sized pieces and then joined (two
+   copies of the text at once), then parsed beside the consensus held.
+   What a refresh takes beyond what was held before it, by the process's
+   high-water mark: the reply fetched (as get_consensus_from does, the
+   last consensus as large) from an exit that keeps to the stream window,
+   then split and parsed, with the old consensus held (the signatures
+   are not checked: no authority signs a mock), under the unikernel's GC
+   pacing (Membudget at 96 MB: space_overhead 40). Moving 6,600 cells
+   through the mock network (its encryption, the cells, the decryption)
+   costs about as much again in garbage whatever is done with them: that
+   floor is measured in a process of its own, the same reply read and
+   dropped, and what the refresh takes above it is compared with the
+   text: its buffer (an eighth more than the last one, for the next to
+   fit) and the new parse, 1.4 times the text measured; the pieces and
+   their join made it 2.1 (3.5 times in all, against 2.8) *)
+let refresh_floor = "REFRESH_FLOOR"
+
+let refresh_peak () =
+  let poll = Memshim.policy ~arena:(88 lsl 20) ~used:(fun () -> (Gc.quick_stat ()).heap_words * 8) in
+  poll ();
+  let floor_run = Sys.getenv_opt refresh_floor = Some "1" in
+  let text = consensus_text 10_000 in
+  let len = String.length text in
+  let flow, r = Mock.mk_link () in
+  r.windowed <- true;
+  r.serve <- (fun ~hop:_ _ -> Some text);
+  let old = T.Netdoc.parse_consensus text in
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+  T.Client.consensus_len := len;
+  Gc.compact ();
+  vm_reset ();
+  let base = vm_status "VmRSS:" in
+  let got =
+    Lwt_main.run
+      (if floor_run then begin
+         (* the same reply, read and dropped *)
+         let* s = T.Circuit.begin_dir c in
+         let* () = T.Circuit.write s "GET /tor/status-vote/current/consensus-microdesc HTTP/1.0\r\n\r\n" in
+         let rec drain n = let* d = T.Circuit.read s in match d with Some d -> drain (n + String.length d) | None -> Lwt.return n in
+         let* n = drain 0 in
+         Lwt.return (n, 0)
+       end
+       else
+         let* sg, (_, n) = T.Client.fetch_consensus c in
+         let cons = T.Netdoc.parse_body sg in
+         Lwt.return (n, Array.length cons.relays))
+  in
+  let peak = vm_status "VmHWM:" -. base in
+  ignore (Sys.opaque_identity old);
+  if floor_run then Printf.printf "floor %f %d\n%!" peak (fst got)
+  else begin
+    let mb = float_of_int len /. 1048576. in
+    let cmd = Printf.sprintf "%s=1 REGRESS_CHILD=1 %s refresh_peak" refresh_floor (Filename.quote Sys.executable_name) in
+    let ic = Unix.open_process_in cmd in
+    let floor = try Scanf.sscanf (input_line ic) "floor %f %d" (fun f _ -> f) with _ -> nan in
+    ignore (Unix.close_process_in ic);
+    let above = (peak -. floor) /. mb in
+    check "refresh_peak" (fst got = len && snd got = 10_000 && above <= 1.75)
+      "a consensus of %d relays (%.1f MB of text) fetched and parsed beside the one held: %.1f MB above what was held (%.2f times the text); moving its cells alone %.1f MB: the refresh %.2f times the text above that"
+      (snd got) mb peak (peak /. mb) floor above
+  end
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -6003,6 +6105,7 @@ let tests =
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
     ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
     ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
+    ("refresh_peak", 1., refresh_peak);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

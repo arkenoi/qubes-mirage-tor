@@ -94,6 +94,7 @@ type relay = {
   mutable extends : int;
   mutable handshakes_at : (float * bool * int) list; (* CREATEs (true) and EXTEND2s: when, at which hop; newest first *)
   mutable dir_delay : float; (* each directory reply waits this long *)
+  dir_out : (int32 * int, string array * int ref * int ref) Hashtbl.t; (* with [windowed]: a directory reply's parts, and how far each was sent *)
   mutable dir_at : float list; (* when each directory request came, newest first *)
 }
 
@@ -122,6 +123,28 @@ let flood ?(data = String.make 498 'F') r ~circ:id ~stream:sid n =
         reply r id ci ~hop { R.rcmd = R.data; stream = sid; data }
       done
 
+(* up to [n] more cells of a directory reply held back by the stream
+   window, then its END *)
+let dir_send r id c ~hop sid n =
+  match Hashtbl.find_opt r.dir_out (id, sid) with
+  | None -> ()
+  | Some (parts, i, o) ->
+      let k = ref n in
+      while !k > 0 && !i < Array.length parts do
+        let p = parts.(!i) in
+        if !o >= String.length p then (incr i; o := 0)
+        else begin
+          let m = min R.max_data (String.length p - !o) in
+          reply r id c ~hop { R.rcmd = R.data; stream = sid; data = String.sub p !o m };
+          o := !o + m;
+          decr k
+        end
+      done;
+      if !i >= Array.length parts || (!i = Array.length parts - 1 && !o >= String.length parts.(!i)) then begin
+        Hashtbl.remove r.dir_out (id, sid);
+        reply r id c ~hop { R.rcmd = R.end_; stream = sid; data = "\006" }
+      end
+
 let rec http_reply ?(req = "") ?(delayed = false) r id c ~hop sid path =
   if not delayed then r.dir_at <- now () :: r.dir_at;
   if r.dir_delay > 0. && not delayed then
@@ -130,14 +153,13 @@ let rec http_reply ?(req = "") ?(delayed = false) r id c ~hop sid path =
   r.dir_requests <- (hop, path) :: r.dir_requests;
   r.dir_heads <- req :: r.dir_heads;
   let ims = T.Netdoc.find_after req ~from:0 "\r\nIf-Modified-Since: " <> None in
-  let resp =
+  let served = if ims && r.not_modified then None else r.serve ~hop path in
+  let head =
     if ims && r.not_modified then "HTTP/1.0 304 Not modified\r\n\r\n"
-    else
-    match r.serve ~hop path with
-    | Some body -> "HTTP/1.0 200 OK\r\n\r\n" ^ body
-    | None -> r.error_status ^ "\r\n\r\n"
+    else match served with Some _ -> "HTTP/1.0 200 OK\r\n\r\n" | None -> r.error_status ^ "\r\n\r\n"
   in
-  r.dir_bytes <- r.dir_bytes + String.length resp;
+  let body = Option.value ~default:"" served in
+  r.dir_bytes <- r.dir_bytes + String.length head + String.length body;
   let send_data s =
     let rec go o =
       if o < String.length s then begin
@@ -148,6 +170,14 @@ let rec http_reply ?(req = "") ?(delayed = false) r id c ~hop sid path =
     in
     go 0
   in
+  match r.trickle with
+  | None when r.windowed ->
+      (* as the stream window allows: 500 cells, then 50 a SENDME; the
+         body is not copied into one response first *)
+      Hashtbl.replace r.dir_out (id, sid) ([| head; body |], ref 0, ref 0);
+      dir_send r id c ~hop sid 500
+  | _ ->
+  let resp = head ^ body in
   match r.trickle with
   | None ->
       send_data resp;
@@ -274,7 +304,11 @@ let on_cell r (c : T.Cell.t) =
                         http_reply ~req r c.circ ci ~hop m.stream path
                       end
                 end
-                else if m.rcmd = R.sendme && m.stream <> 0 then (r.stream_sendmes <- r.stream_sendmes + 1; send_fill r c.circ ci ~hop m.stream 50)
+                else if m.rcmd = R.sendme && m.stream <> 0 then begin
+                  r.stream_sendmes <- r.stream_sendmes + 1;
+                  if Hashtbl.mem r.dir_out (c.circ, m.stream) then dir_send r c.circ ci ~hop m.stream 50
+                  else send_fill r c.circ ci ~hop m.stream 50
+                end
                 else if m.rcmd = R.sendme then begin
                   (* authenticated v1: the digest of the 100th DATA cell
                      since the last one *)
@@ -316,7 +350,7 @@ let mk_link ?(stall = ref false) ?(gate = fun () -> Lwt.return_unit) () =
       trickle = None; error_status = "HTTP/1.0 404 Not found"; not_modified = false; dir_bytes = 0; dir_heads = [];
       on_resolve = (fun ~circ:_ ~name:_ -> `Silent); resolves = []; resolve_data = 0; windowed = false; credit = Hashtbl.create 7;
       circ_sendmes = 0; sendme_bad = 0; stream_sendmes = 0; answer = (fun ~create:_ ~n:_ ~hop:_ -> `Now); extends = 0;
-      handshakes_at = []; dir_delay = 0.; dir_at = [] }
+      handshakes_at = []; dir_delay = 0.; dir_at = []; dir_out = Hashtbl.create 7 }
   in
   let buf = ref "" in
   let rec loop () =
