@@ -309,7 +309,7 @@ diff -ruN a/mirage/dune b/mirage/dune
 diff -ruN a/mirage/tls_mirage.ml b/mirage/tls_mirage.ml
 --- a/mirage/tls_mirage.ml
 +++ b/mirage/tls_mirage.ml
-@@ -28,8 +28,26 @@
+@@ -28,8 +28,32 @@
                       | `Closed
                       | `Error of error ] ;
      mutable linger : string list ;
@@ -328,6 +328,12 @@ diff -ruN a/mirage/tls_mirage.ml b/mirage/tls_mirage.ml
 +  let max_key_updates = 10
 +  let key_update_window = 60_000_000_000L
 +
++  (* PATCH (qubes-mirage-tor): what [drain_handshake] keeps for the first
++     [read] (data that came in the reads that finished the handshake) is at
++     most [max_linger] bytes; more is an error.
++     bound: max_linger bytes a flow, emptied by the first read *)
++  let max_linger = 65536
++
 +  let fail_with flow m =
 +    let e = `Tls_failure (`Fatal (`Handshake (`Message m))) in
 +    flow.state <- `Error e;
@@ -336,7 +342,7 @@ diff -ruN a/mirage/tls_mirage.ml b/mirage/tls_mirage.ml
    let half_close state mode =
      match state, mode with
      | `Active tls, `read -> `Read_closed tls
-@@ -64,6 +82,21 @@
+@@ -64,6 +88,21 @@
      let handle tls buf =
        match Tls.Engine.handle_tls tls buf with
        | Ok (state, eof, `Response resp, `Data data) ->
@@ -358,7 +364,18 @@ diff -ruN a/mirage/tls_mirage.ml b/mirage/tls_mirage.ml
          let state = inject_state state flow.state in
          let state = Option.(value ~default:state (map (fun `Eof -> half_close state `read) eof)) in
          flow.state <- state;
-@@ -224,6 +257,7 @@
+@@ -141,6 +180,10 @@
+         read_react flow >>= function
+         | `Ok mbuf ->
+             flow.linger <- Option.(to_list (map Cstruct.to_string mbuf)) @ flow.linger ;
++            (* PATCH (qubes-mirage-tor): at most max_linger *)
++            if List.fold_left (fun n s -> n + String.length s) 0 flow.linger > max_linger then
++              Lwt.return (Error (fail_with flow "more than 64 KB of data during the handshake" :> write_error))
++            else
+             drain_handshake flow
+         | `Error e -> Lwt.return @@ Error (e :> write_error)
+         | `Eof     -> Lwt.return @@ Error `Closed
+@@ -224,6 +267,7 @@
        flow   = flow ;
        state  = `Active tls ;
        linger = [] ;
@@ -366,7 +383,7 @@ diff -ruN a/mirage/tls_mirage.ml b/mirage/tls_mirage.ml
      } in
      write_flow tls_flow init >>= fun _ ->
      drain_handshake tls_flow
-@@ -234,6 +268,7 @@
+@@ -234,6 +278,7 @@
        flow   = flow ;
        state  = `Active (Tls.Engine.server conf) ;
        linger = [] ;

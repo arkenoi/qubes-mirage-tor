@@ -363,9 +363,50 @@ let der_depth () =
     "%d bytes of nested DER: %s in %.3f s, peak memory +%.1f MB (under 8 MB); a real certificate decodes: %b"
     (String.length cert) r dt (float_of_int grew /. 1024.) real
 
+(* ---- F16: linger, record splitting, RSA key size ---- *)
+
+(* LB43: what a server sends after its handshake messages, in the read
+   that finishes the handshake, was kept whole for the first [read]
+   (Tls_mirage's linger). A read from the image's TCP stack is at most a
+   segment (64 KB), so it was bounded there; Tls_mirage now bounds it
+   itself: more than 64 KB is an error. *)
+let tls_linger () =
+  let extra = 1024 * 1024 in
+  let first flight s =
+    let st, d = Option.get (Tls.Engine.send_application_data !s [ String.make extra 'd' ]) in
+    s := st;
+    [ flight ^ d ]
+  in
+  let mem, _ = mem_server ~first () in
+  let held =
+    match run (T.client_of_flow (client_cfg ()) mem) with
+    | Error e -> Fmt.str "error: %a" T.pp_write_error e
+    | Ok flow -> (
+        match run (T.read flow) with
+        | Ok (`Data b) -> Printf.sprintf "first read %d KB" (Cstruct.length b / 1024)
+        | Ok `Eof -> "eof"
+        | Error e -> Fmt.str "read error: %a" T.pp_error e)
+  in
+  (* an honest server's data after its handshake: 60 KB *)
+  let small = 60 * 1024 in
+  let first flight s =
+    let st, d = Option.get (Tls.Engine.send_application_data !s [ String.make small 'd' ]) in
+    s := st;
+    [ flight ^ d ]
+  in
+  let mem, _ = mem_server ~first () in
+  let honest =
+    match run (T.client_of_flow (client_cfg ()) mem) with
+    | Error _ -> -1
+    | Ok flow -> ( match run (T.read flow) with Ok (`Data b) -> Cstruct.length b | _ -> -1)
+  in
+  check "tls_linger" (String.length held >= 5 && String.sub held 0 5 = "error" && honest = small)
+    "1 MB of data in the read that ends the handshake: %s (an error past 64 KB); 60 KB: the first read %d bytes"
+    held honest
+
 let tests =
   [ ("tls_hs_len", tls_hs_len); ("tls_hs_pieces", tls_hs_pieces); ("tls_certlist", tls_certlist);
-    ("tls_keyupdate", tls_keyupdate); ("der_depth", der_depth) ]
+    ("tls_keyupdate", tls_keyupdate); ("der_depth", der_depth); ("tls_linger", tls_linger) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();

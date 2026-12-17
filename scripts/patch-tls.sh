@@ -18,8 +18,10 @@
 # joins its records once, finds a certificate list's entries by offset and
 # takes at most 4 of 8 KB, replaces the session on a KeyUpdate and keeps
 # the client a client, and has Tls_mirage close a connection whose peer
-# sends more than 10 KeyUpdates a minute (on Mirage_mtime). See the
-# patch's PATCH comments and README "TLS and DER input".
+# sends more than 10 KeyUpdates a minute (on Mirage_mtime). Tls_mirage
+# also kept any amount of data that came with the end of the handshake for
+# the first read (its linger): now at most 64 KB. See the patch's PATCH
+# comments and README "TLS and DER input".
 set -euo pipefail
 dir=${1:?usage: patch-tls.sh OCAML_TLS_DIR}
 p=$(realpath "$(dirname "$0")/../patches/tls-2.0.3.patch")
