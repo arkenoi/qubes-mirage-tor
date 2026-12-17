@@ -5957,6 +5957,22 @@ let dir_alarm () =
     "a directory budget of 20 KB, %d relays: %d microdescriptors held, about %d KB estimated, %d alarms"
     (Array.length relays) held (est / 1024) (!T.Client.dir_alarms - a0)
 
+(* The table that shares families keeps what it took until it starts
+   again: families of up to 10 KB, where the members it shared before
+   were short strings. 300 distinct families of 512 ids (3 MB) leave at
+   most 2 MB in it (what microdescriptors hold stays theirs) *)
+let md_families_table () =
+  let b64 s = Base64.encode_string ~pad:false s in
+  let md k =
+    Printf.sprintf "onion-key\nntor-onion-key %s\nid ed25519 %s\np accept 80\nfamily %s\n" (b64 Mock.b_pub)
+      (b64 (T.Crypto.sha256 ("t" ^ string_of_int k)))
+      (String.concat " " (List.init 512 (fun i -> "$" ^ T.Wire.hex (T.Crypto.sha1 (Printf.sprintf "f%d/%d" k i)))))
+  in
+  let mds = List.concat_map (fun k -> T.Netdoc.parse_microdescs (md k)) (List.init 300 Fun.id) in
+  let table = Hashtbl.fold (fun k _ a -> a + String.length k) T.Netdoc.families 0 in
+  check "md_families_table" (List.length mds = 300 && table <= (2 lsl 20) + (20 * 512))
+    "300 microdescriptors, each its own family of 512 ids: %d parsed; the families' table holds %d KB" (List.length mds) (table / 1024)
+
 (* the process's resident set, and its high-water mark since [vm_reset]
    (Linux: clear_refs 5 starts the mark again from now) *)
 let vm_status key =
@@ -6109,6 +6125,7 @@ let tests =
     ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
     ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
     ("refresh_peak", 1., refresh_peak);
+    ("md_families_table", 1., md_families_table);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
