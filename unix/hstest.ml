@@ -1273,7 +1273,7 @@ let () =
       let top = String.sub m 0 (n - 1) ^ String.make 1 (Char.chr (Char.code m.[n - 1] lor 0x80)) in
       one_bad (G.section ~i:2 ~auth:[ "auth-key"; G.pem "ED25519 CERT" m ] ()) = Some (2, 2)
       && one_bad (G.section ~i:2 ~auth:[ "auth-key"; G.pem "ED25519 CERT" top ] ()) = Some (1, 1));
-   c_ "test_validate_cert: wrong type, no included key refused; the right one valid"
+   d_ "as test_validate_cert, on generated certs: wrong type, no included key refused; the right one valid"
      (let c = G.auth_cert 1 in
       let p = Tor.Certs.parse_ed in
       Tor.Certs.is_valid ~now:1_800_000_000 ~typ:9 (p c) = Ok ()
@@ -1284,7 +1284,7 @@ let () =
      G.build ~revv ~outer_of:(fun s -> G.outer ?version ?lifetime ?rev ?pre ?mid ?super_kw s) ()
    in
    let ok t = G.counts t = Some (2, 2) and bad t = G.counts t = None in
-   c_ "test_supported_version: 3 decodes, 42, 2 and 4 do not"
+   f_ "the values of test_supported_version: 3 decodes, 42, 2 and 4 do not"
      (ok (outer_with ~version:"3" ()) && List.for_all (fun v -> bad (outer_with ~version:v ())) [ "42"; "2"; "4" ]);
    d_ "R23 version 03 and +3 accepted (strtoul); \"3 x\" refused (EQ(1))"
      (ok (outer_with ~version:"03" ()) && ok (outer_with ~version:"+3" ()) && bad (outer_with ~version:"3 x" ()));
@@ -1341,6 +1341,46 @@ let () =
      && Tor.Hs.sendme_inc (cons ~params:[ ("cc_sendme_inc", 300) ] 1e9) = 254
      && (not (Tor.Hs.extend_by_ed25519 (cons 1e9)))
      && Tor.Hs.extend_by_ed25519 (cons ~params:[ ("ExtendByEd25519ID", 1) ] 1e9));
+   (* the descriptor fetch's framing (R1, R2, R3 on the wire:
+      Client.Desc_reply, fed cell by cell) *)
+   let reply ?(keep = 100) chunks =
+     let st = Tor.Client.Desc_reply.create ~keep in
+     let rec go = function
+       | [] -> Tor.Client.Desc_reply.finish st
+       | c :: rest -> ( match Tor.Client.Desc_reply.feed st c with Ok () -> go rest | Error e -> Error e)
+     in
+     go chunks
+   in
+   let bytes s = List.init (String.length s) (fun i -> String.make 1 s.[i]) in
+   let h200 = "HTTP/1.0 200 OK\r\n" in
+   d_ "R1 the head's CRLFCRLF split over one-byte cells; a 404 fails"
+     (reply (bytes (h200 ^ "Server: x\r\n\r\nbody")) = Ok "body" && Result.is_error (reply [ "HTTP/1.0 404 Not found\r\n\r\nbody" ]));
+   d_ "R1 a head of 49,999 bytes (CRLFCRLF included) accepted, 50,000 refused, 50,000 without CRLFCRLF refused"
+     (let head n = h200 ^ "X: " ^ String.make (n - String.length h200 - 7) 'x' ^ "\r\n\r\n" in
+      String.length (head 49999) = 49999
+      && reply [ head 49999 ^ "b" ] = Ok "b"
+      && Result.is_error (reply [ head 50000 ^ "b" ])
+      && Result.is_error (reply [ String.make 25000 'x'; String.make 25000 'x' ]));
+   d_ "R1 Content-Length: absent, cuts a longer body, a shorter body fails, malformed fails, trailing spaces and a leading space allowed, lower case ignored"
+     (reply [ h200 ^ "\r\nbodyEXTRA" ] = Ok "bodyEXTRA"
+     && reply [ h200 ^ "Content-Length: 4\r\n\r\nbodyEXTRA" ] = Ok "body"
+     && Result.is_error (reply [ h200 ^ "Content-Length: 20\r\n\r\nbody" ])
+     && Result.is_error (reply [ h200 ^ "Content-Length: x\r\n\r\nbody" ])
+     && Result.is_error (reply [ h200 ^ "Content-Length: -1\r\n\r\nbody" ])
+     && reply [ h200 ^ "Content-Length: 4   \r\n\r\nbodyEXTRA" ] = Ok "body"
+     && reply [ h200 ^ "Content-Length:  4\r\n\r\nbodyEXTRA" ] = Ok "body"
+     && reply [ h200 ^ "content-length: 2\r\n\r\nbody" ] = Ok "body");
+   d_ "R2 the body ends at its first NUL; R3 keep-1 bytes kept, keep bytes without a NUL refused unless a Content-Length cuts them"
+     (reply [ h200 ^ "\r\nab\000cd" ] = Ok "ab"
+     && reply ~keep:10 [ h200 ^ "\r\n" ^ String.make 9 'a' ] = Ok (String.make 9 'a')
+     && Result.is_error (reply ~keep:10 [ h200 ^ "\r\n" ^ String.make 10 'a' ])
+     && Result.is_error (reply ~keep:10 [ h200 ^ "\r\n"; String.make 5 'a'; String.make 30 'a' ^ "\000" ])
+     && reply ~keep:10 [ h200 ^ "Content-Length: 9\r\n\r\n" ^ String.make 30 'a' ] = Ok (String.make 9 'a')
+     && reply ~keep:10 [ h200 ^ "\r\n" ^ String.make 5 'a' ^ "\000" ^ String.make 300 'b' ] = Ok (String.make 5 'a'));
+   d_ "R1 a body of 2^24 - 1 bytes fails, even after a NUL (counted, not kept)"
+     (let mb = String.make (1 lsl 20) 'x' in
+      Result.is_error (reply ([ h200 ^ "\r\n\000" ] @ List.init 16 (fun _ -> mb)))
+      && reply ([ h200 ^ "\r\n\000" ] @ List.init 15 (fun _ -> mb)) = Ok "");
    (* the superencrypted layer (R33-R38) *)
    let mid ?head ?clients ?enc_kw ?otype ?tail ?(l1 = Fun.id) () =
      G.build ~middle_of:(fun b -> G.middle ?head ?clients ?enc_kw ?otype ?tail b) ~l1 ()
@@ -1361,7 +1401,7 @@ let () =
      (bad (mid ~clients:[] ()) && bad (mid ~clients:[ "auth-client AAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAA" ] ())
      && bad (mid ~clients:[ "auth-client " ^ G.b64np (String.make 9 'x') ^ " AAAAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAA" ] ())
      && ok (mid ~clients:[ List.hd G.auth_clients ] ()));
-   c_ "test_build_authorized_client's line (client_id EC19B7FF4D2DDA13, cookie B21222BE13F385F355BD07B2381F9F29) decodes"
+   f_ "test_build_authorized_client's values as an auth-client line (client_id EC19B7FF4D2DDA13, cookie B21222BE13F385F355BD07B2381F9F29) decodes"
      (ok (mid ~clients:[ "auth-client " ^ G.b64np (unhex "EC19B7FF4D2DDA13") ^ " " ^ G.b64np (String.make 16 '\001') ^ " "
                          ^ G.b64np (unhex "B21222BE13F385F355BD07B2381F9F29") ] ()));
    d_ "R38 encrypted with an argument, as another object type, missing: refused"
@@ -1375,6 +1415,12 @@ let () =
    d_ "R39 inner layer empty (all NUL, or a leading NUL) or under another key: client authorization (C stores it, no other HSDir)"
      (auth_t (G.build ~l2:(fun _ -> String.make 40 '\000') ()) && auth_t (G.build ~l2:(fun s -> "\000" ^ s) ())
      && auth_t (G.build ~middle_of:(fun _ -> G.middle (G.encrypt ~secret:(snd G.other_kp) ~rev:(Tor.Hs.int8 42) ~constant:"hsdir-encrypted-data" ~salt:(String.make 16 's') G.default_inner)) ()));
+   d_ "an undecryptable inner layer under a signing cert of another blinded key (an HSDir can forge one): a bad descriptor, not client authorization (C would stop at client authorization)"
+     (G.dec
+        (G.build ~secret:(snd G.other_kp)
+           ~outer_of:(fun s -> G.outer ~scert:(G.pem "ED25519 CERT" (G.cert ~typ:8 ~certified:G.signing_key G.other_kp)) s)
+           ~middle_of:(fun _ -> G.middle (String.make 100 'g')) ())
+     = Error "signing key not certified by the blinded key");
    d_ "R20 inner layer of whitespace or comments, or without create2-formats: refused whole (not client auth)"
      (G.fails (G.build ~l2:(fun _ -> "  \n\n") ()) && G.fails (G.build ~l2:(fun _ -> "# x\n") ())
      && G.fails (G.build ~l2:(fun _ -> "single-onion-service\n") ()));
@@ -1402,7 +1448,7 @@ let () =
      && inner ~head:"create2-formats 2\nflow-control 1-2\n" G.two = None
      && inner ~sendme_inc:254 ~head:"create2-formats 2\nflow-control x 255\n" G.two = Some (2, 2));
    let pw = "pow-params v1 " ^ G.b64 (String.make 32 's') ^ " 0 2027-01-01T00:00:00\n" in
-   c_ "pow-params 'v1 a a' refused (test_hs_descriptor.c)" (inner ~head:("create2-formats 2\npow-params v1 a a\n") G.two = None);
+   f_ "pow-params 'v1 a a' (test_hs_descriptor.c's line) refused" (inner ~head:("create2-formats 2\npow-params v1 a a\n") G.two = None);
    d_ "R46 pow-params v1 (padded seed) accepted and flagged; other types skipped; v1 twice, a 31-byte seed, a bad date refused; 31 Feb and second 60 accepted"
      ((match G.dec (G.build ~inner:(G.inner ~head:("create2-formats 2\n" ^ pw) G.two) ()) with Ok (d, _) -> d.pow | Error _ -> false)
      && (match G.dec (G.build ~inner:(G.inner ~head:"create2-formats 2\npow-params v2 x\n" G.two) ()) with Ok (d, _) -> not d.pow | Error _ -> false)
