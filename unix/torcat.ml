@@ -13,6 +13,8 @@
      torcat time-of RELAY...        - the same, from relays given by nickname, IP or fingerprint
      torcat mdretry | mdretry3      - drop microdescriptors, let the janitor's step fetch them again
      torcat refresh                 - one consensus refresh
+     torcat boot [SECS]             - bootstrap as the unikernel does (the janitor running), wait at
+                                    most SECS (300) for ready, then one fetch; prints the times
    Consensus and authority certs are cached in ~/.cache/qubes-mirage-tor. *)
 
 open Lwt.Syntax
@@ -291,6 +293,41 @@ let refresh () =
     (match r with `Newer -> "refresh: newer consensus" | `Same -> "refresh: the same consensus" | `Failed -> "refresh: failed");
   Lwt.return_unit
 
+(* A bootstrap as the unikernel's: create, then the janitor in the
+   background, and ready polled every second for at most [secs] seconds
+   (each new status printed); then one request through Tor. For
+   measuring time to ready: "boot: ready after S s" or "boot: NOT READY
+   after S s", and exit 1 unless ready and the request was answered. *)
+let boot secs =
+  let t0 = Unix.gettimeofday () in
+  let since () = Unix.gettimeofday () -. t0 in
+  let* c = client () in
+  Printf.printf "boot: create returned after %.1f s\n%!" (since ());
+  Lwt.async (fun () -> Tor.Client.janitor c);
+  let rec wait last =
+    match Tor.Client.ready c with
+    | Ok () -> Lwt.return_true
+    | Error why ->
+        if why <> last then Printf.printf "boot: %.1f s: %s\n%!" (since ()) (Tor.Client.status c);
+        if since () > secs then Lwt.return_false else let* () = Lwt_unix.sleep 1. in wait why
+  in
+  let* ok = wait "" in
+  if not ok then (Printf.printf "boot: NOT READY after %.1f s: %s\n%!" (since ()) (Tor.Client.status c); exit 1)
+  else begin
+    Printf.printf "boot: ready after %.1f s\n%!" (since ());
+    let* r =
+      Lwt.catch
+        (fun () ->
+          let* s = Tor.Client.connect c ~host:"check.torproject.org" ~port:80 () in
+          let* () = Tor.Circuit.write s "GET /api/ip HTTP/1.0\r\nHost: check.torproject.org\r\nUser-Agent: torcat\r\n\r\n" in
+          let* body = read_all s in
+          Lwt.return (match String.index_opt body '\r' with Some i -> String.sub body 0 i | None -> "no reply"))
+        (fun e -> Lwt.return ("failed: " ^ Printexc.to_string e))
+    in
+    Printf.printf "boot: request after %.1f s: %s\n%!" (since ()) r;
+    if String.starts_with ~prefix:"HTTP/1" r then Lwt.return_unit else exit 1
+  end
+
 (* ---- minimal SOCKS5 (RFC 1928/1929), CONNECT only ---- *)
 let socks c port =
   let handle (ic, oc) =
@@ -431,6 +468,8 @@ let () =
     | [ "mdretry" ] -> mdretry ()
     | [ "mdretry3" ] -> mdretry3 ()
     | [ "refresh" ] -> refresh ()
+    | [ "boot" ] -> boot 300.
+    | [ "boot"; secs ] -> boot (float_of_string secs)
     | _ -> prerr_endline "usage: torcat fetch HOST PORT [PATH] | resolve HOST | socks [PORT] | time [N] | time-of RELAY..."; exit 2
   in
   Lwt_main.run main
