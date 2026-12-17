@@ -116,6 +116,8 @@ type t = {
   hs_intro : Hs_pow.Intro_state.t;
   pow_lock : Lwt_mutex.t;
   pow_queue : (string, Lwt_mutex.t) Hashtbl.t;
+  mutable pow_parked : int; (* onion joins off their build slot for a proof of work (waiting for the solver, or solving) *)
+  pow_parked_by : (string, int) Hashtbl.t; (* the same, per named client *)
   mutable pow_ctx : Equix.ctx option; (* the solver's tables and HashX scratch (3.4 MB), kept while in use *)
   mutable pow_ctx_used : float; (* last used at *)
   mutable pow_test_effort : int option; (* torcat's --pow-effort only: this effort whenever a descriptor has v1 parameters *)
@@ -776,7 +778,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
       md_failures = 0; md_retry_at = 0.; hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
-      pow_queue = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false }
+      pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
   Lwt.return t
@@ -1511,6 +1513,15 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) t 
 let pow_max_effort = 800
 let pow_budget = 120.
 
+(* Joins parked for a proof (off their build slot, waiting for the solver
+   or solving) leave the build-wait counts that exit circuits share
+   (max_waiting, max_waiting_per_client) and count here instead: at most 8,
+   4 per client. Past that, a request goes without a proof at once (the
+   solver could not get to it within the budget anyway: one solve at
+   effort 800 takes 28 s on average). *)
+let max_pow_parked = 8
+let max_pow_parked_per_client = max_pow_parked / Circuit.client_share
+
 exception Abandoned
 
 let new_job owner =
@@ -1549,8 +1560,15 @@ let pow_turn t owner =
 (* A proof at [effort], within what is left of the job's budget; None if
    it ran out. Fails with Abandoned when no client waits any more. *)
 let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
+  let owner = job.j_owner in
   if job.pow_left <= 0. then begin
     Log.debug (fun m -> m "proof of work: no solving time left for this connection; the request goes without a proof");
+    Lwt.return_none
+  end
+  else if t.pow_parked >= max_pow_parked || (owner <> "" && count t.pow_parked_by owner >= max_pow_parked_per_client) then begin
+    Log.info (fun m ->
+        m "proof of work: %d connections already wait for the solver (%d of this client); the request goes without a proof"
+          t.pow_parked (count t.pow_parked_by owner));
     Lwt.return_none
   end
   else
@@ -1907,16 +1925,23 @@ type slot_state = { mutable holding : bool; mutable solving : bool; mutable excl
 
 (* Run [f] (a proof's solve) without the build slot, then take it back,
    unless the join is ending anyway; the time [f] takes is excluded from
-   the build deadline (bounded, against a clock step) *)
+   the build deadline (bounded, against a clock step). Meanwhile the join
+   is parked: out of the build-wait counts, in pow_parked. *)
 let off_slot t ~owner st f =
   if not st.holding then f ()
   else begin
     release_slot ~owner t;
     st.holding <- false;
     st.solving <- true;
+    t.waiting <- t.waiting - 1;
+    t.pow_parked <- t.pow_parked + 1;
+    if owner <> "" then (bump t.client_waiting owner (-1); bump t.pow_parked_by owner 1);
     let t0 = t.net.now () in
     let back () =
       st.solving <- false;
+      t.waiting <- t.waiting + 1;
+      t.pow_parked <- t.pow_parked - 1;
+      if owner <> "" then (bump t.client_waiting owner 1; bump t.pow_parked_by owner (-1));
       st.excluded <- st.excluded +. Float.min (pow_budget +. 10.) (Float.max 0. (t.net.now () -. t0))
     in
     let regain () = let* () = acquire_slot ~owner t in st.holding <- true; Lwt.return_unit in

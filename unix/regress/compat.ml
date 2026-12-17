@@ -31,7 +31,7 @@ let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) ?(connect 
       max_dirtiness = 600.; refresh_failures = 0; md_failures = 0; md_retry_at = 0.;
       hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7; hs_inflight = Hashtbl.create 7;
       hs_intro = T.Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create (); pow_queue = Hashtbl.create 7;
-      pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false }
+      pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false }
   in
   t.paths <- T.Client.path_fraction t;
   t

@@ -2504,6 +2504,51 @@ let connect_data_kept () =
     "sent while connecting: %S then %S; at the exit before the connection: %S; after (BEGINs %d): %S (%d DATA cells); flows %d" a b before
     r.begins got r.data_from_client t.ctx.n_flows
 
+(* Onion joins parked for the solver (here held by another client) leave
+   the build-wait counts that exit circuits share: client a's 16 joins
+   would otherwise refuse its own exit circuit ("too many circuits waiting
+   to be built for this client"), and with client b's 16 more a third
+   client's. At most 4 per client and 8 in all are parked; the others go
+   on without a proof at once. *)
+let pow_parked_share () =
+  let flow, _r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let pubkey = Result.get_ok (T.Hs.parse_address "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion") in
+  let desc =
+    { T.Hs.intro_points = [ fake_ip 0 ]; single_onion = false; revision = 1L;
+      pow = Some { T.Hs_pow.seed = String.make 32 's'; suggested_effort = 1_000_000; expiration = Mock.now () +. 3600. } }
+  in
+  List.iter
+    (fun o ->
+      Hashtbl.replace t.hs_descs (o ^ "\000" ^ pubkey)
+        { T.Client.hd_tp = T.Hs.current_period t.consensus; hd_desc = desc; hd_blinded = String.make 32 'b'; hd_at = Mock.now ();
+          hd_failed = false })
+    [ "a"; "b" ];
+  (* one solve under way for another client *)
+  let hold = Lwt_main.run (T.Client.pow_turn t "x") in
+  let joins o =
+    List.init T.Client.max_waiting_per_client (fun i ->
+        outcome (T.Client.hs_circuit_for ~owner:o t ~isolation:(Printf.sprintf "%s%d" o i) ~pubkey))
+  in
+  let ja = joins "a" in
+  run_wait 2.;
+  let pa = (t.pow_parked, T.Client.count t.pow_parked_by "a", T.Client.count t.client_waiting "a") in
+  let exit_a = Lwt_main.run (outcome (T.Client.circuit_for ~owner:"a" t ~isolation:"exit-a" ~port:443)) in
+  let jb = joins "b" in
+  run_wait 2.;
+  let pb = (t.pow_parked, T.Client.count t.pow_parked_by "b", t.waiting) in
+  let exit_c = Lwt_main.run (outcome (T.Client.circuit_for ~owner:"c" t ~isolation:"exit-c" ~port:443)) in
+  hold ();
+  (* every join over: its budget, then its build deadline (the 310 s backstop) *)
+  run_wait 400.;
+  let states = tally (List.map state (ja @ jb)) in
+  let after = (t.pow_parked, Hashtbl.length t.pow_parked_by, t.waiting) in
+  let p1, pa1, wa = pa and p2, pb2, w2 = pb in
+  check "pow_parked_share"
+    (p1 = 4 && pa1 = 4 && p2 = 8 && pb2 = 4 && (not (contains exit_a "waiting")) && (not (contains exit_c "waiting")) && after = (0, 0, 0))
+    "16 onion joins of client a, the solver busy: parked %d (a: %d), a's build waits %d; a's exit circuit: %s; 16 more of client b: parked %d (b: %d), build waits %d; client c's exit circuit: %s; at the end parked %d, %d clients, build waits %d; the joins: %s"
+    p1 pa1 wa exit_a p2 pb2 w2 exit_c (let x, _, _ = after in x) (let _, y, _ = after in y) (let _, _, z = after in z) states
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -2548,7 +2593,8 @@ let tests =
     (* the review of the proof of work (2026-12-17) *)
     ("pow_intro_state", 100., pow_intro_state); ("pow_ctx", 100., pow_ctx);
     ("gone_after_data", 1., gone_after_data); ("gone_transparent", 1., fun () -> gone_transparent ());
-    ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 100., connect_data_kept) ]
+    ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 100., connect_data_kept);
+    ("pow_parked_share", 100., pow_parked_share) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
