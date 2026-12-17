@@ -5449,6 +5449,7 @@ let tests =
     ("network_down", 100., fun () -> guard_replaced ~network:false ~pinned:false ());
     ("automap_flood", 1., automap_flood); ("log_flood", 1., log_flood); ("clock_step", 1., clock_step);
     ("torsignal", 1., torsignal);
+    ("signal_single_flight", 1., fun () -> let ok, m = Checks_a.signal_single_flight () in check "signal_single_flight" ok "%s" m);
     (* the independent review's demonstrations (2026-12-14) *)
     ("review_http_leak", 1., review_http_leak); ("review_padded", 1., review_padded);
     ("review_automap_hog", 1., review_automap_hog); ("review_padded_ooo", 1., review_padded_ooo);

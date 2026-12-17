@@ -50,7 +50,8 @@ let printable why =
    The call's vchan is closed when it ends (RExec.Client_flow.read does on
    the exit code) and at the 30 s, whether dom0 connected the call before
    or connects it later: mirage-qubes 2.1.0 never closed it, and each call
-   kept a grant reference, a page and an event channel. *)
+   kept a grant reference, a page and an event channel. One call at a time
+   (Torsignal.send). *)
 let signal_tor qrexec n =
   let service = Torsignal.service n in
   let flow = ref None and abandoned = ref false in
@@ -93,7 +94,8 @@ let signal_tor qrexec n =
     (fun () ->
       Lwt.catch
         (fun () ->
-          (* bound: one 30 s timer per call, cancelled with the pick *)
+          (* bound: one call at a time (Torsignal.send), 30 s each; the timer
+             is cancelled with the pick *)
           Lwt.pick [ call; Mirage_sleep.ns (Duration.of_sec 30) ])
         (fun e -> Log.warn (fun f -> f "%s: %s" service (Printexc.to_string e)); Lwt.return_unit))
     (fun () ->
@@ -101,13 +103,14 @@ let signal_tor qrexec n =
       close_flow ())
 
 (* Every 5 s: the state now, and a notice when core-tor's rule says so. *)
-let rec watch_tor qrexec ~current ~last =
+let rec watch_tor signals ~current ~last =
+  (* bound: one 5 s timer at a time, re-armed after it fires *)
   let* () = Mirage_sleep.ns (Duration.of_sec 5) in
   let now = current () in
   (match Torsignal.to_send ~last ~now with
-   | Some n -> Lwt.async (fun () -> signal_tor qrexec n)
+   | Some n -> Torsignal.send signals n
    | None -> ());
-  watch_tor qrexec ~current ~last:now
+  watch_tor signals ~current ~last:now
 
 (* ---- memory: the budget (Tor.Membudget, Memory_pressure) ---- *)
 
@@ -213,10 +216,13 @@ let start () =
     | Lwt.Return client -> ( match Tor.Client.ready client with Ok () -> Torsignal.Connected | Error _ -> Torsignal.Disconnected)
     | Lwt.Sleep | Lwt.Fail _ -> Torsignal.Bootstrapping 0
   in
+  (* notices to dom0, one call at a time (Torsignal.send) *)
+  let signals = Torsignal.flight (signal_tor qrexec) in
   (* as core-tor's monitor starts: nothing logged yet counts as 200 *)
-  Lwt.async (fun () -> watch_tor qrexec ~current:current_tor ~last:Torsignal.Disconnected);
+  (* bound: one watch loop for the VM's life *)
+  Lwt.async (fun () -> watch_tor signals ~current:current_tor ~last:Torsignal.Disconnected);
   Command.tor_monitor :=
-    (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Lwt.async (fun () -> signal_tor qrexec n) | None -> ());
+    (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Torsignal.send signals n | None -> ());
   let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~tor in
   clients_ref := Some clients;
   let* () = Dao.set_iptables_error qubesDB "" in
