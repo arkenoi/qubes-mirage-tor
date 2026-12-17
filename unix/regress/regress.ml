@@ -3859,6 +3859,30 @@ let watch_kept () =
     "%d connections waiting for their streams, %d KB sent on each: %d KB left in the TCP stack, %d KB counted for the budget (%d KB); after shed_stack %d reset, %d KB counted"
     flows (each / 1024) (in_stack / 1024) (counted / 1024) (budget / 1024) t.ctx.stack_shed (after / 1024)
 
+(* A RESOLVE whose client goes away while the exit is silent (its FIN, or
+   a reset) gives its stream slot back at once and its flow goes, as C
+   tor's connection_edge_reached_eof closes the connection: not after
+   SocksTimeout (120 s), as when the lookup did not watch its client *)
+let resolve_gone () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  r.on_resolve <- (fun ~circ:_ ~name:_ -> `Silent);
+  let fin_side = socks_raw ~secs:0. ~close:true t ~sport:47000 [ hello_no_auth; (socks_req 0xF0 3 "slow.example", 0) ] in
+  run_wait 2.;
+  let after_fin = (T.Client.n_streams tor, t.ctx.n_flows) in
+  let sport = 47001 in
+  ignore (socks_raw ~secs:0. t ~sport [ hello_no_auth; (socks_req 0xF0 3 "slow2.example", 0) ]);
+  let during = (T.Client.n_streams tor, t.ctx.n_flows) in
+  Raw.seg t ~sport ~seq:(Int32.add Raw.c0 (Int32.of_int (1 + 3 + String.length (socks_req 0xF0 3 "slow2.example")))) ~ack:0l
+    ~flags:Raw.rst "";
+  run_wait 2.;
+  let after_rst = (T.Client.n_streams tor, t.ctx.n_flows) in
+  let resolves = List.length r.resolves in
+  check "resolve_gone" (after_fin = (0, 0) && during = (1, 1) && after_rst = (0, 0) && resolves >= 2)
+    "a silent exit; the client's FIN after its RESOLVE: 2 s later %d streams, %d flows (its side: %s); another RESOLVE: %d streams, %d flows while it waits; its reset: 2 s later %d streams, %d flows; RESOLVE cells %d"
+    (fst after_fin) (snd after_fin) (show_side fin_side) (fst during) (snd during) (fst after_rst) (snd after_rst) resolves
+
 (* ---------- driver ---------- *)
 
 (* ---------- memory: what grows, and its bounds (2026-12-17) ----------
@@ -4811,7 +4835,7 @@ let tests =
     (* the control port's review (2026-12-17) *)
     ("control_inflight", 5., control_inflight); ("control_shared", 1., control_shared); ("newnym_drop_race", 5., newnym_drop_race);
     (* the merged branches together (2026-12-17) *)
-    ("watch_kept", 1., watch_kept) ]
+    ("watch_kept", 1., watch_kept); ("resolve_gone", 20., resolve_gone) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

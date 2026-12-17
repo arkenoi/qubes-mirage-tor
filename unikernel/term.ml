@@ -840,8 +840,14 @@ let clip ?(n = 64) s = if String.length s > n then String.sub s 0 n ^ "..." else
    CONNECT maps back), and every refusal. Everything else goes to an exit
    in RELAY_RESOLVE on a circuit of the CONNECT key the same request would
    have (the port's isolation, with DST.PORT and the address as sent),
-   holding a stream slot, within [resolve_timeout]. *)
-let resolve_answer ctx ~cli_ip ~listener (req : Socks.request) =
+   holding a stream slot, within [resolve_timeout], or until [gone]
+   resolves (the client went away: its end of file or its connection
+   going, as watch_client tells; C tor's connection_edge_reached_eof
+   closes a connection still waiting for its answer), which gives the
+   slot back at once. *)
+exception Client_gone
+
+let resolve_answer ?(gone = fst (Lwt.wait ())) ctx ~cli_ip ~listener (req : Socks.request) =
   let refuse why = Lwt.return (Error why) in
   let lookup ~key_host name =
     match Lwt.state ctx.tor with
@@ -851,15 +857,20 @@ let resolve_answer ctx ~cli_ip ~listener (req : Socks.request) =
         Lwt.catch
           (fun () ->
             let* r =
+              (* bound: one deadline timer per RESOLVE flow (Client.lookup's waits are its own, per try); no timer for [gone] *)
               with_deadline ctx resolve_timeout
-                (Tor.Client.lookup tor ~owner:client ~deadline:resolve_timeout
-                   ~keepalive:(listener.Socks.keep_alive && Socks.has_credentials req.auth)
-                   ~isolation:(Socks.isolation listener ~client:(isolation_id ctx cli_ip) ~auth:req.auth ~host:key_host ~dport:req.port)
-                   name)
+                (Lwt.pick
+                   [ Tor.Client.lookup tor ~owner:client ~deadline:resolve_timeout
+                       ~keepalive:(listener.Socks.keep_alive && Socks.has_credentials req.auth)
+                       ~isolation:(Socks.isolation listener ~client:(isolation_id ctx cli_ip) ~auth:req.auth ~host:key_host ~dport:req.port)
+                       name;
+                     (let* () = Lwt.protected gone in
+                      Lwt.fail Client_gone) ])
             in
             Lwt.return
               (Socks.resolved_reply ~ptr:(req.command = Socks.Resolve_ptr) ~prefer_ipv6:listener.Socks.prefer_ipv6 r))
-          (fun e -> refuse (match e with Deadline -> "no answer in time" | e -> Printexc.to_string e))
+          (fun e ->
+            refuse (match e with Deadline -> "no answer in time" | Client_gone -> "the client went away" | e -> Printexc.to_string e))
   in
   match req.command with
   | Socks.Connect -> refuse "not a resolve"
@@ -988,7 +999,11 @@ let socks_flow ?(on_handshake = ignore) ?charge ?(listener = Option.get (Socks.l
       on_handshake ();
       (* the answer, then a FIN, as C tor (connection_mark_unattached_ap);
          no host names at Info: what a qube looks up is its own business *)
-      let* r = resolve_answer ctx ~cli_ip ~listener req in
+      (* the client watched as for a CONNECT: its end of file or its
+         connection going ends the lookup; what it sends meanwhile is kept
+         (charged to the flow, as there) and never read *)
+      let _, gone = watch_client ?charge flow in
+      let* r = resolve_answer ~gone ctx ~cli_ip ~listener req in
       let what = if req.command = Socks.Resolve then "RESOLVE" else "RESOLVE_PTR" in
       (match r with
        | Ok _ -> Log.debug (fun f -> f "socks %a: %s %S answered" Ipaddr.V4.pp cli_ip what (clip req.host))
