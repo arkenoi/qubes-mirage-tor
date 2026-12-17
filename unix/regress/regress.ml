@@ -97,7 +97,7 @@ let est ?(dport = 80) () =
   Raw.settle 0.1;
   t
 
-let acked t port = match Raw.last t port with Some o -> Int32.to_int (Int32.sub o.ack (Int32.succ Raw.c0)) | None -> 0
+let acked ?(isn = Raw.c0) t port = match Raw.last t port with Some o -> Int32.to_int (Int32.sub o.ack (Int32.succ isn)) | None -> 0
 
 (* RT1: 1-byte segments to a flow nobody reads: what the stack accepts *)
 let rx_tiny () =
@@ -1413,9 +1413,11 @@ let sizes = [ 16384; 32768; 65495 (* the most an IPv4 packet carries *) ]
 let pattern off n = String.init n (fun i -> Char.chr ((off + i) mod 251))
 let frames_alive = ref 0
 
-(* one segment of the raw client's, as an aggregated frame would bring it:
-   [data] is the stream from offset [off] *)
-let big (t : Raw.t) ~sport ~off ?(fin = false) data =
+(* one segment of the raw client's (sequence number [seq]) in a frame of
+   its own that is counted while alive. Into the stack as the uplink hands
+   it (TT.input), or with [~client:true] as clients.ml does
+   (Term.tcp_input, behind its gate) *)
+let frame_at ?(client = false) ?(on_flow = never_reads) ?(flags = Raw.ack) (t : Raw.t) ~sport ~seq data =
   let n = String.length data in
   let frame = Cstruct.create (34 + 20 + n) in
   incr frames_alive;
@@ -1423,13 +1425,23 @@ let big (t : Raw.t) ~sport ~off ?(fin = false) data =
   let s = Cstruct.shift frame 34 in
   Cstruct.BE.set_uint16 s 0 sport;
   Cstruct.BE.set_uint16 s 2 t.dport;
-  Cstruct.BE.set_uint32 s 4 (Int32.add (Int32.succ Raw.c0) (Int32.of_int off));
+  Cstruct.BE.set_uint32 s 4 seq;
   Cstruct.BE.set_uint32 s 8 (Int32.succ (Raw.isn t sport));
   Cstruct.set_uint8 s 12 (5 lsl 4);
-  Cstruct.set_uint8 s 13 (Raw.ack lor if fin then Raw.fin else 0);
+  Cstruct.set_uint8 s 13 flags;
   Cstruct.BE.set_uint16 s 14 65535;
   Cstruct.blit_from_string data 0 s 20 n;
-  Lwt.async (fun () -> Term.TT.input t.tcp ~src:Raw.cli_ip ~dst:t.dst s)
+  if client then
+    Lwt.async (fun () ->
+        Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx ~cli:Raw.cli_ip) t.tcp t.listening ~on_flow ~src:Raw.cli_ip
+          ~dst:t.dst s)
+  else Lwt.async (fun () -> Term.TT.input t.tcp ~src:Raw.cli_ip ~dst:t.dst s)
+
+(* one segment of the raw client's, as an aggregated frame would bring it:
+   [data] is the stream from offset [off] (after ISN [isn]) *)
+let big ?(isn = Raw.c0) (t : Raw.t) ~sport ~off ?(fin = false) data =
+  frame_at t ~sport ~seq:(Int32.add (Int32.succ isn) (Int32.of_int off))
+    ~flags:(Raw.ack lor if fin then Raw.fin else 0) data
 
 let reader buf flow =
   let rec go () =
@@ -1440,10 +1452,10 @@ let reader buf flow =
 
 let uplink_window = 262144
 
-let big_stack ?(window = Term.rx_window) ~sport on_flow =
+let big_stack ?(window = Term.rx_window) ?isn ~sport on_flow =
   let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
   Term.TT.set_rx_window t.tcp window;
-  if not (Raw.handshake ~on_flow t ~sport) then failwith "handshake";
+  if not (Raw.handshake ~on_flow ?isn t ~sport) then failwith "handshake";
   Raw.settle 0.1;
   t
 
@@ -1645,6 +1657,260 @@ let gso_frames () =
   check "gso_frames" (bad = []) "%d cases; wrong: %s" (List.length cases)
     (String.concat ", " (List.map (fun (n, got, want) -> Printf.sprintf "%s: %s, not %s" n got want) bad))
 
+(* ---------- sequence numbers across 2^31 and 2^32 (2026-12-17) ----------
+
+   The peer picks its ISN. The out-of-order set and the walk over it
+   ordered sequence numbers with a signed Int32.compare: once rx_nxt
+   passed 0x7FFFFFFF, an old segment (a retransmission, or one sent on
+   purpose) counted as future data, past every cap, and stayed until the
+   connection closed; and honest data beyond the crossing, out of order,
+   counted as past and was dropped. *)
+
+(* the heap that has grown since [w0], in MB *)
+let live_mb w0 = Gc.full_major (); Gc.full_major (); float_of_int (((Gc.stat ()).live_words - w0) * 8) /. 1048576.
+
+(* the crossings: none, 2^31 (signed), 2^32 (unsigned). The out-of-order
+   budget is the process's, as it is the stack's: what one case leaks
+   counts in the next *)
+let crossings = [ ("none", 0x10000000l); ("2^31", 0x7FFFFF00l); ("2^32", 0xFFFFFF00l) ]
+
+let vm_rss_mb () =
+  let ic = open_in "/proc/self/status" in
+  let rec go () =
+    match input_line ic with
+    | l when String.starts_with ~prefix:"VmRSS:" l ->
+        close_in ic;
+        Scanf.sscanf (String.sub l 6 (String.length l - 6)) " %d" (fun kb -> float_of_int kb /. 1024.)
+    | _ -> go ()
+    | exception End_of_file -> close_in ic; 0.
+  in
+  go ()
+
+(* old segments after the crossing, from a client (Term.tcp_input, 1400
+   bytes so they pass its gate; a 16 KB window). Term copies each segment
+   into a buffer outside the OCaml heap, so what is kept shows in the
+   stack's out-of-order budget: each one kept used to count against it, so
+   after 3000 another connection could keep nothing out of order. *)
+let wrap_client () =
+  let res =
+    List.mapi
+      (fun k (name, isn) ->
+        let buf = Buffer.create 1024 in
+        let sport = 51000 + k in
+        let t = big_stack ~isn ~sport (reader buf) in
+        frame_at ~client:true ~on_flow:(reader buf) t ~sport ~seq:(Int32.succ isn) (String.make 0x200 'a');
+        Raw.settle 0.05;
+        let inseq = Int32.add (Int32.succ isn) 0x200l in
+        let rss0 = vm_rss_mb () in
+        let n = 3000 in
+        for i = 0 to n - 1 do
+          frame_at ~client:true ~on_flow:(reader buf) t ~sport ~seq:(Int32.sub (Int32.sub inseq 1400l) (Int32.of_int i))
+            (String.make 1400 's');
+          if i mod 500 = 499 then Raw.settle 0.005
+        done;
+        Raw.settle 0.2;
+        let a = acked ~isn t sport in
+        Hashtbl.replace t.sent sport [];
+        Gc.full_major ();
+        let rss = vm_rss_mb () -. rss0 in
+        (* another connection (the port's listener reads it into [buf]): a
+           hole, 5 segments, the hole filled *)
+        let sport2 = sport + 100 in
+        if not (Raw.handshake ~on_flow:(reader buf) t ~sport:sport2) then failwith "handshake";
+        Raw.settle 0.1;
+        let at off = Int32.add (Int32.succ Raw.c0) (Int32.of_int off) in
+        for i = 1 to 5 do
+          frame_at ~client:true ~on_flow:(reader buf) t ~sport:sport2 ~seq:(at (i * 1400)) (pattern (i * 1400) 1400)
+        done;
+        Raw.settle 0.1;
+        frame_at ~client:true ~on_flow:(reader buf) t ~sport:sport2 ~seq:(at 0) (pattern 0 1400);
+        Raw.settle 0.2;
+        let a2 = acked t sport2 in
+        let ok = a = 0x200 && a2 = 6 * 1400 in
+        ignore (Sys.opaque_identity t);
+        ( ok,
+          Printf.sprintf "%s: %d acknowledged, RSS +%.1f MB; then another connection: %d of %d after the hole" name a rss a2
+            (6 * 1400) ))
+      crossings
+  in
+  check "wrap_client" (List.for_all fst res) "%d old 1400-byte segments after the crossing; %s" 3000
+    (String.concat "; " (List.map snd res))
+
+(* the same on the uplink's window with 64 KB segments, which are never
+   copied *)
+let wrap_uplink () =
+  let res =
+    List.mapi
+      (fun k (name, isn) ->
+        let buf = Buffer.create 1024 in
+        let sport = 52000 + k in
+        let t = big_stack ~window:uplink_window ~isn ~sport (reader buf) in
+        big ~isn t ~sport ~off:0 (pattern 0 0x200);
+        Raw.settle 0.05;
+        let inseq = Int32.add (Int32.succ isn) 0x200l in
+        let f0 = live_frames () in
+        let n = 300 in
+        for i = 0 to n - 1 do
+          frame_at t ~sport ~seq:(Int32.sub (Int32.sub inseq 65495l) (Int32.of_int (i * 7))) (String.make 65495 's');
+          if i mod 20 = 19 then Raw.settle 0.005
+        done;
+        Raw.settle 0.3;
+        let held = live_frames () - f0 in
+        ignore (Sys.opaque_identity t);
+        (held <= 2, Printf.sprintf "%s: %d of %d held (%.1f MB)" name held n (float_of_int (held * 65549) /. 1048576.)))
+      crossings
+  in
+  check "wrap_uplink" (List.for_all fst res) "old 64 KB segments after the crossing, 256 KB window; %s"
+    (String.concat "; " (List.map snd res))
+
+(* honest data out of order across each crossing: a hole, 7 segments of 16
+   KB, then the hole filled: all of it arrives, intact *)
+let wrap_honest () =
+  let res =
+    List.mapi
+      (fun k (name, isn) ->
+        let buf = Buffer.create 65536 in
+        let sport = 57000 + k in
+        (* the stream crosses at offset 0xFFFF, in the 4th segment *)
+        let isn = Int32.sub isn 0xFF00l in
+        let t = big_stack ~window:uplink_window ~isn ~sport (reader buf) in
+        let size = 16384 in
+        for i = 1 to 7 do big ~isn t ~sport ~off:(i * size) (pattern (i * size) size) done;
+        Raw.settle 0.2;
+        big ~isn t ~sport ~off:0 (pattern 0 size);
+        Raw.settle 0.3;
+        let a = acked ~isn t sport and total = 8 * size in
+        let intact = Buffer.contents buf = pattern 0 total in
+        (a = total && intact, Printf.sprintf "%s: %d of %d acknowledged, intact %b" name a total intact))
+      crossings
+  in
+  check "wrap_honest" (List.for_all fst res) "%s" (String.concat "; " (List.map snd res))
+
+(* ---------- large segments: more of the reviewers' cases (2026-12-17) ---------- *)
+
+(* an unread flow, a sender that follows the ACKs and ignores the window
+   (sends at the edge and a window past it) *)
+let gso_zero_window () =
+  let res =
+    List.concat_map
+      (fun window ->
+        List.map
+          (fun size ->
+            let sport = 53000 + (size mod 1000) + if window = uplink_window then 500 else 0 in
+            let f0 = live_frames () in
+            let w0 = Gc.full_major (); (Gc.stat ()).live_words in
+            let t = big_stack ~window ~sport never_reads in
+            for _ = 1 to 300 do
+              let a = acked t sport in
+              big t ~sport ~off:a (pattern a size);
+              big t ~sport ~off:(a + window) (pattern (a + window) size);
+              Raw.settle 0.005
+            done;
+            Raw.settle 0.3;
+            let a = acked t sport and pinned = live_frames () - f0 in
+            let mb = live_mb w0 in
+            ignore (Sys.opaque_identity t);
+            ( a <= window + 65536 + 8192 && mb < 2.0,
+              Printf.sprintf "%d KB window, %d-byte segments: %d acknowledged, %d frames, %.2f MB live" (window / 1024) size a
+                pinned mb ))
+          sizes)
+      [ Term.rx_window; uplink_window ]
+  in
+  check "gso_zero_window" (List.for_all fst res) "%s" (String.concat "; " (List.map snd res))
+
+(* connections that go away give the stack's out-of-order budget back:
+   fill it, reset every connection, then a new one still keeps out-of-order
+   data *)
+let gso_vanish_ooo () =
+  let size = 65495 in
+  let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  Term.TT.set_rx_window t.tcp uplink_window;
+  let f0 = live_frames () in
+  let ports = List.init 10 (fun i -> 54000 + i) in
+  let ok = List.filter (fun p -> Raw.handshake ~on_flow:never_reads t ~sport:p) ports in
+  Raw.settle 0.1;
+  List.iter
+    (fun sport ->
+      for i = 1 to 4 do big t ~sport ~off:(i * size) (pattern (i * size) size) done;
+      Raw.settle 0.01)
+    ok;
+  Raw.settle 0.2;
+  let held = live_frames () - f0 in
+  List.iter
+    (fun sport ->
+      Raw.seg ~on_flow:never_reads t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t sport)) ~flags:Raw.rst "")
+    ok;
+  Raw.settle 0.5;
+  let after = live_frames () - f0 in
+  let buf = Buffer.create 65536 in
+  let sport = 54100 in
+  if not (Raw.handshake ~on_flow:(reader buf) t ~sport) then failwith "handshake";
+  Raw.settle 0.1;
+  for i = 1 to 3 do big t ~sport ~off:(i * size) (pattern (i * size) size) done;
+  Raw.settle 0.2;
+  big t ~sport ~off:0 (pattern 0 size);
+  Raw.settle 0.3;
+  let a = acked t sport in
+  check "gso_vanish_ooo" (after <= 2 && a = 4 * size)
+    "%d connections, %d frames held out of order; after RST: %d; a new connection: %d of %d acknowledged after the hole"
+    (List.length ok) held after a (4 * size)
+
+(* many unread connections on the uplink's window at once *)
+let gso_many_unread () =
+  let size = 65495 and conns = 8 in
+  let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  Term.TT.set_rx_window t.tcp uplink_window;
+  let w0 = Gc.full_major (); (Gc.stat ()).live_words in
+  let ports = List.init conns (fun i -> 55000 + i) in
+  let ok = List.filter (fun p -> Raw.handshake ~on_flow:never_reads t ~sport:p) ports in
+  Raw.settle 0.1;
+  for r = 0 to 39 do
+    List.iter (fun sport -> big t ~sport ~off:(r * size) (pattern (r * size) size)) ok;
+    Raw.settle 0.01
+  done;
+  Raw.settle 0.3;
+  let a = List.fold_left (fun n p -> n + acked t p) 0 ok in
+  let mb = live_mb w0 in
+  ignore (Sys.opaque_identity t);
+  check "gso_many_unread" (mb /. float conns < 1.0)
+    "%d unread connections, 40 x 64 KB each: %d KB acknowledged in all, %.1f MB live (%.2f MB a connection)" (List.length ok)
+    (a / 1024) mb (mb /. float conns)
+
+(* a FIN past the window is not taken; overlapping out-of-order segments
+   come out intact *)
+let gso_fin_overlap () =
+  let size = 32768 in
+  let buf = Buffer.create 65536 in
+  let sport = 56000 in
+  let t = big_stack ~sport (reader buf) in
+  (* 32 KB with FIN into a 16 KB window *)
+  big t ~sport ~off:0 ~fin:true (pattern 0 size);
+  Raw.settle 0.1;
+  let finned = Raw.any t sport (fun o -> Int32.sub o.ack (Int32.succ Raw.c0) = Int32.of_int (size + 1)) in
+  (* [a+8K, a+16K) and [a+4K, a+12K) out of order, then [a, a+6000) *)
+  let a = acked t sport in
+  big t ~sport ~off:(a + 8192) (pattern (a + 8192) 8192);
+  big t ~sport ~off:(a + 4096) (pattern (a + 4096) 8192);
+  Raw.settle 0.05;
+  big t ~sport ~off:a (pattern a 6000);
+  Raw.settle 0.1;
+  let rec go r =
+    let a = acked t sport in
+    if a >= size || r = 0 then ()
+    else begin
+      big t ~sport ~off:a ~fin:true (pattern a (size - a));
+      Raw.settle 0.03;
+      go (r - 1)
+    end
+  in
+  go 100;
+  Raw.settle 0.2;
+  let a2 = acked t sport in
+  let intact = Buffer.contents buf = pattern 0 size in
+  check "gso_fin_overlap" ((not finned) && intact && a2 = size + 1)
+    "FIN past the window taken: %b; at the end %d acknowledged (want %d), intact %b (%d bytes)" finned a2 (size + 1) intact
+    (Buffer.length buf)
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -1675,7 +1941,11 @@ let tests =
     (* large segments, now that the uplink takes aggregated frames (2026-12-17) *)
     ("gso_gate", 1., gso_gate); ("gso_inorder", 1., gso_inorder); ("gso_ooo", 1., gso_ooo);
     ("gso_past_window", 1., gso_past_window); ("gso_overlap", 1., gso_overlap); ("gso_unread", 1., gso_unread); ("gso_ooo_total", 1., gso_ooo_total);
-    ("gso_frames", 1., gso_frames) ]
+    ("gso_frames", 1., gso_frames);
+    (* sequence numbers across 2^31 and 2^32, and the second review's large-segment cases (2026-12-17) *)
+    ("wrap_client", 1., wrap_client); ("wrap_uplink", 1., wrap_uplink); ("wrap_honest", 1., wrap_honest);
+    ("gso_zero_window", 1., gso_zero_window); ("gso_vanish_ooo", 1., gso_vanish_ooo);
+    ("gso_many_unread", 1., gso_many_unread); ("gso_fin_overlap", 1., gso_fin_overlap) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

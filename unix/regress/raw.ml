@@ -78,14 +78,15 @@ let settle s = Lwt_main.run (Lwt_unix.sleep s)
 (* MSS 1460, window scale 3 (as Linux), so the stack may offer a scaled window *)
 let syn_opts = "\002\004\005\180\001\003\003\003"
 
-(* SYN, wait for the SYN-ACK, ACK it: true if the handshake completed *)
-let handshake ?cli ?on_flow ?(win = 65535) t ~sport =
-  seg ?cli ?on_flow t ~sport ~seq:c0 ~ack:0l ~flags:syn ~opts:syn_opts "";
+(* SYN (sequence number [isn]), wait for the SYN-ACK, ACK it: true if the
+   handshake completed *)
+let handshake ?cli ?on_flow ?(win = 65535) ?(isn = c0) t ~sport =
+  seg ?cli ?on_flow t ~sport ~seq:isn ~ack:0l ~flags:syn ~opts:syn_opts "";
   settle 0.05;
   match List.find_opt (fun o -> o.flags land syn <> 0) (outs t sport) with
   | None -> false
   | Some o ->
-      seg ?cli ?on_flow t ~sport ~seq:(Int32.succ c0) ~ack:(Int32.succ o.seq) ~flags:ack ~win "";
+      seg ?cli ?on_flow t ~sport ~seq:(Int32.succ isn) ~ack:(Int32.succ o.seq) ~flags:ack ~win "";
       true
 
 let channels t = Term.TT.num_open_channels t.tcp
