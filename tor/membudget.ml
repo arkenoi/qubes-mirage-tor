@@ -61,6 +61,30 @@ let client_inflight_budget a = clamp mib (4 * mib) (a / 32)
    they come *)
 let uplink_window a = clamp (256 * kib) (4 * mib) (a / 32)
 
+(* What the client side holds, each a share of the arena (Term). A client
+   that turns hostile reaches all of these at once; each cost below is
+   measured (regress bulk costs: OCaml heap, live).
+
+   What all client connections hold in the TCP stack (sent and not
+   acknowledged, written and not sent, received and not read): 5.5 MB at
+   96 MB, 3.5 MB at 64 MB; past it, connections of the client holding
+   the most are reset (Term.shed_stack) *)
+let client_stack_budget a = clamp mib (8 * mib) (a / 16)
+
+(* client connections: 512 (Term's old fixed figure) from a 96 MB VM up;
+   each costs about 10 KB with no data (the data is in the budget above),
+   so 512 hold about 5 MB *)
+let max_flows a = clamp 64 512 (a / (176 * kib))
+
+(* connections whose handshake has not completed (a SYN-ACK sent): about
+   7 KB each until it times out; 256 at 96 MB (1.7 MB), 166 at 64 MB *)
+let max_half_open a = clamp 32 256 (a / (344 * kib))
+
+(* names in the DNS map: 300 to 520 bytes each (by the name's length),
+   with its share of the use queue about 700: 3,755 at 96 MB (2.6 MB), 2,389
+   at 64 MB; Term's old fixed figure (8,192) at most *)
+let automap_cap a = clamp 1024 8192 (a / 32 / 768)
+
 (* ---- Levels ---- *)
 
 type level = Normal | High | Critical
@@ -76,6 +100,8 @@ let critical_until = 0.85
 type t = {
   arena : int; (* bytes the allocator can hand out *)
   used : unit -> int; (* bytes in use now (malloc, OCaml heap and bigarrays included) *)
+  heap : unit -> int * int; (* the OCaml major heap now and its high-water mark, bytes *)
+  now : unit -> float; (* a monotonic clock, seconds *)
   base : int; (* space_overhead while the arena is mostly free *)
   mutable o : int; (* space_overhead in force *)
   mutable level : level;
@@ -83,6 +109,11 @@ type t = {
   mutable on_level : level -> unit; (* what to shed on entering a level (set by the unikernel) *)
   mutable sheds : int; (* times a level above Normal was entered *)
   mutable bytes_seen : int; (* data-path bytes since the last check (see [tick]) *)
+  mutable credit : int; (* bytes of [used] counted as free: OCaml's kept pools (see [check]) *)
+  mutable credit_until : int; (* the credit lapses once [used] grows past this; 0: not anchored *)
+  nonheap0 : int; (* [used] less the OCaml heap at boot: not pools *)
+  mutable quiet_ref : int; (* [used] when it last grew by 1% of the arena *)
+  mutable quiet_since : float; (* and when *)
 }
 
 (* space_overhead for a share [f] of the arena in use: the base while less
@@ -99,12 +130,12 @@ let set_o t o =
 
 let mb n = float_of_int n /. float_of_int mib
 
-let heap () =
+let gc_heap () =
   let s = Gc.quick_stat () in
   (s.Gc.heap_words * (Sys.word_size / 8), s.Gc.top_heap_words * (Sys.word_size / 8))
 
 let describe t u =
-  let h, top = heap () in
+  let h, top = t.heap () in
   Printf.sprintf "%.1f of %.1f MB in use (%.0f%%; OCaml heap %.1f MB, its peak %.1f MB)" (mb u) (mb t.arena)
     (100. *. float u /. float t.arena) (mb h) (mb top)
 
@@ -113,7 +144,7 @@ let describe t u =
 let ocaml_default_o = 120
 let custom_major_ratio = 20 (* OCaml's default 44: dead bigarrays (frames, TLS buffers) go sooner *)
 
-let create ~arena ~used =
+let create ?(heap = gc_heap) ?(now = fun () -> 0.) ~arena ~used () =
   let g = Gc.get () in
   let base =
     if g.Gc.space_overhead <> ocaml_default_o then g.Gc.space_overhead
@@ -121,9 +152,37 @@ let create ~arena ~used =
     else 40
   in
   Gc.set { g with Gc.space_overhead = base; custom_major_ratio = min g.Gc.custom_major_ratio custom_major_ratio };
-  { arena; used; base; o = base; level = Normal; peak = 0; on_level = ignore; sheds = 0; bytes_seen = 0 }
+  let nonheap0 = max 0 (used () - fst (heap ())) in
+  { arena; used; heap; now; base; o = base; level = Normal; peak = 0; on_level = ignore; sheds = 0; bytes_seen = 0;
+    credit = 0; credit_until = 0; nonheap0; quiet_ref = 0; quiet_since = now () }
 
 let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
+
+(* OCaml's kept pools. [used] is what malloc has handed out, and OCaml 5.3
+   takes its heap from malloc in pools it never gives back: a pool emptied
+   by the GC goes to OCaml's free list (runtime/shared_heap.c,
+   pool_release), and only compaction (never run here) frees it. So after
+   a burst [used] stays near its high-water mark although the OCaml heap
+   has shrunk, and a level entered then would never end: past 90%, every
+   new connection refused until reboot; past 75%, budgets halved and the
+   pacing at its tightest for good. Those pools are free for OCaml (not for
+   Cstructs, which malloc hands out from what is left of the arena).
+
+   So a level above normal ends also when [used] has not grown (by 1% of
+   the arena) for [quiet] seconds and [used] less an estimate of the kept
+   pools is under the level's exit mark. The estimate is the heap's
+   high-water mark less the heap now (Gc.quick_stat; it may count freed
+   large blocks too, which malloc did take back), at most [used] less the
+   heap less what was not heap at boot (the image's own allocations). It
+   is then counted as free (the credit) until [used] grows by [arena]/32
+   past where it was at the first grant (the mark is not moved by later
+   grants, so quiet spells cannot add up: it is reset only when [used]
+   falls under 65% of the arena), and it shrinks as the heap grows back
+   into the pools; levels are entered and the pacing set on [used] less
+   the credit. With no credit (the usual case) everything is as before:
+   the credit only ends a level that would otherwise last for good, and
+   at most delays the next by [arena]/32 of growth in all. *)
+let quiet = 30.
 
 (* Read the arena, adjust the pacing, change level (with a line, once per
    crossing). Cheap: one read of the allocator's counter; Gc.set only when
@@ -131,7 +190,26 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
 let check t =
   let u = t.used () in
   if u > t.peak then t.peak <- u;
-  let f = float_of_int u /. float_of_int t.arena in
+  let now = t.now () in
+  if u > t.quiet_ref + (t.arena / 100) then (t.quiet_ref <- u; t.quiet_since <- now)
+  else if u < t.quiet_ref then t.quiet_ref <- u;
+  let h, top = t.heap () in
+  let kept = max 0 (min (top - h) (u - h - t.nonheap0)) in
+  if float_of_int u < high_until *. float_of_int t.arena then t.credit_until <- 0;
+  if t.credit > 0 then begin
+    if u > t.credit_until then t.credit <- 0 else t.credit <- min t.credit kept
+  end
+  else if t.level <> Normal && now -. t.quiet_since >= quiet && (t.credit_until = 0 || u <= t.credit_until) then begin
+    let until = if t.level = Critical then critical_until else high_until in
+    if kept > 0 && float_of_int (u - kept) < until *. float_of_int t.arena then begin
+      t.credit <- kept;
+      if t.credit_until = 0 then t.credit_until <- u + (t.arena / 32);
+      Log.info (fun m ->
+          m "memory: %s; no growth for %.0f s, and about %.1f MB of it is OCaml's free pools (kept for the heap, never given back): counted as free until use passes %.1f MB"
+            (describe t u) quiet (mb kept) (mb t.credit_until))
+    end
+  end;
+  let f = float_of_int (u - t.credit) /. float_of_int t.arena in
   set_o t (pacing t f);
   let next =
     match t.level with
@@ -147,8 +225,9 @@ let check t =
       Log.warn (fun m ->
           m "memory: past %.0f%% of the arena: %s; GC space_overhead %d; shedding (%s)"
             (100. *. if next = Critical then critical_at else high_at) (describe t u) t.o
-            (if next = Critical then "new connections refused, queued stream data cut to a quarter, idle circuits closed"
-             else "queued stream data cut to half, idle circuits closed"))
+            (if next = Critical then
+               "new connections refused, queued stream data and client connections' data in the TCP stack cut to a quarter, idle circuits closed"
+             else "queued stream data and client connections' data in the TCP stack cut to half, idle circuits closed"))
     end
     else Log.info (fun m -> m "memory: level %s again: %s; GC space_overhead %d" (level_name next) (describe t u) t.o);
     t.on_level next
@@ -168,14 +247,14 @@ let tick t n =
 (* The generic part of the periodic line: KB, as the task's figures go *)
 let line t =
   let u = t.used () in
-  let h, top = heap () in
-  Printf.sprintf "heap=%dKB top-heap=%dKB arena-used=%dKB/%dKB (%.0f%%) peak=%dKB gc-o=%d level=%s" (h / kib) (top / kib)
-    (u / kib) (t.arena / kib) (100. *. float_of_int u /. float_of_int t.arena) (t.peak / kib) t.o (level_name t.level)
+  let h, top = t.heap () in
+  Printf.sprintf "heap=%dKB top-heap=%dKB arena-used=%dKB/%dKB (%.0f%%) peak=%dKB kept-pools-credit=%dKB gc-o=%d level=%s" (h / kib) (top / kib)
+    (u / kib) (t.arena / kib) (100. *. float_of_int u /. float_of_int t.arena) (t.peak / kib) (t.credit / kib) t.o (level_name t.level)
 
 (* for the status line: short *)
 let status t =
   let u = t.used () in
-  let h, _ = heap () in
+  let h, _ = t.heap () in
   Printf.sprintf "mem=%.0f%% heap=%dMB peak=%dMB" (100. *. float_of_int u /. float_of_int t.arena) (h / mib) (t.peak / mib)
 
 (* ---- A gate on work in flight ----
@@ -194,33 +273,67 @@ module Gate = struct
     mutable held : int; (* bytes charged for threads not finished *)
     mutable frames : int; (* those threads *)
     mutable peak : int;
-    mutable dropped : int; (* frames turned away *)
+    mutable dropped : int; (* frames turned away (for a shared gate: also those its shares turned away, ever) *)
     mutable dropped_bytes : int;
+    mutable dead : bool; (* retired: its owner is gone *)
+    running : (int, unit Lwt.t) Hashtbl.t; (* its threads not finished *)
+    mutable next : int;
   }
 
   let overhead = 1024
-  let create limit = { limit; held = 0; frames = 0; peak = 0; dropped = 0; dropped_bytes = 0 }
+  let create limit =
+    { limit; held = 0; frames = 0; peak = 0; dropped = 0; dropped_bytes = 0; dead = false; running = Hashtbl.create 16; next = 0 }
   let charge n = n + overhead
 
   let take g c = g.held <- g.held + c; g.frames <- g.frames + 1; if g.held > g.peak then g.peak <- g.held
   let give g c = g.held <- g.held - c; g.frames <- g.frames - 1
+  let drop g n = g.dropped <- g.dropped + 1; g.dropped_bytes <- g.dropped_bytes + n
 
   (* Run [f] in a thread of its own if the frame of [n] bytes fits in [g]
      (and in [within], a gate [g] is a share of); false (and counted in
-     [g]) if it does not. *)
+     [g], and in [within]) if it does not, or if [g] is retired. *)
   let run ?within g n f =
     let c = charge n in
     let fits h = h.held + c <= h.limit in
-    if not (fits g && match within with Some w -> fits w | None -> true) then begin
-      g.dropped <- g.dropped + 1;
-      g.dropped_bytes <- g.dropped_bytes + n;
+    if g.dead || not (fits g && match within with Some w -> fits w | None -> true) then begin
+      drop g n;
+      Option.iter (fun w -> drop w n) within;
       false
     end
     else begin
       take g c;
       Option.iter (fun w -> take w c) within;
-      let release () = give g c; Option.iter (fun w -> give w c) within in
-      Lwt.async (fun () -> Lwt.finalize (fun () -> try f () with e -> Lwt.fail e) (fun () -> release (); Lwt.return_unit));
+      let id = g.next in
+      g.next <- id + 1;
+      (* a retired gate has given back its share of [within] already *)
+      let release () =
+        give g c;
+        Hashtbl.remove g.running id;
+        if not g.dead then Option.iter (fun w -> give w c) within
+      in
+      let p = Lwt.finalize (fun () -> try f () with e -> Lwt.fail e) (fun () -> release (); Lwt.return_unit) in
+      if Lwt.is_sleeping p then Hashtbl.replace g.running id p;
+      Lwt.async (fun () -> Lwt.catch (fun () -> p) (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e));
       true
+    end
+
+  (* A share of [shared] for each of [n] gates: [shared]'s limit / (n + 1).
+     Half with one, a third each with two, ...: however many of them stall,
+     a share stays free for one that does not. *)
+  let share shared n = shared.limit / (n + 1)
+
+  (* The owner of [g] (a client) is gone: what its threads hold leaves
+     [within] now, and the threads are cancelled. Without this a client
+     that went while its frames' threads waited on output it would never
+     take (its receive ring not refilled: they wait on the ring's event
+     channel, which nothing signals once the vif is gone) kept its share
+     of [within] for good, and a few such clients would leave none for
+     anyone. *)
+  let retire ?within g =
+    if not g.dead then begin
+      g.dead <- true;
+      Option.iter (fun w -> w.held <- w.held - g.held; w.frames <- w.frames - g.frames) within;
+      let ps = Hashtbl.fold (fun _ p acc -> p :: acc) g.running [] in
+      List.iter Lwt.cancel ps
     end
 end

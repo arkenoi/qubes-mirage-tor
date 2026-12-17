@@ -93,6 +93,7 @@ let kb n = n / 1024
 let mem_line mem holder clients tor =
   let g = Uplink.gate in
   let cheld, cdropped = Clients.inflight clients in
+  let sheld, sbudget, sshed = Clients.stack clients in
   let tor_part =
     match Lwt.state tor with
     | Lwt.Return c ->
@@ -102,10 +103,10 @@ let mem_line mem holder clients tor =
     | _ -> "circuits=- streams=- onion-descs=- onion-circs=-"
   in
   Printf.sprintf
-    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d flows=%d/%d %s queued-for-clients=%dKB/%dKB"
+    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d flows=%d/%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-resets=%d"
     (B.line mem) (kb (Memory_pressure.malloc_used ())) (kb g.held) g.frames (kb g.peak) (kb g.limit) g.dropped (kb cheld)
     cdropped (Uplink.n_flows holder) (Clients.n_flows clients) tor_part (kb !Tor.Circuit.queued_total)
-    (kb !Tor.Circuit.max_queued)
+    (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) sshed
 
 (* For liteqube.TorStatus, after everything else on the line *)
 let mem_status mem clients =
@@ -153,20 +154,31 @@ let start () =
     match Lwt.state tor with Lwt.Return client -> Tor.Client.uplink_changed client | _ -> ()
   in
   (* Shedding (Membudget.check, once per level entered): queued stream data
-     cut to half (high) or a quarter (critical) of its budget, the oldest
-     waits first; the uplink's frames in flight to half; idle circuits
-     closed. New connections are refused while critical (Term.admit_syn).
-     Never the guard's channel, nor the consensus. *)
+     and what client connections hold in the TCP stack cut to half (high)
+     or a quarter (critical) of their budgets, the oldest waits and the
+     biggest holders first; the uplink's frames in flight to half; idle
+     circuits closed. New connections are refused while critical
+     (Term.admit_syn). Never the guard's channel, nor the consensus. *)
+  let full_stack = B.client_stack_budget mem.arena in
+  let clients_ref = ref None in
   mem.on_level <-
     (fun lvl ->
-      let q, g = match lvl with B.Normal -> (full_queued, full_gate) | B.High -> (full_queued / 2, full_gate / 2) | B.Critical -> (full_queued / 4, full_gate / 2) in
+      let q, g, st =
+        match lvl with
+        | B.Normal -> (full_queued, full_gate, full_stack)
+        | B.High -> (full_queued / 2, full_gate / 2, full_stack / 2)
+        | B.Critical -> (full_queued / 4, full_gate / 2, full_stack / 4)
+      in
       Tor.Circuit.max_queued := q;
       Tor.Circuit.shed_to q;
       Uplink.gate.limit <- g;
+      Option.iter (fun (c : Clients.t) -> c.ctx.stack_budget <- st; Term_.shed_stack c.ctx) !clients_ref;
       match lvl, Lwt.state tor with
       | (B.High | B.Critical), Lwt.Return c ->
           let n = Tor.Client.shed_idle c in
-          Log.warn (fun f -> f "memory %s: %d idle circuits closed; queued stream data now at most %d KB" (B.level_name lvl) n (kb q))
+          Log.warn (fun f ->
+              f "memory %s: %d idle circuits closed; queued stream data now at most %d KB, client connections' data in the TCP stack %d KB"
+                (B.level_name lvl) n (kb q) (kb st))
       | _ -> ());
   let uplink_listener = Uplink.serve holder qubesDB ~on_change:on_uplink_change (config, uplink) in
   let current_tor () =
@@ -179,12 +191,13 @@ let start () =
   Command.tor_monitor :=
     (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Lwt.async (fun () -> signal_tor qrexec n) | None -> ());
   let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~tor in
+  clients_ref := Some clients;
   let* () = Dao.set_iptables_error qubesDB "" in
   Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients ^ " " ^ mem_status mem clients);
   (* the budget looked at every second (and on the data path, every 256 KB
      of frames), and a line of figures every minute *)
   let rec every n k f = let* () = Mirage_sleep.ns (Duration.of_sec n) in f k; every n (k + 1) f in
-  Lwt.async (fun () -> every 1 0 (fun _ -> ignore (B.check mem)));
+  Lwt.async (fun () -> every 1 0 (fun _ -> ignore (B.check mem); Term_.shed_stack clients.ctx));
   Log.info (fun f -> f "%s" (mem_line mem holder clients tor));
   Lwt.async (fun () -> every 60 0 (fun _ -> Log.info (fun f -> f "%s" (mem_line mem holder clients tor))));
   (* Retries back off from 30 s to 30 minutes: a wrong clock or a dead

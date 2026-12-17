@@ -75,6 +75,10 @@ let connect (config : Dao.network_config) =
   (* a fast guard link's bandwidth-delay product, where memory allows
      (Membudget.uplink_window): 256 KB was 21 Mbit/s at 100 ms *)
   T.set_rx_window tcp !window;
+  (* and as much sent and unacknowledged, at most: the same product the
+     other way (uploads), while a relay that stops acknowledging keeps no
+     more than that in our retransmission queue *)
+  T.set_tx_window tcp !window;
   let* backend = Lwt.catch read_backend (fun _ -> Lwt.return "") in
   Log.info (fun f -> f "uplink connected (backend %s)" backend);
   let* line = Lwt.catch (fun () -> negotiated net backend) (fun e -> Lwt.return ("uplink netfront: " ^ Printexc.to_string e)) in

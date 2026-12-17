@@ -57,7 +57,9 @@ module Main (S : Tcpip.Stack.V4V6) = struct
       (let words w = w * (Sys.word_size / 8) in
        B.create
          ~arena:(words (Solo5_os.Memory.quick_stat ()).heap_words)
-         ~used:(fun () -> let m = Solo5_os.Memory.quick_stat () in words (m.heap_words - m.free_words)))
+         ~now:(fun () -> Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9)
+         ~used:(fun () -> let m = Solo5_os.Memory.quick_stat () in words (m.heap_words - m.free_words))
+         ())
 
   (* No Gc.compact anywhere: on OCaml 5.3/solo5 one call made the heap grow
      with every byte forwarded until the VM ran out of memory (measured). *)

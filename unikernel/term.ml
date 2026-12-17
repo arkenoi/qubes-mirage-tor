@@ -379,9 +379,26 @@ let keepalive = { Tcpip.Tcp.Keepalive.after = Duration.of_sec 300; interval = Du
    millisecond, so 16 KB is no limit. *)
 let rx_window = 16384
 
+(* What a client connection may keep sent and not yet acknowledged. The
+   client chooses its window (up to 1 GB with scaling) and, by how it
+   acknowledges, how far mirage-tcpip's congestion window grows: without a
+   cap of our own, a client that then stops acknowledging (hung, paused,
+   or hostile) kept all of it in our retransmission queue, out of reach of
+   the queued-data budget (measured: 70 MB with four connections). With
+   the cap the splice's writes wait instead, the stream's data stays in
+   Tor's queue, where the budget counts it and can drop it, and the
+   stream's SENDMEs stop. 128 KB is far above what a vif needs: its round
+   trip is tens of microseconds, and one Tor stream moves a few MB/s at
+   best; measured (regress bulk term with a delay on the link), 128 KB
+   did not slow a download through Term at up to 4 ms of round trip (64
+   KB did at 4 ms). What all connections hold together has its own budget
+   (shed_stack). *)
+let tx_window = 131072
+
 let connect_stack term =
   let* tcp = TT.connect term in
   TT.set_rx_window tcp rx_window;
+  TT.set_tx_window tcp tx_window;
   Lwt.return tcp
 
 (* Register a listener the first time an admitted SYN for a port shows up,
@@ -399,6 +416,14 @@ let connect_stack term =
    any client put up to 64 KB in a frame. *)
 let max_segment = Term_ip.mtu () ~dst:Ipaddr.V4.any
 
+(* A listener is registered for each destination port a client dials (a
+   transparent proxy listens on every port), and was never removed: a
+   client dialling all 65535 ports left that many entries. Past
+   [max_listeners] they are all removed and registered again as SYNs come;
+   connections in the table and half-open ones keep their callback, so
+   nothing is lost. *)
+let max_listeners = 256
+
 let tcp_input ?(admit = fun () -> true) tcp listening ~on_flow ~src ~dst seg =
   if Cstruct.length seg >= 14 && Cstruct.length seg <= max_segment then begin
     let seg = Cstruct.sub_copy seg 0 (Cstruct.length seg) in
@@ -409,6 +434,10 @@ let tcp_input ?(admit = fun () -> true) tcp listening ~on_flow ~src ~dst seg =
       if not (admit ()) then Lwt.return_unit
       else begin
         if not (Hashtbl.mem listening port) then begin
+          if Hashtbl.length listening >= max_listeners then begin
+            Hashtbl.iter (fun p () -> TT.unlisten tcp ~port:p) listening;
+            Hashtbl.reset listening
+          end;
           Hashtbl.replace listening port ();
           TT.listen tcp ~port ~keepalive on_flow
         end;
@@ -467,6 +496,7 @@ type flow_rec = {
   fid : int;
   cli : Ipaddr.V4.t;
   abort : unit -> unit;
+  held : unit -> int; (* what its connection holds in the TCP stack, bytes *)
   since : float;
   mutable socks_pending : bool; (* still in the SOCKS handshake *)
 }
@@ -481,6 +511,10 @@ type ctx = {
   mutable n_streams : int; (* flows spliced into a Tor stream right now *)
   mutable n_flows : int; (* = Hashtbl.length flows *)
   max_flows : int;
+  max_half_open : int; (* connections whose handshake has not completed, all clients *)
+  mutable stack_budget : int; (* what all client connections may hold in the TCP stack (see [shed_stack]) *)
+  mutable stack_written : int; (* bytes handed to the stack since the last look at it *)
+  mutable stack_shed : int; (* connections reset to bring the stack under its budget *)
   memory : unit -> [ `Ok | `Critical ]; (* the VM's memory (unikernel/memory_pressure.ml) *)
   flows : (int, flow_rec) Hashtbl.t;
   client_flows : (Ipaddr.V4.t, int) Hashtbl.t; (* flows per client *)
@@ -494,9 +528,16 @@ type ctx = {
   mutable suppressed : int;
 }
 
-let make_ctx ?(max_flows = max_flows) ?(memory = fun () -> `Ok) ?mono ~gw ~tor ~now ~sleep () =
+(* Defaults for a 96 MB VM; the unikernel derives them from its arena
+   (Tor.Membudget). *)
+let max_half_open = 256
+let stack_budget = 5632 * 1024
+
+let make_ctx ?(max_flows = max_flows) ?(max_half_open = max_half_open) ?(stack_budget = stack_budget) ?automap_cap
+    ?(memory = fun () -> `Ok) ?mono ~gw ~tor ~now ~sleep () =
   let mono = match mono with Some m -> m | None -> now in
-  { gw; tor; automap = Automap.create ~now:mono (); now; mono; sleep; n_streams = 0; n_flows = 0; max_flows; memory;
+  { gw; tor; automap = Automap.create ?cap:automap_cap ~now:mono (); now; mono; sleep; n_streams = 0; n_flows = 0; max_flows;
+    max_half_open; stack_budget; stack_written = 0; stack_shed = 0; memory;
     flows = Hashtbl.create 64; client_flows = Hashtbl.create 7; next_flow = 0;
     syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = mono () }; client_syn = Hashtbl.create 7;
     client_gen = Hashtbl.create 7; next_gen = 1;
@@ -511,7 +552,7 @@ let max_flows_per_client ctx = ctx.max_flows / client_share
    through: dropping their ACKs, FINs and resets would keep the memory held
    (the old policy dropped every client packet, which latched). [cli] is
    the client's own address: clients.ml drops anything else. *)
-let admit_syn ctx ~cli =
+let admit_syn ?tcp ctx ~cli =
   match ctx.memory () with
   | `Critical ->
       (* the memory budget has already cut max_queued for the level
@@ -530,6 +571,17 @@ let admit_syn ctx ~cli =
             b
       in
       take2 mine ctx.syn now
+      &&
+      (* half-open connections cost the stack a connection each until the
+         handshake times out (about 3 minutes of SYN-ACK retries): at most
+         [max_half_open], a client its share. An honest client completes
+         the handshake in microseconds. (After the rate: a flood is cut
+         before the count is looked at.) *)
+      match tcp with
+      | None -> true
+      | Some tcp ->
+          TT.half_open tcp < ctx.max_half_open
+          && TT.half_open ~from:(fun ip -> Ipaddr.V4.compare ip cli = 0) tcp < ctx.max_half_open / client_share
 
 let ip_eq a b = Ipaddr.V4.compare a b = 0
 
@@ -570,13 +622,67 @@ let untrack ctx r =
 let tracked ?(socks = false) ctx ~cli_ip flow body =
   let fid = ctx.next_flow in
   ctx.next_flow <- ctx.next_flow + 1;
-  let r = { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); since = ctx.mono (); socks_pending = socks } in
+  let r =
+    { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); held = (fun () -> TT.held flow); since = ctx.mono ();
+      socks_pending = socks }
+  in
   Hashtbl.replace ctx.flows fid r;
   ctx.n_flows <- ctx.n_flows + 1;
   count_flow ctx cli_ip 1;
   Lwt.finalize
     (fun () -> Lwt.catch body (fun _ -> TT.abort flow; Lwt.return_unit))
     (fun () -> untrack ctx r; Lwt.return_unit)
+
+(* What client connections hold in the TCP stack: sent and not yet
+   acknowledged (at most [tx_window] each), written and not yet sent (16 KB
+   each), received and not yet read (the [rx_window]). Each is bounded, but
+   [max_flows] of them are not small, so all of them together get a
+   budget: past it, the connections of the client holding the most go
+   first, the one holding the most first, until they are under seven
+   eighths of it (a reset each, as C tor's OOM handler closes the
+   connections with the oldest data). A client that reads keeps almost
+   nothing there; one that stopped reading keeps its window. Looked at
+   every 256 KB handed to the stack (Tor's rate bounds how fast it grows)
+   and every second (unikernel.ml). *)
+let stack_held ctx = Hashtbl.fold (fun _ r n -> n + r.held ()) ctx.flows 0
+
+let shed_stack ctx =
+  ctx.stack_written <- 0;
+  let total = stack_held ctx in
+  if total > ctx.stack_budget then begin
+    let per = Hashtbl.create 7 in
+    let held = Hashtbl.fold (fun _ r acc -> (r, r.held ()) :: acc) ctx.flows [] in
+    List.iter (fun (r, h) -> Hashtbl.replace per r.cli (h + Option.value ~default:0 (Hashtbl.find_opt per r.cli))) held;
+    let target = ctx.stack_budget / 8 * 7 in
+    let rec go total held =
+      if total > target then
+        let hog = Hashtbl.fold (fun c n acc -> match acc with Some (_, m) when m >= n -> acc | _ -> Some (c, n)) per None in
+        match hog with
+        | None -> ()
+        | Some (c, n) -> (
+            let big =
+              List.fold_left
+                (fun acc (r, h) -> if not (ip_eq r.cli c) then acc else match acc with Some (_, m) when m >= h -> acc | _ -> Some (r, h))
+                None held
+            in
+            match big with
+            | Some (r, h) when h > 0 ->
+                Log.warn (fun f ->
+                    f "%a: connection reset: it held %d KB in the TCP stack, unread or unacknowledged (all clients' connections %d KB, budget %d KB)"
+                      Ipaddr.V4.pp c (h / 1024) (total / 1024) (ctx.stack_budget / 1024));
+                untrack ctx r;
+                r.abort ();
+                ctx.stack_shed <- ctx.stack_shed + 1;
+                Hashtbl.replace per c (n - h);
+                go (total - h) (List.filter (fun (x, _) -> x != r) held)
+            | _ -> Hashtbl.remove per c; go total held)
+    in
+    go total held
+  end
+
+let wrote ctx n =
+  ctx.stack_written <- ctx.stack_written + n;
+  if ctx.stack_written >= 256 * 1024 then shed_stack ctx
 
 (* A client is a qube attached here, by its address, and by which
    attachment it is: a qube that comes later with the same address (Qubes
@@ -641,6 +747,7 @@ let splice ?(leftover = "") ctx flow s =
     match d with
     | None -> Lwt.return_unit
     | Some d -> (
+        wrote ctx (String.length d);
         let* r = TT.write flow (Cstruct.of_string d) in
         match r with Ok () -> last := ctx.mono (); down () | Error _ -> Lwt.fail Exit)
   in

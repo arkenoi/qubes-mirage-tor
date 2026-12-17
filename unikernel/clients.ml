@@ -54,16 +54,24 @@ type client = {
   eth : ClientEth.t;
   name : string;
   gate : Tor.Membudget.Gate.t; (* its frames in flight (see add_client) *)
+  gone : unit Lwt.t; (* resolved when the client's vif goes *)
 }
 
+(* A write waits for the client to post receive requests; a client that
+   is gone never will (nothing signals the ring's event channel again), so
+   the write ends when the client goes. *)
 let send_ipv4 client fill =
   Lwt.catch
     (fun () ->
-      let* r = ClientEth.write client.eth client.mac `IPv4 ~size:link_mtu fill in
-      match r with
-      | Ok () -> Lwt.return_unit
-      | Error e -> Log.warn (fun f -> f "%s: write: %a" client.name ClientEth.pp_error e); Lwt.return_unit)
-    (fun e -> Log.warn (fun f -> f "%s: write: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
+      Lwt.pick
+        [ (let* r = ClientEth.write client.eth client.mac `IPv4 ~size:link_mtu fill in
+           match r with
+           | Ok () -> Lwt.return_unit
+           | Error e -> Log.warn (fun f -> f "%s: write: %a" client.name ClientEth.pp_error e); Lwt.return_unit);
+          client.gone ])
+    (function
+      | Lwt.Canceled -> Lwt.return_unit
+      | e -> Log.warn (fun f -> f "%s: write: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
 
 type t = {
   gw : Ipaddr.V4.t;
@@ -82,13 +90,23 @@ let status t =
 
 let n_flows t = t.ctx.n_flows
 
-(* frames of all clients in flight: bytes charged, frames dropped at the
-   gates (of clients still attached) *)
-let inflight t =
-  (t.client_gate.Tor.Membudget.Gate.held, Ipaddr.V4.Map.fold (fun _ c dropped -> dropped + c.gate.Tor.Membudget.Gate.dropped) t.clients 0)
+(* frames of all clients in flight: bytes charged, and frames dropped at
+   the gates since boot (the shared gate counts its shares' drops too, so
+   a client that leaves does not take its count with it) *)
+let inflight t = (t.client_gate.Tor.Membudget.Gate.held, t.client_gate.Tor.Membudget.Gate.dropped)
+
+(* what client connections hold in the TCP stack, its budget, and the
+   connections reset for it *)
+let stack t = (Term.stack_held t.ctx, t.ctx.stack_budget, t.ctx.stack_shed)
+
+(* Each client may hold at most limit / (clients + 1) of the shared gate
+   (Gate.share). *)
+let reshare t =
+  let share = Tor.Membudget.Gate.share t.client_gate (Ipaddr.V4.Map.cardinal t.clients) in
+  Ipaddr.V4.Map.iter (fun _ c -> c.gate.Tor.Membudget.Gate.limit <- share) t.clients
 
 let tcp_input t ~src ~dst seg =
-  Term.tcp_input ~admit:(fun () -> Term.admit_syn t.ctx ~cli:src) t.tcp t.listening ~on_flow:(Term.on_flow t.ctx) ~src ~dst seg
+  Term.tcp_input ~admit:(fun () -> Term.admit_syn ~tcp:t.tcp t.ctx ~cli:src) t.tcp t.listening ~on_flow:(Term.on_flow t.ctx) ~src ~dst seg
 
 let udp_input t client (ip : Ipv4_packet.t) seg =
   match Udp_packet.Unmarshal.of_cstruct seg with
@@ -136,6 +154,7 @@ let arp_input client payload =
    it removes only this client, never a newer one with the same address. *)
 let add_client t (vif : Dao.ClientVif.t) ip cleanup =
   let gone = ref false and added = ref None and listener = ref None in
+  let gone_p, gone_u = Lwt.wait () in
   Cleanup.on_cleanup cleanup (fun () ->
       gone := true;
       Option.iter Lwt.cancel !listener;
@@ -147,6 +166,11 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
              t.clients <- Ipaddr.V4.Map.remove ip t.clients;
              Lwt.async (fun () -> Term.drop_client t.ctx ip)
            end;
+           (* its writes end, and its frames' threads give their share of
+              the shared gate back, now *)
+           if Lwt.is_sleeping gone_p then Lwt.wakeup_later gone_u ();
+           Tor.Membudget.Gate.retire ~within:t.client_gate client.gate;
+           reshare t;
            Log.info (fun f -> f "client %s gone" client.name)
        | None -> ()));
   let* backend = Netback.make_backend ~domid:vif.domid ~device_id:vif.device_id in
@@ -157,12 +181,13 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
        a thread that waits in the TCP stack holds its segment: a client that
        keeps sending while it takes nothing back (its receive ring never
        refilled, so every reply waits) would pile them up without end. The
-       gate turns its frames away past its budget, as a NIC would: half of
-       what all clients' frames may hold together (t.client_gate), so one
-       client cannot take it all. *)
-    let gate = Tor.Membudget.Gate.create (t.client_gate.Tor.Membudget.Gate.limit / 2) in
-    let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate } in
+       gate turns its frames away past its budget, as a NIC would: its
+       share of what all clients' frames may hold together (t.client_gate;
+       see [reshare]), so no client, nor all but one, can take it all. *)
+    let gate = Tor.Membudget.Gate.create 0 in
+    let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p } in
     t.clients <- Ipaddr.V4.Map.add ip client t.clients;
+    reshare t;
     Term.new_client t.ctx ip;
     added := Some client;
     Log.info (fun f -> f "client %s connected" client.name);
@@ -190,7 +215,9 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
               | `ARP -> arp_input client payload
               | `IPv4 -> ipv4_input t client payload
               | `IPv6 -> Lwt.return_unit))
-        (fun e -> Log.warn (fun f -> f "%s: frame: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
+        (function
+          | Lwt.Canceled -> Lwt.return_unit (* the client is gone (Gate.retire) *)
+          | e -> Log.warn (fun f -> f "%s: frame: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
     in
     listener :=
       Some
@@ -202,7 +229,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
                    Tor.Membudget.tick (Memory_pressure.get ()) n;
                    if not (Tor.Membudget.Gate.run ~within:t.client_gate gate n (fun () -> on_frame frame)) && gate.dropped = 1 then
                      Log.warn (fun f ->
-                         f "%s: frames in flight past the client's budget (%d KB, half of all clients' %d KB): dropped (logged once; counted in the memory line)"
+                         f "%s: frames in flight past the client's budget (%d KB, its share of all clients' %d KB): dropped (logged once; counted in the memory line)"
                            client.name (gate.limit / 1024) (t.client_gate.limit / 1024));
                    Lwt.return_unit)
              in
@@ -234,11 +261,14 @@ let watch t =
 let create ~gw ~dns_ips ~tor =
   let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
   let* tcp = Term.connect_stack term in
+  let arena = (Memory_pressure.get ()).arena in
   let t =
     { gw; dns_ips; clients = Ipaddr.V4.Map.empty; term; tcp; listening = Hashtbl.create 16;
-      client_gate = Tor.Membudget.(Gate.create (client_inflight_budget (Memory_pressure.get ()).arena));
+      client_gate = Tor.Membudget.(Gate.create (client_inflight_budget arena));
       ctx =
         Term.make_ctx ~gw ~tor
+          ~max_flows:(Tor.Membudget.max_flows arena) ~max_half_open:(Tor.Membudget.max_half_open arena)
+          ~stack_budget:(Tor.Membudget.client_stack_budget arena) ~automap_cap:(Tor.Membudget.automap_cap arena)
           ~memory:(fun () -> match Memory_pressure.status () with `Ok -> `Ok | `Memory_critical -> `Critical)
           ~mono:(fun () -> Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9)
           ~now:(fun () -> Ptime.to_float_s (Mirage_ptime.now ()))
