@@ -130,7 +130,10 @@ netvm of the torified qubes:
     unknown command, a reserved octet that is not 0, an unknown address
     type, or a malformed name gets `05 01`; BIND and UDP ASSOCIATE get
     `05 07` once the whole request is in; `RESOLVE_PTR` of anything but
-    an IP address gets `05 08`;
+    an IP address gets `05 08`. IP addresses are read as C's
+    `tor_inet_pton` and `tor_inet_aton` read them (`lib/net/inaddr.c`):
+    `00001::` is no address, `::ffff:01.2.3.4` is `::ffff:1.2.3.4`,
+    `01.2.3.4` is a host name;
   - an IP literal is answered with itself, without an exit; any other name
     goes in `RELAY_RESOLVE` to an exit, on a circuit of the key the same
     request would have as a CONNECT (the port's isolation, with the
@@ -169,9 +172,23 @@ netvm of the torified qubes:
       them too;
     - while Tor is not ready, a `RESOLVE` gets `05 04` at once; C holds it,
       waiting for a circuit, for up to `SocksTimeout` (120 s);
-    - a circuit whose exit did not answer a `RESOLVE` in time, or ended it
-      with an `END`, is not used for resolves again; C marks it unusable
-      for every new stream (`mark_circuit_unusable_for_new_conns`);
+    - after a `RESOLVE` that failed on a circuit we bar only that
+      circuit, and only for resolves. C does more, by cause: after a
+      timeout or an `END` RESOLVEFAILED, MISC or NOROUTE it marks the
+      circuit unusable for every new stream
+      (`mark_circuit_unusable_for_new_conns`); after HIBERNATING or
+      RESOURCELIMIT it treats the exit as rejecting everything
+      (`policies_set_node_exitpolicy_to_reject_all`); after EXITPOLICY
+      it calls `adjust_exit_policy_from_exitpolicy_failure`. C also counts
+      the `MAX_RESOLVE_FAILURES` (3) per address across requests
+      (`client_dns_incr_failures`); we count them per request;
+    - no adaptive circuit build timeout: each hop of a build may take
+      60 s, where C learns a timeout from the builds it has seen and
+      abandons a slow build within seconds. This affects every stream,
+      not only resolves (see "What it does not do"): a `RESOLVE` that
+      needs a new circuit (torsocks' `IsolatePID` gives every process its
+      own) can spend the whole 120 s on two slow hops and get `05 04`
+      before it is sent;
     - a lookup is not cancelled when its client goes away: it ends with
       its answer or at 120 s, as a CONNECT does;
     - CONNECT does not apply `string_is_valid_dest`: a CONNECT to a name
@@ -272,7 +289,7 @@ library beyond mirage-crypto.
 | `certs` | the CERTS cell chain (types 4, 5, 2, 7, including the RSA→Ed25519 crosscert), bound to the TLS certificate. TLS certificates themselves are not checked; Tor authenticates relays through this chain |
 | `netdoc` | microdesc consensus with signature quorum (≥5 of 9 authorities, certificates matched by signing key), content read only from the signed span, and nothing of the body parsed before the signatures are good; authority key certificates (one pass, at most 16); microdescriptors parsed only when their digest is one we asked for (family and family-ids); exit-policy summaries |
 | `channel` | TLS link; VERSIONS, CERTS, NETINFO handshake (30 s); a cell write that does not complete in 60 s tears the link down; circuit ID allocation; demultiplexing |
-| `circuit` | CREATE2 (ntor) and EXTEND2 in RELAY_EARLY; streams; SENDME v1 required (authenticated, from the last hop; the consensus sets `sendme_accept_min_version=1`); BEGIN, BEGIN_DIR, RESOLVE |
+| `circuit` | CREATE2 (ntor) and EXTEND2 in RELAY_EARLY; streams; SENDME v1 required (authenticated, from the last hop; the consensus sets `sendme_accept_min_version=1`); BEGIN, BEGIN_DIR, RESOLVE; every END we send says MISC, as C tor's client (`connection_edge_end`) |
 | `client` | bootstrap from fallback directories; consensus refresh (newer only, with backoff) from a random cache over three hops; all microdescriptors fetched in bulk before paths are chosen, no circuits below 60% of usable paths, and every missing one requested again from random caches over three hops; guard choice, re-resolved with every consensus, replaced when unreachable (see Guards); bandwidth-weighted path selection (distinct /16, mutual family, exit policy); a circuit pool keyed by isolation key with 10-minute dirtiness and the limits above, builds bounded to 180 s; a janitor that destroys idle expired circuits, probes the guard and fetches missing microdescriptors |
 
 ## GSO: aggregated frames on the uplink
@@ -505,7 +522,14 @@ All of this ran on 2026-12-13 from a Qubes AppVM against the live Tor network.
    log shows its `RESOLVE`, then its CONNECT to the address), and a name
    that does not exist gave torsocks `05 04` and curl "Could not resolve
    host"; a script sending torsocks' exact bytes got the `RESOLVE_PTR` of
-   `2606:4700:4700::1111` (`one.one.one.one`). The 4 new `unix/regress`
+   `2606:4700:4700::1111` (`one.one.one.one`). Some live runs got `05 04`
+   for a `RESOLVE_PTR`, for two known reasons: (a) building the fresh
+   circuit (each `IsolatePID` process has its own isolation key) hit two
+   60 s hop timeouts in a row, which used the whole 120 s before any
+   `RESOLVE` was sent (C tor's adaptive build timeout would usually have
+   dropped the slow build within seconds; see "What it does not do");
+   (b) an exit answered `RESOLVED` ERROR (0xF1), for which C also
+   answers `05 04`. The 4 new `unix/regress`
    checks (`socks_resolve_parse`, `socks_resolve`, `socks_resolve_fail`,
    `socks_error_fin`) and the new offline `termtest` check fail at
    `96c8196`. Not booted on Xen.
@@ -613,7 +637,11 @@ Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get
   - No channel padding (`PADDING_NEGOTIATE`) and no circuit padding.
   - No ntor v3, so it never negotiates congestion control with exits. It uses fixed SENDME windows, which are slower, and exits can tell.
   - No conflux.
-  - No circuit-build-timeout learning (fixed 60 s timeouts).
+  - No adaptive circuit build timeout (C tor's learned
+    `CircuitBuildTimeout`): each hop of a build may take 60 s, for every
+    stream. A client that needs a new circuit waits that long behind a
+    slow relay where C tor would give up on it within seconds and build
+    another. To be done after the open branches are merged.
 - **Guards.**
   - It picks one guard (Guard + Stable + V2Dir, bandwidth-weighted) when it bootstraps, and re-resolves it against every new consensus: a guard that leaves or loses its flags is replaced.
   - A guard that cannot be reached three times in a row makes the status `NOT READY (guard unreachable ...)`, and the janitor probes it every minute. An unpinned guard unreachable for 10 minutes is replaced: by another guard used since boot that answers (in the order they were taken), else by a new usable one while fewer than three were used (like C tor's three primary guards). The first guard is tried again on a backoff (30 minutes to 4 hours) and taken back once it answers; the streams on the guard left go on, and its link is closed once nothing is left on it. (Before, an unreachable guard was never replaced, and the status kept saying `ready`; until the review of round 2, a client that had used three guards stayed on an unreachable first one, and going back to it reset every stream on the replacement.)
