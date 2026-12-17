@@ -177,7 +177,9 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
    is then counted as free (the credit) until [used] grows by [arena]/32
    past where it was at the first grant (the mark is not moved by later
    grants, so quiet spells cannot add up: it is reset only when [used]
-   falls under 65% of the arena), and it shrinks as the heap grows back
+   falls under 65% of the arena; and there is no credit with less than
+   [arena]/32 of the arena left, where growth could not end it), and it
+   shrinks as the heap grows back
    into the pools; levels are entered and the pacing set on [used] less
    the credit. With no credit (the usual case) everything is as before:
    the credit only ends a level that would otherwise last for good, and
@@ -199,7 +201,8 @@ let check t =
   if t.credit > 0 then begin
     if u > t.credit_until then t.credit <- 0 else t.credit <- min t.credit kept
   end
-  else if t.level <> Normal && now -. t.quiet_since >= quiet && (t.credit_until = 0 || u <= t.credit_until) then begin
+  else if t.level <> Normal && now -. t.quiet_since >= quiet && (t.credit_until = 0 || u <= t.credit_until)
+          && u + (t.arena / 32) <= t.arena then begin
     let until = if t.level = Critical then critical_until else high_until in
     if kept > 0 && float_of_int (u - kept) < until *. float_of_int t.arena then begin
       t.credit <- kept;
