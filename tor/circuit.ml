@@ -376,6 +376,9 @@ let handle t (c : Cell.t) =
 (* Any exception while handling a cell ends this circuit only. *)
 let handler t c = try handle t c with e -> kill t ("bad cell: " ^ Printexc.to_string e)
 
+(* Not registered on its channel yet: its first handshake step does that
+   (step ~first), so that whatever fails from then on kills it and nothing
+   stays registered half built *)
 let make net chan name =
   let t =
     { net; chan; id = Channel.alloc_circ_id chan; layers = [||]; handshake = None; extending = None; control = None;
@@ -383,7 +386,6 @@ let make net chan name =
       ccond = Lwt_condition.create (); sent_digests = Queue.create (); data_sent = 0; early_left = 8;
       next_sid = 1 + Wire.random_int 0xffff; created_at = net.Io.now (); name }
   in
-  Channel.register chan t.id (handler t);
   t
 
 (* A cancel (the caller's deadline) stays a cancel: made a Circuit_closed,
@@ -413,9 +415,15 @@ let finish t f =
   | Error e -> kill t e; Lwt.fail (Circuit_closed e)
 
 (* A handshake step that fails in any way, cancellation included, takes
-   the circuit with it: nothing stays registered half built. *)
-let step t f =
-  Lwt.catch f (fun e ->
+   the circuit with it: nothing stays registered half built. The first
+   step registers the circuit on its channel (a key that makes the
+   handshake raise used to leave it registered, outside any step). *)
+let step ?(first = false) t f =
+  Lwt.catch
+    (fun () ->
+      if first && t.dead = None then Channel.register t.chan t.id (handler t);
+      f ())
+    (fun e ->
       kill t (match e with Circuit_closed r -> r | Lwt.Canceled -> "cancelled" | e -> Printexc.to_string e);
       Lwt.fail e)
 
@@ -424,7 +432,7 @@ let create_fast net chan =
   let t = make net chan (chan.Channel.name ^ "/fast") in
   let x = Crypto.Fast.client () in
   let reply = await_handshake t in
-  step t (fun () ->
+  step ~first:true t (fun () ->
       let* () = Channel.send chan { Cell.circ = t.id; cmd = Cell.create_fast; body = x } in
       let* c = wait_or_die t reply in
       if c.cmd <> Cell.created_fast then (kill t "expected CREATED_FAST"; Lwt.fail (Circuit_closed "handshake"))
@@ -434,10 +442,10 @@ let ntor_hdata ~rsa_id ~ntor_key = Crypto.Ntor.client ~id:rsa_id ~b:ntor_key
 
 let create net chan ~rsa_id ~ntor_key =
   let t = make net chan chan.Channel.name in
-  let st, hdata = ntor_hdata ~rsa_id ~ntor_key in
-  let body = Wire.be16 2 ^ Wire.be16 (String.length hdata) ^ hdata in
   let reply = await_handshake t in
-  step t (fun () ->
+  step ~first:true t (fun () ->
+      let st, hdata = ntor_hdata ~rsa_id ~ntor_key in
+      let body = Wire.be16 2 ^ Wire.be16 (String.length hdata) ^ hdata in
       let* () = Channel.send chan { Cell.circ = t.id; cmd = Cell.create2; body } in
       let* c = wait_or_die t reply in
       if c.cmd <> Cell.created2 then (kill t "expected CREATED2"; Lwt.fail (Circuit_closed "handshake"))

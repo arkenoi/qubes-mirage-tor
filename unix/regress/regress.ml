@@ -5736,6 +5736,20 @@ let queue_tiny_cells () =
   check "queue_tiny_cells" (Queue.length s.data = 500 && counted >= 24_000 && s.queued = counted)
     "500 DATA cells of one byte nobody reads: %d cells held, counted %d bytes (the stream: %d)" (Queue.length s.data) counted s.queued
 
+(* TR15: a circuit was registered on its channel when it was made, before
+   its first handshake step: a key that made the handshake's first step
+   raise left it registered for ever (only steps kill their circuit) *)
+let make_raises () =
+  let flow, _ = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let n0 = Hashtbl.length chan.circs in
+  let try_ f = Lwt_main.run (Lwt.catch (fun () -> Lwt.map (fun _ -> "ok") (f ())) (fun e -> Lwt.return (Printexc.to_string e))) in
+  let r1 = try_ (fun () -> T.Circuit.create Mock.net chan ~rsa_id:(String.make 20 'i') ~ntor_key:"short") in
+  let r2 = try_ (fun () -> T.Circuit.create Mock.net chan ~rsa_id:"short" ~ntor_key:(String.make 32 'k')) in
+  let n = Hashtbl.length chan.circs in
+  check "make_raises" (r1 <> "ok" && r2 <> "ok" && n = n0)
+    "two circuits whose ntor keys are malformed: %s; %s; circuits registered on the channel: %d (before: %d)" r1 r2 n n0
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5781,7 +5795,7 @@ let tests =
     ("dir_sig_spaces", 1., dir_sig_spaces); ("dir_sig_longobj", 1., dir_sig_longobj); ("versions_big", 1., versions_big);
     ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., drip_guard);
     ("late_build", 100., late_build); ("late_onion", 100., late_onion); ("connect_deadline", 100., connect_deadline);
-    ("queue_tiny_cells", 1., queue_tiny_cells);
+    ("queue_tiny_cells", 1., queue_tiny_cells); ("make_raises", 1., make_raises);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
