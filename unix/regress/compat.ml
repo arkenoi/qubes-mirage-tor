@@ -36,3 +36,15 @@ let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) ?(connect 
 
 (* the streams the client counts against max_streams *)
 let n_streams t = T.Client.n_streams t
+
+(* Socks.handshake's result and its exceptions, each as one line, so that a
+   check compares strings (the request record is the code's own). *)
+let show_request (r : Socks.request) =
+  Printf.sprintf "%s auth=%S host=%S port=%d leftover=%S"
+    (match r.command with Socks.Connect -> "CONNECT" | Socks.Resolve -> "RESOLVE" | Socks.Resolve_ptr -> "RESOLVE_PTR")
+    r.auth r.host r.port r.leftover
+
+let show_error = function
+  | Socks.Http_request _ -> "HTTP request: C's 501 page written"
+  | Socks.Error_reply _ -> "error reply written, then a FIN"
+  | e -> "failed: " ^ Printexc.to_string e

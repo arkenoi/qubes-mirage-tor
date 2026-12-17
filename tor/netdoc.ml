@@ -422,6 +422,20 @@ let policy_allows md port = allows md.policy port
    tells an exit that IPv6 is fine) *)
 let policy6_allows md port = allows md.policy6 port
 
+(* the exit allows some port: C tor sends a RESOLVE only to such an exit
+   (connection_ap_can_use_exit: node_exit_policy_rejects_all). A sweep
+   over the ranges, not over the ports: path selection asks this of every
+   relay in the consensus. *)
+let exits_somewhere md =
+  let clip (a, b) = (max a 1, min b 65535) in
+  match md.policy with
+  | `Accept l -> List.exists (fun r -> let a, b = clip r in a <= b) l
+  | `Reject l ->
+      (* is some port in 1-65535 outside every rejected range? *)
+      let rs = List.sort compare (List.filter (fun (a, b) -> a <= b) (List.map clip l)) in
+      let rec gap next = function [] -> next <= 65535 | (a, b) :: rest -> a > next || gap (max next (b + 1)) rest in
+      gap 1 rs
+
 (* Split concatenated microdescriptors: each begins with a line
    "onion-key". A slice is parsed only if its SHA-256 is [wanted] (a digest
    a verified consensus lists, that we asked for): other bytes are hashed,

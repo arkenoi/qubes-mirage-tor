@@ -46,6 +46,7 @@ type relay = {
   mutable begins : int;
   mutable begin_data : (int32 * string) list; (* BEGIN cells: circuit id and body, newest first *)
   mutable ends_from_client : int;
+  mutable end_reasons : (int32 * int * int) list; (* ENDs from the client: circuit, stream, reason byte (-1: none), newest first *)
   mutable data_from_client : int;
   (* what a BEGIN gets: [`Connected], [`End reason] or [`Silent]; [n] counts BEGINs on this circuit *)
   mutable on_begin : circ:int32 -> n:int -> [ `Connected | `End of int | `Silent ];
@@ -62,7 +63,15 @@ type relay = {
   mutable dir_bytes : int; (* bytes of directory replies sent *)
   mutable dir_heads : string list; (* directory requests as sent (head), newest first *)
   mutable error_status : string; (* the status line when [serve] has nothing *)
+  (* what a RESOLVE gets: [`Resolved body] (a RESOLVED cell), [`End reason]
+     or [`Silent]; [name] as the cell carried it, without its NUL *)
+  mutable on_resolve : circ:int32 -> name:string -> [ `Resolved of string | `End of int | `Silent ];
+  mutable resolves : (int32 * string) list; (* RESOLVE cells: circuit id and body, newest first *)
+  mutable resolve_data : int; (* DATA cells of 498 bytes the exit sends on a RESOLVE stream before its RESOLVED *)
 }
+
+(* a RESOLVED record: type, value, TTL *)
+let rr typ v ttl = String.make 1 (Char.chr typ) ^ String.make 1 (Char.chr (String.length v)) ^ v ^ T.Wire.be32 ttl
 
 let send_cell r c = r.to_client (T.Cell.encode ~circid_len:4 c)
 
@@ -168,6 +177,18 @@ let on_cell r (c : T.Cell.t) =
                       Hashtbl.replace r.sent_cells (c.circ, m.stream) 0;
                       send_fill r c.circ ci ~hop m.stream 500
                 end
+                else if m.rcmd = R.resolve then begin
+                  r.resolves <- (c.circ, m.data) :: r.resolves;
+                  let name = match String.index_opt m.data '\000' with Some i -> String.sub m.data 0 i | None -> m.data in
+                  match r.on_resolve ~circ:c.circ ~name with
+                  | `Silent -> ()
+                  | `End reason -> reply r c.circ ci ~hop { R.rcmd = R.end_; stream = m.stream; data = T.Wire.be8 reason }
+                  | `Resolved body ->
+                      for _ = 1 to r.resolve_data do
+                        reply r c.circ ci ~hop { R.rcmd = R.data; stream = m.stream; data = String.make 498 'D' }
+                      done;
+                      reply r c.circ ci ~hop { R.rcmd = R.resolved; stream = m.stream; data = body }
+                end
                 else if m.rcmd = R.begin_dir then begin
                   Hashtbl.replace ci.dirs m.stream (Buffer.create 64);
                   reply r c.circ ci ~hop { R.rcmd = R.connected; stream = m.stream; data = "" }
@@ -186,7 +207,11 @@ let on_cell r (c : T.Cell.t) =
                       end
                 end
                 else if m.rcmd = R.sendme && m.stream <> 0 then send_fill r c.circ ci ~hop m.stream 50
-                else if m.rcmd = R.end_ then r.ends_from_client <- r.ends_from_client + 1))
+                else if m.rcmd = R.end_ then begin
+                  r.ends_from_client <- r.ends_from_client + 1;
+                  (* bound: one entry per END of one test's streams; freed with the mock at exit *)
+                  r.end_reasons <- (c.circ, m.stream, if m.data = "" then -1 else Char.code m.data.[0]) :: r.end_reasons
+                end))
 
 (* the exit ends the last stream it connected *)
 let end_last r =
@@ -205,9 +230,10 @@ let mk_link ?(stall = ref false) () =
   in
   let r =
     { circs = Hashtbl.create 7; to_client = (fun s -> r2c_push (Some s)); creates = 0; destroys = 0; begins = 0; begin_data = [];
-      ends_from_client = 0; data_from_client = 0; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
+      ends_from_client = 0; end_reasons = []; data_from_client = 0; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
       begins_per_circ = Hashtbl.create 7; fill = 0; sent_cells = Hashtbl.create 7; fill_end = false; last_begin = None; serve = (fun ~hop:_ _ -> None); dir_requests = [];
-      trickle = None; error_status = "HTTP/1.0 404 Not found"; not_modified = false; dir_bytes = 0; dir_heads = [] }
+      trickle = None; error_status = "HTTP/1.0 404 Not found"; not_modified = false; dir_bytes = 0; dir_heads = [];
+      on_resolve = (fun ~circ:_ ~name:_ -> `Silent); resolves = []; resolve_data = 0 }
   in
   let buf = ref "" in
   let rec loop () =

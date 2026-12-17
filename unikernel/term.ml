@@ -276,6 +276,12 @@ let acceptable_host host =
               (* mDNS and LAN names, refused as C tor does: they would tell an exit about the local network *)
               Error "local name"
             else if name = "exit" || String.ends_with ~suffix:".exit" name then Error ".exit names are not supported"
+            else if String.ends_with ~suffix:".virtual" name then
+              (* C tor's own virtual names (addressmap.c
+                 address_is_in_virtual_range), never sent to an exit; it
+                 refuses one it has no mapping for, and we map none. With a
+                 trailing dot (dropped above) C would send the name on *)
+              Error "unmapped virtual address"
             else if Tor.Hs.is_onion name then
               (* a v3 onion address goes to its service (Tor.Client.connect),
                  never to an exit; anything else ending in .onion is refused *)
@@ -469,6 +475,7 @@ let syn_burst = 100.
 let client_share = Tor.Client.client_share
 let socks_timeout = 10. (* the whole SOCKS handshake; an honest client needs milliseconds *)
 let reply_timeout = 10. (* a SOCKS reply, and a graceful close after a refusal *)
+let resolve_timeout = 120. (* a RESOLVE's answer: C tor's SocksTimeout *)
 
 (* What remains of a stream once it is over (the exit's END, or the
    client's EOF: Tor has no half-close) may take this long without any
@@ -767,6 +774,80 @@ let splice ?(leftover = "") ctx flow s =
       (* the stream's slot is free only now that nothing waits in it *)
       Tor.Circuit.finish s)
 
+(* At most [n] bytes of a client-chosen string, for a debug line (%S
+   escapes it) *)
+let clip ?(n = 64) s = if String.length s > n then String.sub s 0 n ^ "..." else s
+
+(* The answer to a RESOLVE or RESOLVE_PTR, as C tor's client gives it
+   (connection_ap_handshake_rewrite and _rewrite_and_attach, then the exit's
+   RESOLVED): Ok reply, or Error why for [Socks.resolve_failed]. Answered
+   here without Tor: an IP literal (itself, internal ones too), a ".onion"
+   name (a virtual address: C hands out one from its IPv6 range, we the
+   client's own IPv4 one from the map the DNS responder uses, which a SOCKS
+   CONNECT maps back), and every refusal. Everything else goes to an exit
+   in RELAY_RESOLVE on a circuit of the CONNECT key the same request would
+   have (the port's isolation, with DST.PORT and the address as sent),
+   holding a stream slot, within [resolve_timeout]. *)
+let resolve_answer ctx ~cli_ip ~listener (req : Socks.request) =
+  let refuse why = Lwt.return (Error why) in
+  let lookup ~key_host name =
+    match Lwt.state ctx.tor with
+    | Lwt.Sleep | Lwt.Fail _ -> refuse "Tor is not ready yet"
+    | Lwt.Return tor ->
+        let client = client_id ctx cli_ip in
+        Lwt.catch
+          (fun () ->
+            let* r =
+              with_deadline ctx resolve_timeout
+                (Tor.Client.lookup tor ~owner:client ~deadline:resolve_timeout
+                   ~keepalive:(listener.Socks.keep_alive && Socks.has_credentials req.auth)
+                   ~isolation:(Socks.isolation listener ~client ~auth:req.auth ~host:key_host ~dport:req.port)
+                   name)
+            in
+            Lwt.return
+              (Socks.resolved_reply ~ptr:(req.command = Socks.Resolve_ptr) ~prefer_ipv6:listener.Socks.prefer_ipv6 r))
+          (fun e -> refuse (match e with Deadline -> "no answer in time" | e -> Printexc.to_string e))
+  in
+  match req.command with
+  | Socks.Connect -> refuse "not a resolve"
+  | Socks.Resolve_ptr -> (
+      match Socks.addr_parse req.host with
+      | None -> refuse "not an IP address"
+      | Some ip when Socks.dns_internal ip -> refuse "reverse lookup of an internal address"
+      | Some ip -> lookup ~key_host:(String.lowercase_ascii req.host) (Socks.ptr_name ip))
+  | Socks.Resolve -> (
+      let name = String.lowercase_ascii req.host in
+      let literal = Socks.addr_parse name in
+      if String.ends_with ~suffix:".exit" name then refuse ".exit names are not supported"
+      else if literal = None && String.ends_with ~suffix:".onion" name then
+        (* AutomapHostsOnResolve with the default AutomapHostsSuffixes:
+           mapped before the name is checked, as C does *)
+        match Option.bind (clean_name name) (fun n -> Automap.map ctx.automap ~client:cli_ip n) with
+        | Some ip -> Lwt.return (Ok (Socks.resolved_ipv4 ip))
+        | None -> refuse "no virtual address for this name now"
+      else
+        let target =
+          match literal with
+          | Some (Ipaddr.V4 ip) when Ipaddr.V4.Prefix.mem ip Automap.prefix -> (
+              (* the client's own virtual address stands for its name *)
+              match Automap.lookup ctx.automap ~client:cli_ip ip with
+              | Some n -> Ok (`Name n)
+              | None -> Error "unmapped virtual address")
+          | Some (Ipaddr.V6 ip) when Ipaddr.V6.Prefix.mem ip (Ipaddr.V6.Prefix.of_string_exn "fe80::/10") ->
+              (* C tor's IPv6 virtual range: nothing is mapped there *)
+              Error "unmapped virtual address"
+          | Some ip -> Ok (`Ip ip)
+          | None -> Ok (`Name name)
+        in
+        match target with
+        | Error why -> refuse why
+        | Ok (`Ip ip) -> Lwt.return (Ok (Socks.resolved_ip ip))
+        | Ok (`Name n) -> (
+            match acceptable_host n with
+            | Error why -> refuse why
+            | Ok host when Tor.Hs.is_onion host -> refuse "onion names are not resolved"
+            | Ok host -> lookup ~key_host:host host))
+
 let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener Socks.port)) ctx flow ~cli_ip =
   let read () =
     let* r = TT.read flow in
@@ -776,11 +857,14 @@ let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener 
     let* r = TT.write flow (Cstruct.of_string s) in
     match r with Ok () -> Lwt.return_unit | Error _ -> Lwt.fail_with "socks: client gone"
   in
-  (* the failure reply and a graceful close, each bounded; then a reset *)
+  (* a reply and a graceful close, each bounded; then a reset *)
+  let reply_and_close s =
+    let* () = Lwt.catch (fun () -> with_deadline ctx reply_timeout (write s)) (fun _ -> Lwt.return_unit) in
+    close_within ctx reply_timeout flow
+  in
   let refuse host port why =
     note ctx (fun f -> f "socks %a -> %S:%d refused: %s" Ipaddr.V4.pp cli_ip host port why);
-    let* () = Lwt.catch (fun () -> with_deadline ctx reply_timeout (write Socks.reply_fail)) (fun _ -> Lwt.return_unit) in
-    close_within ctx reply_timeout flow
+    reply_and_close Socks.reply_fail
   in
   let* hs =
     Lwt.catch
@@ -793,11 +877,28 @@ let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener 
          then a FIN (a reset would discard it) *)
       note ctx (fun f -> f "socks %a: SOCKS version %d not recognized (this port is not an HTTP proxy): sent C tor's 501 reply" Ipaddr.V4.pp cli_ip octet);
       close_within ctx reply_timeout flow
+  | Error (Socks.Error_reply why) ->
+      (* C tor's error reply (05 01, 05 07, 05 08, 05 FF) has been written:
+         it goes out, then a FIN *)
+      note ctx (fun f -> f "socks %a: %s" Ipaddr.V4.pp cli_ip why);
+      close_within ctx reply_timeout flow
   | Error e ->
       note ctx (fun f -> f "socks %a: %s" Ipaddr.V4.pp cli_ip (match e with Deadline -> "handshake timed out" | e -> Printexc.to_string e));
       TT.abort flow;
       Lwt.return_unit
-  | Ok (auth, host, port, leftover) -> (
+  | Ok ({ Socks.command = Socks.Resolve | Socks.Resolve_ptr; _ } as req) ->
+      on_handshake ();
+      (* the answer, then a FIN, as C tor (connection_mark_unattached_ap);
+         no host names at Info: what a qube looks up is its own business *)
+      let* r = resolve_answer ctx ~cli_ip ~listener req in
+      let what = if req.command = Socks.Resolve then "RESOLVE" else "RESOLVE_PTR" in
+      (match r with
+       | Ok _ -> Log.debug (fun f -> f "socks %a: %s %S answered" Ipaddr.V4.pp cli_ip what (clip req.host))
+       | Error why ->
+           Log.debug (fun f -> f "socks %a: %s %S failed: %s" Ipaddr.V4.pp cli_ip what (clip req.host) why);
+           note ctx (fun f -> f "socks %a: %s failed: %s" Ipaddr.V4.pp cli_ip what why));
+      reply_and_close (match r with Ok reply -> reply | Error _ -> Socks.resolve_failed)
+  | Ok { Socks.auth; host; port; leftover; _ } -> (
       on_handshake ();
       let host =
         (* allow SOCKS clients to use their own virtual addresses too *)

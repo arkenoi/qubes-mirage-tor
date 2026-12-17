@@ -6,15 +6,19 @@
    would check it (IPv4 header and TCP checksums).
 
      termtest          offline tests: DNS automap, TCP termination, unknown
-                       virtual address, an HTTP request on the SOCKS port
-     termtest live     also: transparent HTTP and TLS, and SOCKS5 on gw:9050,
-                       through the live Tor network
-     termtest bridge PORT [N]
+                       virtual address, an HTTP request on the SOCKS port,
+                       SOCKS RESOLVE / RESOLVE_PTR and error replies
+     termtest live     also: transparent HTTP and TLS, SOCKS5 on gw:9050
+                       (CONNECT, RESOLVE, RESOLVE_PTR), through the live Tor
+                       network
+     termtest bridge PORT [N] [live]
                        no tests: 127.0.0.1:PORT on this host relayed to
-                       gw:9050 (Tor never ready), for N connections (default
-                       1), so a real client can be pointed at the SOCKS code,
-                       e.g. Whonix uwt's probe:
-                       curl --disable --noproxy '*' http://127.0.0.1:PORT/ *)
+                       gw:9050, for N connections (default 1, served at the
+                       same time), so a real client can be pointed at the
+                       SOCKS code, e.g. Whonix uwt's probe:
+                       curl --disable --noproxy '*' http://127.0.0.1:PORT/
+                       Tor is never ready, unless "live": then the live Tor
+                       network, once bootstrapped ("bridge: ready"). *)
 
 open Lwt.Syntax
 
@@ -237,20 +241,108 @@ let test_socks_http () =
   pass "HTTP GET to gw:9050: C tor's 501 page and its NUL (730 bytes), then a FIN";
   Lwt.return_unit
 
+(* SOCKS RESOLVE (F0) and RESOLVE_PTR (F1) as torsocks sends them, and
+   BIND / UDP ASSOCIATE, with Tor not ready: what C tor answers without an
+   exit (an IP literal: itself; an onion name: a virtual address, here the
+   client's own IPv4 one; BIND and UDP ASSOCIATE: 05 07) and its failure
+   reply (05 04, ATYP 0) for what needs one; each whole, then a FIN. *)
+let socks_req ?(port = 42) cmd atyp addr =
+  let a = match atyp with 3 -> String.make 1 (Char.chr (String.length addr)) ^ addr | _ -> addr in
+  Printf.sprintf "\005%c\000%c%s%c%c" (Char.chr cmd) (Char.chr atyp) a (Char.chr (port lsr 8)) (Char.chr (port land 255))
+
+let v4b a = Ipaddr.V4.to_octets (Ipaddr.V4.of_string_exn a)
+let v6b a = Ipaddr.V6.to_octets (Ipaddr.V6.of_string_exn a)
+let unreachable = "\005\004\000\000\000\000\000\000\000\000"
+
+(* method (no auth, or torsocks' user/pass), request; everything the
+   server sends until its FIN (or reset), and whether it was a FIN *)
+let socks_exchange ?auth c req =
+  let* f = connect c gw Socks.port in
+  let* () =
+    match auth with
+    | None ->
+        let* () = send f "\005\001\000" in
+        let* m = recv ~n:2 f in
+        if m <> "\005\000" then fail "socks: method reply %S" m;
+        Lwt.return_unit
+    | Some (u, p) ->
+        let* () = send f "\005\001\002" in
+        let* m = recv ~n:2 f in
+        if m <> "\005\002" then fail "socks: method reply %S" m;
+        let* () = send f (Printf.sprintf "\001%c%s%c%s" (Char.chr (String.length u)) u (Char.chr (String.length p)) p) in
+        let* a = recv ~n:2 f in
+        if a <> "\001\000" then fail "socks: auth reply %S" a;
+        Lwt.return_unit
+  in
+  let* () = send f req in
+  let* r = recv f in
+  let finned = Lwt.is_sleeping (Term.TT.gone f) in
+  let* () = Term.TT.close f in
+  Lwt.return (r, finned)
+
+let test_socks_resolve () =
+  let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
+  let* c = pair ~on_flow:(Term.on_flow ctx) in
+  let expect what req want =
+    let* r, finned = timeout 10. (socks_exchange c req) in
+    if r <> want then fail "%s: %S back, not %S" what r want;
+    if not finned then fail "%s: the reply, then a reset instead of a FIN" what;
+    Lwt.return_unit
+  in
+  let* () = expect "RESOLVE 127.0.0.1" (socks_req 0xF0 3 "127.0.0.1") ("\005\000\000\001\127\000\000\001\000\000") in
+  let* () = expect "RESOLVE of an IPv6 literal" (socks_req 0xF0 4 (v6b "2001:db8::7")) ("\005\000\000\004" ^ v6b "2001:db8::7" ^ "\000\000") in
+  let onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion" in
+  let* r, finned = timeout 10. (socks_exchange c (socks_req 0xF0 3 onion)) in
+  (if String.length r <> 10 || String.sub r 0 4 <> "\005\000\000\001" || String.sub r 8 2 <> "\000\000" || not finned then
+     fail "RESOLVE of an onion name: %S (FIN %b)" r finned);
+  let oip = Ipaddr.V4.of_octets_exn (String.sub r 4 4) in
+  if Term.Automap.lookup ctx.automap ~client:cli_ip oip <> Some onion then fail "RESOLVE of an onion name: %s is not its address" (pp_ip oip);
+  let* () = expect "RESOLVE with Tor not ready" (socks_req 0xF0 3 "www.torproject.org") unreachable in
+  let* () = expect "RESOLVE_PTR with Tor not ready" (socks_req 0xF1 1 (v4b "1.1.1.1")) unreachable in
+  let* () = expect "RESOLVE_PTR of a private address" (socks_req 0xF1 1 (v4b "192.168.1.1")) unreachable in
+  let* () = expect "RESOLVE of a .exit name" (socks_req 0xF0 3 "x.exit") unreachable in
+  let c_error code = Printf.sprintf "\005%c\000\001\000\000\000\000\000\000" (Char.chr code) in
+  let* () = expect "BIND" (socks_req 2 1 (v4b "1.2.3.4")) (c_error 7) in
+  let* () = expect "UDP ASSOCIATE" (socks_req 3 1 (v4b "0.0.0.0") ~port:0) (c_error 7) in
+  let* () = expect "RESOLVE_PTR of a name" (socks_req 0xF1 3 "example.com") (c_error 8) in
+  let* () = expect "RESOLVE of a malformed name" (socks_req 0xF0 3 "has space.example") (c_error 1) in
+  pass (Printf.sprintf "SOCKS RESOLVE/RESOLVE_PTR without an exit (literals, onion -> %s, C's 05 04 failure), BIND/UDP ASSOCIATE 05 07, 05 08, 05 01: each whole, then a FIN" (pp_ip oip));
+  Lwt.return_unit
+
 (* ---- a host socket in front of the SOCKS port ---- *)
 
-(* termtest bridge PORT [N]: each connection to 127.0.0.1:PORT is relayed
-   to gw:9050 of a terminating stack, as a Whonix workstation's
+(* termtest bridge PORT [N] [live]: each connection to 127.0.0.1:PORT is
+   relayed to gw:9050 of a terminating stack, as a Whonix workstation's
    127.0.0.1:9050 is forwarded to its gateway's. The server's FIN becomes
-   a FIN to the host client, its reset a reset. *)
-let bridge port n =
-  let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
+   a FIN to the host client, its reset a reset. Connections are served at
+   the same time (torsocks resolves on one while a client holds another). *)
+let bridge ?(live = false) port n =
+  let* tor =
+    if live then begin
+      (* the SOCKS code refuses until Tor is ready, so wait for that; and
+         log its lines (no host names at Info) *)
+      Logs.set_level (Some Logs.Info);
+      let* t = Hostnet.client () in
+      let rec ready n =
+        match Tor.Client.ready t with
+        | Ok () -> Lwt.return_unit
+        | Error why when n > 0 -> Printf.printf "bridge: Tor not ready yet: %s\n%!" why; let* () = Lwt_unix.sleep 2. in ready (n - 1)
+        | Error why -> fail "Tor not ready: %s" why
+      in
+      let* () = ready 150 in
+      Lwt.return (Lwt.return t)
+    end
+    else Lwt.return (fst (Lwt.wait ()))
+  in
+  let ctx = Term.make_ctx ~gw ~tor ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
   let* c = pair ~on_flow:(Term.on_flow ctx) in
   let sock = Lwt_unix.socket Lwt_unix.PF_INET Lwt_unix.SOCK_STREAM 0 in
   Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
   let* () = Lwt_unix.bind sock (Lwt_unix.ADDR_INET (Unix.inet_addr_loopback, port)) in
   Lwt_unix.listen sock 8;
-  Printf.printf "bridge: 127.0.0.1:%d -> %s:%d, %d connection(s)\n%!" port (pp_ip gw) Socks.port n;
+  Printf.printf "bridge: 127.0.0.1:%d -> %s:%d, %d connection(s), %s\n%!" port (pp_ip gw) Socks.port n
+    (if live then "the live Tor network" else "Tor never ready");
+  print_endline "bridge: ready";
   let relay i fd =
     let* f = connect c gw Socks.port in
     let buf = Bytes.create 4096 in
@@ -275,24 +367,28 @@ let bridge port n =
     let upper = up () in
     let* total, how = Lwt.catch (fun () -> down 0) (fun e -> Lwt.return (0, Printexc.to_string e)) in
     Printf.printf "bridge: connection %d: %d bytes from the SOCKS port, then %s\n%!" i total how;
+    (* the host client may be gone already (torsocks closes as soon as it
+       has read what it wants): nothing here may end the bridge *)
     let* () =
-      if how = "FIN" then begin
-        Lwt_unix.shutdown fd Unix.SHUTDOWN_SEND;
-        (* the host client closes once it has read to the end *)
-        Lwt.pick [ upper; Lwt_unix.sleep 5. ]
-      end
-      else (Lwt_unix.setsockopt_optint fd Unix.SO_LINGER (Some 0); Lwt.return_unit)
+      Lwt.catch
+        (fun () ->
+          if how = "FIN" then begin
+            Lwt_unix.shutdown fd Unix.SHUTDOWN_SEND;
+            (* the host client closes once it has read to the end *)
+            Lwt.pick [ upper; Lwt_unix.sleep 5. ]
+          end
+          else (Lwt_unix.setsockopt_optint fd Unix.SO_LINGER (Some 0); Lwt.return_unit))
+        (fun _ -> Lwt.return_unit)
     in
-    Lwt_unix.close fd
+    Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return_unit)
   in
-  let rec serve i =
-    if i > n then Lwt.return_unit
+  let rec serve i running =
+    if i > n then Lwt.join running
     else
       let* fd, _ = Lwt_unix.accept sock in
-      let* () = relay i fd in
-      serve (i + 1)
+      serve (i + 1) (relay i fd :: running)
   in
-  let* () = serve 1 in
+  let* () = serve 1 [] in
   Lwt_unix.close sock
 
 (* The host gate, the automap and the SOCKS key, without Tor. *)
@@ -305,11 +401,14 @@ let test_hosts () =
       "has space.example"; String.make 254 'a';
       (* the recheck's RT6: mDNS/LAN names, .exit, local-use NAT64, SIIT, Teredo *)
       "printer.local"; "local"; "foo.exit"; "localhost.localdomain"; "[64:ff9b:1::7f00:1]"; "[::ffff:0:127.0.0.1]";
-      "[2001:0:7f00:1::]" ]
+      "[2001:0:7f00:1::]";
+      (* C tor's virtual names (addressmap.c address_is_in_virtual_range): none is mapped *)
+      "x.virtual"; "Mail.Example.VIRTUAL." ]
   in
   List.iter (fun h -> if Result.is_ok (Term.acceptable_host h) then fail "host %S was accepted" h) refused;
   let accepted =
-    [ ("Example.COM.", "example.com"); ("8.8.8.8", "8.8.8.8"); ("[2001:4860:4860::8888]", "[2001:4860:4860::8888]"); ("a_b-c.example", "a_b-c.example");
+    [ ("Example.COM.", "example.com"); ("8.8.8.8", "8.8.8.8"); ("virtual", "virtual") (* not ".virtual": C sends it on *);
+      ("virtual.example", "virtual.example"); ("[2001:4860:4860::8888]", "[2001:4860:4860::8888]"); ("a_b-c.example", "a_b-c.example");
       ("www.DuckDuckGoGG42XJOC72X3SJASOWOARFBGCMVFIMAFTT6TWAGSWZCZAD.onion", "www.duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion") ]
   in
   List.iter (fun (h, want) -> if Term.acceptable_host h <> Ok want then fail "host %S not accepted as %S" h want) accepted;
@@ -344,8 +443,8 @@ let test_hosts () =
     in
     let fed = ref false in
     let read () = if !fed then Lwt.return_none else (fed := true; Lwt.return_some (Cstruct.of_string bytes)) in
-    let* auth, _, _, _ = Socks.handshake ~read ~write:(fun _ -> Lwt.return_unit) in
-    Lwt.return auth
+    let* r = Socks.handshake ~read ~write:(fun _ -> Lwt.return_unit) in
+    Lwt.return r.Socks.auth
   in
   let* k1 = key "a:b" "c" in
   let* k2 = key "a" "b:c" in
@@ -425,6 +524,44 @@ let test_live () =
   let* r = timeout 120. (socks_get c "example.com" 80) in
   if not (contains r "200 OK" && contains r "Example Domain") then fail "SOCKS: %S" (String.sub r 0 (min 200 (String.length r)));
   pass "SOCKS5 on gw:9050 (user/pass auth, domain CONNECT)";
+  (* torsocks: RESOLVE with its IsolatePID credentials, then CONNECT to the
+     address it got (TLS by name); RESOLVE_PTR *)
+  let auth = ("torsocks-4242:1734430000", "0") in
+  let* r, finned = timeout 120. (socks_exchange ~auth c (socks_req 0xF0 3 "check.torproject.org")) in
+  if not (String.length r = 10 && String.sub r 0 4 = "\005\000\000\001" && String.sub r 8 2 = "\000\000" && finned) then
+    fail "SOCKS RESOLVE check.torproject.org: %S (FIN %b)" r finned;
+  let ip = Ipaddr.V4.of_octets_exn (String.sub r 4 4) in
+  if Term.internal_ip4 ip then fail "SOCKS RESOLVE: internal address %s" (pp_ip ip);
+  let* f = connect c gw Socks.port in
+  let u, p = auth in
+  let* () = send f "\005\001\002" in
+  let* _ = recv ~n:2 f in
+  let* () = send f (Printf.sprintf "\001%c%s%c%s" (Char.chr (String.length u)) u (Char.chr (String.length p)) p) in
+  let* _ = recv ~n:2 f in
+  let* () = send f (socks_req ~port:443 1 1 (Ipaddr.V4.to_octets ip)) in
+  let* rep = timeout 120. (recv ~n:10 f) in
+  if String.sub rep 0 2 <> "\005\000" then fail "SOCKS CONNECT %s:443: %S" (pp_ip ip) rep;
+  let* body =
+    let* tr = Tls_tt.client_of_flow Hostnet.tls_config ~host:(Domain_name.host_exn (Domain_name.of_string_exn "check.torproject.org")) f in
+    match tr with
+    | Error e -> fail "tls: %s" (Fmt.str "%a" Tls_tt.pp_write_error e)
+    | Ok t ->
+        let* _ = Tls_tt.write t (Cstruct.of_string "GET /api/ip HTTP/1.0\r\nHost: check.torproject.org\r\n\r\n") in
+        let b = Buffer.create 1024 in
+        let rec go () = let* r = Tls_tt.read t in match r with Ok (`Data d) -> Buffer.add_string b (Cstruct.to_string d); go () | _ -> Lwt.return (Buffer.contents b) in
+        let* r = timeout 120. (go ()) in
+        let* () = Tls_tt.close t in
+        Lwt.return r
+  in
+  if not (contains body "\"IsTor\":true") then fail "SOCKS RESOLVE + CONNECT: %S" body;
+  pass (Printf.sprintf "SOCKS RESOLVE check.torproject.org -> %s (then a FIN), CONNECT %s:443 with the same torsocks credentials: IsTor:true" (pp_ip ip) (pp_ip ip));
+  let* r, finned = timeout 120. (socks_exchange ~auth c (socks_req 0xF0 3 "www.torproject.org")) in
+  if not (String.length r = 10 && String.sub r 0 4 = "\005\000\000\001" && finned) then fail "SOCKS RESOLVE www.torproject.org: %S (FIN %b)" r finned;
+  pass (Printf.sprintf "SOCKS RESOLVE www.torproject.org -> %s, then a FIN" (pp_ip (Ipaddr.V4.of_octets_exn (String.sub r 4 4))));
+  let* r, finned = timeout 120. (socks_exchange ~auth c (socks_req 0xF1 1 (v4b "1.1.1.1"))) in
+  let n = if String.length r >= 5 then Char.code r.[4] else 0 in
+  if not (String.length r = 7 + n && n > 0 && String.sub r 0 4 = "\005\000\000\003" && finned) then fail "SOCKS RESOLVE_PTR 1.1.1.1: %S (FIN %b)" r finned;
+  pass (Printf.sprintf "SOCKS RESOLVE_PTR 1.1.1.1 -> %S, then a FIN" (String.sub r 5 n));
   (* onion services: through the DNS mapping and through SOCKS; a second
      SOCKS connection with the same credentials reuses the joined circuit *)
   let onion = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion" in
@@ -468,13 +605,15 @@ let () =
   let main =
     match Array.to_list Sys.argv with
     | _ :: "bridge" :: port :: rest ->
-        bridge (int_of_string port) (match rest with n :: _ -> int_of_string n | [] -> 1)
+        bridge ~live:(List.mem "live" rest) (int_of_string port)
+          (match List.filter (( <> ) "live") rest with n :: _ -> int_of_string n | [] -> 1)
     | _ ->
         let* () = test_dns () in
         let* () = test_dns_packet () in
         let* () = test_termination () in
         let* () = test_unknown_virtual () in
         let* () = test_socks_http () in
+        let* () = test_socks_resolve () in
         let* () = test_hosts () in
         if live then test_live () else Lwt.return_unit
   in

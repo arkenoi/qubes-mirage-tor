@@ -864,6 +864,11 @@ let handshake_on ?(chunk = max_int) input =
   let r = Lwt_main.run (Lwt.catch (fun () -> Lwt.map Result.ok (Socks.handshake ~read ~write)) (fun e -> Lwt.return (Error e))) in
   (Buffer.contents written, r)
 
+(* the same, the outcome as one line (Compat) *)
+let shown ?chunk input =
+  let w, r = handshake_on ?chunk input in
+  (w, match r with Ok r -> Ok (Compat.show_request r) | Error e -> Error (Compat.show_error e))
+
 let socks_http () =
   let http =
     [ "GET / HTTP/1.1\r\nHost: 127.0.0.1:9050\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n";
@@ -882,11 +887,11 @@ let socks_http () =
       "other first octets: nothing written", List.for_all silent [ "XYZ / HTTP/1.1\r\n\r\n"; "get / HTTP/1.1\r\n\r\n"; "\022\003\001\002\000" ];
       "one byte, then EOF: nothing written (C decides on two)", silent "G";
       "SOCKS5, no auth: as before",
-        handshake_on ("\005\001\000" ^ req ^ "data") = ("\005\000", Ok ("", "example.com", 443, "data"));
+        shown ("\005\001\000" ^ req ^ "data") = ("\005\000", Ok "CONNECT auth=\"\" host=\"example.com\" port=443 leftover=\"data\"");
       "SOCKS5, user/pass: as before",
-        handshake_on ("\005\001\002" ^ "\001\001u\001p" ^ req) = ("\005\002\001\000", Ok (":1:u:1:p", "example.com", 443, ""));
+        shown ("\005\001\002" ^ "\001\001u\001p" ^ req) = ("\005\002\001\000", Ok "CONNECT auth=\":1:u:1:p\" host=\"example.com\" port=443 leftover=\"\"");
       "SOCKS5 byte by byte: as before",
-        handshake_on ~chunk:1 ("\005\001\000" ^ req) = ("\005\000", Ok ("", "example.com", 443, "")) ]
+        shown ~chunk:1 ("\005\001\000" ^ req) = ("\005\000", Ok "CONNECT auth=\"\" host=\"example.com\" port=443 leftover=\"\"") ]
   in
   let bad = List.filter (fun (_, ok) -> not ok) rules in
   let w, _ = handshake_on (List.hd http) in
@@ -938,6 +943,473 @@ let socks_http_flow () =
     (data = c_tor_501 && fin_at = String.length c_tor_501 && (not reset) && flows = 0 && conns = 0 && (not x_data) && x_reset)
     "HTTP GET to gw:9050: %d bytes back (C's page and NUL: %b), FIN at offset %d, reset %b; the client closes too: %d flows, %d connections left; 'X' first: data %b, reset %b"
     (String.length data) (data = c_tor_501) fin_at reset flows conns x_data x_reset
+
+(* ---------- SOCKS RESOLVE and RESOLVE_PTR, and the FIN after an error
+   reply (2026-12-17) ----------
+
+   C tor answers Tor's SOCKS extensions RESOLVE (F0) and RESOLVE_PTR (F1)
+   (torsocks resolves every host name with them), and closes the
+   connection after any SOCKS error reply with a flushed FIN
+   (connection_mark_unattached_ap -> connection_mark_and_flush). The bytes
+   below are C's: proto_socks.c for the handshake, connection_edge.c's
+   connection_ap_handshake_socks_resolved for the answers. *)
+
+let v4_reply a = "\005\000\000\001" ^ Ipaddr.V4.to_octets (Ipaddr.V4.of_string_exn a) ^ "\000\000"
+let v6_reply a = "\005\000\000\004" ^ Ipaddr.V6.to_octets (Ipaddr.V6.of_string_exn a) ^ "\000\000"
+let name_reply n = Printf.sprintf "\005\000\000\003%c%s\000\000" (Char.chr (String.length n)) n
+let unreachable = "\005\004\000\000\000\000\000\000\000\000" (* ATYP 0 too *)
+let c_socks_timeout = 120. (* C tor's SocksTimeout *)
+let c_error code = Printf.sprintf "\005%c\000\001\000\000\000\000\000\000" (Char.chr code)
+
+(* a SOCKS5 request: command, address (ATYP and bytes), port *)
+let socks_req ?(port = 42) cmd atyp addr =
+  let a = match atyp with 3 -> String.make 1 (Char.chr (String.length addr)) ^ addr | _ -> addr in
+  Printf.sprintf "\005%c\000%c%s%c%c" (Char.chr cmd) (Char.chr atyp) a (Char.chr (port lsr 8)) (Char.chr (port land 255))
+
+let v4b a = Ipaddr.V4.to_octets (Ipaddr.V4.of_string_exn a)
+let v6b a = Ipaddr.V6.to_octets (Ipaddr.V6.of_string_exn a)
+
+(* IP literals as C tor's lib/net/inaddr.c reads them (tor_inet_pton,
+   tor_inet_aton) and lib/net/address.c's tor_addr_parse. The expected
+   values are C's own unit tests, src/test/test_addr.c at tor 7102877
+   (test_addr_ip6_helpers: test_pton6_same, test_ntop6_reduces,
+   test_pton6_bad; test_addr_octal; test_addr_parse), except the rows
+   marked "traced", worked out by hand from inaddr.c. *)
+
+(* an address written out in full, 8 groups of 4 hex digits: the
+   reference the parser's answer is compared with *)
+let full_v6 s =
+  match List.map (fun g -> int_of_string ("0x" ^ g)) (String.split_on_char ':' s) with
+  | [ a; b; c; d; e; f; g; h ] -> Ipaddr.V6.make a b c d e f g h
+  | _ -> invalid_arg "full_v6"
+
+let pton6_same =
+  [ ("0102:0304:0506:0708:090A:0B0C:0D0E:0F10", "0102:0304:0506:0708:090A:0B0C:0D0E:0F10");
+    ("0102:0304:0506:0708:090A:0B0C:13.14.15.16", "0102:0304:0506:0708:090A:0B0C:0D0E:0F10");
+    ("1:99:BEEF:0:0123:FFFF:1:1", "0001:0099:BEEF:0000:0123:FFFF:0001:0001");
+    ("::9:c0a8:1:1", "0000:0000:0000:0000:0009:C0A8:0001:0001");
+    ("::9:c0a8:0.1.0.1", "0000:0000:0000:0000:0009:C0A8:0001:0001");
+    ("fe80::202:1111:1:1", "fe80:0000:0000:0000:0202:1111:0001:0001");
+    ("1000:1:0:7::", "1000:0001:0000:0007:0000:0000:0000:0000");
+    ("0:0:0:0:0:0:0:0", "0000:0000:0000:0000:0000:0000:0000:0000"); ("::", "0000:0000:0000:0000:0000:0000:0000:0000");
+    ("1:99:beef:6:123:ffff:1:1", "0001:0099:BEEF:0006:0123:FFFF:0001:0001");
+    ("0:0:0:0:0:ffff:c0a8:0101", "0000:0000:0000:0000:0000:ffff:c0a8:0101");
+    ("::ffff:192.168.1.1", "0000:0000:0000:0000:0000:ffff:c0a8:0101");
+    ("::192.168.1.1", "0000:0000:0000:0000:0000:0000:c0a8:0101");
+    ("002:0:0000:0:3::4", "0002:0000:0000:0000:0003:0000:0000:0004"); ("2::3:0:0:4", "0002:0000:0000:0000:0003:0000:0000:0004");
+    ("0:0::1:0:3", "0000:0000:0000:0000:0000:0001:0000:0003"); ("::1:0:3", "0000:0000:0000:0000:0000:0001:0000:0003");
+    ("008:0::0", "0008:0000:0000:0000:0000:0000:0000:0000"); ("8::", "0008:0000:0000:0000:0000:0000:0000:0000");
+    ("0:0:0:0:0:ffff::1", "0000:0000:0000:0000:0000:ffff:0000:0001"); ("::ffff:0.0.0.1", "0000:0000:0000:0000:0000:ffff:0000:0001");
+    ("abcd:0:0:0:0:0:7f00::", "abcd:0000:0000:0000:0000:0000:7f00:0000"); ("abcd::7f00:0", "abcd:0000:0000:0000:0000:0000:7f00:0000");
+    ("2001::1234", "2001:0000:0000:0000:0000:0000:0000:1234"); ("::ffff:192.168.1.2", "0000:0000:0000:0000:0000:ffff:c0a8:0102");
+    ("11:22:33:44:55:66:1.2.3.4", "0011:0022:0033:0044:0055:0066:0102:0304");
+    ("11:22::33:44:1.2.3.4", "0011:0022:0000:0000:0033:0044:0102:0304");
+    ("123:45:6789::5005:11", "0123:0045:6789:0000:0000:0000:5005:0011"); ("2000::1337", "2000:0000:0000:0000:0000:0000:0000:1337");
+    ("11:22::88:99", "0011:0022:0000:0000:0000:0000:0088:0099") ]
+
+let pton6_bad =
+  [ "foobar."; "-1::"; "00001::"; "10000::"; "::10000"; "55555::"; "9:-60::"; "9:+60::"; "9|60::"; "0x60::"; "::0x60";
+    "9:0x60::"; "1:2:33333:4:0002:3::"; "1:2:3333:4:fish:3::"; "1:2:3:4:5:6:7:8:9"; "1:2:3:4:5:6:7";
+    "1:2:3:4:5:6:1.2.3.4.5"; "1:2:3:4:5:6:1.2.3"; "::1.2.3"; "::1.2.3.4.5"; "::ffff:0xff.0.0.0"; "::ffff:ff.0.0.0";
+    "::ffff:256.0.0.0"; "::ffff:-1.0.0.0"; "99"; ""; "."; ":"; "1::2::3:4"; "a:::b:c"; ":::a:b:c"; "a:b:c:::"; "1.2.3.4";
+    ":1.2.3.4"; ".2.3.4"; "0xfoo"; "0x88"; "0xyxxy"; "0XFOO"; "0X88"; "0XYXXY"; "0x"; "0X"; "2000::1a00::1000:fc098" ]
+
+(* traced: the review's spellings and the edges of each rule in inaddr.c *)
+let traced_v6_same =
+  [ ("::ffff:01.2.3.4", "0000:0000:0000:0000:0000:ffff:0102:0304"); ("::ffff:1.2.3.004", "0000:0000:0000:0000:0000:ffff:0102:0304");
+    ("::ffff:001.002.003.004", "0000:0000:0000:0000:0000:ffff:0102:0304");
+    ("1::", "0001:0000:0000:0000:0000:0000:0000:0000"); ("1:2:3:4:5:6:7::", "0001:0002:0003:0004:0005:0006:0007:0000");
+    ("::1:2:3:4:5:6:7", "0000:0001:0002:0003:0004:0005:0006:0007"); ("1:2:3:4:5::1.2.3.4", "0001:0002:0003:0004:0005:0000:0102:0304");
+    ("FFFF::Ab:cD", "ffff:0000:0000:0000:0000:0000:00ab:00cd") ]
+
+let traced_v6_bad =
+  [ "1::00001"; "::ffff:1.2.3.0004"; "::ffff:1234.2.3.4"; ":::"; "1:"; "1::2:"; "1:2:3:4:5:6:7:8::"; "::1:2:3:4:5:6:7:8";
+    "1:2:3:4:5:6:7:1.2.3.4"; "::ffff:1.2.3.4:5"; "::ffff:1.2.3.4 "; " ::1"; "::1%eth0"; "[::1]"; "::ffff:a.2.3.4" ]
+
+let aton_good = [ "0.1.2.3"; "1.0.2.3"; "1.2.3.0"; "176.192.208.224"; "18.0.0.1"; "1.2.3.4"; "255.255.255.255" ]
+
+(* test_addr_octal, test_addr_parse ("192.0.1"); traced: the rest *)
+let aton_bad = [ "01.1.2.3"; "1.02.3.4"; "1.2.3.04"; "192.0.1"; "1.2.3.256"; "1.2.3.4."; "1.2.3.4.5"; "0001.2.3.4"; " 1.2.3.4"; "1.2.3.-4"; "+1.2.3.4"; "" ]
+
+(* test_addr_parse: TEST_ADDR_PARSE_XFAIL_MALFORMED and TEST_HOSTNAME *)
+let addr_parse_bad =
+  [ ""; "[192.0.2.1]"; "[192.0.2.3]:12345"; "[11:22::33:44"; "11:22::33:44]"; ":11:22::33:44"; "11:22::33:44:"; "[::1]:";
+    "localhost:"; "192.0.2.2:66666"; "[::1]:77777"; "::1:88888"; "localhost:99999"; "192.0.2.2:-1"; "[::1]:-2"; "::1:-3";
+    "localhost:-4"; "192.0.2.2:1 bad"; "192.0.2.2:bad-port"; "[::1]:bad-port-1"; "::1:1-bad-port"; "localhost:1-bad-port";
+    "definitely invalid"; "localhost"; "torproject.org"; "11:22:33:44:55:66:77:88:1.2.3.4"; "11:22::33:44:12345";
+    "11:22:33:44:55:66:77:88:99"; "192.0.1"; "::1:12345" ]
+
+let literal_rules () =
+  let v6 = Option.map Ipaddr.V6.to_octets in
+  let same (a, full) = v6 (Socks.ipv6_literal a) = Some (Ipaddr.V6.to_octets (full_v6 full)) in
+  let none f l = List.filter (fun a -> f a <> None) l in
+  let wrong l = List.map fst (List.filter (fun x -> not (same x)) l) in
+  (* what Socks.handshake writes for an ATYP 4 address, read back *)
+  let rnd = Random.State.make [| 7102877 |] in
+  let word () = match Random.State.int rnd 4 with 0 | 1 -> 0 | 2 -> 1 + Random.State.int rnd 9 | _ -> Random.State.int rnd 0x10000 in
+  let fixed =
+    List.map full_v6
+      [ "0000:0000:0000:0000:0000:0000:0000:0000"; "0000:0000:0000:0000:0000:0000:0000:0001"; "0001:0000:0000:0000:0000:0000:0000:0000";
+        "0000:0000:0000:0000:0000:ffff:0102:0304"; "0000:0000:0000:0000:0000:0000:0102:0304"; "0000:0001:0001:0001:0001:0001:0001:0001";
+        "0001:0001:0001:0000:0001:0001:0001:0001"; "0001:0001:0001:0001:0001:0001:0001:0000"; "0000:0000:0000:0000:ffff:0000:0102:0304";
+        "0064:ff9b:0000:0000:0000:0000:0102:0304"; "fe80:0000:0000:0000:0000:0000:0000:0001" ]
+  in
+  let randoms = List.init 3000 (fun _ -> Ipaddr.V6.make (word ()) (word ()) (word ()) (word ()) (word ()) (word ()) (word ()) (word ())) in
+  let round_trip = List.filter (fun a -> Socks.ipv6_literal (Ipaddr.V6.to_string a) <> Some a) (fixed @ randoms) in
+  let show l = if l = [] then "" else " [" ^ String.concat " " (List.map (Printf.sprintf "%S") l) ^ "]" in
+  [ ("tor_inet_pton(AF_INET6), test_addr.c's good spellings: the same 16 bytes" ^ show (wrong pton6_same), wrong pton6_same = []);
+    ("tor_inet_pton(AF_INET6), test_addr.c's bad spellings: refused" ^ show (none Socks.ipv6_literal pton6_bad), none Socks.ipv6_literal pton6_bad = []);
+    ("traced: '::ffff:01.2.3.4' and other good spellings: the same 16 bytes" ^ show (wrong traced_v6_same), wrong traced_v6_same = []);
+    ("traced: '1::00001' and other bad spellings: refused" ^ show (none Socks.ipv6_literal traced_v6_bad), none Socks.ipv6_literal traced_v6_bad = []);
+    ("tor_inet_aton, test_addr.c (octal, test_addr_parse): good ones read",
+      List.for_all (fun a -> Option.map Ipaddr.V4.to_string (Socks.ipv4_literal a) = Some a) aton_good);
+    ("tor_inet_aton: leading zeros, short quads and the rest refused" ^ show (none Socks.ipv4_literal aton_bad), none Socks.ipv4_literal aton_bad = []);
+    ("tor_addr_parse, test_addr_parse's malformed addresses and host names: no address" ^ show (none Socks.addr_parse addr_parse_bad),
+      none Socks.addr_parse addr_parse_bad = []);
+    ("tor_addr_parse: brackets for IPv6 only, IPv6 with or without them",
+      Socks.addr_parse "[11:22::88:99]" = Some (Ipaddr.V6 (full_v6 "0011:0022:0000:0000:0000:0000:0088:0099"))
+      && Socks.addr_parse "[::ffff:01.2.3.4]" = Some (Ipaddr.V6 (full_v6 "0000:0000:0000:0000:0000:ffff:0102:0304"))
+      && Socks.addr_parse "18.0.0.1" = Some (Ipaddr.V4 (Ipaddr.V4.make 18 0 0 1)) && Socks.addr_parse "[00001::]" = None);
+    ("string_is_valid_dest: '[1.2.3.4]' and '::ffff:01.2.3.4' yes, '00001::' and '[1::00001]' no",
+      Socks.valid_dest "[1.2.3.4]" && Socks.valid_dest "::ffff:01.2.3.4" && Socks.valid_dest "[::ffff:01.2.3.4]"
+      && (not (Socks.valid_dest "00001::")) && not (Socks.valid_dest "[1::00001]"));
+    (Printf.sprintf "an ATYP 4 address as the handshake writes it (Ipaddr.V6.to_string) reads back the same, %d addresses%s"
+       (List.length fixed + List.length randoms) (show (List.map Ipaddr.V6.to_string round_trip)), round_trip = []) ]
+
+(* the handshake alone, as C parses it: what it wrote, how it ended *)
+let socks_resolve_parse () =
+  let ok = "\005\001\000" and nul = "\005\000" in
+  let user = "torsocks-4242:1734430000" in
+  let up = Printf.sprintf "\001%c%s\0010" (Char.chr (String.length user)) user in
+  let reply_err = "error reply written, then a FIN" in
+  let rules =
+    [ "RESOLVE, ATYP 3 name: kept as sent, port as sent",
+        shown (ok ^ socks_req 0xF0 3 "www.Example.COM") = (nul, Ok "RESOLVE auth=\"\" host=\"www.Example.COM\" port=42 leftover=\"\"");
+      "RESOLVE after torsocks' user/pass (IsolatePID)",
+        shown ("\005\001\002" ^ up ^ socks_req 0xF0 3 "example.com")
+        = ("\005\002\001\000", Ok (Printf.sprintf "RESOLVE auth=\":%d:%s:1:0\" host=\"example.com\" port=42 leftover=\"\"" (String.length user) user));
+      "RESOLVE byte by byte", shown ~chunk:1 (ok ^ socks_req 0xF0 3 "example.com") = (nul, Ok "RESOLVE auth=\"\" host=\"example.com\" port=42 leftover=\"\"");
+      "RESOLVE, ATYP 1", shown (ok ^ socks_req 0xF0 1 (v4b "192.0.2.7")) = (nul, Ok "RESOLVE auth=\"\" host=\"192.0.2.7\" port=42 leftover=\"\"");
+      "RESOLVE, ATYP 4: bracketed", shown (ok ^ socks_req 0xF0 4 (v6b "2001:db8::1")) = (nul, Ok "RESOLVE auth=\"\" host=\"[2001:db8::1]\" port=42 leftover=\"\"");
+      "RESOLVE, a name with a NUL: cut there (C keeps a C string)",
+        shown (ok ^ socks_req 0xF0 3 "example.com\000evil") = (nul, Ok "RESOLVE auth=\"\" host=\"example.com\" port=42 leftover=\"\"");
+      "RESOLVE_PTR, ATYP 1", shown (ok ^ socks_req 0xF1 1 (v4b "1.2.3.4")) = (nul, Ok "RESOLVE_PTR auth=\"\" host=\"1.2.3.4\" port=42 leftover=\"\"");
+      "RESOLVE_PTR, ATYP 4", shown (ok ^ socks_req 0xF1 4 (v6b "2001:db8::1")) = (nul, Ok "RESOLVE_PTR auth=\"\" host=\"[2001:db8::1]\" port=42 leftover=\"\"");
+      "RESOLVE_PTR, ATYP 3 holding an address", shown (ok ^ socks_req 0xF1 3 "1.2.3.4") = (nul, Ok "RESOLVE_PTR auth=\"\" host=\"1.2.3.4\" port=42 leftover=\"\"");
+      "RESOLVE_PTR of a name: 05 08", shown (ok ^ socks_req 0xF1 3 "4.3.2.1.in-addr.arpa") = (nul ^ c_error 8, Error reply_err);
+      "RESOLVE of a malformed name: 05 01",
+        List.for_all (fun n -> shown (ok ^ socks_req 0xF0 3 n) = (nul ^ c_error 1, Error reply_err)) [ "has space.example"; "-x.example"; "_x.example"; "a..b"; ""; "\000x" ];
+      "BIND and UDP ASSOCIATE: 05 07", List.for_all (fun c -> shown (ok ^ socks_req c 1 (v4b "1.2.3.4")) = (nul ^ c_error 7, Error reply_err)) [ 2; 3 ];
+      "05 07 only once the whole request is in (C judges it whole)", fst (shown (ok ^ "\005\002\000\001\001\002\003")) = nul;
+      "an unknown command: 05 01 at once", shown (ok ^ "\005\009") = (nul ^ c_error 1, Error reply_err);
+      "reserved octet not 0, or an unknown address type: 05 01",
+        shown (ok ^ "\005\240\001\003") = (nul ^ c_error 1, Error reply_err) && shown (ok ^ "\005\240\000\005") = (nul ^ c_error 1, Error reply_err);
+      "a request whose version is not 5: 05 01", shown (ok ^ "\006\001\000\001") = (nul ^ c_error 1, Error reply_err);
+      "no method C takes: 05 FF, then a FIN", shown "\005\001\001" = ("\005\255", Error reply_err);
+      "an empty method list: nothing written, then a FIN", shown "\005\000" = ("", Error reply_err);
+      "CONNECT: as before", shown (ok ^ socks_req ~port:443 1 3 "example.com") = (nul, Ok "CONNECT auth=\"\" host=\"example.com\" port=443 leftover=\"\"");
+      "RESOLVE of '00001::' (ATYP 3): 05 01, as C (a group of five hex digits is no address)",
+        shown (ok ^ socks_req 0xF0 3 "00001::") = (nul ^ c_error 1, Error reply_err);
+      "RESOLVE_PTR of '1::00001': 05 08, as C", shown (ok ^ socks_req 0xF1 3 "1::00001") = (nul ^ c_error 8, Error reply_err);
+      "RESOLVE of '::ffff:01.2.3.4' and RESOLVE_PTR of '[::ffff:01.2.3.4]': taken, as C",
+        shown (ok ^ socks_req 0xF0 3 "::ffff:01.2.3.4") = (nul, Ok "RESOLVE auth=\"\" host=\"::ffff:01.2.3.4\" port=42 leftover=\"\"")
+        && shown (ok ^ socks_req 0xF1 3 "[::ffff:01.2.3.4]") = (nul, Ok "RESOLVE_PTR auth=\"\" host=\"[::ffff:01.2.3.4]\" port=42 leftover=\"\"") ]
+    @ literal_rules ()
+  in
+  let bad = List.filter (fun (_, ok) -> not ok) rules in
+  let w, r = shown (ok ^ socks_req 0xF0 3 "example.com") in
+  check "socks_resolve_parse" (bad = []) "%d rules; broken: %s (a RESOLVE: wrote %S, %s)" (List.length rules)
+    (String.concat ", " (List.map fst bad)) w (match r with Ok s | Error s -> s)
+
+(* The server's bytes to [sport] in sequence order, where its FIN came (an
+   offset into them, -1 for none), and whether it sent a reset *)
+let server_side (t : Raw.t) sport =
+  let isn = Raw.isn t sport in
+  let off (o : Raw.out) = Int32.to_int (Int32.sub o.seq isn) - 1 in
+  let b = Bytes.make 4096 '\255' and hi = ref 0 in
+  List.iter
+    (fun (o : Raw.out) ->
+      if o.data <> "" && off o >= 0 && off o + String.length o.data <= 4096 then begin
+        Bytes.blit_string o.data 0 b (off o) (String.length o.data);
+        hi := max !hi (off o + String.length o.data)
+      end)
+    (Raw.outs t sport);
+  let fin =
+    match List.find_opt (fun (o : Raw.out) -> o.flags land Raw.fin <> 0) (Raw.outs t sport) with
+    | Some o -> off o + String.length o.data
+    | None -> -1
+  in
+  (Bytes.sub_string b 0 !hi, fin, Raw.any t sport (fun o -> o.flags land Raw.rst <> 0))
+
+(* A SOCKS client on raw segments to port t.dport: each message once the
+   server has sent the bytes the one before asked for, then a wait (at
+   most [secs] of code time) for the server to end the connection; then
+   the client takes it all and closes (also without the server's FIN if
+   [close]). *)
+let socks_raw ?(secs = 5.) ?(close = false) (t : Raw.t) ~sport msgs =
+  if not (Raw.handshake t ~sport) then failwith "handshake";
+  let isn = Raw.isn t sport in
+  let sent = ref 1 in
+  let received () = let d, _, _ = server_side t sport in String.length d in
+  let send d =
+    Raw.seg t ~sport ~seq:(Int32.add Raw.c0 (Int32.of_int !sent)) ~ack:(Int32.add isn (Int32.of_int (1 + received ())))
+      ~flags:(Raw.ack lor Raw.psh) d;
+    sent := !sent + String.length d
+  in
+  let got = ref 0 in
+  List.iter
+    (fun (m, want) ->
+      send m;
+      got := !got + want;
+      let rec loop k = if received () < !got && k > 0 then (Raw.settle 0.05; loop (k - 1)) in
+      loop 100)
+    msgs;
+  let until = Unix.gettimeofday () +. (secs /. Mock.scale ()) +. 1. in
+  let rec loop () =
+    let _, fin, rst = server_side t sport in
+    if fin < 0 && (not rst) && Unix.gettimeofday () < until then (Raw.settle 0.05; loop ())
+  in
+  loop ();
+  let r = server_side t sport in
+  let data, fin, _ = r in
+  if fin >= 0 || close then begin
+    Raw.seg t ~sport ~seq:(Int32.add Raw.c0 (Int32.of_int !sent))
+      ~ack:(Int32.add isn (Int32.of_int (String.length data + if fin >= 0 then 2 else 1)))
+      ~flags:(Raw.ack lor Raw.fin) "";
+    Raw.settle 0.05
+  end;
+  r
+
+let hello_no_auth = ("\005\001\000", 2)
+
+(* exactly [expect], then a FIN, no reset *)
+let replied_then_fin expect (data, fin, rst) = data = expect && fin = String.length expect && not rst
+
+let show_side (data, fin, rst) = Printf.sprintf "%S, FIN at %d, reset %b" data fin rst
+
+(* RESOLVE and RESOLVE_PTR through the terminating stack, Tor on the mock
+   network, the exit answering from [answers] *)
+let socks_resolve () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  let both = Mock.rr 4 (v4b "93.184.215.14") 60 ^ Mock.rr 6 (v6b "2606:2800:21f:cb07:6820:80da:af6b:8b2c") 60 in
+  let answers =
+    [ ("www.example.com", both); ("v6only.example", Mock.rr 6 (v6b "2001:db8:1::5") 30);
+      ("4.3.2.1.in-addr.arpa", Mock.rr 0 "one.example" 300);
+      ("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa", Mock.rr 0 "six.example" 300);
+      ("a.example", Mock.rr 4 (v4b "93.184.215.14") 60); ("data.example", Mock.rr 4 (v4b "93.184.215.14") 60) ]
+  in
+  r.on_resolve <- (fun ~circ:_ ~name -> match List.assoc_opt name answers with Some b -> `Resolved b | None -> `Silent);
+  let n = ref 0 in
+  let via ?(dport = 9050) ?(pre = [ hello_no_auth ]) req =
+    t.dport <- dport;
+    incr n;
+    let before = List.length r.resolves in
+    let side = socks_raw t ~sport:(41000 + !n) (pre @ [ (req, 1) ]) in
+    let pre_bytes = String.concat "" (List.map (fun (m, _) -> if m = "\005\001\000" then "\005\000" else if m = "\005\001\002" then "\005\002" else "\001\000") pre) in
+    let data, fin, rst = side in
+    let ours = if String.length data >= String.length pre_bytes && String.sub data 0 (String.length pre_bytes) = pre_bytes then
+        (String.sub data (String.length pre_bytes) (String.length data - String.length pre_bytes), fin - String.length pre_bytes, rst)
+      else side in
+    (ours, List.filteri (fun i _ -> i < List.length r.resolves - before) r.resolves)
+  in
+  let names l = List.map (fun (_, b) -> b) l in
+  let v4, v4_cells = via (socks_req 0xF0 3 "www.Example.com") in
+  let v6pref, _ = via ~dport:9150 (socks_req 0xF0 3 "www.example.com") in
+  let v4on9100, _ = via ~dport:9100 (socks_req 0xF0 3 "www.example.com") in
+  let v6only, _ = via (socks_req 0xF0 3 "v6only.example") in
+  let ptr4, ptr4_cells = via (socks_req 0xF1 1 (v4b "1.2.3.4")) in
+  let ptr6, ptr6_cells = via (socks_req 0xF1 4 (v6b "2001:db8::1")) in
+  let lit, lit_cells = via (socks_req 0xF0 3 "127.0.0.1") in
+  let lit6, _ = via (socks_req 0xF0 4 (v6b "2001:db8::7")) in
+  (* spellings Ipaddr and C tor's tor_inet_pton read differently *)
+  let lit_mapped, lit_mapped_cells = via (socks_req 0xF0 3 "::ffff:01.2.3.4") in
+  let lit_long, lit_long_cells = via (socks_req 0xF0 3 "00001::") in
+  (* an exit that sends DATA on the RESOLVE stream before its RESOLVED: the
+     DATA is dropped, as C tor drops it on a stream that is not open
+     (connection_edge_process_relay_cell_not_open); nothing is kept for
+     anyone (the counters are process-wide: compared before and after) *)
+  let held () = (!T.Circuit.queued_total, Hashtbl.length T.Circuit.backlog, Hashtbl.length T.Circuit.queued_by) in
+  let held0 = held () in
+  r.resolve_data <- 3;
+  let dat, dat_cells = via (socks_req 0xF0 3 "data.example") in
+  r.resolve_data <- 0;
+  let held1 = held () in
+  let onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion" in
+  let oni, oni_cells = via (socks_req 0xF0 3 onion) in
+  let oni_ok =
+    match oni with
+    | d, _, _ when String.length d = 10 && String.sub d 0 4 = "\005\000\000\001" ->
+        let ip = Ipaddr.V4.of_octets_exn (String.sub d 4 4) in
+        Ipaddr.V4.Prefix.mem ip Term.Automap.prefix && Term.Automap.lookup t.ctx.automap ~client:Raw.cli_ip ip = Some onion
+    | _ -> false
+  in
+  (* torsocks on 9050: a RESOLVE, then the CONNECT, the same credentials *)
+  let up = "\001\001u\001p" in
+  let creds = [ ("\005\001\002", 2); (up, 2) ] in
+  let iso_res, iso_cells = via ~pre:creds (socks_req 0xF0 3 "a.example") in
+  let begins = List.length r.begin_data in
+  let ends0 = List.length r.end_reasons in
+  t.dport <- 9050;
+  incr n;
+  let _ = socks_raw ~secs:0.5 ~close:true t ~sport:(41000 + !n) (creds @ [ (socks_req ~port:443 1 1 (v4b "93.184.215.14"), 10) ]) in
+  let conn_circ = if List.length r.begin_data > begins then Some (fst (List.hd r.begin_data)) else None in
+  let same_circuit = match iso_cells, conn_circ with [ (c, _) ], Some c' -> c = c' | _ -> false in
+  run_wait 3.;
+  (* the ENDs we sent since, all for the CONNECT the client closed *)
+  let conn_ends = List.filteri (fun i _ -> i < List.length r.end_reasons - ends0) r.end_reasons in
+  let rules =
+    [ "IPv4 first (9050)", replied_then_fin (v4_reply "93.184.215.14") v4;
+      "the exit asked for the lowercased name, NUL-terminated", names v4_cells = [ "www.example.com\000" ];
+      "9150 (PreferIPv6): the IPv6 answer", replied_then_fin (v6_reply "2606:2800:21f:cb07:6820:80da:af6b:8b2c") v6pref;
+      "9100 (IPv6Traffic): still IPv4 first", replied_then_fin (v4_reply "93.184.215.14") v4on9100;
+      "only IPv6 in the answer: IPv6, on 9050 too", replied_then_fin (v6_reply "2001:db8:1::5") v6only;
+      "PTR of 1.2.3.4: in-addr.arpa asked, the name back", replied_then_fin (name_reply "one.example") ptr4 && names ptr4_cells = [ "4.3.2.1.in-addr.arpa\000" ];
+      "PTR of 2001:db8::1: ip6.arpa asked, the name back",
+        replied_then_fin (name_reply "six.example") ptr6
+        && names ptr6_cells = [ "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa\000" ];
+      "an IP literal: itself, no exit asked", replied_then_fin (v4_reply "127.0.0.1") lit && lit_cells = [];
+      "an IPv6 literal: itself", replied_then_fin (v6_reply "2001:db8::7") lit6;
+      "'::ffff:01.2.3.4' (C's tor_inet_pton takes a leading zero in the IPv4 part): ::ffff:1.2.3.4, 22 bytes, no exit asked",
+        replied_then_fin (v6_reply "::ffff:1.2.3.4") lit_mapped && lit_mapped_cells = [];
+      "'00001::' (five hex digits: no address, and no host name): 05 01, no exit asked",
+        replied_then_fin (c_error 1) lit_long && lit_long_cells = [];
+      "DATA before RESOLVED: dropped, nothing queued (queued_total, backlog, queued_by), the answer as usual",
+        replied_then_fin (v4_reply "93.184.215.14") dat && List.length dat_cells = 1 && held1 = held0;
+      "an onion name: the client's virtual address for it, no exit asked", oni_ok && oni_cells = [];
+      "torsocks' RESOLVE and CONNECT share one circuit (9050, same credentials)", replied_then_fin (v4_reply "93.184.215.14") iso_res && same_circuit;
+      "the CONNECT its client closed: one END to the exit, reason MISC (1), as C's client sends on its circuits",
+        (match conn_ends, conn_circ with [ (c, _, 1) ], Some c' -> c = c' | _ -> false);
+      "no stream slot left taken, every flow gone", T.Client.n_streams tor = 0 && t.ctx.n_flows = 0 ]
+  in
+  let bad = List.filter (fun (_, ok) -> not ok) rules in
+  let show_held (q, b, o) = Printf.sprintf "%d bytes, %d streams, %d owners" q b o in
+  check "socks_resolve" (bad = []) "%d rules; broken: %s (IPv4 RESOLVE on 9050: %s; RESOLVE cells: %d; streams %d, flows %d; DATA before RESOLVED: %s, queued %s -> %s; torsocks pair: RESOLVE on %s, CONNECT on %s, END reasons [%s]; '::ffff:01.2.3.4': %s; '00001::': %s)" (List.length rules)
+    (String.concat ", " (List.map fst bad)) (show_side v4) (List.length r.resolves) (T.Client.n_streams tor) t.ctx.n_flows
+    (show_side dat) (show_held held0) (show_held held1)
+    (String.concat "," (List.map (fun (c, _) -> Int32.to_string c) iso_cells)) (match conn_circ with Some c -> Int32.to_string c | None -> "-")
+    (String.concat "," (List.map (fun (_, _, x) -> string_of_int x) conn_ends)) (show_side lit_mapped) (show_side lit_long)
+
+(* A RESOLVE that fails, in each way C tor knows: the same 10 bytes (REP 4,
+   ATYP 0), then a FIN; the exit retried as C does; the stream slot given
+   back. *)
+let socks_resolve_fail () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  r.on_resolve <-
+    (fun ~circ:_ ~name ->
+      match name with
+      | "nx.example" -> `Resolved (Mock.rr 0xF1 "Error resolving hostname" 60)
+      | "busy.example" -> `Resolved (Mock.rr 0xF0 "Error resolving hostname" 60)
+      | "inside.example" -> `Resolved (Mock.rr 4 (v4b "127.0.0.1") 60 ^ Mock.rr 6 (v6b "fe80::1") 60)
+      | "bad.example" -> `Resolved "\004\005abcde\000\000\000\060"
+      | "end.example" -> `End 2
+      | "noaddr.example" -> `Resolved (Mock.rr 0 "x.example" 60)
+      | "x.virtual" -> `Resolved (Mock.rr 4 (v4b "93.184.215.14") 60) (* an exit would answer it *)
+      | _ -> `Silent);
+  let n = ref 0 in
+  let via ?secs req =
+    incr n;
+    let before = List.length r.resolves in
+    let data, fin, rst = socks_raw ?secs t ~sport:(42000 + !n) [ hello_no_auth; (req, 1) ] in
+    let strip = if String.length data >= 2 then String.sub data 2 (String.length data - 2) else data in
+    ((strip, fin - 2, rst), List.length r.resolves - before)
+  in
+  let nx, _ = via (socks_req 0xF0 3 "nx.example") in
+  let busy, _ = via (socks_req 0xF0 3 "busy.example") in
+  let inside, _ = via (socks_req 0xF0 3 "inside.example") in
+  let bad, _ = via (socks_req 0xF0 3 "bad.example") in
+  let noaddr, _ = via (socks_req 0xF0 3 "noaddr.example") in
+  let ptr_noname, _ = via (socks_req 0xF1 1 (v4b "203.0.113.5")) in
+  let ended, end_tries = via (socks_req 0xF0 3 "end.example") in
+  let ptr_inside, ptr_inside_cells = via (socks_req 0xF1 1 (v4b "10.1.2.3")) in
+  let exit_name, exit_cells = via (socks_req 0xF0 3 "foo.exit") in
+  let local, local_cells = via (socks_req 0xF0 3 "printer.local") in
+  let unmapped, _ = via (socks_req 0xF0 3 "10.192.0.5") in
+  (* a name in C tor's virtual range (".virtual", addressmap.c
+     address_is_in_virtual_range) that nothing mapped: refused, never sent
+     to an exit, for RESOLVE (05 04) and CONNECT (05 01, C's reply for
+     END_STREAM_REASON_INTERNAL) alike *)
+  let virt, virt_cells = via (socks_req 0xF0 3 "x.virtual") in
+  let begins0 = r.begins in
+  let virt_conn, _ = via (socks_req ~port:443 1 3 "Mail.Example.VIRTUAL") in
+  let virt_begins = r.begins - begins0 in
+  (* silent exit: retried on other circuits, given up after C's SocksTimeout *)
+  t.dport <- 9050;
+  incr n;
+  let sport = 42000 + !n in
+  let slow_before = List.length r.resolves in
+  let slow_ends0 = List.length r.end_reasons in
+  let held = ref (-1) in
+  Lwt.async (fun () -> let* () = wait 5. in held := T.Client.n_streams tor; Lwt.return_unit);
+  let slow_data, slow_fin, slow_rst = socks_raw ~secs:(c_socks_timeout +. 10.) t ~sport [ hello_no_auth; (socks_req 0xF0 3 "slow.example", 1) ] in
+  let slow = (String.sub slow_data 2 (String.length slow_data - 2), slow_fin - 2, slow_rst) in
+  let slow_tries = List.length r.resolves - slow_before in
+  (* the ENDs we sent the silent exits, one per RESOLVE given up *)
+  let slow_ends = List.map (fun (_, _, x) -> x) (List.filteri (fun i _ -> i < List.length r.end_reasons - slow_ends0) r.end_reasons) in
+  (* a guard link that takes nothing (every write blocks): no circuit is
+     ever built; the lookup still ends by SocksTimeout, slot given back *)
+  let flow2, _ = Mock.mk_link ~stall:(ref true) () in
+  let tor2 = Compat.mk_client ~chan:(Compat.mk_chan flow2) () in
+  let t2 = Raw.create ~tor:(Lwt.return tor2) () in
+  let held2 = ref (-1) in
+  Lwt.async (fun () -> let* () = wait 5. in held2 := T.Client.n_streams tor2; Lwt.return_unit);
+  let stuck_data, stuck_fin, stuck_rst = socks_raw ~secs:(c_socks_timeout +. 10.) t2 ~sport:42900 [ hello_no_auth; (socks_req 0xF0 3 "stuck.example", 1) ] in
+  let stuck = ((if String.length stuck_data >= 2 then String.sub stuck_data 2 (String.length stuck_data - 2) else stuck_data), stuck_fin - 2, stuck_rst) in
+  let stuck_streams = T.Client.n_streams tor2 in
+  Raw.settle 0.3;
+  let all_fail = List.for_all (replied_then_fin unreachable) in
+  let rules =
+    [ "ERROR, ERROR_TRANSIENT: 05 04 00 00..., then a FIN", all_fail [ nx; busy ];
+      "only internal addresses in the answer (127.0.0.1, fe80::1): the same", replied_then_fin unreachable inside;
+      "a malformed RESOLVED: the same", replied_then_fin unreachable bad;
+      "no address in the answer, or no name for a PTR: the same", all_fail [ noaddr; ptr_noname ];
+      "END RESOLVEFAILED: tried 3 times (MAX_RESOLVE_FAILURES), then the same", replied_then_fin unreachable ended && end_tries = 3;
+      "PTR of an internal address, a .exit name, a .local name, an unmapped virtual address: the same, no exit asked",
+        all_fail [ ptr_inside; exit_name; local; unmapped ] && ptr_inside_cells = 0 && exit_cells = 0 && local_cells = 0;
+      "a .virtual name: RESOLVE 05 04 and CONNECT 05 01, each then a FIN, no exit asked",
+        replied_then_fin unreachable virt && virt_cells = 0 && replied_then_fin (c_error 1) virt_conn && virt_begins = 0;
+      "no answer: the slot held meanwhile, retried, the same after SocksTimeout", replied_then_fin unreachable slow && !held = 1 && slow_tries >= 3;
+      "each RESOLVE given up: an END to its exit, reason MISC (1), as C's client sends (not TIMEOUT or DONE)",
+        slow_ends <> [] && List.length slow_ends = slow_tries && List.for_all (( = ) 1) slow_ends;
+      "no circuit: the same, the slot given back", replied_then_fin unreachable stuck && !held2 = 1 && stuck_streams = 0;
+      "no stream slot left taken, every flow gone", T.Client.n_streams tor = 0 && t.ctx.n_flows = 0 ]
+  in
+  let bad_rules = List.filter (fun (_, ok) -> not ok) rules in
+  check "socks_resolve_fail" (bad_rules = []) "%d rules; broken: %s (ERROR answer: %s; silent exit: %s after %d RESOLVEs, slot held %d, our END reasons [%s]; END x%d; no circuit: %s, slot held %d, then %d; .virtual: RESOLVE %s, %d cells, CONNECT %s, %d BEGINs)"
+    (List.length rules) (String.concat ", " (List.map fst bad_rules)) (show_side nx) (show_side slow) slow_tries !held
+    (String.concat "," (List.map string_of_int slow_ends)) end_tries
+    (show_side stuck) !held2 stuck_streams (show_side virt) virt_cells (show_side virt_conn) virt_begins
+
+(* Every SOCKS error reply arrives whole and is followed by a FIN, never a
+   reset; Tor is not ready, so nothing reaches it *)
+let socks_error_fin () =
+  let t = Raw.create () in
+  let n = ref 0 in
+  let via msgs = incr n; socks_raw t ~sport:(43000 + !n) msgs in
+  let bind = via [ hello_no_auth; (socks_req 2 1 (v4b "1.2.3.4"), 1) ] in
+  let udp = via [ hello_no_auth; (socks_req 3 1 (v4b "0.0.0.0") ~port:0, 1) ] in
+  let unknown = via [ hello_no_auth; ("\005\009\000\001", 1) ] in
+  let noauth = via [ ("\005\001\001", 1) ] in
+  let nomethods = via [ ("\005\000", 0) ] in
+  let ptr_name = via [ hello_no_auth; (socks_req 0xF1 3 "example.com", 1) ] in
+  let not_ready = via [ hello_no_auth; (socks_req 0xF0 3 "example.com", 1) ] in
+  Raw.settle 0.3;
+  let rules =
+    [ "BIND: 05 07, then a FIN", replied_then_fin ("\005\000" ^ c_error 7) bind;
+      "UDP ASSOCIATE: 05 07, then a FIN", replied_then_fin ("\005\000" ^ c_error 7) udp;
+      "an unknown command: 05 01, then a FIN", replied_then_fin ("\005\000" ^ c_error 1) unknown;
+      "no acceptable method: 05 FF, then a FIN", replied_then_fin "\005\255" noauth;
+      "an empty method list: no reply, then a FIN (C's), no reset", replied_then_fin "" nomethods;
+      "RESOLVE_PTR of a name: 05 08, then a FIN", replied_then_fin ("\005\000" ^ c_error 8) ptr_name;
+      "RESOLVE while Tor is not ready: 05 04 00 00..., then a FIN", replied_then_fin ("\005\000" ^ unreachable) not_ready;
+      "every flow gone", t.ctx.n_flows = 0 ]
+  in
+  let bad = List.filter (fun (_, ok) -> not ok) rules in
+  check "socks_error_fin" (bad = []) "%d rules; broken: %s (BIND: %s; 05 FF: %s; no methods: %s)" (List.length rules) (String.concat ", " (List.map fst bad))
+    (show_side bind) (show_side noauth) (show_side nomethods)
 
 
 (* U2: short of memory, new connections are refused but the packets of
@@ -1432,9 +1904,12 @@ let queue_share () =
   let a = Lwt_main.run (Lwt_list.map_s (fun i -> conn "attacker" (i / 2)) (List.init 40 Fun.id)) in
   run_wait 2.;
   let dropped = count (fun s -> match s.T.Circuit.state with `Failed _ -> true | _ -> false) a in
-  check "queue_share" (st v = "open" && dropped > 0 && !T.Circuit.queued_total <= !T.Circuit.max_queued)
-    "a paused stream of one qube (%s, %d bytes queued); another qube opens 40 streams and reads none: the first is %s, %d of the 40 dropped; %d bytes queued in all"
-    before vq (st v) dropped !T.Circuit.queued_total
+  (* a dropped stream's END: MISC, as C's client sends on its circuits *)
+  let reasons = List.map (fun (_, _, x) -> x) r.end_reasons in
+  check "queue_share" (st v = "open" && dropped > 0 && !T.Circuit.queued_total <= !T.Circuit.max_queued
+                       && List.length reasons = dropped && List.for_all (( = ) 1) reasons)
+    "a paused stream of one qube (%s, %d bytes queued); another qube opens 40 streams and reads none: the first is %s, %d of the 40 dropped (END reasons to the exit: %s); %d bytes queued in all"
+    before vq (st v) dropped (tally (List.map string_of_int reasons)) !T.Circuit.queued_total
 
 (* U2: one qube's queued builds hold at most its share of the build slots *)
 let slot_share () =
@@ -2972,6 +3447,9 @@ let tests =
     ("stream_share", 1., stream_share); ("circuit_share", 1., circuit_share); ("build_share", 1., build_share);
     ("keepalive", 100., keepalive); ("begin_flags", 1., begin_flags); ("socks_ports", 1., socks_ports);
     ("socks_keys", 1., socks_keys); ("socks_http", 1., socks_http); ("socks_http_flow", 1., socks_http_flow);
+    (* SOCKS RESOLVE / RESOLVE_PTR as C tor, and a FIN after every error reply (2026-12-17) *)
+    ("socks_resolve_parse", 1., socks_resolve_parse); ("socks_resolve", 1., socks_resolve);
+    ("socks_resolve_fail", 20., socks_resolve_fail); ("socks_error_fin", 1., socks_error_fin);
     ("queue_share", 1., queue_share); ("slot_share", 1., slot_share);
     ("client_gen", 1., client_gen); ("circuit_share_evict", 1., circuit_share_evict); ("socks_wiring", 1., socks_wiring); ("tx_inflight", 1., tx_inflight);
     ("guard_replaced", 100., fun () -> guard_replaced ~pinned:false ());
