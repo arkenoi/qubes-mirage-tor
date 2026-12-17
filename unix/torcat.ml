@@ -4,7 +4,10 @@
      torcat hsdesc [--save DIR] ADDR.onion... - fetch, check and decrypt onion services' descriptors
      torcat hsparse FILE ADDR TIME [BLINDED] - decode a saved descriptor offline, as at TIME
      torcat hscorpus DIR            - decode every descriptor DIR/replay.tsv lists, offline
-     torcat onion ADDR.onion PORT [PATH] - plain HTTP GET from an onion service
+     torcat onion [--pow-effort N] [--pow-tamper | --twice] ADDR.onion PORT [PATH] - plain HTTP GET from an
+                                    onion service; tests only, not in the unikernel: --pow-effort
+                                    solves at N whenever the descriptor has v1 proof-of-work
+                                    parameters, --pow-tamper sends each proof with a byte changed
      torcat socks [PORT]            - SOCKS5 proxy on 127.0.0.1 (IsolateSOCKSAuth)
      torcat time [N]                - this machine's clock against the Date: of N relays
      torcat time-of RELAY...        - the same, from relays given by nickname, IP or fingerprint
@@ -34,6 +37,12 @@ let fetch host port path =
   Lwt.return_unit
 
 let print_desc (desc : Tor.Hs.descriptor) =
+  Option.iter
+    (fun (p : Tor.Hs_pow.params) ->
+      Printf.printf "  pow-params v1: suggested effort %d, seed %s..., expires %s\n" p.suggested_effort
+        (Tor.Wire.hex (String.sub p.seed 0 4))
+        (match Ptime.of_float_s p.expiration with Some t -> Ptime.to_rfc3339 t | None -> "?"))
+    desc.pow;
   List.iter
     (fun (ip : Tor.Hs.intro_point) ->
       Printf.printf "  %s:%d %s%s\n" (Ipaddr.V4.to_string ip.ip) ip.port (Tor.Wire.hex ip.rsa_id)
@@ -60,7 +69,7 @@ let hsdesc ?save addrs =
               Printf.printf "%s: blinded key %s: %d introduction points%s%s\n%!" name (Tor.Wire.hex blinded)
                 (List.length desc.Tor.Hs.intro_points)
                 (if desc.single_onion then ", single onion service" else "")
-                (if desc.pow then ", proof-of-work parameters" else "");
+                (if desc.pow <> None then ", proof-of-work parameters" else "");
               print_desc desc;
               (match (save, !body) with
               | Some dir, Some (at, text) ->
@@ -102,7 +111,7 @@ let summary = function
   | Ok ((d : Tor.Hs.descriptor), n) ->
       Printf.sprintf "OK %d%s%s rev %Lu%s" (List.length d.intro_points)
         (if d.single_onion then " single" else "")
-        (if d.pow then " pow" else "") d.revision
+        (if d.pow <> None then " pow" else "") d.revision
         (if n <> List.length d.intro_points then Printf.sprintf " (%d decoded)" n else "")
   | Error e -> "ERR " ^ e
 
@@ -132,21 +141,34 @@ let hscorpus dir =
            | _ -> prerr_endline ("bad replay line: " ^ l));
   Lwt.return_unit
 
-(* Stage 2: a GET over an onion service *)
-let onion addr port path =
+(* Stage 2: a GET over an onion service. [pow_effort]: the test-only
+   forced effort (never sent to a service without v1 parameters). *)
+let onion ?pow_effort ?(pow_tamper = false) ?(twice = false) addr port path =
   match Tor.Hs.parse_address addr with
   | Error e -> prerr_endline e; exit 2
   | Ok pubkey ->
       ignore pubkey;
       let* c = client () in
-      let* s = Tor.Client.connect c ~host:addr ~port () in
-      let* () =
-        Tor.Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: torcat\r\n\r\n" path addr)
+      c.Tor.Client.pow_test_effort <- pow_effort;
+      c.pow_test_tamper <- pow_tamper;
+      let get isolation =
+        let* s = Tor.Client.connect c ~isolation ~host:addr ~port () in
+        let* () =
+          Tor.Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: torcat\r\n\r\n" path addr)
+        in
+        read_all s
       in
-      let* body = read_all s in
+      let* body = get "" in
       print_string body;
       print_newline ();
-      Lwt.return_unit
+      if not twice then Lwt.return_unit
+      else
+        (* again on another circuit (another isolation key), with the
+           descriptor now cached *)
+        let* body = get "second" in
+        Printf.printf "second connection: %s, %d bytes\n%!"
+          (match String.index_opt body '\r' with Some i -> String.sub body 0 i | None -> "?") (String.length body);
+        Lwt.return_unit
 
 (* Flow control over the hop to a service: [n] GETs of [path], all on one
    joined circuit (more than its 1000-cell window in all: the service must
@@ -393,6 +415,12 @@ let () =
     | [ "hscorpus"; dir ] -> hscorpus dir
     | [ "onion"; addr; port ] -> onion addr (int_of_string port) "/"
     | [ "onion"; addr; port; path ] -> onion addr (int_of_string port) path
+    | [ "onion"; "--pow-effort"; e; addr; port ] -> onion ~pow_effort:(int_of_string e) addr (int_of_string port) "/"
+    | [ "onion"; "--pow-effort"; e; addr; port; path ] -> onion ~pow_effort:(int_of_string e) addr (int_of_string port) path
+    | [ "onion"; "--pow-effort"; e; "--twice"; addr; port; path ] ->
+        onion ~pow_effort:(int_of_string e) ~twice:true addr (int_of_string port) path
+    | [ "onion"; "--pow-effort"; e; "--pow-tamper"; addr; port; path ] ->
+        onion ~pow_effort:(int_of_string e) ~pow_tamper:true addr (int_of_string port) path
     | [ "onionload"; addr; port; path; n; up ] -> onionload addr (int_of_string port) path (int_of_string n) (int_of_string up)
     | [ "mem"; n ] -> mem (int_of_string n)
     | [ "socks" ] -> let* c = client () in socks c 9150

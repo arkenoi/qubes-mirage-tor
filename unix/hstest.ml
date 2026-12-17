@@ -604,6 +604,37 @@ let () =
        check "INTRODUCE1: plaintext layout (cookie, no extensions, ntor key, link specifiers)"
          (Tor.Wire.starts_with ~prefix:(cookie ^ "\000\001\000\032" ^ rp_key ^ rp_lspecs) plain);
        check "INTRODUCE1: header and plaintext padded to 246 bytes" (hlen + String.length plain = 246);
+       (* with a proof of work: one extension (type 2, 41 bytes) after the
+          cookie, as hs_cell.c builds it without a congestion-control
+          request; the padding takes it up to 246, beyond which nothing is
+          added *)
+       let pow = { Tor.Hs_pow.nonce = String.make 16 'n'; effort = 0x01020304; seed_head = "SEED"; equix = String.make 16 's' } in
+       let open_cell cell =
+         let xpub = String.sub cell hlen 32 in
+         let enc = String.sub cell (hlen + 32) (String.length cell - hlen - 32 - 32) in
+         let keys = Tor.Keccak.shake256 (String.concat "" [ exp bsec xpub; auth; xpub; b; Tor.Hs.protoid ] ^ Tor.Hs.t_hsenc ^ Tor.Hs.m_hsexpand ^ subcred) 64 in
+         let module C = Mirage_crypto.AES.CTR in
+         ( String.sub cell 0 hlen,
+           Tor.Hs.mac ~key:(String.sub keys 32 32) (String.sub cell 0 (String.length cell - 32)) = String.sub cell (String.length cell - 32) 32,
+           C.decrypt ~key:(C.of_secret (String.sub keys 0 32)) ~ctr:(C.ctr_of_octets (String.make 16 '\000')) enc )
+       in
+       let ext = "\001\002\041\001" ^ String.make 16 'n' ^ "\001\002\003\004" ^ "SEED" ^ String.make 16 's' in
+       (match Tor.Hs.introduce1 ~x ~pow ~subcred ip ~cookie ~rp_onion_key:rp_key ~rp_lspecs () with
+       | Error e -> fail ("introduce1 with PoW: " ^ e)
+       | Ok (_, cell') ->
+           let head, mac_ok, plain' = open_cell cell' in
+           check "INTRODUCE1 with PoW: same header, MAC good, plaintext cookie | 01 | 02 29 | 01 nonce effort seed-head solution | the rest unchanged, padded to 246"
+             (head = String.sub cell 0 hlen && mac_ok
+             && Tor.Wire.starts_with ~prefix:(cookie ^ ext ^ "\001\000\032" ^ rp_key ^ rp_lspecs) plain'
+             && hlen + String.length plain' = 246 && String.length cell' = String.length cell
+             && String.sub plain' (String.length plain' - 26) 26 = String.make 26 '\000'));
+       let long = rp_lspecs ^ String.make 150 'z' in
+       (match Tor.Hs.introduce1 ~x ~pow ~subcred ip ~cookie ~rp_onion_key:rp_key ~rp_lspecs:long () with
+       | Error e -> fail ("introduce1 with PoW: " ^ e)
+       | Ok (_, cell') ->
+           let _, mac_ok, plain' = open_cell cell' in
+           check "INTRODUCE1 with PoW past 246 bytes: no padding at all"
+             (mac_ok && plain' = cookie ^ ext ^ "\001\000\032" ^ rp_key ^ long && hlen + String.length plain' > 246));
        (* the service's reply, from the spec's formulas *)
        let rend = String.concat "" [ exp ysec xpub; exp bsec xpub; auth; b; xpub; y; Tor.Hs.protoid ] in
        let verify = Tor.Hs.mac ~key:rend Tor.Hs.t_hsverify in
@@ -1012,7 +1043,7 @@ let () =
      (hs_cache.c cache_store_as_client), an equal one is fine; a refetch
      after a failure tries each HSDir once *)
   (let tbl = Hashtbl.create 3 and calls = ref 0 in
-   let desc rev = { Tor.Hs.intro_points = []; single_onion = false; pow = false; revision = rev } in
+   let desc rev = { Tor.Hs.intro_points = []; single_onion = false; pow = None; revision = rev } in
    let hsdirs revs ~accept =
      incr calls;
      let rec go = function
@@ -1049,7 +1080,7 @@ let () =
       not overwrite what the faster one stored meanwhile *)
    (let racing ~accept:_ =
       Hashtbl.replace tbl "k2"
-        { Tor.Client.hd_tp = tp; hd_desc = desc 101L; hd_blinded = "blinded"; hd_at = 6000.; hd_failed = false };
+        { Tor.Client.hd_tp = tp; hd_desc = desc 101L; hd_blinded = "blinded"; hd_at = 6000.; hd_failed = false; hd_pow_retry = 0. };
       Lwt.return (desc 100L, "blinded")
     in
     let got =
@@ -1065,6 +1096,54 @@ let () =
      && Tor.Client.hs_revision_ok ~floor:(Some 1L) Int64.min_int
      && Tor.Client.hs_revision_ok ~floor:(Some 7L) 7L
      && Tor.Client.hs_revision_ok ~floor:None 0L));
+  (* proof of work: a cached descriptor whose v1 parameters have expired is
+     fetched again (C: connection_edge.c, "Descriptor PoW parameters have
+     expired"); unexpired, it is used as it is; if the fetch brings nothing
+     newer, the expired one is kept and used, as the cache keeps any good
+     descriptor (C would hold the stream until a fetch succeeds), and not
+     fetched again for that for 15 minutes (C asks each HSDir at most once
+     in 15 minutes) *)
+  (let tbl = Hashtbl.create 3 and calls = ref 0 and offer = ref [] in
+   let desc rev expiration =
+     { Tor.Hs.intro_points = []; single_onion = false; revision = rev;
+       pow = Some { Tor.Hs_pow.seed = String.make 32 's'; suggested_effort = 0; expiration } }
+   in
+   let fetch ~accept =
+     incr calls;
+     match List.find_opt (fun d -> accept d = Ok ()) !offer with
+     | Some d -> Lwt.return (d, "blinded")
+     | None -> Lwt.fail_with "no usable descriptor"
+   in
+   let tp = { Tor.Hs.num = 100; length = 1440 } in
+   let get ~now =
+     Lwt_main.run
+       (Lwt.catch
+          (fun () ->
+            Lwt.map
+              (fun ((d : Tor.Hs.descriptor), _, cached) -> Some (d.revision, cached))
+              (Tor.Client.hs_cached_descriptor ~now ~tp ~fresh:false ~fetch tbl "k"))
+          (fun _ -> Lwt.return None))
+   in
+   offer := [ desc 100L 2000. ];
+   let first = get ~now:1000. in
+   let before = get ~now:1999. and n_before = !calls in
+   offer := [ desc 101L 9000. ];
+   let after = get ~now:2001. and n_after = !calls in
+   let again = get ~now:2100. in
+   offer := [];
+   let expired_failed = get ~now:9001. and n_failed = !calls in
+   offer := [ desc 100L 99999. ];
+   let backoff = get ~now:9002. and n_backoff = !calls in
+   let backoff_end = get ~now:9900. and n_backoff_end = !calls in
+   let expired_older = get ~now:9901. and n_older = !calls in
+   offer := [ desc 101L 9000. ];
+   let same_expired = get ~now:10802. and n_same = !calls in
+   let same_backoff = get ~now:10803. and n_same_backoff = !calls in
+   d_ "pow-params expiry: fetched, then from the cache until it expires, then fetched again (the newer one); a failed, older or same fetch keeps the expired one, not fetched again for that for 15 minutes"
+     (first = Some (100L, false) && before = Some (100L, true) && n_before = 1 && after = Some (101L, false) && n_after = 2
+     && again = Some (101L, true) && expired_failed = Some (101L, true) && n_failed = 3 && backoff = Some (101L, true)
+     && n_backoff = 3 && backoff_end = Some (101L, true) && n_backoff_end = 3 && expired_older = Some (101L, true) && n_older = 4
+     && same_expired = Some (101L, false) && n_same = 5 && same_backoff = Some (101L, true) && n_same_backoff = 5));
   (* ==== C-exact descriptor decoding (hs_descriptor.c, parsecommon.c,
      torcert.c, hs_common.c). "C:" values and outcomes C tor's tests
      assert (test_parsecommon.c, test_hs_descriptor.c); "C fixture:" C's
@@ -1230,7 +1309,7 @@ let () =
          | [ a; b ] ->
              a.onion_key = G.onion_k 1 && a.enc_key = G.enc_k 1 && a.auth_key = G.auth_k 1 && b.onion_key = G.onion_k 2
              && Ipaddr.V4.to_string a.ip = "198.51.100.7" && a.port = 9001 && a.rsa_id = String.make 20 'r'
-             && a.ed_id = Some (String.make 32 'e') && d.revision = 42L && (not d.single_onion) && not d.pow
+             && a.ed_id = Some (String.make 32 'e') && d.revision = 42L && (not d.single_onion) && d.pow = None
          | _ -> false)
      | _ -> false);
    d_ "decrypt_descriptor (the corpus's call) agrees"
@@ -1499,14 +1578,23 @@ let () =
    let pw = "pow-params v1 " ^ G.b64 (String.make 32 's') ^ " 0 2027-01-01T00:00:00\n" in
    f_ "pow-params 'v1 a a' (test_hs_descriptor.c's line) refused" (inner ~head:("create2-formats 2\npow-params v1 a a\n") G.two = None);
    d_ "R46 pow-params v1 (padded seed) accepted and flagged; other types skipped; v1 twice, a 31-byte seed, a bad date refused; 31 Feb and second 60 accepted"
-     ((match G.dec (G.build ~inner:(G.inner ~head:("create2-formats 2\n" ^ pw) G.two) ()) with Ok (d, _) -> d.pow | Error _ -> false)
-     && (match G.dec (G.build ~inner:(G.inner ~head:"create2-formats 2\npow-params v2 x\n" G.two) ()) with Ok (d, _) -> not d.pow | Error _ -> false)
+     ((match G.dec (G.build ~inner:(G.inner ~head:("create2-formats 2\n" ^ pw) G.two) ()) with Ok (d, _) -> d.pow <> None | Error _ -> false)
+     && (match G.dec (G.build ~inner:(G.inner ~head:"create2-formats 2\npow-params v2 x\n" G.two) ()) with Ok (d, _) -> d.pow = None | Error _ -> false)
      && inner ~head:("create2-formats 2\n" ^ pw ^ pw) G.two = None
      && inner ~head:("create2-formats 2\n" ^ G.repl (G.b64 (String.make 32 's')) (G.b64 (String.make 31 's')) pw) G.two = None
      && List.for_all (fun d -> inner ~head:("create2-formats 2\n" ^ G.repl "2027-01-01T00:00:00" d pw) G.two = None)
           [ "2027-01-01 00:00:00"; "2027-13-01T00:00:00"; "2027-01-01T00:00:00Z"; "1969-01-01T00:00:00"; "2027-01-01T24:00:00" ]
      && List.for_all (fun d -> inner ~head:("create2-formats 2\n" ^ G.repl "2027-01-01T00:00:00" d pw) G.two = Some (2, 2))
           [ "2027-02-31T00:00:00"; "2027-1-1T0:0:60" ]);
+   d_ "pow-params v1 kept: the seed (padded or not), the suggested effort (to 2^32 - 1), the expiration as timegm gives it"
+     (List.for_all
+        (fun (seed64, effort, date, expiration) ->
+          match G.dec (G.build ~inner:(G.inner ~head:(Printf.sprintf "create2-formats 2\npow-params v1 %s %s %s\n" seed64 effort date) G.two) ()) with
+          | Ok (d, _) -> d.pow = Some { Tor.Hs_pow.seed = String.make 32 's'; suggested_effort = int_of_string effort; expiration }
+          | Error _ -> false)
+        [ (G.b64 (String.make 32 's'), "0", "2027-01-01T00:00:00", 1798761600.);
+          (G.b64np (String.make 32 's'), "4294967295", "2027-02-31T23:59:60", 1804118400.);
+          (G.b64np (String.make 32 's'), "614", "2024-04-11T05:15:37", 1712812537.) ]);
    d_ "R40 a bad object inside a section fails the whole descriptor (first pass), not one section"
      (inner [ G.section ~i:1 (); G.section ~i:2 ~extra:[ "foo"; "-----BEGIN X-----"; "AA!A"; "-----END X-----" ] () ] = None);
    d_ "R47 an indented or tab-separated introduction-point is no separator: the section before it is skipped"
