@@ -183,8 +183,26 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
    into the pools; levels are entered and the pacing set on [used] less
    the credit. With no credit (the usual case) everything is as before:
    the credit only ends a level that would otherwise last for good, and
-   at most delays the next by [arena]/32 of growth in all. *)
+   at most delays the next by [arena]/32 of growth in all.
+
+   That mark alone latched too: once a credit had lapsed, none came again
+   until [used] fell under 65%, which with the pools never given back may
+   be never, and a level entered then (critical: every new connection
+   refused) lasted until reboot. So after [reanchor] seconds with no
+   growth the mark is set again, where [used] is then, and a credit may
+   end the level once more; with less than [arena]/32 left a credit comes
+   only after [reanchor] seconds too (growth could not end it). Nothing
+   here depends on [used] falling.
+
+   What the credit counts as free is free for OCaml only: Cstructs come
+   from malloc, out of what is left of the arena. So with a credit the
+   level is never below high while less than [arena]/8 of the arena is
+   left to malloc: quiet spells cannot walk malloc's use to the top at the
+   normal level (budgets at their full size), and near the top the
+   credit's exit is high (budgets halved, new connections admitted), not
+   normal (regress mem_latch). *)
 let quiet = 30.
+let reanchor = 600.
 
 (* Read the arena, adjust the pacing, change level (with a line, once per
    crossing). Cheap: one read of the allocator's counter; Gc.set only when
@@ -197,12 +215,16 @@ let check t =
   else if u < t.quiet_ref then t.quiet_ref <- u;
   let h, top = t.heap () in
   let kept = max 0 (min (top - h) (u - h - t.nonheap0)) in
+  let quiet_for = now -. t.quiet_since in
   if float_of_int u < high_until *. float_of_int t.arena then t.credit_until <- 0;
+  (* no growth for [reanchor] seconds: a new mark, where use is now *)
+  if t.credit = 0 && t.credit_until <> 0 && quiet_for >= reanchor then t.credit_until <- 0;
+  let near_full = u + (t.arena / 32) > t.arena in
   if t.credit > 0 then begin
     if u > t.credit_until then t.credit <- 0 else t.credit <- min t.credit kept
   end
-  else if t.level <> Normal && now -. t.quiet_since >= quiet && (t.credit_until = 0 || u <= t.credit_until)
-          && u + (t.arena / 32) <= t.arena then begin
+  else if t.level <> Normal && quiet_for >= (if near_full then reanchor else quiet) && (t.credit_until = 0 || u <= t.credit_until)
+  then begin
     let until = if t.level = Critical then critical_until else high_until in
     if kept > 0 && float_of_int (u - kept) < until *. float_of_int t.arena then begin
       t.credit <- kept;
@@ -220,6 +242,8 @@ let check t =
     | High -> if f >= critical_at then Critical else if f < high_until then Normal else High
     | Critical -> if f >= critical_until then Critical else if f >= high_until then High else Normal
   in
+  (* the credit is free for OCaml, not for malloc (above) *)
+  let next = if next = Normal && t.credit > 0 && u + (t.arena / 8) > t.arena then High else next in
   if next <> t.level then begin
     let up = (match next, t.level with Critical, _ | High, Normal -> true | _ -> false) in
     t.level <- next;

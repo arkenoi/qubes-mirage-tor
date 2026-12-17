@@ -4643,7 +4643,16 @@ let half_open_three () =
 (* The level must not latch on OCaml's kept pools: [used] (malloc's count)
    stays at 92% of the arena after a burst while the OCaml heap falls to
    10 MB of a 60 MB high-water mark. Critical ends once nothing grows for
-   the quiet time; growth past an arena/32 brings it back. *)
+   the quiet time; growth past an arena/32 brings it back, and more quiet
+   spells do not move that mark for [Membudget.reanchor] (10 minutes); after
+   that long without growth the mark is set again where use is, and the
+   level ends again: OCaml 5.3 never gives its pools back, so without this
+   one lapse left the level critical (every new connection refused) for
+   good. Near the top (less than arena/8 left to malloc, which Cstructs
+   need and OCaml's free pools cannot give them) a credit never brings the
+   level below high, so quiet spells cannot walk malloc's use to the top
+   at the normal level; with less than arena/32 left a credit comes only
+   after the 10 minutes, and gives high. *)
 let mem_latch () =
   let arena = 88 lsl 20 in
   (* at boot: 6 MB in use, 1 MB of it the heap *)
@@ -4665,7 +4674,10 @@ let mem_latch () =
   let after_growth = run 1 in
   heap := (10 lsl 20, 60 lsl 20);
   let requiet = run 120 in
-  (* with less than arena/32 left there is no credit at all: nothing could end it *)
+  (* 10 minutes with no growth: the mark is set again, the level ends *)
+  let reanchored = run 500 in
+  (* with less than arena/32 left: no credit for 120 s, nor for 10
+     minutes less a second; then high, never normal *)
   let used2 = ref (6 lsl 20) and heap2 = ref (1 lsl 20, 1 lsl 20) and now2 = ref 0. in
   let poll2 = Memshim.levels ~arena ~used:(fun () -> !used2) ~heap:(fun () -> !heap2) ~now:(fun () -> !now2) in
   used2 := int_of_float (0.98 *. float arena);
@@ -4673,9 +4685,33 @@ let mem_latch () =
   ignore (poll2 ());
   let rec run2 k = if k = 0 then poll2 () else (now2 := !now2 +. 1.; ignore (poll2 ()); run2 (k - 1)) in
   let full = run2 120 in
-  check "mem_latch" (entered = "critical" && after_10 = "critical" && after_60 <> "critical" && within <> "critical" && after_growth = "critical" && requiet = "critical" && full = "critical")
-    "92%% of the arena in use, the OCaml heap down to 10 of 60 MB: level %s, after 10 s %s, after 60 s with no growth %s; %d MB more: %s; %d MB more: %s; 120 s quiet after that: %s; at 98%% (less than arena/32 left), 120 s quiet: %s"
-    entered after_10 after_60 ((arena / 32 / 1048576) - 1) within ((arena / 32 / 1048576) + 1) after_growth requiet full
+  let full_599 = run2 478 in
+  let full_later = run2 2 in
+  (* the walk: from 80%, grow by arena/32 and a MB, then 10 minutes quiet,
+     again and again: at no point normal with less than arena/8 left *)
+  let used3 = ref (6 lsl 20) and heap3 = ref (1 lsl 20, 1 lsl 20) and now3 = ref 0. in
+  let poll3 = Memshim.levels ~arena ~used:(fun () -> !used3) ~heap:(fun () -> !heap3) ~now:(fun () -> !now3) in
+  used3 := int_of_float (0.80 *. float arena);
+  heap3 := (60 lsl 20, 60 lsl 20);
+  ignore (poll3 ());
+  heap3 := (10 lsl 20, 60 lsl 20);
+  let rec run3 k = if k = 0 then poll3 () else (now3 := !now3 +. 1.; ignore (poll3 ()); run3 (k - 1)) in
+  let walk = ref [] and bad = ref 0 in
+  while !used3 + (arena / 32) + (1 lsl 20) <= arena do
+    used3 := !used3 + (arena / 32) + (1 lsl 20);
+    let l = run3 1 in
+    let l' = run3 601 in
+    if l = "normal" || (l' = "normal" && !used3 + (arena / 8) > arena) then incr bad;
+    walk := Printf.sprintf "%.0f%%: %s, then %s" (100. *. float !used3 /. float arena) l l' :: !walk
+  done;
+  let walk = List.rev !walk in
+  check "mem_latch"
+    (entered = "critical" && after_10 = "critical" && after_60 <> "critical" && within <> "critical" && after_growth = "critical"
+     && requiet = "critical" && reanchored <> "critical" && full = "critical" && full_599 = "critical" && full_later = "high"
+     && !bad = 0 && List.length walk >= 3)
+    "92%% of the arena in use, the OCaml heap down to 10 of 60 MB: level %s, after 10 s %s, after 60 s with no growth %s; %d MB more: %s; %d MB more: %s; 120 s quiet after that: %s; 10 minutes quiet: %s; at 98%% (less than arena/32 left), 120 s quiet: %s, 599 s: %s, 601 s: %s; growing by arena/32 + 1 MB from 80%% with 10 minutes quiet after each: %s (normal with less than arena/8 left: %d times)"
+    entered after_10 after_60 ((arena / 32 / 1048576) - 1) within ((arena / 32 / 1048576) + 1) after_growth requiet reanchored
+    full full_599 full_later (String.concat "; " walk) !bad
 
 (* The worst case a hostile client reaches on the client side, from the
    measured cost of each thing (connections, half-open ones, names) and the
