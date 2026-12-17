@@ -679,6 +679,11 @@ let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener 
       (fun e -> Lwt.return (Error e))
   in
   match hs with
+  | Error (Socks.Http_request octet) ->
+      (* C tor's "not an HTTP proxy" page has been written: it goes out,
+         then a FIN (a reset would discard it) *)
+      note ctx (fun f -> f "socks %a: SOCKS version %d not recognized (this port is not an HTTP proxy): sent C tor's 501 reply" Ipaddr.V4.pp cli_ip octet);
+      close_within ctx reply_timeout flow
   | Error e ->
       note ctx (fun f -> f "socks %a: %s" Ipaddr.V4.pp cli_ip (match e with Deadline -> "handshake timed out" | e -> Printexc.to_string e));
       TT.abort flow;

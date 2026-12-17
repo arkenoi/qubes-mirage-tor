@@ -6,9 +6,15 @@
    would check it (IPv4 header and TCP checksums).
 
      termtest          offline tests: DNS automap, TCP termination, unknown
-                       virtual address
+                       virtual address, an HTTP request on the SOCKS port
      termtest live     also: transparent HTTP and TLS, and SOCKS5 on gw:9050,
-                       through the live Tor network *)
+                       through the live Tor network
+     termtest bridge PORT [N]
+                       no tests: 127.0.0.1:PORT on this host relayed to
+                       gw:9050 (Tor never ready), for N connections (default
+                       1), so a real client can be pointed at the SOCKS code,
+                       e.g. Whonix uwt's probe:
+                       curl --disable --noproxy '*' http://127.0.0.1:PORT/ *)
 
 open Lwt.Syntax
 
@@ -212,6 +218,83 @@ let test_unknown_virtual () =
   pass "unmapped virtual and internal addresses (RFC1918, loopback, link-local, CGNAT; SOCKS too) refused without touching Tor";
   Lwt.return_unit
 
+(* An HTTP GET to gw:9050, as Whonix's uwt wrappers send to probe the
+   gateway's SOCKS port: C tor's 501 page and its NUL (730 bytes, MD5 of
+   the bytes in tor's proto_socks.c), then the server's FIN while the
+   connection is still there (a reset would end it at once). *)
+let test_socks_http () =
+  let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
+  let* c = pair ~on_flow:(Term.on_flow ctx) in
+  let* f = connect c gw Socks.port in
+  let* () = send f "GET / HTTP/1.1\r\nHost: 127.0.0.1:9050\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n" in
+  let* r = timeout 10. (recv f) in
+  let finned = Lwt.is_sleeping (Term.TT.gone f) in
+  let* () = Term.TT.close f in
+  if not (String.length r = 730 && Digest.to_hex (Digest.string r) = "5a6a5c47496931bccc9605af55a1263f") then
+    fail "HTTP GET to the SOCKS port: %d bytes back, not C tor's 501 page and NUL: %S" (String.length r)
+      (String.sub r 0 (min 60 (String.length r)));
+  if not finned then fail "HTTP GET to the SOCKS port: the page, then a reset instead of a FIN";
+  pass "HTTP GET to gw:9050: C tor's 501 page and its NUL (730 bytes), then a FIN";
+  Lwt.return_unit
+
+(* ---- a host socket in front of the SOCKS port ---- *)
+
+(* termtest bridge PORT [N]: each connection to 127.0.0.1:PORT is relayed
+   to gw:9050 of a terminating stack, as a Whonix workstation's
+   127.0.0.1:9050 is forwarded to its gateway's. The server's FIN becomes
+   a FIN to the host client, its reset a reset. *)
+let bridge port n =
+  let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
+  let* c = pair ~on_flow:(Term.on_flow ctx) in
+  let sock = Lwt_unix.socket Lwt_unix.PF_INET Lwt_unix.SOCK_STREAM 0 in
+  Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
+  let* () = Lwt_unix.bind sock (Lwt_unix.ADDR_INET (Unix.inet_addr_loopback, port)) in
+  Lwt_unix.listen sock 8;
+  Printf.printf "bridge: 127.0.0.1:%d -> %s:%d, %d connection(s)\n%!" port (pp_ip gw) Socks.port n;
+  let relay i fd =
+    let* f = connect c gw Socks.port in
+    let buf = Bytes.create 4096 in
+    let rec up () =
+      let* k = Lwt.catch (fun () -> Lwt_unix.read fd buf 0 4096) (fun _ -> Lwt.return 0) in
+      if k = 0 then Term.TT.close f
+      else
+        let* r = Term.TT.write f (Cstruct.of_bytes ~len:k buf) in
+        match r with Ok () -> up () | Error _ -> Lwt.return_unit
+    in
+    let rec write_all s o =
+      if o >= String.length s then Lwt.return_unit
+      else let* k = Lwt_unix.write_string fd s o (String.length s - o) in write_all s (o + k)
+    in
+    let rec down total =
+      let* r = Term.TT.read f in
+      match r with
+      | Ok (`Data d) -> let s = Cstruct.to_string d in let* () = write_all s 0 in down (total + String.length s)
+      | Ok `Eof -> Lwt.return (total, if Lwt.is_sleeping (Term.TT.gone f) then "FIN" else "reset")
+      | Error _ -> Lwt.return (total, "error")
+    in
+    let upper = up () in
+    let* total, how = Lwt.catch (fun () -> down 0) (fun e -> Lwt.return (0, Printexc.to_string e)) in
+    Printf.printf "bridge: connection %d: %d bytes from the SOCKS port, then %s\n%!" i total how;
+    let* () =
+      if how = "FIN" then begin
+        Lwt_unix.shutdown fd Unix.SHUTDOWN_SEND;
+        (* the host client closes once it has read to the end *)
+        Lwt.pick [ upper; Lwt_unix.sleep 5. ]
+      end
+      else (Lwt_unix.setsockopt_optint fd Unix.SO_LINGER (Some 0); Lwt.return_unit)
+    in
+    Lwt_unix.close fd
+  in
+  let rec serve i =
+    if i > n then Lwt.return_unit
+    else
+      let* fd, _ = Lwt_unix.accept sock in
+      let* () = relay i fd in
+      serve (i + 1)
+  in
+  let* () = serve 1 in
+  Lwt_unix.close sock
+
 (* The host gate, the automap and the SOCKS key, without Tor. *)
 let test_hosts () =
   let refused =
@@ -383,12 +466,17 @@ let () =
   Logs.set_level (Some Logs.Warning);
   let live = Array.length Sys.argv > 1 && Sys.argv.(1) = "live" in
   let main =
-    let* () = test_dns () in
-    let* () = test_dns_packet () in
-    let* () = test_termination () in
-    let* () = test_unknown_virtual () in
-    let* () = test_hosts () in
-    if live then test_live () else Lwt.return_unit
+    match Array.to_list Sys.argv with
+    | _ :: "bridge" :: port :: rest ->
+        bridge (int_of_string port) (match rest with n :: _ -> int_of_string n | [] -> 1)
+    | _ ->
+        let* () = test_dns () in
+        let* () = test_dns_packet () in
+        let* () = test_termination () in
+        let* () = test_unknown_virtual () in
+        let* () = test_socks_http () in
+        let* () = test_hosts () in
+        if live then test_live () else Lwt.return_unit
   in
   let code =
     try Lwt_main.run main; 0 with Failure m | Invalid_argument m -> Printf.printf "FAIL %s\n%!" m; 1

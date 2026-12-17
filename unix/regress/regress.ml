@@ -796,6 +796,137 @@ let socks_keys () =
   let bad = List.filter (fun (_, ok) -> not ok) rules in
   check "socks_keys" (bad = []) "%d rules; broken: %s" (List.length rules) (String.concat ", " (List.map fst bad))
 
+(* An HTTP request on a SOCKS port (2026-12-17). Whonix's uwt wrappers
+   probe the gateway's SOCKS port with `curl http://127.0.0.1:9050/` and
+   use the proxy only if that gets an HTTP answer. C tor's parse_socks
+   answers a first octet G, H, P or C with this page and its NUL
+   (proto_socks.c, SOCKS_PROXY_IS_NOT_AN_HTTP_PROXY_MSG, replylen = strlen
+   + 1), then flushes and closes; any other unknown octet gets nothing.
+   Written out here fragment by fragment as in the C source, and checked
+   against the MD5 of the bytes taken from tor's proto_socks.c (main). *)
+let c_tor_501 =
+  String.concat ""
+    [ "HTTP/1.0 501 Tor is not an HTTP Proxy\r\n";
+      "Content-Type: text/html; charset=iso-8859-1\r\n\r\n";
+      "<html>\n";
+      "<head>\n";
+      "<title>This is a SOCKS Proxy, Not An HTTP Proxy</title>\n";
+      "</head>\n";
+      "<body>\n";
+      "<h1>This is a SOCKS proxy, not an HTTP proxy.</h1>\n";
+      "<p>\n";
+      "It appears you have configured your web browser to use this Tor port as\n";
+      "an HTTP proxy.\n";
+      "</p>\n";
+      "<p>\n";
+      "This is not correct: This port is configured as a SOCKS proxy, not\n";
+      "an HTTP proxy. If you need an HTTP proxy tunnel, use the HTTPTunnelPort\n";
+      "configuration option in place of, or in addition to, SOCKSPort.\n";
+      "Please configure your client accordingly.\n";
+      "</p>\n";
+      "<p>\n";
+      "See <a href=\"https://www.torproject.org/documentation.html\">";
+      "https://www.torproject.org/documentation.html</a> for more ";
+      "information.\n";
+      "</p>\n";
+      "</body>\n";
+      "</html>\n";
+      "\000" ]
+
+let c_tor_501_md5 = "5a6a5c47496931bccc9605af55a1263f"
+
+(* Socks.handshake on [input], delivered [chunk] bytes per read: what it
+   wrote, and how it ended *)
+let handshake_on ?(chunk = max_int) input =
+  let rest = ref input and written = Buffer.create 64 in
+  let read () =
+    if !rest = "" then Lwt.return_none
+    else begin
+      let n = min chunk (String.length !rest) in
+      let c = String.sub !rest 0 n in
+      rest := String.sub !rest n (String.length !rest - n);
+      Lwt.return_some (Cstruct.of_string c)
+    end
+  in
+  let write s = Buffer.add_string written s; Lwt.return_unit in
+  let r = Lwt_main.run (Lwt.catch (fun () -> Lwt.map Result.ok (Socks.handshake ~read ~write)) (fun e -> Lwt.return (Error e))) in
+  (Buffer.contents written, r)
+
+let socks_http () =
+  let http =
+    [ "GET / HTTP/1.1\r\nHost: 127.0.0.1:9050\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n";
+      "HEAD / HTTP/1.1\r\nHost: 127.0.0.1:9050\r\n\r\n"; "POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+      "PUT /x HTTP/1.1\r\n\r\n"; "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n" ]
+  in
+  let answered s =
+    let w1, r1 = handshake_on s and w2, r2 = handshake_on ~chunk:1 s in
+    w1 = c_tor_501 && w2 = c_tor_501 && Result.is_error r1 && Result.is_error r2
+  in
+  let silent s = match handshake_on s with "", Error _ -> true | _ -> false in
+  let req = "\005\001\000\003\011example.com\001\187" in
+  let rules =
+    [ "the expected bytes are C's", Digest.to_hex (Digest.string c_tor_501) = c_tor_501_md5 && String.length c_tor_501 = 730;
+      "GET, HEAD, POST, PUT, CONNECT: C's page and its NUL, then the handshake fails", List.for_all answered http;
+      "other first octets: nothing written", List.for_all silent [ "XYZ / HTTP/1.1\r\n\r\n"; "get / HTTP/1.1\r\n\r\n"; "\022\003\001\002\000" ];
+      "one byte, then EOF: nothing written (C decides on two)", silent "G";
+      "SOCKS5, no auth: as before",
+        handshake_on ("\005\001\000" ^ req ^ "data") = ("\005\000", Ok ("", "example.com", 443, "data"));
+      "SOCKS5, user/pass: as before",
+        handshake_on ("\005\001\002" ^ "\001\001u\001p" ^ req) = ("\005\002\001\000", Ok (":1:u:1:p", "example.com", 443, ""));
+      "SOCKS5 byte by byte: as before",
+        handshake_on ~chunk:1 ("\005\001\000" ^ req) = ("\005\000", Ok ("", "example.com", 443, "")) ]
+  in
+  let bad = List.filter (fun (_, ok) -> not ok) rules in
+  let w, _ = handshake_on (List.hd http) in
+  check "socks_http" (bad = []) "%d rules; broken: %s (a GET got %d bytes: %S...)" (List.length rules)
+    (String.concat ", " (List.map fst bad)) (String.length w) (String.sub w 0 (min 40 (String.length w)))
+
+(* The same through the terminating stack: a client that sends an HTTP GET
+   to gw:9050 gets the whole page, then a FIN, never a reset; once the
+   client has closed too, the flow and the connection are gone. Another
+   unknown first octet gets no data and a reset, as before. *)
+let socks_http_flow () =
+  let t = Raw.create () in
+  let p = 36100 in
+  if not (Raw.handshake t ~sport:p) then failwith "handshake";
+  Raw.settle 0.1;
+  let isn = Raw.isn t p in
+  let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:9050\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n" in
+  Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req;
+  Raw.settle 0.3;
+  let off (o : Raw.out) = Int32.to_int (Int32.sub o.seq isn) - 1 in
+  (* the bytes in sequence order, each offset once *)
+  let data =
+    let b = Bytes.make 4096 '\255' and hi = ref 0 in
+    List.iter
+      (fun (o : Raw.out) ->
+        if o.data <> "" && off o >= 0 && off o + String.length o.data <= 4096 then begin
+          Bytes.blit_string o.data 0 b (off o) (String.length o.data);
+          hi := max !hi (off o + String.length o.data)
+        end)
+      (Raw.outs t p);
+    Bytes.sub_string b 0 !hi
+  in
+  let fin = List.find_opt (fun (o : Raw.out) -> o.flags land Raw.fin <> 0) (Raw.outs t p) in
+  let fin_at = match fin with Some o -> off o | None -> -1 in
+  (* the client takes it all, and closes *)
+  Raw.seg t ~sport:p ~seq:(Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length req)))
+    ~ack:(Int32.add isn (Int32.of_int (String.length data + 2))) ~flags:(Raw.ack lor Raw.fin) "";
+  Raw.settle 3.5 (* past TIME_WAIT *);
+  let reset = Raw.any t p (fun o -> o.flags land Raw.rst <> 0) in
+  let flows = t.ctx.n_flows and conns = Raw.channels t in
+  (* 'X': no data, a reset *)
+  let q = 36101 in
+  ignore (Raw.handshake t ~sport:q);
+  Raw.settle 0.1;
+  Raw.seg t ~sport:q ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t q)) ~flags:(Raw.ack lor Raw.psh) "XYZ / HTTP/1.1\r\n\r\n";
+  Raw.settle 0.3;
+  let x_data = Raw.any t q (fun o -> o.data <> "") and x_reset = Raw.any t q (fun o -> o.flags land Raw.rst <> 0) in
+  check "socks_http_flow"
+    (data = c_tor_501 && fin_at = String.length c_tor_501 && (not reset) && flows = 0 && conns = 0 && (not x_data) && x_reset)
+    "HTTP GET to gw:9050: %d bytes back (C's page and NUL: %b), FIN at offset %d, reset %b; the client closes too: %d flows, %d connections left; 'X' first: data %b, reset %b"
+    (String.length data) (data = c_tor_501) fin_at reset flows conns x_data x_reset
+
 
 (* U2: short of memory, new connections are refused but the packets of
    existing ones get through (so they can end and free what they hold) *)
@@ -1932,7 +2063,8 @@ let tests =
     ("memory_policy", 1., memory_policy); ("client_share_flows", 1., client_share_flows); ("syn_share", 1., syn_share);
     ("stream_share", 1., stream_share); ("circuit_share", 1., circuit_share); ("build_share", 1., build_share);
     ("keepalive", 100., keepalive); ("begin_flags", 1., begin_flags); ("socks_ports", 1., socks_ports);
-    ("socks_keys", 1., socks_keys); ("queue_share", 1., queue_share); ("slot_share", 1., slot_share);
+    ("socks_keys", 1., socks_keys); ("socks_http", 1., socks_http); ("socks_http_flow", 1., socks_http_flow);
+    ("queue_share", 1., queue_share); ("slot_share", 1., slot_share);
     ("client_gen", 1., client_gen); ("circuit_share_evict", 1., circuit_share_evict); ("socks_wiring", 1., socks_wiring); ("tx_inflight", 1., tx_inflight);
     ("guard_replaced", 100., fun () -> guard_replaced ~pinned:false ());
     ("pinned_guard_kept", 100., fun () -> guard_replaced ~pinned:true ());

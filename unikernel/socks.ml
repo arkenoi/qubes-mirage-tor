@@ -85,11 +85,57 @@ let rec take r n =
     | None -> Lwt.fail_with "socks: EOF"
     | Some c -> r.buf <- r.buf ^ Cstruct.to_string c; take r n
 
-(* Returns (isolation suffix, host, port, leftover bytes already read) *)
+(* C tor's answer to an HTTP request on a SOCKS port, byte for byte
+   (proto_socks.c, SOCKS_PROXY_IS_NOT_AN_HTTP_PROXY_MSG); [handshake]
+   sends it with its trailing NUL, as C does (replylen = strlen + 1).
+   Whonix's uwt wrappers (curl, dnf) send an HTTP GET to 127.0.0.1:9050,
+   the gateway's SOCKS port, and use the proxy only if that request gets
+   an HTTP answer. *)
+let not_an_http_proxy =
+  "HTTP/1.0 501 Tor is not an HTTP Proxy\r\n\
+   Content-Type: text/html; charset=iso-8859-1\r\n\r\n\
+   <html>\n\
+   <head>\n\
+   <title>This is a SOCKS Proxy, Not An HTTP Proxy</title>\n\
+   </head>\n\
+   <body>\n\
+   <h1>This is a SOCKS proxy, not an HTTP proxy.</h1>\n\
+   <p>\n\
+   It appears you have configured your web browser to use this Tor port as\n\
+   an HTTP proxy.\n\
+   </p>\n\
+   <p>\n\
+   This is not correct: This port is configured as a SOCKS proxy, not\n\
+   an HTTP proxy. If you need an HTTP proxy tunnel, use the HTTPTunnelPort\n\
+   configuration option in place of, or in addition to, SOCKSPort.\n\
+   Please configure your client accordingly.\n\
+   </p>\n\
+   <p>\n\
+   See <a href=\"https://www.torproject.org/documentation.html\">\
+   https://www.torproject.org/documentation.html</a> for more \
+   information.\n\
+   </p>\n\
+   </body>\n\
+   </html>\n"
+
+(* The handshake ended with [not_an_http_proxy] sent: the client's first
+   octet (C tor logs it as a number), and the connection is to be closed
+   once the reply has gone out, as C tor's connection_mark_and_flush does,
+   not reset. *)
+exception Http_request of int
+
+(* Returns (isolation suffix, host, port, leftover bytes already read).
+   As in C tor, nothing is decided before two bytes are in. *)
 let handshake ~read ~write =
   let r = { read; buf = "" } in
   let* hdr = take r 2 in
-  if hdr.[0] <> '\005' then Lwt.fail_with "socks: not SOCKS5"
+  if hdr.[0] <> '\005' then
+    match hdr.[0] with
+    | 'G' | 'H' | 'P' | 'C' ->
+        (* GET, HEAD, PUT/POST, CONNECT: C tor's parse_socks *)
+        let* () = write (not_an_http_proxy ^ "\000") in
+        Lwt.fail (Http_request (Char.code hdr.[0]))
+    | _ -> Lwt.fail_with "socks: not SOCKS5"
   else
     let* methods = take r (Char.code hdr.[1]) in
     let* auth =
