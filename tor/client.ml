@@ -44,6 +44,7 @@ type hs_job = {
   mutable spare : (string * Hs_pow.solution) option;
   mutable off_slot : (unit -> Hs_pow.solution option Lwt.t) -> Hs_pow.solution option Lwt.t;
   mutable proofs : string list; (* what each INTRODUCE1 carried, latest first *)
+  mutable last_rendezvous : string option; (* why the last rendezvous that was tried again failed *)
 }
 
 (* Limits for a 96 MB unikernel, totals over all clients. *)
@@ -1527,7 +1528,8 @@ exception Abandoned
 
 let new_job owner =
   let abandoned, abandon = Lwt.wait () in
-  { j_owner = owner; waiters = 0; abandoned; abandon; pow_left = pow_budget; spare = None; off_slot = (fun f -> f ()); proofs = [] }
+  { j_owner = owner; waiters = 0; abandoned; abandon; pow_left = pow_budget; spare = None; off_slot = (fun f -> f ()); proofs = [];
+    last_rendezvous = None }
 
 let intro_key ~owner ~pubkey (ip : Hs.intro_point) = String.concat "\000" [ owner; pubkey; ip.auth_key ]
 
@@ -1935,7 +1937,7 @@ let rendezvous_rounds = 3
    descriptor counts as failed ([failed ()]), and if it came from the cache
    ([cached]) a fresh one ([fresh ()]) gets the same rounds. A rendezvous
    failure never counts against the descriptor. *)
-let join_rounds ~cached ~failed ~fresh attempt d =
+let join_rounds ?(on_retry = ignore) ~cached ~failed ~fresh attempt d =
   let rounds d =
     let rec go n =
       Lwt.catch
@@ -1943,6 +1945,7 @@ let join_rounds ~cached ~failed ~fresh attempt d =
         (function
           | Rendezvous_failed why when n < rendezvous_rounds ->
               Log.info (fun m -> m "onion service: %s; another rendezvous (%d of %d)" why (n + 1) rendezvous_rounds);
+              on_retry why;
               go (n + 1)
           | e -> Lwt.fail e)
     in
@@ -1968,18 +1971,19 @@ let join_rounds ~cached ~failed ~fresh attempt d =
    (join_rounds). A cached descriptor whose proof-of-work parameters have
    expired is fetched again first, as C does. A join that is cancelled, or
    that no client waits for any more, ends at once. *)
+let shown_failure job e =
+  let e = match e with Rendezvous_failed m | Not_ready m -> Failure m | e -> e in
+  match e with
+  | Failure m when job.proofs <> [] -> Failure (m ^ " (proof of work sent: " ^ String.concat ", " (List.rev job.proofs) ^ ")")
+  | e -> e
+
 let hs_join t ~job ~pubkey =
   let owner = job.j_owner in
   let* d, b, cached = hs_descriptor t ~owner ~pubkey in
-  let shown e =
-    let e = match e with Rendezvous_failed m | Not_ready m -> Failure m | e -> e in
-    match e with
-    | Failure m when job.proofs <> [] -> Failure (m ^ " (proof of work sent: " ^ String.concat ", " (List.rev job.proofs) ^ ")")
-    | e -> e
-  in
+  let shown = shown_failure job in
   Lwt.catch
     (fun () ->
-      join_rounds ~cached
+      join_rounds ~on_retry:(fun why -> job.last_rendezvous <- Some why) ~cached
         ~failed:(fun () -> hs_descriptor_failed t.hs_descs (owner ^ "\000" ^ pubkey))
         ~fresh:(fun () -> let* d, b, _ = hs_descriptor ~fresh:true t ~owner ~pubkey in Lwt.return (d, b))
         (fun (desc, blinded) -> hs_rendezvous t ~job ~pubkey ~desc ~blinded)
@@ -2113,7 +2117,14 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
                             Lwt.wakeup_later u c;
                             Lwt.return_unit)
                           (fun e ->
-                            let e = match e with Abandoned -> Failure "no client waits for this connection any more" | e -> e in
+                            let e =
+                              match (e, job.last_rendezvous) with
+                              | Abandoned, _ -> Failure "no client waits for this connection any more"
+                              | Io.Timeout, Some why ->
+                                  (* the deadline, during a rendezvous tried again: say why *)
+                                  shown_failure job (Failure ("timeout, after a failed rendezvous: " ^ why))
+                              | e, _ -> e
+                            in
                             Lwt.wakeup_later_exn u e;
                             Lwt.return_unit))
                       (fun () ->

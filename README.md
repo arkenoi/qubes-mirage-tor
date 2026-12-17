@@ -30,7 +30,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
 | GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
 | onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 388 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
-| onion-service proof of work v1, client side (2026-12-17, branch `feat/onion-pow`) | BLAKE2b, HashX, Equi-X and C tor's client policy in OCaml, byte-exact on every applicable C tor and Arti test vector (`unix/powtest`, 264 checks); solves accepted by two live PoW services (see [Proof of work](#proof-of-work-onion-services)); bounded where C is not; **unaudited, never run on Xen**, not in any image |
+| onion-service proof of work v1, client side (2026-12-17, branch `feat/onion-pow`) | BLAKE2b, HashX, Equi-X and C tor's client policy in OCaml, byte-exact on every applicable C tor and Arti test vector (`unix/powtest`, 265 checks); solves accepted by two live PoW services (see [Proof of work](#proof-of-work-onion-services)); bounded where C is not; **unaudited, never run on Xen**, not in any image |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -999,7 +999,7 @@ proof a request comes last.
   sensitive to it: at twice the time per challenge (0.18 s) a solve at
   effort 800 averages 72 s and ends within the 120 s budget 81% of the
   time, and 95% would need a cap of 400.
-- `unix/powtest` (264 checks, under a minute): every vector of C tor's
+- `unix/powtest` (265 checks, under a minute): every vector of C tor's
   and Arti's tests that a client's code can run, extracted by script from
   their test files with file and line (`unix/powvectors.ml`): C tor's
   `test_crypto.c` (9 HashX outputs), `hashx/src/tests.c` (4 outputs, 4
@@ -1020,7 +1020,8 @@ proof a request comes last.
   runs, eight challenges found by search that reach the solver's rare
   paths (full buckets, the early return at 8 solutions), the effort test
   at its boundary up to 2^32 - 1, C's effort ladder, the cooperative solve
-  (same result, stops, cancels, the major heap per challenge).
+  (same result, stops, cancels, the major heap per challenge, a scratch
+  reused after a refused seed).
   `unix/hstest`: 4 more (the kept parameters; the INTRODUCE1 layout with a
   proof, decrypted, padded and past 246 bytes; expiry: fetched again, kept
   when nothing newer comes, not fetched again for 15 minutes).
@@ -1076,7 +1077,8 @@ proof a request comes last.
   timed out and the second rendezvous joined ("another rendezvous (2 of
   3)"). A tampered proof to the forum: three rendezvous, each with a new
   proof (the sent one is not used again), no RENDEZVOUS2 to any, and the
-  join ended at its build deadline after 3 minutes. Four forum runs got a
+  join ended at its build deadline after 3 minutes (its error now names
+  the last failed rendezvous and the proofs sent). Four forum runs got a
   descriptor with 3 introduction points and no `pow-params` from some
   HSDirs (so no proof, whatever was forced), joined, and their stream got
   `END MISC`, as at 11:53; the 12-point PoW descriptor worked each time.
@@ -1118,7 +1120,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
     ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (388)
-    ./_build/default/unix/powtest.exe           # proof of work: C tor's and Arti's vectors and more (264; under a minute)
+    ./_build/default/unix/powtest.exe           # proof of work: C tor's and Arti's vectors and more (265; under a minute)
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/regress/regress.exe   # the regression checks (96; about 9 minutes)
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150

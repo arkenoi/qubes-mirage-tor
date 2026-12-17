@@ -136,6 +136,16 @@ let hashx () =
     (Printf.sprintf "HashX seed %S, refused, accepted with its RNG stream replaced by %d given blocks, all drawn; H(0), H(123), H(12345) (%s)"
        (unhex seed) (Array.length blocks) src)
     (refused && match hx with Some hx -> !count = Array.length blocks && run_outputs hx outs | None -> false);
+  (* one scratch for many programs (the solver's): one the generator
+     refuses leaves nothing behind for the next *)
+  let sc = Tor.Hashx.scratch () in
+  let refused = Tor.Hashx.make ~scratch:sc "qfjsfv" = None in
+  let same =
+    match Tor.Hashx.make ~scratch:sc "abc" with
+    | Some h -> List.for_all (fun i -> Tor.Hashx.hash h i = Tor.Hashx.hash (hx_exn "abc") i) [ 0L; 1L; 12345L; -1L ]
+    | None -> false
+  in
+  check "a HashX scratch reused after a refused seed (\"qfjsfv\") makes \"abc\"'s program as a fresh one" (refused && same);
   (* the interpreter allocates nothing per hash *)
   let hx = hx_exn "abc" in
   let w0 = Gc.minor_words () in

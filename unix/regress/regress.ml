@@ -2555,7 +2555,7 @@ let pow_parked_share () =
    its own rounds; a join's end and our own not being ready stop at once *)
 let rendezvous_retry () =
   let run ~cached script =
-    let calls = ref [] and failed = ref 0 and fetched = ref 0 in
+    let calls = ref [] and failed = ref 0 and fetched = ref 0 and retried = ref [] in
     let attempt d =
       let n = List.length !calls in
       calls := d :: !calls;
@@ -2569,13 +2569,14 @@ let rendezvous_retry () =
         (Lwt.catch
            (fun () ->
              let* v =
-               T.Client.join_rounds ~cached ~failed:(fun () -> incr failed)
+               T.Client.join_rounds ~on_retry:(fun why -> retried := why :: !retried) ~cached ~failed:(fun () -> incr failed)
                  ~fresh:(fun () -> incr fetched; Lwt.return "fresh") attempt "cached"
              in
              Lwt.return ("ok " ^ v))
            (fun e -> Lwt.return (Printexc.to_string e)))
     in
-    Printf.sprintf "%s [%s] failed %d fetched %d" r (String.concat "," (List.rev !calls)) !failed !fetched
+    Printf.sprintf "%s [%s] failed %d fetched %d%s" r (String.concat "," (List.rev !calls)) !failed !fetched
+      (if !retried = [] then "" else " retried for: " ^ String.concat "; " (List.rev !retried))
   in
   let rv = T.Client.Rendezvous_failed "no RENDEZVOUS2: timeout" and intro = Failure "no introduction point took the request" in
   let a = run ~cached:true [ Error rv; Error rv; Ok "joined" ] in
@@ -2585,11 +2586,11 @@ let rendezvous_retry () =
   let e = run ~cached:true [ Error rv; Error T.Client.Abandoned ] in
   let f = run ~cached:true [ Error (T.Client.Not_ready "network down") ] in
   check "rendezvous_retry"
-    (a = "ok joined [cached,cached,cached] failed 0 fetched 0"
-    && b = "Failure(\"no RENDEZVOUS2: timeout\") [cached,cached,cached] failed 0 fetched 0"
-    && c = "ok joined [cached,cached,fresh,fresh] failed 1 fetched 1"
+    (a = "ok joined [cached,cached,cached] failed 0 fetched 0 retried for: no RENDEZVOUS2: timeout; no RENDEZVOUS2: timeout"
+    && b = "Failure(\"no RENDEZVOUS2: timeout\") [cached,cached,cached] failed 0 fetched 0 retried for: no RENDEZVOUS2: timeout; no RENDEZVOUS2: timeout"
+    && c = "ok joined [cached,cached,fresh,fresh] failed 1 fetched 1 retried for: no RENDEZVOUS2: timeout; no RENDEZVOUS2: timeout"
     && contains d "no introduction point" && contains d "[cached] failed 1 fetched 0"
-    && e = "Tor.Client.Abandoned [cached,cached] failed 0 fetched 0"
+    && e = "Tor.Client.Abandoned [cached,cached] failed 0 fetched 0 retried for: no RENDEZVOUS2: timeout"
     && f = "Failure(\"network down\") [cached] failed 0 fetched 0")
     "two rendezvous failures, then joined: %s; three: %s; one, an introduction failure, one: %s; not cached, an introduction failure: %s; abandoned: %s; not ready: %s"
     a b c d e f
