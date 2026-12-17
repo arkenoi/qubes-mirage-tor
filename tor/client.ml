@@ -64,7 +64,8 @@ let max_circuits_per_client = max_circuits / client_share
 let max_waiting_per_client = max_waiting / client_share
 let max_building_per_client = max_building / client_share
 let live_grace = 86400. (* a consensus is used until valid-until + 24 h, as in C tor *)
-let md_batch = 500 (* microdescriptors per request; C tor's limit over BEGIN_DIR *)
+let md_batch = 500 (* microdescriptors per request at most; C tor's limit over BEGIN_DIR *)
+let md_batch_bytes = 3 lsl 19 (* what a request's reply is expected to be at most: 1.5 MiB (see md_batch_count) *)
 let md_round_deadline = 600. (* one round of microdescriptor fetches *)
 let guard_down_after = 3 (* consecutive failed connections that make the guard unreachable *)
 let guard_retry = 600. (* an unpinned guard unreachable this long is replaced, until it answers again *)
@@ -138,6 +139,18 @@ let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
    fetch_mds_into). *)
 let max_consensus = 8 lsl 20
 let max_md_batch = 2 lsl 20
+
+(* Microdescriptors per request: as many as [md_batch_bytes] is expected
+   to hold at the size seen so far (a running mean of the replies, 1 KB to
+   start with; today's are about 900 bytes), md_batch at most. A reply
+   over max_md_batch all the same is split (update_mds): batches of 500
+   whatever their size failed every round once mds grew past 4 KB. *)
+let md_estimate = ref 1024
+let md_batch_count () = max 1 (min md_batch (md_batch_bytes / max 256 !md_estimate))
+
+exception Too_large of int
+
+let () = Printexc.register_printer (function Too_large n -> Some (Printf.sprintf "Failure(\"reply larger than %d bytes\")" n) | _ -> None)
 let max_certs_reply = 128 lsl 10
 
 (* GET [path] over a directory circuit: at most [max] bytes, [deadline]
@@ -177,7 +190,7 @@ let http_get ?(max = 1 lsl 20) ?(deadline = 120.) ?ims circ path =
            | None -> Lwt.return_unit
            | Some d ->
                total := !total + String.length d;
-               if !total > max then Lwt.fail_with (Printf.sprintf "%s: reply larger than %d bytes" path max)
+               if !total > max then Lwt.fail (Too_large max)
                else begin
                  if !in_body then body := d :: !body
                  else begin
@@ -440,8 +453,8 @@ let same_16 (a : Netdoc.relay) (b : Netdoc.relay) =
 
 let not_ (r : Netdoc.relay) = fun (x : Netdoc.relay) -> x.rsa_id = r.rsa_id || same_16 x r
 
-let in_family (md : Netdoc.microdesc) (r : Netdoc.relay) =
-  List.exists (fun f -> String.uppercase_ascii f = "$" ^ Wire.hex r.rsa_id) md.family
+(* [md]'s family line lists [r] (by its $-fingerprint) *)
+let in_family (md : Netdoc.microdesc) (r : Netdoc.relay) = Netdoc.family_has md.family r.rsa_id
 
 (* Same family: each lists the other in "family" (as C tor requires: a
    one-sided listing would let a relay keep us away from relays it names),
@@ -451,7 +464,10 @@ let related (ma : Netdoc.microdesc) (a : Netdoc.relay) (mb : Netdoc.microdesc) (
   (in_family ma b && in_family mb a) || List.exists (fun id -> List.mem id mb.family_ids) ma.family_ids
 
 let md_of t (r : Netdoc.relay) = Hashtbl.find_opt t.mds r.md_digest
-let no_md t = fun (r : Netdoc.relay) -> not (Hashtbl.mem t.mds r.md_digest)
+
+(* no microdescriptor a path may use: none, or one whose family line is
+   past Netdoc.max_family (the relay is not used) *)
+let no_md t = fun (r : Netdoc.relay) -> match Hashtbl.find_opt t.mds r.md_digest with Some m -> m.Netdoc.crowded | None -> true
 
 (* Bandwidth-weighted share of paths the held microdescriptors allow,
    guard x middle x exit, as C tor's compute_frac_paths_available. *)
@@ -552,18 +568,71 @@ let fetch_mds_into tbl circ digests =
   if digests = [] then Lwt.return_unit
   else
     let path = "/tor/micro/d/" ^ String.concat "-" (List.map Wire.b64_encode_nopad digests) in
-    let* body = http_get ~max:max_md_batch circ path in
+    let* body =
+      Lwt.catch (fun () -> http_get ~max:max_md_batch circ path)
+        (function
+          | Too_large _ as e ->
+              (* each of these is larger than max_md_batch / their number *)
+              md_estimate := max !md_estimate (max_md_batch / List.length digests);
+              Lwt.fail e
+          | e -> Lwt.fail e)
+    in
     let asked = Hashtbl.create (List.length digests) in
     List.iter (fun d -> Hashtbl.replace asked d ()) digests;
     (* a piece is parsed only if its digest is one we asked for *)
-    List.iter
-      (fun (md : Netdoc.microdesc) -> Hashtbl.replace tbl md.digest md)
-      (Netdoc.parse_microdescs ~wanted:(Hashtbl.mem asked) body);
+    let mds = Netdoc.parse_microdescs ~wanted:(Hashtbl.mem asked) body in
+    let n = List.length mds in
+    if n > 0 then md_estimate := ((3 * !md_estimate) + (String.length body / n)) / 4;
+    (* bound: the mds of the relays the consensus lists (update_mds drops the others); never refused, an alarm past dir_budget (dir_check) *)
+    List.iter (fun (md : Netdoc.microdesc) -> Hashtbl.replace tbl md.digest md) mds;
     Lwt.return_unit
 
+(* The batches of [l]: as many in each as md_batch_count says now *)
 let rec take n = function
   | x :: rest when n > 0 -> let a, b = take (n - 1) rest in (x :: a, b)
   | l -> ([], l)
+
+(* [fetch b] for each batch of [l] while [go ()]; a batch whose reply is
+   over max_md_batch is split in two, each fetched in its turn; [failed]
+   says whether another failure ends the round *)
+let fetch_batches ~go ~fetch ~failed l =
+  let rec run pending =
+    match pending with
+    | [] -> Lwt.return_unit
+    | _ when not (go ()) -> Lwt.return_unit
+    | b :: rest ->
+        let* next =
+          Lwt.catch
+            (fun () -> let* () = fetch b in Lwt.return rest)
+            (function
+              | Too_large _ when List.length b > 1 ->
+                  let x, y = take (List.length b / 2) b in
+                  Lwt.return (x :: y :: rest)
+              | e -> if failed e then Lwt.return [] else Lwt.return rest)
+        in
+        run next
+  in
+  let rec batches acc l = match take (md_batch_count ()) l with [], _ -> List.rev acc | b, rest -> batches (b :: acc) rest in
+  run (batches [] l)
+
+(* The directory held, estimated: a relay of the consensus about 210
+   bytes, a microdescriptor about 330 (regress mem_netdoc, and the table's
+   bucket), and each distinct family once. Past [dir_budget], an alarm:
+   a log line and [dir_alarms] (for the memory line); never a refusal *)
+let dir_budget = ref (Membudget.dir_budget (88 lsl 20))
+let dir_alarms = ref 0
+
+let dir_bytes t =
+  let fams = Hashtbl.create 64 in
+  Hashtbl.iter (fun _ (m : Netdoc.microdesc) -> if m.family <> "" then Hashtbl.replace fams m.family ()) t.mds;
+  (Array.length t.consensus.relays * 210) + (Hashtbl.length t.mds * 330) + Hashtbl.fold (fun f () a -> a + String.length f + 24) fams 0
+
+let dir_check t =
+  let b = dir_bytes t in
+  if b > !dir_budget then begin
+    incr dir_alarms;
+    Log.warn (fun m -> m "directory: about %d KB held, over its budget of %d KB (all of it is kept)" (b / 1024) (!dir_budget / 1024))
+  end
 
 (* Hold the microdescriptor of every relay the consensus lists as usable,
    fetched in bulk before any path is chosen: a directory server then
@@ -583,27 +652,22 @@ let update_mds t =
   let wanted = wanted_mds t in
   Hashtbl.filter_map_inplace (fun d md -> if Hashtbl.mem wanted d then Some md else None) t.mds;
   let missing = missing_mds t wanted in
-  let rec batches acc l = match take md_batch l with [], _ -> List.rev acc | b, rest -> batches (b :: acc) rest in
   (* A directory that cannot be reached, or is too slow, ends the round
      (the janitor retries later); so does the round's own deadline. A batch
-     the directory answers badly is skipped. *)
-  let stop = ref false and until = t.net.now () +. md_round_deadline in
+     the directory answers badly is skipped; one too large is split. *)
+  let until = t.net.now () +. md_round_deadline in
   let* () =
-    Lwt_list.iter_s
-      (fun batch ->
-        if !stop || t.net.now () > until then Lwt.return_unit
-        else
-          Lwt.catch
-            (fun () -> with_dir_circ t (fun circ -> fetch_mds_into t.mds circ batch))
-            (fun e ->
-              Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e));
-              (match e with
-               | Failure m when Wire.starts_with ~prefix:"guard: " m -> stop := true
-               | Channel.Closed _ | Circuit.Circuit_closed _ | Circuit.Stream_error _ | Io.Timeout -> stop := true
-               | _ -> ());
-              Lwt.return_unit))
-      (batches [] missing)
+    fetch_batches missing
+      ~go:(fun () -> t.net.now () <= until)
+      ~fetch:(fun batch -> with_dir_circ t (fun circ -> fetch_mds_into t.mds circ batch))
+      ~failed:(fun e ->
+        Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e));
+        match e with
+        | Failure m when Wire.starts_with ~prefix:"guard: " m -> true
+        | Channel.Closed _ | Circuit.Circuit_closed _ | Circuit.Stream_error _ | Io.Timeout -> true
+        | _ -> false)
   in
+  dir_check t;
   t.paths <- path_fraction t;
   Log.info (fun m ->
       m "microdescriptors: %d held (%d fetched); %.0f%% of paths usable" (Hashtbl.length t.mds) (List.length missing)
@@ -749,7 +813,7 @@ let batch_with d pool =
     others.(i) <- others.(j);
     others.(j) <- x
   done;
-  let k = min (md_batch - 1) n in
+  let k = min (md_batch_count () - 1) n in
   let chosen = Array.sub others 0 k in
   let pos = Wire.random_int (k + 1) in
   Array.to_list (Array.sub chosen 0 pos) @ (d :: Array.to_list (Array.sub chosen pos (k - pos)))
@@ -845,7 +909,8 @@ let three_hops t ?(last_ok = fun _ -> true) (mid : Netdoc.relay) (last : Netdoc.
   let g = t.guard in
   match md_of t g, md_of t mid, md_of t last with
   | Some mg, Some mm, Some ml
-    when last_ok ml && not (related mg g mm mid || related mg g ml last || related mm mid ml last) ->
+    when last_ok ml && (not (mm.crowded || ml.crowded))
+         && not (related mg g mm mid || related mg g ml last || related mm mid ml last) ->
       let* ch = guard_channel t in
       let* circ = Circuit.create t.net ch ~rsa_id:g.rsa_id ~ntor_key:mg.ntor_key in
       let* circ =
@@ -890,7 +955,7 @@ let exit_takes md port = if port = 0 then Netdoc.exits_somewhere md else Netdoc.
 let build_circuit t ~port =
   let c = t.consensus in
   let g = t.guard in
-  let refuses (r : Netdoc.relay) = match md_of t r with Some m -> not (exit_takes m port) | None -> true in
+  let refuses (r : Netdoc.relay) = match md_of t r with Some m -> m.crowded || not (exit_takes m port) | None -> true in
   let rec attempt n =
     if n = 0 then Lwt.fail_with "could not find a path"
     else
@@ -952,22 +1017,22 @@ let with_dir_circ3 t f =
    keeps requesting every missing one too): the guard cannot keep relays
    out of our paths by leaving them out of its replies (RD4). *)
 let fetch_missing_elsewhere t missing =
-  let rec batches acc l = match take md_batch l with [], _ -> List.rev acc | b, rest -> batches (b :: acc) rest in
   (* each batch from its own cache over its own circuit (a cache asked
      twice on one circuit answered the second request with END MISC, seen
-     live); three failures in a row end the round *)
+     live); three failures in a row end the round; a reply too large is
+     split *)
   let fails = ref 0 in
-  Lwt_list.iter_s
-    (fun b ->
-      if !fails >= 3 then Lwt.return_unit
-      else
-        Lwt.catch
-          (fun () -> let* () = with_dir_circ3 t (fun circ -> fetch_mds_into t.mds circ b) in fails := 0; Lwt.return_unit)
-          (fun e ->
-            incr fails;
-            Log.info (fun m -> m "microdescriptor batch failed: %s" (Printexc.to_string e));
-            Lwt.return_unit))
-    (batches [] missing)
+  let* () =
+    fetch_batches missing
+      ~go:(fun () -> !fails < 3)
+      ~fetch:(fun b -> let* () = with_dir_circ3 t (fun circ -> fetch_mds_into t.mds circ b) in fails := 0; Lwt.return_unit)
+      ~failed:(fun e ->
+        (match e with Too_large _ -> () | _ -> incr fails);
+        Log.info (fun m -> m "microdescriptor batch failed: %s" (Printexc.to_string e));
+        false)
+  in
+  dir_check t;
+  Lwt.return_unit
 
 (* The guard's own microdescriptor, when it is missing: from the guard
    itself if we know its Ed25519 identity, else from a fallback, inside a

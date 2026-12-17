@@ -5865,6 +5865,95 @@ let certs_dedupe () =
     "a fetch brought one certificate 16 times and another of the same authority, which had one held, and another authority one: %d kept (%d of the first authority, repeats: %b)"
     (List.length kept) (per "AAAA") dup
 
+(* F12: microdescriptors' family lines. A family member was a list cell
+   (24 bytes) and an interned string a token, nicknames kept though only
+   $-fingerprints are ever matched: 500 microdescriptors of one operator,
+   each listing the family's 370 relays (as the largest June families
+   did; the network serves one line to all of them, in any order), held
+   about 4.4 MB. Now the family is one string of sorted 20-byte ids
+   shared by every line that lists the same set *)
+let md_family_heavy () =
+  let b64 s = Base64.encode_string ~pad:false s in
+  let ids = Array.init 370 (fun i -> "$" ^ T.Wire.hex (T.Crypto.sha1 ("fam" ^ string_of_int i))) in
+  let md i =
+    (* each line in its own order, with two nicknames *)
+    let l = Array.copy ids in
+    let n = Array.length l in
+    for k = n - 1 downto 1 do let j = (i * 7919 + k * 104729) mod (k + 1) in let x = l.(k) in l.(k) <- l.(j); l.(j) <- x done;
+    Printf.sprintf "onion-key\nntor-onion-key %s\nid ed25519 %s\np accept 80,443\nfamily nick%d %s othernick\n"
+      (b64 (T.Crypto.sha256 ("n" ^ string_of_int i))) (b64 (T.Crypto.sha256 ("e" ^ string_of_int i))) i (String.concat " " (Array.to_list l))
+  in
+  let text = String.concat "" (List.init 500 md) in
+  let mds = T.Netdoc.parse_microdescs text in
+  let bytes = Obj.reachable_words (Obj.repr mds) * 8 in
+  (* the relays the family names are related by it, both ways *)
+  let relay i = { (Mock.relay_rec 1 []) with T.Netdoc.rsa_id = T.Crypto.sha1 ("fam" ^ string_of_int i) } in
+  let m0 = List.nth mds 0 and m1 = List.nth mds 1 in
+  let related = T.Client.related m0 (relay 1) m1 (relay 2) && not (T.Client.related m0 (relay 1) m1 (Mock.relay_rec 3 [])) in
+  check "md_family_heavy" (List.length mds = 500 && bytes < 2 lsl 20 && related)
+    "500 microdescriptors each listing the same 370-relay family (in its own order, with nicknames): %d parsed, %d KB held; related as listed: %b"
+    (List.length mds) (bytes / 1024) related
+
+(* TR09: a reply that repeats one microdescriptor we asked for: each copy
+   was parsed (and kept until the table took one) *)
+let md_repeat () =
+  let text = String.concat "" (List.init 100 (fun _ -> Mock.md_text 7)) in
+  let d = T.Crypto.sha256 (Mock.md_text 7) in
+  Gc.full_major ();
+  let a0 = Gc.allocated_bytes () in
+  let one = T.Netdoc.parse_microdescs ~wanted:(fun x -> x = d) (Mock.md_text 7) in
+  let a1 = Gc.allocated_bytes () in
+  let many = T.Netdoc.parse_microdescs ~wanted:(fun x -> x = d) text in
+  let a2 = Gc.allocated_bytes () in
+  let per1 = a1 -. a0 and per100 = a2 -. a1 in
+  check "md_repeat" (List.length one = 1 && List.length many = 1 && per100 < 20. *. per1)
+    "one wanted microdescriptor 100 times in a reply: %d parsed (one copy: %d); %.0f KB allocated, %.0f KB for one copy"
+    (List.length many) (List.length one) (per100 /. 1024.) (per1 /. 1024.)
+
+(* F12: batches of microdescriptors were 500 whatever their size; a batch
+   whose reply passed max_md_batch (2 MiB) failed, and the same batch was
+   asked for again, and failed again, every round. 500 of 4.7 KB each:
+   now batches are sized by the bytes expected, and one too large is
+   split *)
+let md_batch_bytes () =
+  let b64 s = Base64.encode_string ~pad:false s in
+  let fam = String.concat " " (List.init 110 (fun i -> "$" ^ T.Wire.hex (T.Crypto.sha1 ("big" ^ string_of_int i)))) in
+  let big i (r : T.Netdoc.relay) =
+    let text =
+      Printf.sprintf "onion-key\nntor-onion-key %s\nid ed25519 %s\np accept 1-65535\nfamily %s\n" (b64 Mock.b_pub)
+        (b64 (T.Crypto.sha256 ("big" ^ string_of_int i))) fam
+    in
+    let digest = T.Crypto.sha256 text in
+    Hashtbl.replace Mock.md_texts digest text;
+    { r with T.Netdoc.md_digest = digest }
+  in
+  let relays = Mock.relays ~middles:499 () in
+  let relays = Array.mapi (fun i r -> if i = 0 then r else big i r) relays in
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) ~relays ~have:(fun x -> x == relays.(0)) () in
+  r.serve <- (fun ~hop:_ p -> Mock.serve_mds p);
+  Lwt_main.run (T.Client.update_mds t);
+  let held = Hashtbl.length t.mds and want = Array.length relays in
+  check "md_batch_bytes" (held = want)
+    "%d microdescriptors of about 4.7 KB to fetch (%d KB in all, max_md_batch %d KB): %d held after one round (%d requests)"
+    (want - 1) ((want - 1) * 4700 / 1024) (T.Client.max_md_batch / 1024) held (List.length r.dir_requests)
+
+(* Verdict #1: over the directory's budget, microdescriptors are still
+   all taken (refusing new ones would bias paths toward the relays whose
+   came first): an alarm, a log line and a count for the memory line *)
+let dir_alarm () =
+  let flow, r = Mock.mk_link () in
+  let relays = Mock.relays ~middles:200 () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) ~relays ~have:(fun x -> x == relays.(0)) () in
+  r.serve <- (fun ~hop:_ p -> Mock.serve_mds p);
+  T.Client.dir_budget := 20_000;
+  let a0 = !T.Client.dir_alarms in
+  Lwt_main.run (T.Client.update_mds t);
+  let held = Hashtbl.length t.mds and est = T.Client.dir_bytes t in
+  check "dir_alarm" (held = Array.length relays && !T.Client.dir_alarms > a0)
+    "a directory budget of 20 KB, %d relays: %d microdescriptors held, about %d KB estimated, %d alarms"
+    (Array.length relays) held (est / 1024) (!T.Client.dir_alarms - a0)
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5913,6 +6002,7 @@ let tests =
     ("queue_tiny_cells", 1., queue_tiny_cells); ("make_raises", 1., make_raises); ("refused_cap", 100., refused_cap);
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
     ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
+    ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

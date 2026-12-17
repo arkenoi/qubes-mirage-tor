@@ -236,6 +236,7 @@ let interned tbl key make =
   | None ->
       let v = make () in
       if Hashtbl.length tbl >= max_interned then Hashtbl.reset tbl;
+      (* bound: max_interned entries, then the table starts again *)
       Hashtbl.add tbl key v;
       v
 
@@ -426,15 +427,79 @@ type microdesc = {
   ed_id : string option;
   policy : [ `Accept of portrange list | `Reject of portrange list ];
   policy6 : [ `Accept of portrange list | `Reject of portrange list ]; (* "p6"; none: no IPv6 exit *)
-  family : string list; (* "family": $FINGERPRINTs and nicknames *)
+  family : string; (* "family": the RSA ids of its $FINGERPRINTs (20 bytes each), sorted, each once; nicknames dropped *)
+  crowded : bool; (* its family line lists more than [max_family] ids: the relay is not used *)
   family_ids : string list; (* "family-ids": shared family keys, e.g. "ed25519:..." *)
 }
 
 (* shared by every batch of microdescriptors parsed: policies by their
-   line, family-ids lists by theirs, family members one by one *)
+   line, family-ids lists by theirs, families by the ids they list *)
 let policies : (string, [ `Accept of portrange list | `Reject of portrange list ]) Hashtbl.t = Hashtbl.create 512
 let id_lists : (string, string list) Hashtbl.t = Hashtbl.create 512
-let names : (string, string) Hashtbl.t = Hashtbl.create 512
+let families : (string, string) Hashtbl.t = Hashtbl.create 512
+
+(* A family line: only its $-fingerprints ("$" and 40 hex digits, either
+   case) are ever matched (Client.in_family), so they are kept as one
+   string of their 20-byte ids, sorted and each once, shared by every line
+   that lists the same set (as C tor's nodefamily_t). A list cell and a
+   string a member held 67 MB of June's microdescriptors. More than
+   [max_family] ids: [None], the relay is not used (its microdescriptor is
+   kept, so that it is not fetched again and again). Read in one scan, not
+   split: the line is the relay operator's to make long. *)
+let max_family = 512
+
+let hex_val c = match c with '0' .. '9' -> Char.code c - 48 | 'a' .. 'f' -> Char.code c - 87 | 'A' .. 'F' -> Char.code c - 55 | _ -> -1
+
+let parse_family l =
+  let n = String.length l in
+  let is_id i j = j - i = 41 && l.[i] = '$' && (let ok = ref true in for k = i + 1 to j - 1 do if hex_val l.[k] < 0 then ok := false done; !ok) in
+  let rec count i k =
+    if i >= n then k
+    else if l.[i] = ' ' then count (i + 1) k
+    else
+      let j = match String.index_from_opt l i ' ' with Some j -> j | None -> n in
+      count j (if is_id i j then k + 1 else k)
+  in
+  let k = count (String.length "family") 0 in
+  if k > max_family then None
+  else begin
+    (* bound: max_family ids, checked above *)
+    let ids = Array.make k "" in
+    let rec fill i m =
+      if i < n then
+        if l.[i] = ' ' then fill (i + 1) m
+        else
+          let j = match String.index_from_opt l i ' ' with Some j -> j | None -> n in
+          if is_id i j then begin
+            ids.(m) <- String.init 20 (fun b -> Char.chr ((hex_val l.[i + 1 + (2 * b)] lsl 4) lor hex_val l.[i + 2 + (2 * b)]));
+            fill j (m + 1)
+          end
+          else fill j m
+    in
+    fill (String.length "family") 0;
+    Array.sort compare ids;
+    let b = Buffer.create (20 * k) in
+    (* bound: 20 bytes an id, max_family ids *)
+    Array.iteri (fun i id -> if i = 0 || id <> ids.(i - 1) then Buffer.add_string b id) ids;
+    let packed = Buffer.contents b in
+    Some (interned families packed (fun () -> packed))
+  end
+
+(* [id] (20 bytes) is in [family] (as parse_family makes it): a binary
+   search, nothing allocated *)
+let family_has family id =
+  let cmp k =
+    (* compare id with the k-th 20 bytes of family *)
+    let rec go b =
+      if b = 20 then 0
+      else
+        let c = Char.compare id.[b] family.[(20 * k) + b] in
+        if c <> 0 then c else go (b + 1)
+    in
+    go 0
+  in
+  let rec search lo hi = lo < hi && (let mid = (lo + hi) / 2 in let c = cmp mid in c = 0 || if c < 0 then search lo mid else search (mid + 1) hi) in
+  String.length id = 20 && search 0 (String.length family / 20)
 
 let parse_ports s =
   List.map
@@ -474,6 +539,9 @@ let exits_somewhere md =
    never parsed. *)
 let parse_microdescs ?(wanted = fun _ -> true) text =
   let n = String.length text in
+  (* each wanted digest parsed once: a reply that repeats one is not parsed
+     again for each copy *)
+  let seen = Hashtbl.create 64 in
   let next_start from =
     if from = 0 && Wire.starts_with ~prefix:"onion-key" text then Some 0
     else Option.map (fun i -> i - String.length "onion-key") (find_after text ~from:(max 0 (from - 1)) "\nonion-key")
@@ -482,8 +550,10 @@ let parse_microdescs ?(wanted = fun _ -> true) text =
     let t = String.sub text a (b - a) in
     try
       let ntor = ref "" and ed = ref None and pol = ref (`Reject [ (1, 65535) ]) and pol6 = ref (`Reject [ (1, 65535) ]) in
-      let fam = ref [] and fids = ref [] in
+      let fam = ref (Some "") and fids = ref [] in
       iter_lines t (fun l ->
+          if l = "family" || Wire.starts_with ~prefix:"family " l then fam := parse_family l
+          else
           match words l with
           | [ "ntor-onion-key"; k ] -> ntor := Wire.b64_decode k
           | [ "id"; "ed25519"; k ] -> ed := Some (Wire.b64_decode k)
@@ -491,18 +561,27 @@ let parse_microdescs ?(wanted = fun _ -> true) text =
           | [ "p"; "reject"; ps ] -> pol := interned policies l (fun () -> `Reject (parse_ports ps))
           | [ "p6"; "accept"; ps ] -> pol6 := interned policies l (fun () -> `Accept (parse_ports ps))
           | [ "p6"; "reject"; ps ] -> pol6 := interned policies l (fun () -> `Reject (parse_ports ps))
-          | "family" :: f -> fam := List.map (fun x -> interned names x (fun () -> x)) f
           | "family-ids" :: ids -> fids := interned id_lists l (fun () -> ids)
           | _ -> ());
       if String.length !ntor <> 32 then None
-      else Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; policy6 = !pol6; family = !fam; family_ids = !fids }
+      else
+        let family, crowded = match !fam with Some f -> (f, false) | None -> ("", true) in
+        Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; policy6 = !pol6; family; crowded; family_ids = !fids }
     with _ -> None
   in
   let rec go from acc =
     match next_start from with
     | Some a when a >= from || (from = 0 && a = 0) -> (
         let b = match next_start (a + 1) with Some b when b > a -> b | _ -> n in
-        let acc = if wanted (sha256_sub text a (b - a)) then match parse a b with Some m -> m :: acc | None -> acc else acc in
+        let d = sha256_sub text a (b - a) in
+        let acc =
+          if wanted d && not (Hashtbl.mem seen d) then begin
+            (* bound: one entry per wanted digest (a batch asks for at most md_batch) *)
+            Hashtbl.replace seen d ();
+            match parse a b with Some m -> m :: acc | None -> acc
+          end
+          else acc
+        in
         if b >= n then List.rev acc else go b acc)
     | _ -> List.rev acc
   in
