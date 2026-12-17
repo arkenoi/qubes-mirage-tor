@@ -5458,7 +5458,7 @@ let tests =
     ("gso_gate", 1., gso_gate); ("gso_inorder", 1., gso_inorder); ("gso_ooo", 1., gso_ooo);
     ("gso_past_window", 1., gso_past_window); ("gso_overlap", 1., gso_overlap); ("gso_unread", 1., gso_unread); ("gso_ooo_total", 1., gso_ooo_total);
     ("gso_frames", 1., gso_frames);
-    ("certs_der", 1., fun () -> let ok, m = Checks_c.certs_der () in check "certs_der" ok "%s" m); ("synrcvd_rst", 50., fun () -> let ok, m = Checks_c.synrcvd_rst () in check "synrcvd_rst" ok "%s" m);
+    ("certs_der", 1., fun () -> let ok, m = Checks_c.certs_der () in check "certs_der" ok "%s" m); ("synrcvd_rst", 50., fun () -> let ok, m = Checks_c.synrcvd_rst () in check "synrcvd_rst" ok "%s" m); ("closing_cap", 20., fun () -> let ok, m = Checks_c.closing_cap () in check "closing_cap" ok "%s" m);
     (* sequence numbers across 2^31 and 2^32, and the second review's large-segment cases (2026-12-17) *)
     ("wrap_client", 1., wrap_client); ("wrap_uplink", 1., wrap_uplink); ("wrap_honest", 1., wrap_honest);
     ("gso_zero_window", 1., gso_zero_window); ("gso_vanish_ooo", 1., gso_vanish_ooo);

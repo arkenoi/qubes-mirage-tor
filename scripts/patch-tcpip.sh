@@ -25,8 +25,11 @@
 # connection was in SYN-RECEIVED closed it without its close hook, so its
 # SYN-ACK went out again and its keep-alive (started with the pcb) held it
 # for 5 minutes of probes (now the hook runs, and keep-alive starts once a
-# connection is established). See the patch's PATCH comments, README
-# "Audit", README "GSO" and README "Memory".
+# connection is established); and a connection the application closed
+# was counted nowhere while it waited for the peer to acknowledge its FIN
+# (about 3 minutes for a peer that acknowledges nothing), so the patch
+# counts those (Flow.lingering) for Term to cap. See the patch's PATCH
+# comments, README "Audit", README "GSO" and README "Memory".
 set -euo pipefail
 dir=${1:?usage: patch-tcpip.sh MIRAGE_TCPIP_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-tcpip-9.0.1.patch")

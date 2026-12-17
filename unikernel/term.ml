@@ -829,9 +829,30 @@ let drop_client ctx ip =
   |> List.iter (fun r -> r.abort ());
   Lwt.return_unit
 
+(* Connections closed here that the client has not let go of yet (its FIN
+   unacknowledged) stay in the stack, out of [flows]: about 3 minutes and
+   7.6 KB each for a client that acknowledges nothing, which at a client's
+   SYN rate was 1,300 connections and 10 MB from one client in 2 minutes
+   (regress closing_cap). At most [max_lingering] of them, and a client
+   [lingering_share] (as half-open connections: [max_half_open] scales with
+   the arena alike); past either, the connection is reset instead of
+   closed. An honest client acknowledges a FIN at once, so it keeps none.
+   bound: max_lingering, a client its lingering_share; ended by the stack
+   (the FIN acknowledged, the retransmissions run out) *)
+let max_lingering ctx = ctx.max_half_open
+let lingering_share ctx = half_open_share ctx
+
+let close_or_reset ctx flow =
+  let cli, _ = TT.dst flow in
+  if TT.lingering flow >= max_lingering ctx || TT.lingering ~from:(ip_eq cli) flow >= lingering_share ctx then begin
+    TT.abort flow;
+    Lwt.return_unit
+  end
+  else TT.close flow
+
 (* A graceful close if the client lets us within [secs], else a reset. *)
 let close_within ctx secs flow =
-  Lwt.catch (fun () -> with_deadline ctx secs (TT.close flow)) (fun _ -> TT.abort flow; Lwt.return_unit)
+  Lwt.catch (fun () -> with_deadline ctx secs (close_or_reset ctx flow)) (fun _ -> TT.abort flow; Lwt.return_unit)
 
 (* One debug line for a stream with no data from Tor for [stall_after]
    seconds (splice's watchdog calls it once per quiet spell), at most
@@ -909,8 +930,8 @@ let splice ?(leftover = "") ?next ctx flow s =
         (fun () ->
           let* () = down () in
           (* over and handed to TCP: a FIN once it is flushed (the watchdog
-             bounds the wait) *)
-          TT.close flow)
+             bounds the wait), or a reset past the lingering caps *)
+          close_or_reset ctx flow)
         (fun _ -> TT.abort flow; Lwt.return_unit))
     (fun () ->
       finished := true;
