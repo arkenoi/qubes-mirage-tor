@@ -47,6 +47,7 @@ type relay = {
   mutable begin_data : (int32 * string) list; (* BEGIN cells: circuit id and body, newest first *)
   mutable ends_from_client : int;
   mutable data_from_client : int;
+  client_bytes : Buffer.t; (* what DATA cells to exit streams (not BEGIN_DIR) carried, in order *)
   (* what a BEGIN gets: [`Connected], [`End reason] or [`Silent]; [n] counts BEGINs on this circuit *)
   mutable on_begin : circ:int32 -> n:int -> [ `Connected | `End of int | `Silent ];
   begins_per_circ : (int32, int) Hashtbl.t;
@@ -167,7 +168,7 @@ let on_cell r (c : T.Cell.t) =
                 else if m.rcmd = R.data then begin
                   r.data_from_client <- r.data_from_client + 1;
                   match Hashtbl.find_opt ci.dirs m.stream with
-                  | None -> ()
+                  | None -> Buffer.add_string r.client_bytes m.data
                   | Some b ->
                       Buffer.add_string b m.data;
                       let req = Buffer.contents b in
@@ -197,7 +198,7 @@ let mk_link ?(stall = ref false) () =
   in
   let r =
     { circs = Hashtbl.create 7; to_client = (fun s -> r2c_push (Some s)); creates = 0; destroys = 0; begins = 0; begin_data = [];
-      ends_from_client = 0; data_from_client = 0; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
+      ends_from_client = 0; data_from_client = 0; client_bytes = Buffer.create 64; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
       begins_per_circ = Hashtbl.create 7; fill = 0; sent_cells = Hashtbl.create 7; fill_end = false; last_begin = None; serve = (fun ~hop:_ _ -> None); dir_requests = [];
       trickle = None; error_status = "HTTP/1.0 404 Not found" }
   in

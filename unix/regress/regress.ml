@@ -2409,6 +2409,101 @@ let pow_ctx () =
     "two solves, one context: %b; kept 200 s later: %b; 310 s, solver busy: kept %b; free: dropped %b; the next solve makes one: %b" same
     kept kept_busy dropped (t.pow_ctx <> None)
 
+(* A SOCKS client that sends its data, then closes (FIN), while its onion
+   join waits: C tor closes such a connection (connection_edge_reached_eof,
+   whatever was sent before); the client no longer waits, and the last one
+   gone abandons the join *)
+let gone_after_data () =
+  let flow, _r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  let host = "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion" in
+  let pubkey = Result.get_ok (T.Hs.parse_address host) in
+  let job = T.Client.new_job "x" in
+  let result, _ = Lwt.wait () in
+  let iso = Socks.isolation (Option.get (Socks.listener Socks.port)) ~client:(Term.client_id t.ctx Raw.cli_ip) ~auth:"" ~host ~dport:80 in
+  Hashtbl.replace tor.hs_inflight (iso ^ "\000onion\000" ^ pubkey) (result, job);
+  let req = "\005\001\000\003" ^ String.make 1 (Char.chr (String.length host)) ^ host ^ "\000\080" in
+  let p = 36010 in
+  if not (Raw.handshake t ~sport:p) then failwith "handshake";
+  Raw.settle 0.1;
+  Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t p)) ~flags:(Raw.ack lor Raw.psh) hello;
+  Raw.settle 0.2;
+  Raw.seg t ~sport:p ~seq:(Int32.add Raw.c0 4l) ~ack:(Int32.add (Raw.isn t p) 3l) ~flags:(Raw.ack lor Raw.psh) req;
+  Raw.settle 0.3;
+  let after = Int32.add (Int32.add Raw.c0 4l) (Int32.of_int (String.length req)) in
+  let data = "GET / HTTP/1.1\r\nHost: x.onion\r\n\r\n" in
+  Raw.seg t ~sport:p ~seq:after ~ack:(Int32.add (Raw.isn t p) 3l) ~flags:(Raw.ack lor Raw.psh) data;
+  Raw.settle 0.3;
+  let w_data = job.waiters in
+  let after = Int32.add after (Int32.of_int (String.length data)) in
+  Raw.seg t ~sport:p ~seq:after ~ack:(Int32.add (Raw.isn t p) 3l) ~flags:(Raw.ack lor Raw.fin) "";
+  run_wait 5.;
+  let w_fin = job.waiters and abandoned = not (Lwt.is_sleeping job.abandoned) in
+  check "gone_after_data" (w_data = 1 && w_fin = 0 && abandoned)
+    "SOCKS client waits for an onion join: %d waiting; it sent data then FIN, 5 s later: %d waiting, join abandoned %b" w_data w_fin
+    abandoned
+
+(* The same through the transparent path, where the client speaks first
+   (its TCP connection is already up), then closes (FIN); and a FIN with
+   no data before it *)
+let gone_transparent ?(send = true) () =
+  let flow, _r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  let host = "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion" in
+  let pubkey = Result.get_ok (T.Hs.parse_address host) in
+  let ip = Option.get (Term.Automap.map t.ctx.automap ~client:Raw.cli_ip host) in
+  t.dst <- ip;
+  t.dport <- 80;
+  let job = T.Client.new_job "x" in
+  let result, _ = Lwt.wait () in
+  let iso = Printf.sprintf "%s/%d" (Term.client_id t.ctx Raw.cli_ip) 80 in
+  Hashtbl.replace tor.hs_inflight (iso ^ "\000onion\000" ^ pubkey) (result, job);
+  let p = if send then 36020 else 36021 in
+  if not (Raw.handshake t ~sport:p) then failwith "handshake";
+  Raw.settle 0.3;
+  let w_conn = job.waiters in
+  let data = "GET / HTTP/1.1\r\nHost: x.onion\r\n\r\n" in
+  if send then Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t p)) ~flags:(Raw.ack lor Raw.psh) data;
+  Raw.settle 0.3;
+  let w_data = job.waiters in
+  Raw.seg t ~sport:p ~seq:(Int32.add (Int32.succ Raw.c0) (Int32.of_int (if send then String.length data else 0)))
+    ~ack:(Int32.succ (Raw.isn t p)) ~flags:(Raw.ack lor Raw.fin) "";
+  run_wait 5.;
+  let w_fin = job.waiters and abandoned = not (Lwt.is_sleeping job.abandoned) in
+  let name = if send then "gone_transparent" else "gone_transparent_fin" in
+  check name (w_conn = 1 && w_data = 1 && w_fin = 0 && abandoned)
+    "transparent client to an onion: %d waiting after connect, %d after %s; FIN, 5 s later: %d waiting, join abandoned %b" w_conn w_data
+    (if send then "its request" else "nothing") w_fin abandoned
+
+(* What a client sends while its connection is set up is kept, in order,
+   and goes first once it is: a transparent client to an exit sends two
+   pieces while its first BEGIN gets no answer (the connection is retried
+   on another circuit after 60 s) *)
+let connect_data_kept () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let answer = ref false in
+  r.on_begin <- (fun ~circ:_ ~n:_ -> if !answer then `Connected else `Silent);
+  let p = 36030 in
+  if not (Raw.handshake t ~sport:p) then failwith "handshake";
+  Raw.settle 0.3;
+  let a = "GET / HTTP/1.1\r\n" and b = "Host: example.com\r\n\r\n" in
+  Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t p)) ~flags:(Raw.ack lor Raw.psh) a;
+  Raw.settle 0.3;
+  Raw.seg t ~sport:p ~seq:(Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length a))) ~ack:(Int32.succ (Raw.isn t p))
+    ~flags:(Raw.ack lor Raw.psh) b;
+  Raw.settle 0.3;
+  let before = Buffer.contents r.client_bytes in
+  answer := true;
+  run_wait 75.;
+  let got = Buffer.contents r.client_bytes in
+  check "connect_data_kept" (before = "" && got = a ^ b && r.begins >= 2 && t.ctx.n_flows = 1)
+    "sent while connecting: %S then %S; at the exit before the connection: %S; after (BEGINs %d): %S (%d DATA cells); flows %d" a b before
+    r.begins got r.data_from_client t.ctx.n_flows
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -2451,7 +2546,9 @@ let tests =
     ("socks_gone", 1., socks_gone); ("pow_expired", 1., pow_expired); ("pow_rejoin", 1., pow_rejoin);
     ("pow_cached_join", 1., pow_cached_join); ("pow_cancel_wait", 1., pow_cancel_wait); ("pow_cancel_solve", 1., pow_cancel_solve);
     (* the review of the proof of work (2026-12-17) *)
-    ("pow_intro_state", 100., pow_intro_state); ("pow_ctx", 100., pow_ctx) ]
+    ("pow_intro_state", 100., pow_intro_state); ("pow_ctx", 100., pow_ctx);
+    ("gone_after_data", 1., gone_after_data); ("gone_transparent", 1., fun () -> gone_transparent ());
+    ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 100., connect_data_kept) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

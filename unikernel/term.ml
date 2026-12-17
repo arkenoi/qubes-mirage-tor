@@ -613,9 +613,10 @@ let close_within ctx secs flow =
    download is fine); once it is over, [drain_timeout] without progress
    ends it. [leftover] (what a SOCKS client sent along with its request)
    goes first, as client data under the same watch: with the circuit's
-   window used up, its write waits like any other; then what [first] (the
-   read watch_client started) brings. *)
-let splice ?(leftover = "") ?first ctx flow s =
+   window used up, its write waits like any other; then what [next] (the
+   reads watch_client started, then the flow's) brings. *)
+let splice ?(leftover = "") ?next ctx flow s =
+  let next = match next with Some f -> f | None -> fun () -> TT.read flow in
   let finished = ref false and last = ref (ctx.mono ()) and client_eof = ref false in
   let over () = !client_eof || (match s.Tor.Circuit.state with `Eof _ | `Failed _ -> true | `Open | `Opening -> false) in
   let rec watchdog () =
@@ -627,13 +628,13 @@ let splice ?(leftover = "") ?first ctx flow s =
   Lwt.async watchdog;
   (* the TCP connection going, for whatever reason, ends the stream *)
   Lwt.async (fun () -> let* () = TT.gone flow in Tor.Circuit.close s);
-  let rec up pending =
-    let* r = match pending with Some p -> p | None -> TT.read flow in
+  let rec up () =
+    let* r = next () in
     match r with
-    | Ok (`Data b) -> last := ctx.mono (); let* () = Tor.Circuit.write s (Cstruct.to_string b) in up None
+    | Ok (`Data b) -> last := ctx.mono (); let* () = Tor.Circuit.write s (Cstruct.to_string b) in up ()
     | Ok `Eof | Error _ -> client_eof := true; Tor.Circuit.close s
   in
-  let start () = if leftover = "" then up first else let* () = Tor.Circuit.write s leftover in up first in
+  let start () = if leftover = "" then up () else let* () = Tor.Circuit.write s leftover in up () in
   Lwt.async (fun () -> Lwt.catch start (fun _ -> Tor.Circuit.close s));
   let rec down () =
     let* d = Tor.Circuit.read s in
@@ -659,16 +660,45 @@ let splice ?(leftover = "") ?first ctx flow s =
       (* the stream's slot is free only now that nothing waits in it *)
       Tor.Circuit.finish s)
 
-(* The client's first read, started while its connection is being set up:
-   an end of file or an error before then means that the client went away
-   (C tor closes an application connection that reaches end of file before
-   it is connected), and so does the connection going. Data is kept, for
-   splice. Returns the read and the "gone" signal for Tor.Client.connect,
-   which stops an onion connection's wait (and its proof of work). *)
+(* What a client sends while its connection is set up is read, up to this
+   much, and kept for splice; past it the client is not read until then,
+   and only its TCP connection going is noticed *)
+let watch_cap = 16384
+
+(* The client read while its connection is being set up: an end of file or
+   an error before then means that the client went away (C tor's
+   connection_edge_reached_eof closes an application connection that
+   reaches end of file before it is open, whatever it sent before), and so
+   does the connection going. Data is kept, in order, for splice. Returns
+   the reader splice takes over (the data kept, then the flow) and the
+   "gone" signal for Tor.Client.connect, which stops an onion connection's
+   wait (and its proof of work). *)
 let watch_client flow =
-  let first = TT.read flow in
-  let eof = let* r = first in match r with Ok (`Data _) -> fst (Lwt.wait ()) | Ok `Eof | Error _ -> Lwt.return_unit in
-  (first, Lwt.choose [ TT.gone flow; eof ])
+  let kept = Queue.create () and size = ref 0 and handed = ref false and ended = ref None in
+  let eof, eof_u = Lwt.wait () in
+  let rec loop () =
+    let* r = TT.read flow in
+    match r with
+    | Ok (`Data b) ->
+        Queue.push b kept;
+        size := !size + Cstruct.length b;
+        if !size < watch_cap && not !handed then loop () else Lwt.return_unit
+    | Ok `Eof | Error _ ->
+        ended := Some r;
+        Lwt.return_unit
+  in
+  let reader = loop () in
+  Lwt.on_any reader (fun () -> if !ended <> None then Lwt.wakeup_later eof_u ()) (fun _ -> Lwt.wakeup_later eof_u ());
+  (* what was kept first, without waiting for the read under way; then
+     that read's result, then the flow *)
+  let rec next () =
+    handed := true;
+    match Queue.take_opt kept with
+    | Some b -> Lwt.return (Ok (`Data b))
+    | None when Lwt.is_sleeping reader -> let* () = reader in next ()
+    | None -> ( match !ended with Some r -> Lwt.return r | None -> TT.read flow)
+  in
+  (next, Lwt.choose [ TT.gone flow; eof ])
 
 let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener Socks.port)) ctx flow ~cli_ip =
   let read () =
@@ -713,7 +743,7 @@ let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener 
       | Error why, _ -> refuse host port why
       | Ok _, (Lwt.Sleep | Lwt.Fail _) -> refuse host port "Tor is not ready yet"
       | Ok host, Lwt.Return tor -> (
-          let first, gone = watch_client flow in
+          let next, gone = watch_client flow in
           let* r =
             Lwt.catch
               (fun () ->
@@ -735,7 +765,7 @@ let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener 
                   (fun _ -> Lwt.return_false)
               in
               if not ok then (TT.abort flow; Tor.Circuit.finish s)
-              else Lwt.catch (fun () -> splice ~leftover ~first ctx flow s) (fun _ -> TT.abort flow; Tor.Circuit.finish s)))
+              else Lwt.catch (fun () -> splice ~leftover ~next ctx flow s) (fun _ -> TT.abort flow; Tor.Circuit.finish s)))
 
 (* The oldest SOCKS handshake that has taken more than a second (an honest
    one takes milliseconds), of [cli] if given. *)
@@ -807,7 +837,7 @@ let on_flow ctx flow =
                 (* torrc parity: TransPort ... IsolateClientAddr IsolateDestPort *)
                 let client = client_id ctx cli_ip in
                 let isolation = Printf.sprintf "%s/%d" client dst_port in
-                let first, gone = watch_client flow in
+                let next, gone = watch_client flow in
                 let* r =
                   Lwt.catch
                     (fun () -> Lwt.map Result.ok (Tor.Client.connect tor ~owner:client ~isolation ~gone ~host ~port:dst_port ()))
@@ -820,4 +850,4 @@ let on_flow ctx flow =
                     Lwt.return_unit
                 | Ok s ->
                     Log.debug (fun f -> f "%a -> %S:%d" Ipaddr.V4.pp cli_ip host dst_port);
-                    splice ~first ctx flow s)))
+                    splice ~next ctx flow s)))
