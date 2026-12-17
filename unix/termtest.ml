@@ -109,11 +109,18 @@ let test_dns () =
   (match (dns am (Dns.Packet.Question.create aaaa Dns.Rr_map.Aaaa)).data with
    | `Answer (ans, _) when Dns.Name_rr_map.(equal ans empty) -> ()
    | _ -> fail "AAAA should be NODATA");
-  let onion = Domain_name.of_string_exn "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion" in
-  (match (dns am (Dns.Packet.Question.create onion Dns.Rr_map.A)).data with
-   | `Rcode_error (Dns.Rcode.NXDomain, _, _) -> ()
-   | _ -> fail ".onion should be NXDOMAIN");
-  pass (Printf.sprintf "dns automap (example.com -> %s, AAAA NODATA, .onion NXDOMAIN)" (pp_ip ip));
+  (* a v3 onion address is mapped like any name (the connection goes to the
+     service); a malformed one, or a v2 one, gets NXDOMAIN *)
+  let onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion" in
+  let oip = resolve am onion in
+  if Term.Automap.lookup am ~client:cli_ip oip <> Some onion then fail "v3 .onion not mapped";
+  List.iter
+    (fun bad ->
+      match (dns am (Dns.Packet.Question.create (Domain_name.of_string_exn bad) Dns.Rr_map.A)).data with
+      | `Rcode_error (Dns.Rcode.NXDomain, _, _) -> ()
+      | _ -> fail "%s should be NXDOMAIN" bad)
+    [ "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczae.onion"; "expyuzz4wqqyqhjn.onion"; "onion" ];
+  pass (Printf.sprintf "dns automap (example.com -> %s, AAAA NODATA, v3 .onion mapped, others NXDOMAIN)" (pp_ip ip));
   Lwt.return_unit
 
 (* the full UDP reply packet, checked as the client's kernel would *)
@@ -210,14 +217,18 @@ let test_hosts () =
   let refused =
     [ "127.0.0.1"; "127.1"; "0x7f.0.0.1"; "2130706433"; "0177.0.0.1"; "localhost."; "x.localhost"; "192.0.2.1";
       "198.18.0.1"; "[::1]"; "[fd00::1]"; "[::ffff:127.0.0.1]"; "[64:ff9b::a00:1]"; "[2002:7f00:1::]"; "[fe80::1]";
-      "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"; "evil.example:25"; "evil.example\000x";
+      "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczae.onion" (* checksum *); "expyuzz4wqqyqhjn.onion" (* v2 *);
+      "onion"; "evil.example:25"; "evil.example\000x";
       "has space.example"; String.make 254 'a';
       (* the recheck's RT6: mDNS/LAN names, .exit, local-use NAT64, SIIT, Teredo *)
       "printer.local"; "local"; "foo.exit"; "localhost.localdomain"; "[64:ff9b:1::7f00:1]"; "[::ffff:0:127.0.0.1]";
       "[2001:0:7f00:1::]" ]
   in
   List.iter (fun h -> if Result.is_ok (Term.acceptable_host h) then fail "host %S was accepted" h) refused;
-  let accepted = [ ("Example.COM.", "example.com"); ("8.8.8.8", "8.8.8.8"); ("[2001:4860:4860::8888]", "[2001:4860:4860::8888]"); ("a_b-c.example", "a_b-c.example") ] in
+  let accepted =
+    [ ("Example.COM.", "example.com"); ("8.8.8.8", "8.8.8.8"); ("[2001:4860:4860::8888]", "[2001:4860:4860::8888]"); ("a_b-c.example", "a_b-c.example");
+      ("www.DuckDuckGoGG42XJOC72X3SJASOWOARFBGCMVFIMAFTT6TWAGSWZCZAD.onion", "www.duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion") ]
+  in
   List.iter (fun (h, want) -> if Term.acceptable_host h <> Ok want then fail "host %S not accepted as %S" h want) accepted;
   (* automap: per client, random, bounded *)
   let clock = ref 0. in
@@ -256,7 +267,7 @@ let test_hosts () =
   let* k1 = key "a:b" "c" in
   let* k2 = key "a" "b:c" in
   if k1 = k2 then fail "SOCKS keys collide";
-  pass "host gate (numeric spellings, internal v4/v6 incl. embedded v4, .onion, NUL/':'), automap per client/random/bounded, SOCKS key";
+  pass "host gate (numeric spellings, internal v4/v6 incl. embedded v4, v3 .onion only, NUL/':'), automap per client/random/bounded, SOCKS key";
   Lwt.return_unit
 
 (* ---- live tests ---- *)
@@ -331,6 +342,21 @@ let test_live () =
   let* r = timeout 120. (socks_get c "example.com" 80) in
   if not (contains r "200 OK" && contains r "Example Domain") then fail "SOCKS: %S" (String.sub r 0 (min 200 (String.length r)));
   pass "SOCKS5 on gw:9050 (user/pass auth, domain CONNECT)";
+  (* onion services: through the DNS mapping and through SOCKS; a second
+     SOCKS connection with the same credentials reuses the joined circuit *)
+  let onion = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion" in
+  let ip = resolve ctx.automap onion in
+  let* r = timeout 180. (http_get c ip onion) in
+  if not (contains r "200 OK") then fail "transparent onion: %S" (String.sub r 0 (min 200 (String.length r)));
+  pass (Printf.sprintf "transparent onion: client dials %s:80 -> rendezvous with torproject.org's onion (%d bytes)" (pp_ip ip) (String.length r));
+  let* r = timeout 180. (socks_get c onion 80) in
+  if not (contains r "200 OK") then fail "SOCKS onion: %S" (String.sub r 0 (min 200 (String.length r)));
+  let n_joined () = Hashtbl.fold (fun _ l a -> a + List.length l) tor.Tor.Client.hs_circs 0 in
+  let joined = n_joined () in
+  let* r = timeout 180. (socks_get c onion 80) in
+  if not (contains r "200 OK") then fail "SOCKS onion again: %S" (String.sub r 0 (min 200 (String.length r)));
+  if n_joined () <> joined then fail "a second SOCKS connection built another joined circuit";
+  pass (Printf.sprintf "SOCKS onion twice, one joined circuit for the SOCKS key (%d joined in all)" joined);
   (* client closes first, while the exit still waits for the end of the headers *)
   let ip = resolve ctx.automap "example.com" in
   let* f = connect c ip 80 in

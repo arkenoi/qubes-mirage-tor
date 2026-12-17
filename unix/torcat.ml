@@ -1,6 +1,10 @@
 (* Host-side test harness for the OCaml Tor client.
      torcat fetch HOST PORT [PATH]  - plain HTTP GET through Tor
      torcat resolve HOST            - RELAY_RESOLVE
+     torcat hsdesc [--save DIR] ADDR.onion... - fetch, check and decrypt onion services' descriptors
+     torcat hsparse FILE ADDR TIME [BLINDED] - decode a saved descriptor offline, as at TIME
+     torcat hscorpus DIR            - decode every descriptor DIR/replay.tsv lists, offline
+     torcat onion ADDR.onion PORT [PATH] - plain HTTP GET from an onion service
      torcat socks [PORT]            - SOCKS5 proxy on 127.0.0.1 (IsolateSOCKSAuth)
      torcat time [N]                - this machine's clock against the Date: of N relays
      torcat time-of RELAY...        - the same, from relays given by nickname, IP or fingerprint
@@ -27,6 +31,150 @@ let fetch host port path =
   let* body = read_all s in
   print_string body;
   print_newline ();
+  Lwt.return_unit
+
+let print_desc (desc : Tor.Hs.descriptor) =
+  List.iter
+    (fun (ip : Tor.Hs.intro_point) ->
+      Printf.printf "  %s:%d %s%s\n" (Ipaddr.V4.to_string ip.ip) ip.port (Tor.Wire.hex ip.rsa_id)
+        (if ip.ed_id = None then "" else " (ed25519)"))
+    desc.intro_points
+
+(* Stage 1 of onion services: fetch, check and decrypt descriptors. With
+   --save DIR, each descriptor's body as the decoder saw it goes to
+   DIR/NAME.desc, and a line to DIR/replay.tsv (name, address, fetch
+   time, blinded key, file), for hsparse and hscorpus. *)
+let hsdesc ?save addrs =
+  let* c = client () in
+  Lwt_list.iter_s
+    (fun addr ->
+      match Tor.Hs.parse_address addr with
+      | Error e -> Printf.printf "%s: %s\n%!" addr e; Lwt.return_unit
+      | Ok pubkey ->
+          let name = List.hd (String.split_on_char '.' addr) in
+          let body = ref None in
+          let on_body _ text = body := Some (c.Tor.Client.net.now (), text) in
+          Lwt.catch
+            (fun () ->
+              let* desc, blinded = Tor.Client.fetch_hs_descriptor ~on_body c ~pubkey in
+              Printf.printf "%s: blinded key %s: %d introduction points%s%s\n%!" name (Tor.Wire.hex blinded)
+                (List.length desc.Tor.Hs.intro_points)
+                (if desc.single_onion then ", single onion service" else "")
+                (if desc.pow then ", proof-of-work parameters" else "");
+              print_desc desc;
+              (match (save, !body) with
+              | Some dir, Some (at, text) ->
+                  let file = name ^ ".desc" in
+                  Out_channel.with_open_bin (Filename.concat dir file) (fun oc -> output_string oc text);
+                  Out_channel.with_open_gen [ Open_append; Open_creat; Open_text ] 0o644 (Filename.concat dir "replay.tsv")
+                    (fun oc -> Printf.fprintf oc "%s\t%s\t%.3f\t%s\t%s\n" name addr at (Tor.Wire.hex blinded) file)
+              | _ -> ());
+              Lwt.return_unit)
+            (fun e -> Printf.printf "%s: %s\n%!" name (Printexc.to_string e); Lwt.return_unit))
+    addrs
+
+(* Offline: decode a saved descriptor as the client would have at TIME
+   (seconds since the epoch). The blinded key is computed for the time
+   period of TIME, with the default period length and a one-hour voting
+   interval, unless given. *)
+let decode_saved ~addr ~now ?blinded text =
+  match Tor.Hs.parse_address addr with
+  | Error e -> Error ("address: " ^ e)
+  | Ok pubkey -> (
+      let blinded =
+        match blinded with
+        | Some b -> Some b
+        | None ->
+            let va = Float.of_int (int_of_float now / 3600 * 3600) in
+            let c =
+              { Tor.Netdoc.valid_after = va; fresh_until = va +. 3600.; valid_until = va +. 10800.; relays = [||];
+                weights = []; params = []; srv_previous = None; srv_current = None; digest_sha256 = ""; digest_sha1 = "";
+                signatures = [] }
+            in
+            let tp = Tor.Hs.current_period c in
+            Tor.Hs.blind_public ~param:(Tor.Hs.blind_param ~pubkey ~period:tp.num ~length:tp.length) pubkey
+      in
+      match blinded with
+      | None -> Error "address key is not a curve point"
+      | Some blinded -> Tor.Hs.decode_descriptor ~now ~pubkey ~blinded text)
+
+let summary = function
+  | Ok ((d : Tor.Hs.descriptor), n) ->
+      Printf.sprintf "OK %d%s%s rev %Lu%s" (List.length d.intro_points)
+        (if d.single_onion then " single" else "")
+        (if d.pow then " pow" else "") d.revision
+        (if n <> List.length d.intro_points then Printf.sprintf " (%d decoded)" n else "")
+  | Error e -> "ERR " ^ e
+
+let read_file f = In_channel.with_open_bin f In_channel.input_all
+
+let hsparse file addr time blinded =
+  let r = decode_saved ~addr ~now:(float_of_string time) ?blinded:(Option.map Tor.Wire.of_hex blinded) (read_file file) in
+  print_endline (summary r);
+  (match r with Ok (d, _) -> print_desc d | Error _ -> ());
+  Lwt.return_unit
+
+(* Offline replay of a saved corpus: DIR/replay.tsv as hsdesc --save
+   writes it (and as the corpus of the C tor cross-check has it); one line
+   per descriptor, NAME <TAB> FILE <TAB> OK n [single] [pow] rev r, or ERR *)
+let hscorpus dir =
+  String.split_on_char '\n' (read_file (Filename.concat dir "replay.tsv"))
+  |> List.iter (fun l ->
+         if l <> "" && l.[0] <> '#' then
+           match String.split_on_char '\t' l with
+           | [ name; addr; at; blinded; file ] ->
+               let r =
+                 match read_file (Filename.concat dir file) with
+                 | text -> summary (decode_saved ~addr ~now:(float_of_string at) ~blinded:(Tor.Wire.of_hex blinded) text)
+                 | exception e -> "ERR " ^ Printexc.to_string e
+               in
+               Printf.printf "%s\t%s\t%s\n" name file r
+           | _ -> prerr_endline ("bad replay line: " ^ l));
+  Lwt.return_unit
+
+(* Stage 2: a GET over an onion service *)
+let onion addr port path =
+  match Tor.Hs.parse_address addr with
+  | Error e -> prerr_endline e; exit 2
+  | Ok pubkey ->
+      ignore pubkey;
+      let* c = client () in
+      let* s = Tor.Client.connect c ~host:addr ~port () in
+      let* () =
+        Tor.Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: torcat\r\n\r\n" path addr)
+      in
+      let* body = read_all s in
+      print_string body;
+      print_newline ();
+      Lwt.return_unit
+
+(* Flow control over the hop to a service: [n] GETs of [path], all on one
+   joined circuit (more than its 1000-cell window in all: the service must
+   accept our authenticated SENDMEs), then a POST of [up_kb] KB (the
+   service's SENDMEs to us are checked; DEBUG=1 shows them). *)
+let onionload addr port path n up_kb =
+  let* c = client () in
+  let first = ref None and same = ref true in
+  let rec loop i total =
+    if i > n then Lwt.return total
+    else
+      let* s = Tor.Client.connect c ~host:addr ~port () in
+      (match !first with None -> first := Some s.Tor.Circuit.circ | Some f -> if f != s.Tor.Circuit.circ then same := false);
+      let* () = Tor.Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n" path addr) in
+      let* body = read_all s in
+      Printf.printf "fetch %d: %d bytes\n%!" i (String.length body);
+      loop (i + 1) (total + String.length body)
+  in
+  let* total = loop 1 0 in
+  Printf.printf "%d bytes in %d fetches, %s\n%!" total n
+    (if !same then "all on one joined circuit" else "NOT all on one circuit");
+  let* s = Tor.Client.connect c ~host:addr ~port () in
+  let body = String.make (up_kb * 1024) 'x' in
+  let* () =
+    Tor.Circuit.write s (Printf.sprintf "POST / HTTP/1.0\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s" addr (String.length body) body)
+  in
+  let* reply = read_all s in
+  Printf.printf "uploaded %d bytes; reply: %S\n" (String.length body) (String.sub reply 0 (min 60 (String.length reply)));
   Lwt.return_unit
 
 let resolve host =
@@ -238,6 +386,14 @@ let () =
     | [ "fetch"; host; port ] -> fetch host (int_of_string port) "/"
     | [ "fetch"; host; port; path ] -> fetch host (int_of_string port) path
     | [ "resolve"; host ] -> resolve host
+    | "hsdesc" :: "--save" :: dir :: (_ :: _ as addrs) -> hsdesc ~save:dir addrs
+    | "hsdesc" :: (_ :: _ as addrs) -> hsdesc addrs
+    | [ "hsparse"; file; addr; time ] -> hsparse file addr time None
+    | [ "hsparse"; file; addr; time; blinded ] -> hsparse file addr time (Some blinded)
+    | [ "hscorpus"; dir ] -> hscorpus dir
+    | [ "onion"; addr; port ] -> onion addr (int_of_string port) "/"
+    | [ "onion"; addr; port; path ] -> onion addr (int_of_string port) path
+    | [ "onionload"; addr; port; path; n; up ] -> onionload addr (int_of_string port) path (int_of_string n) (int_of_string up)
     | [ "mem"; n ] -> mem (int_of_string n)
     | [ "socks" ] -> let* c = client () in socks c 9150
     | [ "socks"; p ] -> let* c = client () in socks c (int_of_string p)

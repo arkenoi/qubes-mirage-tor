@@ -28,12 +28,18 @@ let parse_ed s =
     let typ = Wire.u8 s (!o + 2) and flags = Wire.u8 s (!o + 3) in
     let data = Wire.sub s (!o + 4) len in
     (match typ with
-     | 4 -> if len <> 32 then failwith "ed cert: bad ext 4" else signed_with := Some data
+     | 4 ->
+         if len <> 32 then failwith "ed cert: bad ext 4"
+         else if !signed_with <> None then failwith "ed cert: two signing-key extensions"
+         else signed_with := Some data
      | _ -> if flags land 1 <> 0 then failwith "ed cert: unknown critical extension");
     o := !o + 4 + len
   done;
   let signed_part = Wire.sub s 0 !o in
   let signature = Wire.sub s !o 64 in
+  (* the cert is the whole of [s], as C tor's tor_cert_parse (torcert.c):
+     nothing may follow the signature *)
+  if !o + 64 <> String.length s then failwith "ed cert: trailing bytes";
   { cert_type; expires_h; certified; signed_with = !signed_with; signed_part; signature }
 
 let check_ed ~now ~key c =
@@ -41,6 +47,30 @@ let check_ed ~now ~key c =
   else if not (Crypto.Ed25519.verify ~key ~msg:c.signed_part c.signature) then
     Error "ed cert: bad signature"
   else Ok ()
+
+(* ---- Onion-service certs, as C tor checks them (torcert.c,
+   hs_descriptor.c) ---- *)
+
+(* tor_cert_parse: None where C tor fails to parse *)
+let parse_ed_opt s = try Some (parse_ed s) with _ -> None
+
+(* tor_cert_checksig: [now] is approx_time(), whole seconds; None (C's 0)
+   skips the expiry check. Expired when now > valid_until. The signature
+   as ed25519-donna checks it. *)
+let checksig ~now ~key c =
+  match now with
+  | Some t when t > c.expires_h * 3600 -> Error "ed cert expired"
+  | _ ->
+      if Crypto.Ed25519.verify_donna ~key ~msg:c.signed_part c.signature then Ok ()
+      else Error "ed cert: bad signature"
+
+(* cert_is_valid: the type, a signing key included, and the signature
+   good under that included key and not expired. The included key is
+   compared with nothing here: each caller then checks the signature under
+   the key it expects (tor_cert_checksig again), as C tor does. *)
+let is_valid ~now ~typ c =
+  if c.cert_type <> typ then Error (Printf.sprintf "cert of type %d, not %d" c.cert_type typ)
+  else match c.signed_with with None -> Error "cert without its signing key" | Some k -> checksig ~now:(Some now) ~key:k c
 
 type identity = { rsa_id : string; (* 20 bytes *) ed_id : string (* 32 bytes *) }
 

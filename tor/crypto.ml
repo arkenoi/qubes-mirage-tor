@@ -46,16 +46,37 @@ module Ctr = struct
 end
 
 (* ---- One hop's relay-cell crypto state (tor1 relay cell encryption) ---- *)
+
+(* The running digest: SHA1 for relays, SHA3-256 for the hop to an onion
+   service (rend-spec-v3 4.2.1, 5). A cell carries the first 4 bytes and an
+   authenticated SENDME the first 20, for SHA3-256 too (C tor's
+   relay_crypto_record_sendme_digest keeps DIGEST_LEN bytes). *)
+module SHA3_256 = Digestif.SHA3_256
+
+type dig = Sha1 of SHA1.ctx | Sha3 of SHA3_256.ctx
+
+let dig_feed d s = match d with Sha1 c -> Sha1 (SHA1.feed_string c s) | Sha3 c -> Sha3 (SHA3_256.feed_string c s)
+
+let dig_get = function
+  | Sha1 c -> SHA1.(to_raw_string (get c))
+  | Sha3 c -> String.sub SHA3_256.(to_raw_string (get c)) 0 20
+
 type layer = {
   fwd : Ctr.t;
   bwd : Ctr.t;
-  mutable fdig : SHA1.ctx;
-  mutable bdig : SHA1.ctx;
+  mutable fdig : dig;
+  mutable bdig : dig;
 }
 
 let layer_of_keys ~df ~db ~kf ~kb =
   { fwd = Ctr.create kf; bwd = Ctr.create kb;
-    fdig = SHA1.feed_string SHA1.empty df; bdig = SHA1.feed_string SHA1.empty db }
+    fdig = Sha1 (SHA1.feed_string SHA1.empty df); bdig = Sha1 (SHA1.feed_string SHA1.empty db) }
+
+(* The hop to an onion service: 32-byte digest seeds, AES-256 *)
+let layer_of_hs_keys ~df ~db ~kf ~kb =
+  if String.length kf <> 32 || String.length kb <> 32 then invalid_arg "layer_of_hs_keys";
+  { fwd = Ctr.create kf; bwd = Ctr.create kb;
+    fdig = Sha3 (SHA3_256.feed_string SHA3_256.empty df); bdig = Sha3 (SHA3_256.feed_string SHA3_256.empty db) }
 
 let zero_digest_field s =
   String.concat "" [ String.sub s 0 5; "\000\000\000\000"; String.sub s 9 (String.length s - 9) ]
@@ -64,8 +85,8 @@ let zero_digest_field s =
    Returns (wire_body, full 20-byte rolling digest after this cell). *)
 let seal layers target plain =
   let l = layers.(target) in
-  l.fdig <- SHA1.feed_string l.fdig plain;
-  let d = SHA1.(to_raw_string (get l.fdig)) in
+  l.fdig <- dig_feed l.fdig plain;
+  let d = dig_get l.fdig in
   let b = Bytes.of_string plain in
   Bytes.blit_string d 0 b 5 4;
   let s = ref (Bytes.unsafe_to_string b) in
@@ -84,8 +105,8 @@ let unseal layers body =
       let l = layers.(i) in
       let s = Ctr.crypt l.bwd s in
       if Wire.u16 s 1 = 0 then begin
-        let cand = SHA1.feed_string l.bdig (zero_digest_field s) in
-        let d = SHA1.(to_raw_string (get cand)) in
+        let cand = dig_feed l.bdig (zero_digest_field s) in
+        let d = dig_get cand in
         if String.sub d 0 4 = String.sub s 5 4 then begin
           l.bdig <- cand;
           Some (i, s, d)
@@ -249,4 +270,28 @@ module Ed25519 = struct
     match Mirage_crypto_ec.Ed25519.pub_of_octets key with
     | Error _ -> false
     | Ok k -> Mirage_crypto_ec.Ed25519.verify ~key:k sig_ ~msg
+
+  (* the group order L *)
+  let order = Z.(add (shift_left one 252) (of_string "27742317777372353535851937790883648493"))
+
+  (* As C tor checks a signature: ed25519-donna's ed25519_sign_open
+     (ed25519_tor.c), which refuses S only when one of its top three bits
+     is set and otherwise reduces it mod L (expand256_modm), where
+     mirage-crypto (BoringSSL's ED25519_verify) refuses S >= L. With S
+     reduced first the two agree: both check [S]B - [h]A against R as
+     encoded, h over R, the key's bytes as given, and the message. Used
+     for onion-service descriptors, whose signature line an HSDir can
+     rewrite as S + L. *)
+  let verify_donna ~key ~msg sig_ =
+    if String.length sig_ <> 64 || Char.code sig_.[63] land 0xe0 <> 0 then false
+    else
+      let s = Z.of_bits (String.sub sig_ 32 32) in
+      let sig_ =
+        if Z.lt s order then sig_
+        else
+          let b = Z.to_bits (Z.sub s order) in
+          let b = if String.length b >= 32 then String.sub b 0 32 else b ^ String.make (32 - String.length b) '\000' in
+          String.sub sig_ 0 32 ^ b
+      in
+      verify ~key ~msg sig_
 end

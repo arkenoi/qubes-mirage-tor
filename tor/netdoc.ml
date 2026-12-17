@@ -82,6 +82,8 @@ type consensus = {
   relays : relay array;
   weights : (string * int) list;
   params : (string * int) list;
+  srv_previous : string option; (* shared random values, 32 bytes (rend-spec-v3 2.3) *)
+  srv_current : string option;
   digest_sha256 : string; (* of the signed portion *)
   digest_sha1 : string;
   signatures : signature list;
@@ -96,6 +98,27 @@ let kv_list ws =
       | Some i -> (
           try Some (String.sub w 0 i, int_of_string (String.sub w (i + 1) (String.length w - i - 1)))
           with _ -> None)
+      | None -> None)
+    ws
+
+(* A consensus parameter's value as C tor reads it: tor_parse_long(v, 10,
+   INT32_MIN, INT32_MAX), an optional sign and decimal digits only (OCaml's
+   int_of_string would also take 0x.., 0o.., 0b.. and 1_000). C tor rejects
+   a consensus with such a value (ns_parse.c); here it is only dropped. *)
+let int32_dec s =
+  let n = String.length s in
+  let i = if n > 0 && (s.[0] = '+' || s.[0] = '-') then 1 else 0 in
+  if n = i || n - i > 10 || not (String.for_all (fun c -> c >= '0' && c <= '9') (String.sub s i (n - i))) then None
+  else
+    let v = int_of_string (String.sub s i (n - i)) in
+    let v = if s.[0] = '-' then -v else v in
+    if v < -0x8000_0000 || v > 0x7fff_ffff then None else Some v
+
+let param_list ws =
+  List.filter_map
+    (fun w ->
+      match String.index_opt w '=' with
+      | Some i -> Option.map (fun v -> (String.sub w 0 i, v)) (int32_dec (String.sub w (i + 1) (String.length w - i - 1)))
       | None -> None)
     ws
 
@@ -170,6 +193,8 @@ let split_consensus text =
 let parse_body sg =
   let va = ref 0. and fu = ref 0. and vu = ref 0. in
   let relays = ref [] and n = ref 0 and weights = ref [] and params = ref [] in
+  let srv_prev = ref None and srv_cur = ref None in
+  let srv v = match Base64.decode v with Ok d when String.length d = 32 -> Some d | _ -> None in
   let cur = ref None in
   let push () =
     match !cur with
@@ -185,7 +210,9 @@ let parse_body sg =
       | "valid-after" :: d :: t :: _ -> va := parse_time d t
       | "fresh-until" :: d :: t :: _ -> fu := parse_time d t
       | "valid-until" :: d :: t :: _ -> vu := parse_time d t
-      | "params" :: ws -> params := kv_list ws
+      | "params" :: ws -> params := param_list ws
+      | [ "shared-rand-previous-value"; _; v ] -> srv_prev := srv v
+      | [ "shared-rand-current-value"; _; v ] -> srv_cur := srv v
       | "bandwidth-weights" :: ws -> weights := kv_list ws
       | [ "r"; nick; id; _date; _time; ip; orp; dirp ] ->
           push ();
@@ -203,7 +230,8 @@ let parse_body sg =
       | _ -> ());
   push ();
   { valid_after = !va; fresh_until = !fu; valid_until = !vu; relays = Array.of_list (List.rev !relays);
-    weights = !weights; params = !params; digest_sha256 = sg.s_digest_sha256; digest_sha1 = sg.s_digest_sha1;
+    weights = !weights; params = !params; srv_previous = !srv_prev; srv_current = !srv_cur;
+    digest_sha256 = sg.s_digest_sha256; digest_sha1 = sg.s_digest_sha1;
     signatures = sg.s_signatures }
 
 (* Everything, without checking anything: for tests and for a consensus

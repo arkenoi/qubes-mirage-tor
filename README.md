@@ -15,7 +15,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 > (see [Fingerprinting](#what-it-does-not-do--fingerprinting)). It is fit for
 > testing the integration, not for protecting anyone.
 
-## Status (2026-12-17: GSO on the uplink, mirage-net-xen 2.1.9)
+## Status (2026-12-17: onion services, client side, on the GSO uplink with mirage-net-xen 2.1.9)
 
 | what | state |
 |---|---|
@@ -29,14 +29,17 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
 | GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
+| onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 384 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 
-Test images of branch `feat/gso` (not releases) are built from its head
-(mirage-net-xen 2.1.9 and mirage-tcpip 9.0.1, both patched, mirage-xen
-9.0.1); their hashes go with the build, not into this file. Never booted.
-Do not boot the first one, `41b6c597…` (`ddbdb7a`): its netfront lost
-receive pages for good on an error status from the netvm, and its stack
-kept old segments without limit once a connection's sequence numbers
-passed 2^31.
+Test images (not releases) of branch `feat/onion-gso`, which merges
+`feat/onion-client` into `feat/gso`, are built from its head: the onion
+client on the GSO uplink (mirage-net-xen 2.1.9 and mirage-tcpip 9.0.1,
+both patched, mirage-xen 9.0.1). As on `feat/gso`, their hashes go with
+the build, not into this file. The merged image is untested on Xen:
+never booted. Do not boot the first `feat/gso` image, `41b6c597…`
+(`ddbdb7a`): its netfront lost receive pages for good on an error status
+from the netvm, and its stack kept old segments without limit once a
+connection's sequence numbers passed 2^31.
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
 built from `637c1de` (later commits change only this README and
@@ -94,7 +97,9 @@ netvm of the torified qubes:
     mappings are in the one table: a qube can learn that its own oldest
     name was evicted, which tells it that some client asked for new names.
   - Names must be letters, digits, `-` and `_`; anything else (NUL, `:`)
-    gets NXDOMAIN. AAAA gets NODATA. `.onion` gets NXDOMAIN.
+    gets NXDOMAIN. AAAA gets NODATA. A v3 `.onion` name is mapped like any
+    name and the connection goes to the onion service; any other `.onion`
+    name (v2, a bad checksum) gets NXDOMAIN.
 - **SOCKS5** supports CONNECT with domain, IPv4 or IPv6 addresses, and
   user/password isolation (`IsolateSOCKSAuth`). It answers on the ports
   liteqube's `core-tor` serves (`unikernel/socks.ml`), at its own address
@@ -109,7 +114,8 @@ netvm of the torified qubes:
 
   As in C tor, streams from different ports never share a circuit. Not
   served: Whonix's 40 HTTP CONNECT ports (`HTTPTunnelPort`) and the
-  control port. `.onion` hosts are refused, never sent to an exit. At
+  control port. A v3 `.onion` host goes to its onion service, never to an
+  exit; other `.onion` hosts are refused. At
   `10.152.152.10` a port that is not a SOCKS port is refused like any
   private address.
 - **Limits**, totals over all clients. Each client gets at most half of
@@ -364,7 +370,7 @@ All of this ran on 2026-12-13 from a Qubes AppVM against the live Tor network.
    TCP stack is wired to the tor-qube side, and every packet's IPv4 and TCP
    checksums are checked:
 
-       PASS dns automap (example.com -> 10.219.154.55, AAAA NODATA, .onion NXDOMAIN)
+       PASS dns automap (example.com -> 10.219.154.55, AAAA NODATA, v3 .onion mapped, others NXDOMAIN)
        PASS dns reply packet (IPv4 + UDP checksums valid, from the queried address, id echoed)
        PASS tcp termination (any dst ip:port answered as itself, 300 KB + 50 KB echoed intact)
        PASS unmapped virtual and internal addresses (RFC1918, loopback, link-local, CGNAT; SOCKS too) refused without touching Tor
@@ -517,7 +523,7 @@ Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
   - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise). A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - No prop-271 sampled or filtered guard sets, and no vanguards.
-- **Missing features.** No onion services, no bridges or pluggable transports, no ControlPort, no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
+- **Missing features.** No onion service hosting (the client side works), no client authorization or proof of work for onion services, no bridges or pluggable transports, no ControlPort, no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
 - **Uplink changes.** A restarted or changed netvm is picked up without a
   restart (see Upstream above; not yet tested on Xen). A network outage
   does not need a restart either (before the recheck's fixes, an outage
@@ -607,9 +613,249 @@ Live results from this AppVM, whose clock is not NTP-synced:
    consensus-window failure.
 5. Finding out whether the monotonic clock stops while the host is suspended.
 
-Whonix workstations' sdwdate would still have no time source. It needs an
-onion client, and control-port answers for `status/bootstrap-phase`,
+Whonix workstations' sdwdate would still have no time source. Its onion
+time sources are reachable now (see [Onion services](#onion-services)), but
+it also needs control-port answers for `status/bootstrap-phase`,
 `consensus/valid-after` and `consensus/valid-until`.
+
+## Onion services
+
+Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
+
+- `tor/hs.ml`: onion addresses (version, checksum, and no torsion
+  component, as C tor), key blinding (`tor/keccak.ml` adds SHAKE-256),
+  time periods and the shared random value from the consensus, the HSDir
+  hash ring as C tor builds it, the descriptor (its signing key certified
+  by the blinded key, its signature, then both encryption layers, each MAC
+  checked first), and the hs-ntor handshake. Where rend-spec-v3 and C tor
+  differ (the INTRODUCE1 MAC starts at `LEGACY_KEY_ID`, and the cell is
+  padded to 246 bytes), C tor's `hs_cell.c` is followed.
+- `tor/client.ml`: the descriptor from a responsible HSDir over a four-hop
+  circuit; a rendezvous circuit whose last hop is the rendezvous point;
+  INTRODUCE1 through each introduction point over its own four-hop circuit
+  until one acknowledges; RENDEZVOUS2; then a hop to the service with
+  SHA3-256 digests and AES-256, and BEGIN `:port`. Descriptors are cached
+  per client (a shared cache would let one qube time another's visits) for
+  the time period, an hour at most, 64 in all. As in C tor's cache, a
+  descriptor is never replaced by one with a lower revision counter for the
+  same time period: after a failed rendezvous the retry takes a descriptor
+  from an HSDir only if its revision is at least the failed one's (each
+  HSDir is asked once), and a refetch after the hour that finds nothing as
+  new keeps the cached descriptor. A joined circuit is reused for the
+  same isolation key and service while it is younger than 10 minutes, as
+  exit circuits are, and every joined circuit stays tracked (and counted)
+  until the janitor destroys it once its streams are done; setups for one
+  key are shared, hold a build slot, and count against the client's
+  share.
+- `.onion` never reaches an exit: `Client.connect` sends a v3 address to
+  the service and fails without falling back, and `Circuit.connect` and
+  `Circuit.resolve` refuse any `.onion` name.
+- Not supported: client authorization (a service that needs it fails with
+  a message saying so), proof of work (a service under attack that demands
+  it may not answer), onion service hosting, SOCKS ExtendedErrors.
+- Weaker than C tor: no vanguards-lite. C tor (0.4.7 on) picks the second
+  hop of onion-service circuits from a small, slowly rotating set, against
+  guard discovery through many onion circuits; here every middle is chosen
+  anew, as for exit circuits.
+- The SRV used for fetching is the previous one from 00:00 to 12:00 UTC,
+  the current one after (checked offline in `unix/hstest`); tested live
+  after 12:00 UTC (2026-12-16) and before (2026-12-17, 00:28 and 00:53
+  UTC).
+- The time-period length parameter is `hsdir_interval`, as C tor reads it
+  (`hs_common.c`); rend-spec-v3's text says `hsdir-interval`. Its bounds
+  are C tor's, 5 to 14400 minutes (the spec text says at least 30), and
+  out-of-range consensus parameters are clamped to them, as C tor does;
+  values that are not base-10 int32 are ignored (C tor rejects such a
+  consensus).
+- Cross-checked against C tor (its `src/feature/hs`, `shared_random_client.c`,
+  `networkstatus.c`, `torcert.c`, `hs_cache.c` and their unit tests; C tor
+  is what services and HSDirs run). Fixed after it: parameter clamping
+  and the `hsdir_interval` minimum; the next time period's start with the
+  rotation offset in seconds (it differed only for voting intervals that
+  are not a multiple of 5 s); an Ed25519 cert with bytes after its
+  signature or two signing-key extensions is refused; `onion-key` and
+  `enc-key` take further arguments; no descriptor rollback (above).
+- Descriptors are decoded as C tor's client decodes them (2026-12-17,
+  `hs_descriptor.c`, `parsecommon.c`, `torcert.c`, `hs_common.c`): it
+  accepts what a C client accepts and refuses what it refuses, with the
+  same unit of failure (the whole descriptor, and then the next HSDir;
+  one introduction point skipped; or client authorization needed, and
+  then no other HSDir). In `tor/hs.ml`:
+  - a port of C's tokenizer (whitespace and `#` comments between items and
+    before an object, `opt`, annotations refused, arguments split at space,
+    tab, CR and `#`, at most 512, lines and objects at most 128 KiB, BEGIN
+    and END lines exactly as C reads them, C's base64, RSA keys) drives
+    C's four token tables: counts, argument counts, objects, first and last
+    items; unknown items are ignored, but their objects must be well formed;
+  - numbers as C's `strtoul` (`+3`, `007`, `-1` as 2^64-1); the version is
+    3, the lifetime C's (`n * 60 mod 2^32 <= 43200`), the revision counter
+    any `uint64`;
+  - the signature is exactly 86 base64 characters, the last item, over the
+    text up to the first `"\nsignature "`; Ed25519 signatures are checked as
+    ed25519-donna checks them (an S of L or more is reduced, not refused:
+    the signature line is unsigned, and an HSDir can rewrite it so);
+  - the descriptor is cut at its first NUL and must be shorter than the
+    consensus parameter `HSV3MaxDescriptorSize` (50,000 by default, clamped
+    to 1..INT32_MAX), headers not counted; the fetch is framed as C frames
+    it: a head under 50,000 bytes, Content-Length honoured, a body under
+    2^24 - 1 bytes, of which only what the decoder sees is kept, and no
+    more than 10 MiB received in all, head and body, including what
+    follows a NUL or the Content-Length (`connection_dir_process_inbuf`);
+    the status line read as `parse_http_response` reads it (leading
+    whitespace skipped, `HTTP/1.%u %u` as `tor_sscanf` scans it, minor
+    version 0 or 1, code 100-599, no reason phrase needed), and only 200
+    decoded;
+  - certificates as C: each of the signing-key cert (type 8), auth-key
+    (type 9) and enc-key-cert (type 11, until now not checked at all) is
+    good under the key it includes and not expired at the current second,
+    then good under the key expected (the blinded key computed from the
+    address, after the whole decode; the descriptor signing key); the
+    layers' secret is the blinded key the cert includes;
+  - each layer's plaintext ends at its first NUL, and an empty one fails;
+    blobs of 48 bytes or less fail; `desc-auth-type`, the ephemeral key and
+    every `auth-client` line are checked; `create2-formats` must list 2,
+    `intro-auth-required` start with `ed25519`, `flow-control` lie within
+    one of `cc_sendme_inc` (31 by default), `pow-params` v1 be well formed;
+    any fault in the inner layer, even inside an introduction-point
+    section, fails the descriptor (C's first pass);
+  - sections are split on `"\nintroduction-point "`; a section that fails
+    (its own tokens, link specifiers, keys, certs, a legacy key and its
+    cross-certificate) is skipped; more than 20 decoded fail the
+    descriptor;
+  - link specifiers are decoded as trunnel does (known types of exact
+    length); an introduction point without an IPv4 address or legacy ID,
+    with a zero, private (`10/8`, `127/8`, `100.64/10`, ...) or multicast
+    (`224/8`) address, a zero port or a zero onion key is decoded and
+    counts toward the 20, but is never used; of several IPv4 the first is
+    used, of legacy and ed25519 IDs the last; the EXTEND2 to an
+    introduction point is rebuilt as C builds it: the IPv4 address, the
+    legacy ID, and the ed25519 ID only when the consensus has
+    `ExtendByEd25519ID=1` (it has);
+  - an inner layer that does not decrypt is C's client-authorization case:
+    no other HSDir is asked (but see below);
+  - nothing raises: every failure is an `Error` or a skipped introduction
+    point, and the work is linear in the input; text an HSDir chose (an
+    object type in an error, a nickname) reaches the console escaped and
+    bounded (64 bytes of an object type, 200 of an error).
+- Where this still differs from C tor, on purpose or untested:
+  - HTTP bodies are never decompressed (C decompresses a body labelled or
+    sniffed as compressed; an HSDir sends one only if asked, and we do not
+    ask): such a body fails, and the next HSDir is asked. The fetch has a
+    60 s deadline and a 30 s idle timeout.
+  - Client authorization: C stores the descriptor and closes the streams;
+    here the attempt fails without asking another HSDir, nothing is cached,
+    and the next attempt fetches again. C concludes "client authorization"
+    before it checks the signing-key cert under the blinded key computed
+    from the address; since the subcredential is public to whoever knows
+    the address, an HSDir could forge such a descriptor under a blinded
+    key of its own, and C would then ask no other HSDir. Here that key is
+    checked first, and a forgery is a bad descriptor (the next HSDir is
+    asked): milder than C, never refusing what C accepts.
+  - A descriptor whose introduction points are all unusable: a C client
+    keeps it and lets the stream wait until `SocksTimeout` (2 minutes);
+    here the connection fails at once. Neither asks another HSDir.
+  - RSA keys (`legacy-key`, and any `RSA PUBLIC KEY` object) are read
+    leniently: a DER `SEQUENCE { INTEGER, INTEGER }` prefix, anything
+    after it ignored, since OpenSSL and NSS builds of C tor differ at the
+    edges; a key C refuses as malformed may be accepted here (only a
+    service can write one). The cross-certificate's RSA check uses
+    mirage-crypto's PKCS#1 decoding, not OpenSSL's (not compared on
+    malformed signatures).
+  - A PoW expiration time accepts any day 1-31 and second 60, as glibc's
+    `timegm` normalises them.
+  - Ed25519 edge cases other than S >= L (non-canonical point encodings,
+    small-order keys) were not compared between mirage-crypto and
+    ed25519-donna.
+  - `ExtendAllowPrivateAddresses` is always off (C's default).
+- Pinned in `unix/hstest` (384 checks): as `C:` (61), values and outcomes
+  C tor's own tests assert on the same input and function (time periods,
+  blinding, SRV choice, the ring; its tokenizer tests from
+  `test_parsecommon.c`; the descriptor tests with fixed inputs:
+  `test_decode_plaintext`'s template, the pieces of
+  `test_decode_invalid_intro_point`, the junk descriptor, encrypted
+  lengths, `validate_sendme`, `desc_sig_is_valid`); as `C fixture:` (25),
+  C tor's own inputs with what C's rules give for them (the certs, through
+  the descriptor path's `Certs.is_valid` and `Certs.checksig`,
+  `HS_DESC_BAD_SIG` as a C-signed outer document, the pieces of the
+  invalid-intro-point test with their two signers, the versions of
+  `test_supported_version`, the values of `test_build_authorized_client`
+  and the line `pow-params v1 a a` inside generated descriptors); as
+  `derived:` (160), a check per rule enforced, accept side and reject
+  side, on descriptors generated in the test as a C service builds them
+  (C's fixtures cannot give a valid one), on `HS_DESC_BAD_SIG`'s unsigned
+  tail edited as an HSDir could edit it, on the fetch's framing fed one
+  byte at a time and in pieces (`Client.Desc_reply`), and no exception
+  from 2807 truncated or bit-flipped descriptors and layers and none, in
+  bounded time, from 4 MB hostile inputs. Each rule group (certs, outer
+  layer, superencrypted layer, inner layer, introduction points, link
+  specifiers, size cap, NUL handling, the fetch's framing), reverted alone
+  in a scratch copy, fails at least one check (32 reversions; then 9 new
+  ones for the fetch's 10 MiB cap, its status line and the escaping of
+  HSDir text, with 3 earlier ones repeated, all caught). The tokenizer's annotation check is `derived:`: C's test has an
+  `A01` rule for the line, which our tables cannot hold. The ten
+  intro-point checks that paired C's auth-key and enc-key-cert fixtures
+  (two signers) in an inner layer without `create2-formats` now use
+  generated certs: they had pinned the enc-key-cert being ignored.
+- `torcat hsdesc --save DIR ADDR...` keeps the descriptors as decoded,
+  with a `replay.tsv`; `torcat hsparse` and `torcat hscorpus` decode them
+  again offline. 216 real descriptors from 39 operators (933 introduction
+  points, kept out of the repository), decoded with this code: all 216
+  accepted, with the same 933 introduction points as before (address,
+  port, identities and keys compared); none of them trips any of these
+  rules.
+- TestingTorNetwork's short time periods are not modelled; INTRODUCE_ACK
+  extensions are not parsed (a bare `00 00` is taken as success).
+- A test Xen image with these rules was built from branch
+  `feat/onion-client` at `bd0af7f` (`tor/` and `unikernel/` as committed
+  there, release profile, on v0.2.0's mirage-net-xen 2.1.6, without GSO):
+  15,478,520 bytes, `54727ebd…`. Test images of `feat/onion-gso` carry
+  the same rules on the GSO uplink (see Status). **None has been
+  booted**; none is a release.
+
+Evidence, 2026-12-16 and 17, from this AppVM:
+
+    unix/hstest                    384 offline checks (244 before C tor's descriptor rules):
+                                   SHAKE-256 and SHA3-256 against Python's
+                                   hashlib, Tor's ed25519 blinding vectors, Tor's address vector,
+                                   the torsion check, the spec's time-period example, the SRV
+                                   choice, the ring, hs-ntor against a service side from the spec
+                                   and Tor's hs_ntor_ref.py; C tor's known answers and tested
+                                   outcomes (61), its fixtures checked by its rules (25) and
+                                   checks derived from its source (160); each of the five
+                                   cross-check fixes, and each descriptor rule group, reverted
+                                   alone, fails at least one of them
+    torcat hsdesc <torproject.org's onion>   8 introduction points, decrypted
+    torcat hsdesc <DuckDuckGo's onion>       10 introduction points, single onion service
+    torcat onion <torproject.org's onion> 80 /                       HTTP 200, 25,724 bytes, all of Content-Length
+    torcat onion ... /static/fonts/fontawesome/css/all.min.css      96,518 bytes intact
+    torcat onionload ... <that file> 8 300   777,240 bytes in 8 fetches on one joined circuit
+                                   (past the service's 1000-cell window: it accepted our
+                                   authenticated SENDMEs from the SHA3-256 digest), then a
+                                   300 KB upload: 6 SENDMEs from the service, each checked
+    termtest live                  through unikernel/term.ml: transparent (DNS-mapped onion
+                                   name, port 80) and SOCKS by name, the second SOCKS connection
+                                   on the same joined circuit
+    after the C tor cross-check fixes (1bff5e0), 21:34 UTC: both hsdesc and the onion GET
+                                   again (8 and 10 introduction points; HTTP 200, 25,724
+                                   bytes); the guard's CERTS cell still validates
+    with C tor's descriptor rules (2026-12-17, 00:28 UTC, so with the previous SRV, a path not
+                                   tested live before): torcat hsdesc fetched and decoded 14
+                                   descriptors (torproject.org 8 introduction points, DuckDuckGo
+                                   10, BBC, Proton, Qubes, SecureDrop instances; 2 with PoW, 3
+                                   single onion); the code before the change decodes the same
+                                   14 saved bodies identically (59 introduction points, compared
+                                   field by field); torcat onion <torproject.org's
+                                   onion> 80 /: HTTP 200, 25,724 bytes, through the rebuilt link
+                                   specifiers
+    torcat hscorpus <the 216-descriptor corpus>  all 216 as before (empty diff against the
+                                   previous code's results)
+    after the fetch's framing became Client.Desc_reply (c58b88e), 00:53 UTC: the same 14
+                                   descriptors fetched and decoded again, the onion GET again
+                                   HTTP 200, 25,724 bytes
+    after the 10 MiB cap, parse_http_response and the escaping (bd0af7f), 02:04 UTC: the same 14
+                                   descriptors fetched and decoded again (same counts), the
+                                   onion GET HTTP 200, 25,724 bytes; the corpus again all 216
+                                   as before
 
 ## liteqube: core-tor duties
 
@@ -617,7 +863,7 @@ onion client, and control-port answers for `status/bootstrap-phase`,
 |---|---|---|
 | TransPort 9040 + DNSPort (redirected), `VirtualAddrNetwork 10.192.0.0/10` | every torified qube, attached directly or behind `fw-tor` | **yes** (same isolation, same virtual range) |
 | SocksPort `<ip>:9050 IsolateClientAddr IsolateSOCKSAuth` | dom0 `dnf.conf proxy=socks5h://…:9050`, Tor Browser in an AppVM | **yes**; the branch points dnf at the unikernel's IP |
-| Whonix's per-application ports at `10.152.152.10` and core-tor's address: 59 SocksPorts, 40 HTTPTunnelPorts | Whonix workstations | **SOCKS yes**, the same ports and isolation flags; **HTTP CONNECT no**. Workstations also need the control port and onion services (sdwdate), so they stay on `core-tor` |
+| Whonix's per-application ports at `10.152.152.10` and core-tor's address: 59 SocksPorts, 40 HTTPTunnelPorts | Whonix workstations | **SOCKS yes**, the same ports and isolation flags; **HTTP CONNECT no**. Onion services yes (client side). Workstations also need the control port (sdwdate), so they stay on `core-tor` |
 | `clockvm`, plus htpdate over onion time servers after bootstrap (`liteqube-tor-monitor`) | dom0 time | **not yet**: the measurement exists (see [Clock](#clock)); answering `qubes.GetDate` comes next |
 | `liteqube.TorSetAP` (per-access-point bridges, called by sys-net on interface up) | sys-net | **no** (no bridges or PT). sys-net will still start `core-tor` through this call |
 | `liteqube.SignalTor+N` bootstrap notices to dom0 | dom0 notifications and the awesome widget | **yes**, the same calls and rule as core-tor's `liteqube-tor-monitor` (connecting at boot, 100 when ready, 200 when not); `liteqube.TorMonitor` sends the state again; `lq-mirage-tor.sh install` adds the dom0 policy line. Untested on Xen. Details: `qvm-run --service core-tor-u liteqube.TorStatus` |
@@ -638,11 +884,12 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     . scripts/env.sh
     scripts/vendor-tcpip.sh          # vendor/mirage-tcpip: tcpip 9.0.1 + patches/, used instead of the installed one
 
-    dune build ./unix/torcat.exe ./unix/termtest.exe ./unix/timetest.exe ./unix/doctest.exe ./unix/regress/regress.exe
+    dune build ./unix/torcat.exe ./unix/termtest.exe ./unix/timetest.exe ./unix/doctest.exe ./unix/hstest.exe ./unix/regress/regress.exe
     ./_build/default/unix/termtest.exe          # offline tests
     ./_build/default/unix/termtest.exe live     # + live Tor network
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
+    ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (384)
     ./_build/default/unix/regress/regress.exe   # the regression checks (74; about 7 minutes)
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:

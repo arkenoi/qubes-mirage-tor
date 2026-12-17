@@ -21,6 +21,15 @@ type pooled = {
   mutable dirty_at : float; (* new streams go on it for max_dirtiness after this *)
 }
 
+(* A cached onion-service descriptor *)
+type hs_desc = {
+  hd_tp : Hs.period; (* fetched for *)
+  hd_desc : Hs.descriptor;
+  hd_blinded : string;
+  hd_at : float; (* fetched, or confirmed the newest, at *)
+  hd_failed : bool; (* a rendezvous with it failed: not used again, but its revision stays the floor *)
+}
+
 (* Limits for a 96 MB unikernel, totals over all clients. *)
 let max_circuits = 64 (* pooled exit circuits *)
 let max_streams = 128 (* exit streams held by their users, from the connect until they are done with them *)
@@ -80,6 +89,12 @@ type t = {
   mutable refresh_failures : int;
   mutable md_failures : int; (* consecutive rounds that left too few microdescriptors *)
   mutable md_retry_at : float;
+  (* onion services: descriptors by owner and service key; joined
+     rendezvous circuits by isolation key and service (circuit, first used
+     at, owner), every one tracked until destroyed; setups under way *)
+  hs_descs : (string, hs_desc) Hashtbl.t; (* by owner and service key *)
+  hs_circs : (string, (Circuit.t * float * string) list) Hashtbl.t;
+  hs_inflight : (string, Circuit.t Lwt.t) Hashtbl.t;
 }
 
 let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
@@ -145,6 +160,189 @@ let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
            else Lwt.return (String.concat "" (List.rev !body))))
     (* whatever the exit sent and we did not read goes too (a reply too
        large, a bad head, the deadline) *)
+    (fun () -> Circuit.finish s)
+
+(* An onion-service descriptor fetch, framed as C tor frames it
+   (dirclient.c with fetch_from_buf_http, proto_http.c): the head, up to
+   and including the first CRLFCRLF, under MAX_HEADERS_SIZE (50000)
+   bytes; the body under MAX_DIR_DL_SIZE (2^24 - 1) bytes; no more than
+   MAX_DIRECTORY_OBJECT_SIZE (10 MiB) received in all, head and body,
+   whatever comes after a NUL or past the Content-Length
+   (connection_dir_process_inbuf, directory.c); a
+   Content-Length (the first "\r\nContent-Length: ") cuts a longer body
+   and fails a shorter one, a malformed one fails. The decoder then sees
+   the body up to its first NUL, so only that much is kept, and at most
+   [keep] bytes of it: a body without a NUL in its first [keep] bytes is
+   past the size cap anyway (and fails at once when no Content-Length can
+   cut it shorter). Returns the body as kept. *)
+let max_headers_size = 50000
+let max_dir_dl_size = (1 lsl 24) - 1
+let max_directory_object_size = 10 * (1 lsl 20)
+
+(* parse_http_response (directory.c): leading TOR_ISSPACE skipped, then
+   tor_sscanf(headers, "HTTP/1.%u %u"): each %u at least one and at most
+   9999 digits, no sign or space, at most UINT_MAX; the rest ignored.
+   Good iff the minor version is 0 or 1 and 100 <= code < 600. The head
+   as a C string, so up to its first NUL. *)
+let http_status h =
+  let n = match String.index_opt h '\000' with Some i -> i | None -> String.length h in
+  let digit i = i < n && h.[i] >= '0' && h.[i] <= '9' in
+  let scan_u i =
+    let j = ref i and v = ref 0 and over = ref false in
+    while digit !j && !j - i < 9999 do
+      if not !over then begin
+        v := (!v * 10) + Char.code h.[!j] - 48;
+        if !v > 0xffff_ffff then over := true
+      end;
+      incr j
+    done;
+    if !j = i || !over then None else Some (!v, !j)
+  in
+  let i = ref 0 in
+  while !i < n && match h.[!i] with ' ' | '\t' | '\n' | '\011' | '\012' | '\r' -> true | _ -> false do incr i done;
+  let lit = "HTTP/1." in
+  if !i + String.length lit > n || String.sub h !i (String.length lit) <> lit then None
+  else
+    match scan_u (!i + String.length lit) with
+    | Some (n1, j) when j < n && h.[j] = ' ' -> (
+        match scan_u (j + 1) with
+        | Some (n2, _) when (n1 = 0 || n1 = 1) && n2 >= 100 && n2 < 600 -> Some n2
+        | _ -> None)
+    | _ -> None
+
+(* The reply as it arrives, cell by cell: pure, so that the tests can feed
+   it any split *)
+module Desc_reply = struct
+  type t = {
+    keep : int;
+    head : Buffer.t;
+    mutable scanned : int; (* no CRLFCRLF starts before this *)
+    mutable header : string option;
+    kept : Buffer.t;
+    mutable total : int; (* body bytes *)
+    mutable received : int; (* every byte, head and body *)
+    mutable nul : bool;
+    mutable clen : int option;
+  }
+
+  let create ~keep =
+    { keep; head = Buffer.create 1024; scanned = 0; header = None; kept = Buffer.create 4096; total = 0; received = 0; nul = false; clen = None }
+
+  exception Fail of string
+
+  let fail m = raise (Fail m)
+
+  let add_body t d off len =
+    t.total <- t.total + len;
+    if t.total >= max_dir_dl_size then fail "reply body too large";
+    if (not t.nul) && Buffer.length t.kept < t.keep then begin
+      let take = min len (t.keep - Buffer.length t.kept) in
+      match String.index_from_opt d off '\000' with
+      | Some j when j < off + take ->
+          Buffer.add_substring t.kept d off (j - off);
+          t.nul <- true
+      | _ ->
+          Buffer.add_substring t.kept d off take;
+          (* no NUL in [keep] bytes, and no Content-Length to cut it
+             shorter: over the cap whatever follows *)
+          if Buffer.length t.kept >= t.keep && match t.clen with None -> true | Some c -> c >= t.keep then
+            fail "descriptor over the size limit"
+    end
+
+  (* buf_http_find_content_length: the first "\r\nContent-Length: ", to
+     the end of its line, a number up to INT_MAX and then only spaces *)
+  let content_length hdr =
+    let key = "\r\nContent-Length: " in
+    match Hs.find_sub hdr 0 (String.length hdr) key with
+    | None -> None
+    | Some p -> (
+        let p = p + String.length key in
+        match String.index_from_opt hdr p '\n' with
+        | None -> fail "bad Content-Length"
+        | Some nl -> (
+            match Hs.parse_u64 ~space:true (String.sub hdr p (nl - p)) ~min:0L ~max:0x7fff_ffffL with
+            | Some v -> Some (Int64.to_int v)
+            | None -> fail "bad Content-Length"))
+
+  let find_crlf2 t =
+    let n = Buffer.length t.head in
+    let rec go i =
+      if i + 4 > n then None
+      else if Buffer.nth t.head i = '\r' && Buffer.nth t.head (i + 1) = '\n' && Buffer.nth t.head (i + 2) = '\r' && Buffer.nth t.head (i + 3) = '\n'
+      then Some i
+      else go (i + 1)
+    in
+    let r = go t.scanned in
+    t.scanned <- max t.scanned (n - 3);
+    r
+
+  let feed_exn t d =
+    t.received <- t.received + String.length d;
+    if t.received > max_directory_object_size then fail "reply over 10 MiB";
+    match t.header with
+    | Some _ -> add_body t d 0 (String.length d)
+    | None -> (
+        Buffer.add_string t.head d;
+        match find_crlf2 t with
+        | Some o when o + 4 < max_headers_size ->
+            let hdr = Buffer.sub t.head 0 (o + 4) in
+            t.header <- Some hdr;
+            t.clen <- content_length hdr;
+            let rest = Buffer.sub t.head (o + 4) (Buffer.length t.head - o - 4) in
+            Buffer.reset t.head;
+            add_body t rest 0 (String.length rest)
+        | Some _ -> fail "HTTP head too long"
+        | None -> if Buffer.length t.head >= max_headers_size then fail "HTTP head too long")
+
+  (* Error: the reply fails whatever follows *)
+  let feed t d = try Ok (feed_exn t d) with Fail m -> Error m
+
+  (* at the end of the reply: the status code and the body as the decoder
+     sees it *)
+  let finish t =
+    match t.header with
+    | None -> Error "bad HTTP response"
+    | Some h -> (
+        match http_status h with
+        | None -> Error "HTTP status line unparseable"
+        | Some code when code <> 200 -> Error (Printf.sprintf "HTTP status %d" code)
+        | Some _ ->
+          let body = Buffer.contents t.kept in
+          match t.clen with
+          | Some c when t.total < c -> Error "reply shorter than its Content-Length"
+          | Some c when c < String.length body -> Ok (String.sub body 0 c)
+          | _ -> Ok body)
+end
+
+(* An onion-service descriptor fetch, framed as C tor frames it
+   (dirclient.c with fetch_from_buf_http, proto_http.c): the head, up to
+   and including the first CRLFCRLF, under MAX_HEADERS_SIZE (50000)
+   bytes; the body under MAX_DIR_DL_SIZE (2^24 - 1) bytes; no more than
+   MAX_DIRECTORY_OBJECT_SIZE (10 MiB) received in all, head and body,
+   whatever comes after a NUL or past the Content-Length
+   (connection_dir_process_inbuf, directory.c); a
+   Content-Length (the first "\r\nContent-Length: ") cuts a longer body
+   and fails a shorter one, a malformed one fails. The decoder then sees
+   the body up to its first NUL, so only that much is kept, and at most
+   [keep] bytes of it: a body without a NUL in its first [keep] bytes is
+   past the size cap anyway (and fails at once when no Content-Length can
+   cut it shorter). Returns the body as kept. *)
+let http_get_hsdesc ~keep ?(deadline = 60.) circ path =
+  let net = circ.Circuit.net in
+  let* s = Circuit.begin_dir circ in
+  Lwt.finalize
+    (fun () ->
+      Io.with_timeout net deadline
+        (let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n\r\n" path) in
+         let st = Desc_reply.create ~keep in
+         let rec loop () =
+           let* d = Io.with_timeout net 30. (Circuit.read s) in
+           match d with
+           | None -> Lwt.return_unit
+           | Some d -> ( match Desc_reply.feed st d with Ok () -> loop () | Error m -> Lwt.fail_with (path ^ ": " ^ m))
+         in
+         let* () = loop () in
+         match Desc_reply.finish st with Ok body -> Lwt.return body | Error m -> Lwt.fail_with (path ^ ": " ^ m)))
     (fun () -> Circuit.finish s)
 
 (* ---------- Path selection (path-spec) ---------- *)
@@ -551,7 +749,8 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       building = 0; waiting = 0; open_streams = 0; client_streams = Hashtbl.create 7; client_waiting = Hashtbl.create 7;
       client_building = Hashtbl.create 7;
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
-      md_failures = 0; md_retry_at = 0. }
+      md_failures = 0; md_retry_at = 0.; hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
+      hs_inflight = Hashtbl.create 7 }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
   Lwt.return t
@@ -953,7 +1152,25 @@ let owned t owner =
 
 (* Destroy circuits past max_dirtiness that carry no streams, and drop dead
    ones, across all isolation keys. *)
+(* Joined rendezvous circuits: the dead go, and one past max_dirtiness
+   goes once its streams have; until then it stays here, so nothing is left
+   open untracked. Run by the janitor every minute. *)
+let sweep_hs t =
+  let now = t.net.now () in
+  let keys = Hashtbl.fold (fun k _ acc -> k :: acc) t.hs_circs [] in
+  List.iter
+    (fun k ->
+      let keep, drop =
+        List.partition
+          (fun (c, first, _) -> Circuit.alive c && (now -. first < t.max_dirtiness || Circuit.n_streams c > 0))
+          (Hashtbl.find t.hs_circs k)
+      in
+      List.iter (fun (c, _, _) -> Lwt.async (fun () -> Circuit.destroy c)) drop;
+      if keep = [] then Hashtbl.remove t.hs_circs k else Hashtbl.replace t.hs_circs k keep)
+    keys
+
 let sweep t =
+  sweep_hs t;
   let keys = Hashtbl.fold (fun k _ acc -> k :: acc) t.pool [] in
   List.iter
     (fun k ->
@@ -1111,6 +1328,359 @@ let retry_reasons =
    credentials) keeps the circuit taking new streams for max_dirtiness
    after this one, as C tor's link_apconn_to_circ does. [flags] go in the
    BEGIN cell (tor-spec 6.2: 1 IPv6 okay, 4 IPv6 preferred). *)
+(* ---------- Onion services v3 (rend-spec-v3), client side ---------- *)
+
+(* guard -> m1 -> m2, all three ours: m2 is a rendezvous point, or the
+   circuit is extended to a hop someone else chose (an HSDir the ring
+   names, an introduction point the service names), as C tor's internal
+   circuits. [avoid]: relays not to use as m1 or m2. *)
+let internal_circuit ?(avoid = []) t =
+  match ready t with
+  | Error why -> Lwt.fail_with why
+  | Ok () ->
+      let c = t.consensus and g = t.guard in
+      let rec attempt n =
+        if n = 0 then Lwt.fail_with "could not find a path"
+        else
+          match pick c `Middle ~exclude:([ not_ g; no_md t ] @ avoid) with
+          | None -> Lwt.fail_with "no middle candidates"
+          | Some m1 -> (
+              match pick c `Middle ~exclude:([ not_ g; not_ m1; no_md t ] @ avoid) with
+              | None -> Lwt.fail_with "no middle candidates"
+              | Some m2 -> (
+                  let* r = three_hops t m1 m2 in
+                  match r with
+                  | Some (circ, md2) -> Lwt.return (circ, m2, md2)
+                  | None -> attempt (n - 1)))
+      in
+      attempt 8
+
+(* An internal circuit extended to [r], a relay of the consensus, for [f];
+   destroyed afterwards. *)
+let with_circuit_to t (r : Netdoc.relay) f =
+  match md_of t r with
+  | None -> Lwt.fail_with ("no microdescriptor for " ^ r.nickname)
+  | Some m ->
+      let* circ, _, _ = internal_circuit ~avoid:[ not_ r ] t in
+      Lwt.finalize
+        (fun () ->
+          let* circ = Circuit.extend circ ~ip:r.ip ~port:r.or_port ~rsa_id:r.rsa_id ?ed_id:m.ed_id ~ntor_key:m.ntor_key () in
+          f circ)
+        (fun () -> Circuit.destroy circ)
+
+(* The ring as C tor builds it: every relay with the HSDir flag whose
+   Ed25519 identity we know, usable or not, or our ring would differ from
+   the service's. *)
+let hsdir_ring t =
+  Array.fold_left
+    (fun acc (r : Netdoc.relay) ->
+      if Netdoc.has_flag r "HSDir" then match relay_ed t r with Some ed -> (r, ed) :: acc | None -> acc else acc)
+    [] t.consensus.relays
+
+let shuffle l =
+  let a = Array.of_list l in
+  for i = Array.length a - 1 downto 1 do
+    let j = Wire.random_int (i + 1) in
+    let x = a.(i) in
+    a.(i) <- a.(j);
+    a.(j) <- x
+  done;
+  Array.to_list a
+
+(* The descriptor of the service with identity key [pubkey]: from the HSDirs
+   responsible for it in this time period, in random order, each over a
+   fresh circuit. Returns the descriptor and the blinded key. A descriptor
+   [accept] refuses counts as that HSDir's failure. *)
+(* Text an HSDir may have chosen, as the console and the joined error
+   show it: escaped (the console is read in dom0) and at most 200 bytes
+   of it *)
+let printable s = String.escaped (if String.length s > 200 then String.sub s 0 200 ^ "..." else s)
+
+let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) t ~pubkey =
+  let c = t.consensus in
+  let max_size = Hs.max_descriptor c and sendme_inc = Hs.sendme_inc c in
+  let tp = Hs.current_period c in
+  match Hs.blind_public ~param:(Hs.blind_param ~pubkey ~period:tp.num ~length:tp.length) pubkey with
+  | None -> Lwt.fail_with "onion address key is not a curve point"
+  | Some blinded ->
+      let dirs =
+        Hs.responsible ~relays:(hsdir_ring t) ~srv:(Hs.srv_for_fetch c tp) ~tp ~blinded
+          ~n_replicas:(Hs.param c "hsdir_n_replicas" ~default:2 ~min:1 ~max:16)
+          ~spread:(Hs.param c "hsdir_spread_fetch" ~default:3 ~min:1 ~max:128)
+      in
+      let path = "/tor/hs/3/" ^ Wire.b64_encode_nopad blinded in
+      let rec go errs = function
+        | [] -> Lwt.fail_with ("no usable descriptor (" ^ String.concat "; " (List.rev errs) ^ ")")
+        | (d : Netdoc.relay) :: rest -> (
+            let* r =
+              Lwt.catch
+                (fun () ->
+                  let* text =
+                    with_circuit_to t d (fun circ ->
+                        http_get_hsdesc ~keep:(min max_size max_dir_dl_size) ~deadline:60. circ path)
+                  in
+                  on_body d text;
+                  Lwt.return
+                    (Result.bind (Hs.decrypt_descriptor ~max_size ~sendme_inc ~now:(t.net.now ()) ~pubkey ~blinded text) (fun d ->
+                         Result.map (fun () -> d) (accept d))))
+                (fun e -> Lwt.return (Error (Printexc.to_string e)))
+            in
+            match r with
+            | Ok desc ->
+                Log.info (fun m ->
+                    m "onion descriptor from HSDir %s: %d introduction points" (printable d.nickname) (List.length desc.Hs.intro_points));
+                Lwt.return (desc, blinded)
+            | Error e when e = Hs.need_client_auth ->
+                (* C tor stores such a descriptor and asks no other HSDir *)
+                Log.info (fun m -> m "HSDir %s: %s" (printable d.nickname) e);
+                Lwt.fail_with e
+            | Error e ->
+                let e = printable d.nickname ^ ": " ^ printable e in
+                Log.info (fun m -> m "HSDir %s" e);
+                go (e :: errs) rest)
+      in
+      if dirs = [] then Lwt.fail_with "no HSDirs known" else go [] (shuffle dirs)
+
+(* A joined rendezvous circuit to the onion service with identity key
+   [pubkey] and its descriptor: an internal circuit whose last hop is the
+   rendezvous point, ESTABLISH_RENDEZVOUS with a fresh cookie; INTRODUCE1
+   through the introduction points in random order, each over its own
+   internal circuit extended to it, until one acknowledges; RENDEZVOUS2
+   completes hs-ntor and the hop to the service is added. Every wait has a
+   deadline; on failure every circuit built here is destroyed. No client
+   authorization, no proof of work. *)
+let hs_rendezvous t ~pubkey ~(desc : Hs.descriptor) ~blinded =
+  if desc.intro_points = [] then Lwt.fail_with "the service publishes no introduction points"
+  else
+    let subcred = Hs.subcredential ~pubkey ~blinded in
+    let* rcirc, rp, rp_md = internal_circuit t in
+    let joined = ref false in
+    Lwt.finalize
+      (fun () ->
+        let cookie = Wire.random 20 in
+        let rp_hop = Circuit.last rcirc in
+        let* _ =
+          Circuit.control_exchange rcirc ~hop:rp_hop ~rcmd:Cell.Relay.establish_rendezvous ~data:cookie
+            ~expect:[ Cell.Relay.rendezvous_established ] ~deadline:30.
+        in
+        let rend2 = Circuit.await_control rcirc ~hop:rp_hop ~expect:[ Cell.Relay.rendezvous2 ] in
+        let rp_lspecs = Hs.lspecs_of ~ip:rp.ip ~port:rp.or_port ~rsa_id:rp.rsa_id ~ed_id:rp_md.ed_id in
+        let try_intro (ip : Hs.intro_point) =
+          Lwt.catch
+            (fun () ->
+              let* icirc, _, _ = internal_circuit ~avoid:[ (fun (x : Netdoc.relay) -> x.rsa_id = ip.rsa_id) ] t in
+              Lwt.finalize
+                (fun () ->
+                  (* not the published specifiers: as C tor
+                     (extend_cell_format), the IPv4 address and the legacy
+                     ID, and the ed25519 ID only when the consensus has
+                     ExtendByEd25519ID=1 *)
+                  let lspecs =
+                    Hs.lspecs_of ~ip:ip.ip ~port:ip.port ~rsa_id:ip.rsa_id
+                      ~ed_id:(if Hs.extend_by_ed25519 t.consensus then ip.ed_id else None)
+                  in
+                  let* icirc = Circuit.extend_lspecs icirc ~lspecs ~rsa_id:ip.rsa_id ~ntor_key:ip.onion_key in
+                  match Hs.introduce1 ~subcred ip ~cookie ~rp_onion_key:rp_md.ntor_key ~rp_lspecs () with
+                  | Error e -> Lwt.return (Error e)
+                  | Ok (st, body) ->
+                      let* ack =
+                        Circuit.control_exchange icirc ~hop:(Circuit.last icirc) ~rcmd:Cell.Relay.introduce1 ~data:body
+                          ~expect:[ Cell.Relay.introduce_ack ] ~deadline:30.
+                      in
+                      let status = if String.length ack.data >= 2 then Wire.u16 ack.data 0 else -1 in
+                      if status = 0 then Lwt.return (Ok st)
+                      else Lwt.return (Error (Printf.sprintf "INTRODUCE_ACK status %d" status)))
+                (fun () -> Circuit.destroy icirc))
+            (fun e -> Lwt.return (Error (Printexc.to_string e)))
+        in
+        let rec introduce errs = function
+          | [] -> Lwt.fail_with ("no introduction point took the request (" ^ String.concat "; " (List.rev errs) ^ ")")
+          | (ip : Hs.intro_point) :: rest -> (
+              let* r = try_intro ip in
+              match r with
+              | Ok st -> Lwt.return st
+              | Error e ->
+                  let who = Ipaddr.V4.to_string ip.ip in
+                  Log.info (fun m -> m "introduction point %s: %s" who e);
+                  introduce ((who ^ ": " ^ e) :: errs) rest)
+        in
+        let* st = introduce [] (shuffle desc.intro_points) in
+        let* m =
+          Lwt.catch
+            (fun () -> Io.with_timeout t.net 60. rend2)
+            (fun e -> Lwt.fail_with ("no RENDEZVOUS2: " ^ (match e with Io.Timeout -> "timeout" | e -> Printexc.to_string e)))
+        in
+        match Hs.rendezvous2 st m.data with
+        | Error e -> Lwt.fail_with e
+        | Ok layer ->
+            Circuit.add_hop rcirc layer;
+            joined := true;
+            Log.info (fun m -> m "rendezvous with an onion service through %s" rp.nickname);
+            Lwt.return rcirc)
+      (fun () -> if !joined then Lwt.return_unit else Circuit.destroy rcirc)
+
+(* Descriptors are kept for the time period, an hour at most before they
+   are fetched again, and for 64 services at most: a joined circuit needs
+   one only to be built. *)
+let hs_desc_ttl = 3600.
+let max_hs_descs = 64
+
+(* As C tor's client cache (hs_cache.c cache_store_as_client): a fetched
+   descriptor never replaces a cached one of the same time period whose
+   revision counter (unsigned) is higher; an equal one does. *)
+let hs_revision_ok ~(floor : int64 option) (rev : int64) =
+  match floor with None -> true | Some f -> Int64.unsigned_compare rev f >= 0
+
+(* The descriptor cache [tbl] at [key], for time period [tp]: a cached
+   descriptor while it is fresh and has not failed, otherwise one from
+   [fetch], which must refuse (as that HSDir's failure) a revision below the
+   cached one's. When a refetch of a good cached descriptor finds nothing
+   as new, the cached one stays in use, as C tor would never have dropped
+   it. Returns the descriptor, the blinded key, and whether it came from
+   the cache. *)
+let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
+  let entry = Hashtbl.find_opt tbl key in
+  match entry with
+  | Some e when (not fresh) && (not e.hd_failed) && e.hd_tp = tp && now -. e.hd_at < hs_desc_ttl ->
+      Lwt.return (e.hd_desc, e.hd_blinded, true)
+  | _ -> (
+      let floor = match entry with Some e when e.hd_tp = tp -> Some e.hd_desc.Hs.revision | _ -> None in
+      let accept (d : Hs.descriptor) =
+        if hs_revision_ok ~floor d.revision then Ok ()
+        else
+          Error
+            (Printf.sprintf "revision %Lu older than the cached %Lu" d.revision
+               (match floor with Some f -> f | None -> 0L))
+      in
+      let* r = Lwt.catch (fun () -> Lwt.map Result.ok (fetch ~accept)) (fun e -> Lwt.return (Error e)) in
+      (* compared with the cache as it is now, at the store, as C tor: another
+         fetch for the same key may have stored a newer one meanwhile *)
+      let entry = Hashtbl.find_opt tbl key in
+      let floor = match entry with Some e when e.hd_tp = tp -> Some e.hd_desc.Hs.revision | _ -> None in
+      let usable = match entry with Some e when e.hd_tp = tp && not e.hd_failed -> Some e | _ -> None in
+      match (r, usable) with
+      | Ok (d, b), _ when hs_revision_ok ~floor d.Hs.revision ->
+          if (not (Hashtbl.mem tbl key)) && Hashtbl.length tbl >= max_hs_descs then begin
+            match Hashtbl.fold (fun k e acc -> match acc with Some (_, a) when a <= e.hd_at -> acc | _ -> Some (k, e.hd_at)) tbl None with
+            | Some (k, _) -> Hashtbl.remove tbl k
+            | None -> ()
+          end;
+          Hashtbl.replace tbl key { hd_tp = tp; hd_desc = d; hd_blinded = b; hd_at = now; hd_failed = false };
+          Lwt.return (d, b, false)
+      | Ok _, Some e -> Lwt.return (e.hd_desc, e.hd_blinded, true)
+      | Ok _, None -> Lwt.fail_with "the HSDir's descriptor is older than the cached one"
+      | Error _, Some e ->
+          Hashtbl.replace tbl key { e with hd_at = now };
+          Lwt.return (e.hd_desc, e.hd_blinded, true)
+      | Error e, None -> Lwt.fail e)
+
+(* A rendezvous with the cached descriptor at [key] failed *)
+let hs_descriptor_failed tbl key =
+  match Hashtbl.find_opt tbl key with Some e -> Hashtbl.replace tbl key { e with hd_failed = true } | None -> ()
+
+let hs_descriptor ?(fresh = false) t ~owner ~pubkey =
+  (* per client: a shared cache would let one qube time whether another
+     visited a service lately *)
+  hs_cached_descriptor ~now:(t.net.now ()) ~tp:(Hs.current_period t.consensus) ~fresh
+    ~fetch:(fun ~accept -> fetch_hs_descriptor ~accept t ~pubkey)
+    t.hs_descs (owner ^ "\000" ^ pubkey)
+
+(* A joined circuit for [pubkey]: with a cached descriptor first, and if
+   that fails, once more with a fresh one (the service may have moved its
+   introduction points), never older than the one that failed. *)
+let hs_join t ~owner ~pubkey =
+  let* d, b, cached = hs_descriptor t ~owner ~pubkey in
+  let hint (d : Hs.descriptor) e =
+    if not d.pow then e
+    else
+      match e with
+      | Failure m -> Failure (m ^ " (the service publishes proof-of-work parameters: when busy it may demand proof of work, which is not supported)")
+      | e -> e
+  in
+  let hs_rendezvous t ~pubkey ~desc ~blinded =
+    Lwt.catch (fun () -> hs_rendezvous t ~pubkey ~desc ~blinded) (fun e -> Lwt.fail (hint desc e))
+  in
+  Lwt.catch
+    (fun () -> hs_rendezvous t ~pubkey ~desc:d ~blinded:b)
+    (fun e ->
+      hs_descriptor_failed t.hs_descs (owner ^ "\000" ^ pubkey);
+      if not cached then Lwt.fail e
+      else
+        let* d, b, _ = hs_descriptor ~fresh:true t ~owner ~pubkey in
+        hs_rendezvous t ~pubkey ~desc:d ~blinded:b)
+
+let max_hs_circuits = 32 (* joined rendezvous circuits held *)
+let max_hs_circuits_per_client = max_hs_circuits / Circuit.client_share / 2
+
+(* A joined circuit for [isolation] and [pubkey], as circuit_for for exit
+   circuits: one in use and not dirtier than max_dirtiness is shared; a
+   setup under way for the same key is waited for; at most [max_waiting]
+   (and the owner's share) wait, a setup holds one build slot, and the
+   joined circuits held are capped, for each owner too. *)
+let hs_circuit_for ?(owner = "") t ~isolation ~pubkey =
+  match ready t with
+  | Error why -> Lwt.fail_with why
+  | Ok () -> (
+      sweep_hs t;
+      let key = isolation ^ "\000onion\000" ^ pubkey in
+      let held = Option.value ~default:[] (Hashtbl.find_opt t.hs_circs key) in
+      match List.find_opt (fun (c, first, _) -> Circuit.alive c && t.net.now () -. first < t.max_dirtiness) held with
+      | Some (c, _, _) -> Lwt.return c
+      | None -> (
+          match Hashtbl.find_opt t.hs_inflight key with
+          | Some pending -> pending
+          | None ->
+              let total = Hashtbl.fold (fun _ l acc -> acc + List.length l) t.hs_circs 0 in
+              let held_by o =
+                Hashtbl.fold (fun _ l acc -> acc + List.length (List.filter (fun (_, _, o') -> o' = o) l)) t.hs_circs 0
+              in
+              if t.waiting >= max_waiting then Lwt.fail_with "too many circuits waiting to be built"
+              else if owner <> "" && count t.client_waiting owner >= max_waiting_per_client then
+                Lwt.fail_with "too many circuits waiting to be built for this client"
+              else if total >= max_hs_circuits then Lwt.fail_with "too many onion-service circuits"
+              else if owner <> "" && held_by owner >= max_hs_circuits_per_client then
+                Lwt.fail_with "too many onion-service circuits for this client"
+              else begin
+                let result, u = Lwt.wait () in
+                Hashtbl.replace t.hs_inflight key result;
+                t.waiting <- t.waiting + 1;
+                if owner <> "" then bump t.client_waiting owner 1;
+                Lwt.async (fun () ->
+                    Lwt.finalize
+                      (fun () ->
+                        Lwt.catch
+                          (fun () ->
+                            let* () = Io.with_timeout t.net build_deadline (acquire_slot ~owner t) in
+                            let* c =
+                              Lwt.finalize
+                                (fun () -> Io.with_timeout t.net build_deadline (hs_join t ~owner ~pubkey))
+                                (fun () -> release_slot ~owner t; Lwt.return_unit)
+                            in
+                            (* an older one for this key stays listed until its streams are done (sweep_hs) *)
+                            Hashtbl.replace t.hs_circs key
+                              ((c, t.net.now (), owner) :: Option.value ~default:[] (Hashtbl.find_opt t.hs_circs key));
+                            Lwt.wakeup_later u c;
+                            Lwt.return_unit)
+                          (fun e -> Lwt.wakeup_later_exn u e; Lwt.return_unit))
+                      (fun () ->
+                        t.waiting <- t.waiting - 1;
+                        if owner <> "" then bump t.client_waiting owner (-1);
+                        Hashtbl.remove t.hs_inflight key;
+                        Lwt.return_unit));
+                result
+              end))
+
+(* A stream to [port] on an onion service; a joined circuit that died
+   meanwhile is replaced once. Never anything through an exit. *)
+let onion_stream t ~owner ~isolation ~pubkey ~port =
+  let rec go n =
+    let* circ = hs_circuit_for ~owner t ~isolation ~pubkey in
+    Lwt.catch
+      (fun () -> Circuit.connect_onion ~owner circ ~port)
+      (function Circuit.Circuit_closed _ when n > 1 -> go (n - 1) | e -> Lwt.fail e)
+  in
+  go 2
+
 let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") ~host ~port () =
   if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
   else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
@@ -1142,15 +1712,25 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
               go (n - 1)
           | e -> Lwt.fail e)
     in
+    (* .onion never goes to an exit: its own path, no fallback *)
+    let open_stream () =
+      if Hs.is_onion host then
+        match Hs.parse_address host with
+        | Error e -> Lwt.fail (Circuit.Stream_error e)
+        | Ok pubkey -> onion_stream t ~owner ~isolation ~pubkey ~port
+      else go 3
+    in
     Lwt.catch
       (fun () ->
-        let* s = go 3 in
+        let* s = open_stream () in
         s.Circuit.on_done <- Some release;
         Lwt.return s)
       (fun e -> release (); Lwt.fail e)
   end
 
 let resolve t ?(isolation = "") host =
+  if Hs.is_onion host then Lwt.fail (Circuit.Stream_error "onion names are not resolved")
+  else
   let rec go n =
     let* p = circuit_for t ~isolation ~port:443 in
     Lwt.catch (fun () -> Circuit.resolve p.circ host)
