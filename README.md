@@ -205,7 +205,8 @@ netvm of the torified qubes:
 
   Every connection ends: a refusal at once (a reset; while Tor is not
   ready, connections are refused, not parked), a SOCKS handshake within
-  10 s and each reply within 10 s more, a client that is gone through TCP
+  10 s and each reply within 10 s more (a `RESOLVE` waits up to 120 s for
+  its answer, C tor's `SocksTimeout`), a client that is gone through TCP
   (retransmission timeout, or keep-alive: 5 minutes idle, then 5 probes a
   minute apart), and a stream that is over (the exit's END, or the
   client's EOF) within 60 s of the client's last progress. A stream that

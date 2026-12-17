@@ -684,7 +684,7 @@ let resolve_answer ctx ~cli_ip ~listener (req : Socks.request) =
           (fun () ->
             let* r =
               with_deadline ctx resolve_timeout
-                (Tor.Client.lookup tor ~owner:client
+                (Tor.Client.lookup tor ~owner:client ~deadline:resolve_timeout
                    ~keepalive:(listener.Socks.keep_alive && Socks.has_credentials req.auth)
                    ~isolation:(Socks.isolation listener ~client ~auth:req.auth ~host:key_host ~dport:req.port)
                    name)

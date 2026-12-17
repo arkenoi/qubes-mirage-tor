@@ -1746,14 +1746,15 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
    circuit; so is an END for a retriable reason (RESOLVEFAILED, MISC and
    NOROUTE at most 3 times);
    the circuit dying before the RESOLVE went out is a retry. An ERROR
-   answer is an answer, never retried. The caller bounds the whole (C's
-   SocksTimeout): cancelling it gives the slot back. *)
+   answer is an answer, never retried. All of it, waits for a circuit
+   included, ends within [deadline] (C's SocksTimeout), and the slot goes
+   back then at the latest; cancelling it gives the slot back too. *)
 let resolve_retry = [ "END EXITPOLICY"; "END HIBERNATING"; "END RESOURCELIMIT" ]
 let resolve_retry_counted = [ "END RESOLVEFAILED"; "END MISC"; "END NOROUTE" ]
 let max_resolve_failures = 3
 let max_resolve_tries = 12
 
-let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") name =
+let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") ?(deadline = 120.) name =
   if Hs.is_onion name then Lwt.fail (Circuit.Stream_error "onion names are not resolved")
   else if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
   else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
@@ -1761,10 +1762,21 @@ let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") name =
   else begin
     t.open_streams <- t.open_streams + 1;
     if owner <> "" then bump t.client_streams owner 1;
+    let until = t.net.now () +. deadline in
+    let left () = until -. t.net.now () in
+    let late = Circuit.Stream_error "no answer in time" in
     let rec go tries failures =
-      let* p = circuit_for ~owner t ~isolation ~port:0 in
+      if left () <= 0. then Lwt.fail late
+      else
+      (* a build cannot be cancelled (others may wait for it): not waited
+         for past the deadline *)
+      let* p =
+        Lwt.catch
+          (fun () -> Io.with_timeout t.net (left ()) (circuit_for ~owner t ~isolation ~port:0))
+          (function Io.Timeout -> Lwt.fail late | e -> Lwt.fail e)
+      in
       if keepalive then p.dirty_at <- Float.max p.dirty_at (t.net.now ());
-      let timeout = if tries < 2 then 10. else 15. in
+      let timeout = Float.max 0.01 (Float.min (if tries < 2 then 10. else 15.) (left ())) in
       let again ~failed =
         (* not this circuit again for a resolve *)
         p.refused <- 0 :: p.refused;

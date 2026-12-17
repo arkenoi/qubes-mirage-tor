@@ -1184,6 +1184,16 @@ let socks_resolve_fail () =
   let slow_data, slow_fin, slow_rst = socks_raw ~secs:(c_socks_timeout +. 10.) t ~sport [ hello_no_auth; (socks_req 0xF0 3 "slow.example", 1) ] in
   let slow = (String.sub slow_data 2 (String.length slow_data - 2), slow_fin - 2, slow_rst) in
   let slow_tries = List.length r.resolves - slow_before in
+  (* a guard link that takes nothing (every write blocks): no circuit is
+     ever built; the lookup still ends by SocksTimeout, slot given back *)
+  let flow2, _ = Mock.mk_link ~stall:(ref true) () in
+  let tor2 = Compat.mk_client ~chan:(Compat.mk_chan flow2) () in
+  let t2 = Raw.create ~tor:(Lwt.return tor2) () in
+  let held2 = ref (-1) in
+  Lwt.async (fun () -> let* () = wait 5. in held2 := T.Client.n_streams tor2; Lwt.return_unit);
+  let stuck_data, stuck_fin, stuck_rst = socks_raw ~secs:(c_socks_timeout +. 10.) t2 ~sport:42900 [ hello_no_auth; (socks_req 0xF0 3 "stuck.example", 1) ] in
+  let stuck = ((if String.length stuck_data >= 2 then String.sub stuck_data 2 (String.length stuck_data - 2) else stuck_data), stuck_fin - 2, stuck_rst) in
+  let stuck_streams = T.Client.n_streams tor2 in
   Raw.settle 0.3;
   let all_fail = List.for_all (replied_then_fin unreachable) in
   let rules =
@@ -1195,11 +1205,13 @@ let socks_resolve_fail () =
       "PTR of an internal address, a .exit name, a .local name, an unmapped virtual address: the same, no exit asked",
         all_fail [ ptr_inside; exit_name; local; unmapped ] && ptr_inside_cells = 0 && exit_cells = 0 && local_cells = 0;
       "no answer: the slot held meanwhile, retried, the same after SocksTimeout", replied_then_fin unreachable slow && !held = 1 && slow_tries >= 3;
+      "no circuit: the same, the slot given back", replied_then_fin unreachable stuck && !held2 = 1 && stuck_streams = 0;
       "no stream slot left taken, every flow gone", T.Client.n_streams tor = 0 && t.ctx.n_flows = 0 ]
   in
   let bad_rules = List.filter (fun (_, ok) -> not ok) rules in
-  check "socks_resolve_fail" (bad_rules = []) "%d rules; broken: %s (ERROR answer: %s; silent exit: %s after %d RESOLVEs, slot held %d; END x%d)"
+  check "socks_resolve_fail" (bad_rules = []) "%d rules; broken: %s (ERROR answer: %s; silent exit: %s after %d RESOLVEs, slot held %d; END x%d; no circuit: %s, slot held %d, then %d)"
     (List.length rules) (String.concat ", " (List.map fst bad_rules)) (show_side nx) (show_side slow) slow_tries !held end_tries
+    (show_side stuck) !held2 stuck_streams
 
 (* Every SOCKS error reply arrives whole and is followed by a FIN, never a
    reset; Tor is not ready, so nothing reaches it *)
