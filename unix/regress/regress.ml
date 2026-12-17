@@ -1810,7 +1810,9 @@ let gso_zero_window () =
             let a = acked t sport and pinned = live_frames () - f0 in
             let mb = live_mb w0 in
             ignore (Sys.opaque_identity t);
-            ( a <= window + 65536 + 8192 && mb < 2.0,
+            (* frames are outside the OCaml heap: [mb] is the stack's own
+               state, [pinned] the frames it holds *)
+            ( a <= window + 65536 + 8192 && mb < 2.0 && pinned * size <= 3 * window,
               Printf.sprintf "%d KB window, %d-byte segments: %d acknowledged, %d frames, %.2f MB live" (window / 1024) size a
                 pinned mb ))
           sizes)
@@ -1860,6 +1862,7 @@ let gso_many_unread () =
   let size = 65495 and conns = 8 in
   let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
   Term.TT.set_rx_window t.tcp uplink_window;
+  let f0 = live_frames () in
   let w0 = Gc.full_major (); (Gc.stat ()).live_words in
   let ports = List.init conns (fun i -> 55000 + i) in
   let ok = List.filter (fun p -> Raw.handshake ~on_flow:never_reads t ~sport:p) ports in
@@ -1870,11 +1873,14 @@ let gso_many_unread () =
   done;
   Raw.settle 0.3;
   let a = List.fold_left (fun n p -> n + acked t p) 0 ok in
+  let pinned = (live_frames () - f0) * size in
   let mb = live_mb w0 in
   ignore (Sys.opaque_identity t);
-  check "gso_many_unread" (mb /. float conns < 1.0)
-    "%d unread connections, 40 x 64 KB each: %d KB acknowledged in all, %.1f MB live (%.2f MB a connection)" (List.length ok)
-    (a / 1024) mb (mb /. float conns)
+  (* as gso_unread, per connection: its window read by nobody, one more
+     window waiting; frames are outside the OCaml heap, [mb] is the rest *)
+  check "gso_many_unread" (mb /. float conns < 1.0 && pinned <= List.length ok * 3 * uplink_window)
+    "%d unread connections, 40 x 64 KB each: %d KB acknowledged in all, %d KB of frames held, %.1f MB live on the heap (%.2f MB a connection)"
+    (List.length ok) (a / 1024) (pinned / 1024) mb (mb /. float conns)
 
 (* a FIN past the window is not taken; overlapping out-of-order segments
    come out intact *)
