@@ -100,6 +100,7 @@ let close t reason =
 let watch t =
   let tick = write_deadline /. float_of_int watch_ticks in
   let rec go seen n =
+    (* bound: one sleep at a time per channel (write_deadline / watch_ticks), ending when the channel closes *)
     let* () = t.net.Io.sleep tick in
     if t.closed <> None then Lwt.return_unit
     else
@@ -129,6 +130,7 @@ let send_with t mk =
   | None ->
       if not t.watched then begin
         t.watched <- true;
+        (* bound: one watchdog per channel, from its first write until it closes *)
         Lwt.async (fun () -> watch t)
       end;
       (* A writer cancelled (its client's connection went, a deadline, a
@@ -149,11 +151,13 @@ let send_with t mk =
              | Some r -> Lwt.fail (Closed r) (* closed while we waited for the lock *)
              | None ->
                  let c = mk () in
+                 (* bound: one per write under way (one at a time: the write lock), resolved by the watchdog or dropped with the write *)
                  let stalled, u = Lwt.wait () in
                  t.writes <- t.writes + 1;
                  t.writing <- Some u;
                  Lwt.catch
                    (fun () ->
+                     (* bound: one pick per write under way (one at a time), ending with the write or the watchdog at 60-70 s *)
                      let* () = Lwt.pick [ t.flow.write (Cell.encode ~circid_len:4 c); stalled ] in
                      t.writing <- None;
                      Lwt.return_unit)

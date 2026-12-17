@@ -29,16 +29,20 @@ let with_timeout net secs p =
    [stop] ends the watchdog. *)
 let idle_guard net idle =
   let reads = ref 0 and stopped = ref false in
+  (* bound: one per run of reads (a directory reply), resolved by the watchdog or dropped with the run *)
   let fail_p, fail_u = Lwt.wait () in
   let tick = idle /. 3. in
   let rec watch seen n =
+    (* bound: one sleep at a time per run ([idle] / 3), ending at the first tick after [stop] *)
     Lwt.bind (net.sleep tick) (fun () ->
         if !stopped then Lwt.return_unit
         else if !reads <> seen then watch !reads 0
         else if n + 1 >= 3 then (Lwt.wakeup_later_exn fail_u Timeout; Lwt.return_unit)
         else watch seen (n + 1))
   in
+  (* bound: one watchdog per run, ending at the first tick after [stop] or at the timeout *)
   Lwt.async (fun () -> watch 0 0);
+  (* bound: one pick per read under way, ending with the read or the watchdog; no timer of its own *)
   let guard p = Lwt.pick [ Lwt.map (fun x -> incr reads; x) p; fail_p ] in
   let stop () = stopped := true in
   (guard, stop)
