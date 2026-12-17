@@ -98,3 +98,44 @@ let certs_der () =
     Printf.sprintf
       "a CERTS cell whose RSA certificate is %d bytes of nested DER: %s, %.1f MB allocated; %d bytes nested 40 deep: %s, %.2f MB (each refused before decoding: under 1 MB); a relay's real cell: %s"
       (String.length big) r_big (a_big /. 1048576.) (String.length deep) r_deep (a_deep /. 1048576.) r_real )
+
+(* ---- F10: the TCP stack's pcbs that went ---- *)
+
+let live_words () = Gc.full_major (); Gc.full_major (); (Gc.stat ()).live_words
+let count p l = List.length (List.filter p l)
+
+(* wait [secs] of the stack's time *)
+let wait secs = Raw.settle (secs /. Mock.scale ())
+
+(* LB12: a SYN, then a reset (RST|ACK) while the connection was in
+   SYN-RECEIVED. The stack dropped it from its table of half-open
+   connections but never ran its close (state.ml: Syn_rcvd + Recv_rst ->
+   Closed, without on_close), so nothing stopped its keep-alive timer
+   (started in SYN-RECEIVED) or its retransmission of the SYN-ACK: the pcb
+   stayed reachable for the keep-alive's 5 minutes and its probes, and the
+   SYN-ACK went out again after the reset. Now the reset closes it, and
+   keep-alive starts only once a connection is established. *)
+let synrcvd_rst () =
+  let t = Raw.create ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let ports = List.init 100 (fun i -> 47000 + i) in
+  Raw.settle 0.1;
+  let w0 = live_words () in
+  List.iter (fun sport -> Raw.seg ~admit:(fun () -> true) t ~sport ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "") ports;
+  Raw.settle 0.1;
+  let answered = count (fun p -> Raw.any t p (fun o -> o.flags land Raw.syn <> 0)) ports in
+  List.iter
+    (fun sport -> Raw.seg t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t sport)) ~flags:(Raw.rst lor Raw.ack) "")
+    ports;
+  Raw.settle 0.1;
+  let half = Term.TT.half_open t.tcp in
+  (* what Raw recorded is not the stack's *)
+  Hashtbl.reset t.sent;
+  let held = (live_words () - w0) * (Sys.word_size / 8) / List.length ports in
+  (* the keep-alive's 5 minutes, its probes a minute apart and its end *)
+  wait 700.;
+  let after = List.fold_left (fun n p -> n + List.length (Raw.outs t p)) 0 ports in
+  let ok = answered = 100 && half = 0 && held <= 256 && after = 0 in
+  ( ok,
+    Printf.sprintf
+      "100 SYNs answered %d, then a reset each in SYN-RECEIVED: half-open %d, %d bytes of heap still held per connection (at most 256); segments sent to them in the 700 s after the resets (SYN-ACKs again, keep-alive probes): %d"
+      answered half held after )
