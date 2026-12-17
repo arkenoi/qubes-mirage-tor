@@ -132,11 +132,21 @@ let mem_line mem holder clients tor =
           (Tor.Client.n_streams c) descs hcircs (if solver then "held" else "none") parked
     | _ -> "circuits=- streams=- onion-descs=- onion-circs=- pow-solver=- pow-parked=-"
   in
+  (* the timer heap (mirage-xen's Time.stats: entries, cancelled ones not
+     yet dropped) and the grant table's free references (each netfront,
+     netback page and vchan holds some; under 512 is an alarm, see start) *)
+  let timers, cancelled = Xen_os.Time.stats () in
   Printf.sprintf
-    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d flows=%d/%d control-sessions=%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-resets=%d"
+    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d client-frames-starved=%d flows=%d/%d control-sessions=%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-resets=%d timers=%d (%d cancelled) grants-free=%d"
     (B.line mem) (kb (Memory_pressure.malloc_used ())) (kb g.held) g.frames (kb g.peak) (kb g.limit) g.dropped (kb cheld)
-    cdropped (Uplink.n_flows holder) (Clients.n_flows clients) (Clients.control_sessions clients) tor_part
-    (kb !Tor.Circuit.queued_total) (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) sshed
+    cdropped (Netif.rx_starved ()) (Uplink.n_flows holder) (Clients.n_flows clients) (Clients.control_sessions clients) tor_part
+    (kb !Tor.Circuit.queued_total) (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) sshed timers cancelled
+    (Xen_os.Xen.Export.num_free_grants ())
+
+(* Under this many free grant references, the memory line is a warning:
+   the uplink (386 when it is rebuilt), a client vif or a qrexec call may
+   soon find none (Export.get fails instead of waiting) *)
+let grants_alarm = 512
 
 (* For liteqube.TorStatus, after everything else on the line *)
 let mem_status mem clients =
@@ -226,13 +236,22 @@ let start () =
   let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~tor in
   clients_ref := Some clients;
   let* () = Dao.set_iptables_error qubesDB "" in
+  (* bound: one closure, replaced (never appended) *)
   Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients ^ " " ^ mem_status mem clients);
   (* the budget looked at every second (and on the data path, every 256 KB
      of frames), and a line of figures every minute *)
+  (* bound: one timer per loop at a time, re-armed after it fires; two loops for the VM's life *)
   let rec every n k f = let* () = Mirage_sleep.ns (Duration.of_sec n) in f k; every n (k + 1) f in
+  (* bound: one loop for the VM's life *)
   Lwt.async (fun () -> every 1 0 (fun _ -> ignore (B.check mem); Term_.shed_stack clients.ctx));
   Log.info (fun f -> f "%s" (mem_line mem holder clients tor));
-  Lwt.async (fun () -> every 60 0 (fun _ -> Log.info (fun f -> f "%s" (mem_line mem holder clients tor))));
+  (* bound: one loop for the VM's life *)
+  Lwt.async (fun () ->
+      every 60 0 (fun _ ->
+          let line = mem_line mem holder clients tor in
+          if Xen_os.Xen.Export.num_free_grants () < grants_alarm then
+            Log.warn (fun f -> f "%s (fewer than %d grant references free)" line grants_alarm)
+          else Log.info (fun f -> f "%s" line)));
   (* Retries back off from 30 s to 30 minutes: a wrong clock or a dead
      uplink should not mean a full consensus download every minute. *)
   let rec boot n =
@@ -251,6 +270,7 @@ let start () =
       Log.info (fun f -> f "Tor ready: %s" (Tor.Client.status client));
       (* the memory fields go last: lq-mirage-tor.sh pin-guard reads
          "ready guard=FP " at the start *)
+      (* bound: one closure, replaced (never appended) *)
       Command.status := (fun () -> Tor.Client.status client ^ " " ^ Clients.status clients ^ " " ^ mem_status mem clients);
       Lwt.wakeup tor_ready client;
       Lwt.async (fun () -> Tor.Client.janitor client);
