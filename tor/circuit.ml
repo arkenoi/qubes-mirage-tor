@@ -378,13 +378,19 @@ let make net chan name =
   Channel.register chan t.id (handler t);
   t
 
+(* A cancel (the caller's deadline) stays a cancel: made a Circuit_closed,
+   it looked like one more failure to catch-alls that retry, and the work
+   went on with nobody waiting for it *)
 let wait_or_die t p =
   Lwt.catch
     (fun () -> Io.with_timeout t.net 60. p)
     (fun e ->
-      let r = match e with Io.Timeout -> "timeout" | Circuit_closed r -> r | e -> Printexc.to_string e in
-      kill t r;
-      Lwt.fail (Circuit_closed r))
+      match e with
+      | Lwt.Canceled -> kill t "cancelled"; Lwt.fail e
+      | e ->
+          let r = match e with Io.Timeout -> "timeout" | Circuit_closed r -> r | e -> Printexc.to_string e in
+          kill t r;
+          Lwt.fail (Circuit_closed r))
 
 let await_handshake t =
   let p, u = Lwt.wait () in
