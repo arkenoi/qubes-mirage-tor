@@ -1391,6 +1391,11 @@ let shuffle l =
    responsible for it in this time period, in random order, each over a
    fresh circuit. Returns the descriptor and the blinded key. A descriptor
    [accept] refuses counts as that HSDir's failure. *)
+(* Text an HSDir may have chosen, as the console and the joined error
+   show it: escaped (the console is read in dom0) and at most 200 bytes
+   of it *)
+let printable s = String.escaped (if String.length s > 200 then String.sub s 0 200 ^ "..." else s)
+
 let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) t ~pubkey =
   let c = t.consensus in
   let max_size = Hs.max_descriptor c and sendme_inc = Hs.sendme_inc c in
@@ -1422,15 +1427,17 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) t 
             in
             match r with
             | Ok desc ->
-                Log.info (fun m -> m "onion descriptor from HSDir %s: %d introduction points" d.nickname (List.length desc.Hs.intro_points));
+                Log.info (fun m ->
+                    m "onion descriptor from HSDir %s: %d introduction points" (printable d.nickname) (List.length desc.Hs.intro_points));
                 Lwt.return (desc, blinded)
             | Error e when e = Hs.need_client_auth ->
                 (* C tor stores such a descriptor and asks no other HSDir *)
-                Log.info (fun m -> m "HSDir %s: %s" d.nickname e);
+                Log.info (fun m -> m "HSDir %s: %s" (printable d.nickname) e);
                 Lwt.fail_with e
             | Error e ->
-                Log.info (fun m -> m "HSDir %s: %s" d.nickname e);
-                go ((d.nickname ^ ": " ^ e) :: errs) rest)
+                let e = printable d.nickname ^ ": " ^ printable e in
+                Log.info (fun m -> m "HSDir %s" e);
+                go (e :: errs) rest)
       in
       if dirs = [] then Lwt.fail_with "no HSDirs known" else go [] (shuffle dirs)
 

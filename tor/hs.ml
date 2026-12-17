@@ -537,7 +537,9 @@ module Tok = struct
           let e2 = match index_nl s en eos with Some x -> x | None -> eos in
           let tl = String.length otype in
           if e2 - en <> 9 + tl + 5 || not (at s (en + 9) otype) || not (at s (e2 - 5) "-----") then
-            err ("Malformed object: mismatched end tag " ^ otype);
+            (* the type as the HSDir wrote it: escaped and at most 64
+               bytes of it, as C's ebuf[128] cuts it *)
+            err ("Malformed object: mismatched end tag " ^ String.escaped (if tl > 64 then String.sub otype 0 64 else otype));
           if en - d > max_object then err "Couldn't parse object: missing footer or object much too big.";
           let body = match c_b64 s d (en - d) with Some b -> b | None -> err "Malformed object: bad base64-encoded data" in
           let key =
