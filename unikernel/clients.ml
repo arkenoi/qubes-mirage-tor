@@ -149,6 +149,7 @@ let arp_input client payload =
          thread is never cancelled: Gate.retire) *)
       Lwt.catch
         (fun () ->
+          (* bound: one wait per ARP request frame (gated), no timer: ends with the write or the client *)
           Lwt.pick
             [ (let* _ = ClientEth.write client.eth client.mac `ARP ~size:Arp_packet.size (fun b -> Arp_packet.encode_into reply b; Arp_packet.size) in
                Lwt.return_unit);

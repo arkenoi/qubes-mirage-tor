@@ -145,6 +145,7 @@ let send_with t mk =
                          close t why;
                          Lwt.fail (Closed why))))
       in
+      (* bound: one promise per cell written, resolved when its write ends *)
       let w, u = Lwt.task () in
       Lwt.on_cancel w (fun () -> if not !started then Lwt.cancel inner);
       (* resolving [w] once it is cancelled does nothing *)
