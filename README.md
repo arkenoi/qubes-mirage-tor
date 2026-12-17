@@ -507,9 +507,9 @@ are shared between the records that repeat them.
 fields):
 
     [mem] heap=12730KB top-heap=17788KB arena-used=20450KB/89992KB (23%) peak=21141KB gc-o=40 level=normal
-      malloc=NKB uplink-frames-inflight=NKB (N, peak NKB, budget 5632KB) uplink-frames-dropped=N
+      malloc=NKB uplink-frames-inflight=NKB (N, peak NKB, budget NKB) uplink-frames-dropped=N
       client-frames-inflight=NKB client-frames-dropped=N flows=N/N circuits=N streams=N onion-descs=N
-      onion-circs=N queued-for-clients=NKB/7509KB
+      onion-circs=N queued-for-clients=NKB/NKB
 
 `heap`, `top-heap`: the OCaml major heap now and its high-water mark;
 `arena-used`: what malloc has handed out, OCaml heap and bigarrays
@@ -520,7 +520,9 @@ connections on the uplink / client connections; circuits, streams, onion
 descriptors cached and rendezvous circuits held; data queued for clients
 and its budget now. The status line (`liteqube.TorStatus`) keeps its
 start (`ready guard=FP ...`, which `lq-mirage-tor.sh pin-guard` reads)
-and ends with `mem=23% heap=12MB peak=20MB frames-dropped=0`.
+and ends with the memory fields, in this form: `mem=23% heap=12MB
+peak=20MB frames-dropped=0` (the arena in use, the OCaml heap, the most
+in use seen, frames dropped at the gates).
 
 **Measured** under QEMU (TCG, the solo5 test unikernel with the same
 budget, not the Xen image: no netfront, no gates, no uplink window there),
@@ -536,6 +538,7 @@ fast download beside them, then 30 readers at 1 B/s with another:
 | 64 MB | `96c8196` with only o=40 (an earlier run) | 10% | 50.5 MB | | 6.9 MB | survived, barely |
 | 64 MB | this branch | **50%** | **28.0 MB** | 22.5 MB | 4.8 MB (budget 4.7 MB) | survived; at the budget the stalled readers' streams were dropped, as meant |
 | 40 MB | this branch (32 MB arena) | 29% | 22.7 MB | 19.3 MB | 2.6 MB (budget 2.7 MB) | survived, every download intact; 40 stalled readers' streams dropped at the budget; the pacing went to 25 past 55% |
+| 34 MB | this branch (26 MB arena) | 25% | 20.0 MB | 16.3 MB | 2.1 MB (budget 2 MB, 1 MB while high) | survived, every download and onion fetch intact; past 75% twice (one line each, queued data halved, idle circuits closed), normal again in between; still high at 69% after the load (OCaml keeps its pools) |
 
 The consensus refresh protocol of `scripts/memrefresh.sh` at 96 MB (an
 8 MB download, a refresh forced 25 s after bootstrap, a second download):
@@ -599,10 +602,20 @@ Term's splice to a client stack, the mock network's Tor stream, with each
 tree's memory policy), six runs each, interleaved, on a lightly loaded
 machine: `96c8196` 26.5 MB/s and 0.037 s/MB (medians), this branch 24.0
 MB/s and 0.041 s/MB, about 10% more CPU per MB; a sweep of o=40 to 120
-on this branch did not separate from the noise. Live `torcat` downloads of
-an 8 MB file, before and after, alone and four at once, ran at the
-circuits' rates either way (0.45–1.63 MB/s alone). QEMU's downloads under
-TCG emulation differ from run to run more than between builds.
+on this branch did not separate from the noise. Live `torcat` downloads of an
+8 MB file (torcat has the library's changes, not the budget), four rounds
+each, alternating which went first: alone 0.45–1.63 MB/s before and
+0.49–1.57 after; four at once, the sum of their rates 2.98–4.41 MB/s
+before and 1.97–5.68 after: the circuits decide. Under QEMU (TCG, three
+interleaved pairs, the one download and the six of the load above): one
+download 789–913 KB/s before, 822–1,135 after; the six together (sum of
+their rates) 1.32–1.44 MB/s before and 1.28–1.33 after, about 4% less,
+with six times the major collections (87–90 against 536–559): under
+emulation, where the CPU is scarce, the pacing's cost shows a little.
+
+The 34 MB run is the one where the levels acted on the real allocator: a
+VM that small lives near them. New connections were accepted while the
+level was high; only critical refuses them, and it ends below 85%.
 
 **The worst case under the bounds** (96 MB VM, 88 MB arena). What
 follows the arena: queued stream data 7.3 MB (about 7.9 MB with each
