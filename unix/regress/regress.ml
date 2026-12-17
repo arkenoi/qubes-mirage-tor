@@ -5822,6 +5822,32 @@ let hsdesc_param_clamp () =
     "HSV3MaxDescriptorSize 2^31 - 1 in the consensus: descriptors up to %d bytes; an HSDir serving 1 MB without a NUL: %d bytes kept (%s)"
     max_d !longest res
 
+(* TC08: admission to the joined circuits counts those held, not the
+   setups under way, and a joined circuit was added with no second look:
+   one client's setups that all ended together held more than its share.
+   Now hs_hold checks again: past a cap the oldest idle one goes, and if
+   none is idle the new one is not kept *)
+let hs_circs_insert () =
+  let flow, _ = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let t = Compat.mk_client ~chan () in
+  let circ () = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  let held o = Hashtbl.fold (fun _ l acc -> acc + List.length (List.filter (fun (_, _, o') -> o' = o) l)) t.hs_circs 0 in
+  let cap = T.Client.max_hs_circuits_per_client in
+  (* the client's share, each in use (a stream on it) *)
+  let busy = List.init cap (fun i -> let c = circ () in ignore (T.Client.hs_hold t ~key:(Printf.sprintf "k%d" i) ~owner:"o" c); ignore (Lwt_main.run (T.Circuit.begin_dir c)); c) in
+  (* four more setups of the same client end *)
+  let extra = List.init 4 (fun i -> let c = circ () in (c, T.Client.hs_hold t ~key:(Printf.sprintf "x%d" i) ~owner:"o" c)) in
+  let kept_busy = held "o" and extra_kept = count snd extra in
+  (* its circuits idle again: one more replaces the oldest *)
+  List.iter (fun c -> Hashtbl.iter (fun _ s -> T.Circuit.queue_clear s) c.T.Circuit.streams; Hashtbl.reset c.T.Circuit.streams) busy;
+  let one = T.Client.hs_hold t ~key:"y" ~owner:"o" (circ ()) in
+  run_wait 0.5;
+  let first_alive = T.Circuit.alive (List.hd busy) in
+  check "hs_circs_insert" (kept_busy <= cap && extra_kept = 0 && one && held "o" <= cap && not first_alive)
+    "a client's %d joined circuits in use, four more setups end: %d held (%d of the four kept); all idle, one more: kept %b, %d held, the oldest closed %b"
+    cap kept_busy extra_kept one (held "o") (not first_alive)
+
 (* TC10: the authority certificates a fetch brought (up to 16 a reply)
    were all kept, a repeated one as often as it came, before those held:
    now each signing key once, and at most two for each authority *)
@@ -5886,7 +5912,7 @@ let tests =
     ("late_build", 100., late_build); ("late_onion", 100., late_onion); ("connect_deadline", 100., connect_deadline);
     ("queue_tiny_cells", 1., queue_tiny_cells); ("make_raises", 1., make_raises); ("refused_cap", 100., refused_cap);
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
-    ("certs_dedupe", 1., certs_dedupe);
+    ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
