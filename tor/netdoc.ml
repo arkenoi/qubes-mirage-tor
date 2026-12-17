@@ -444,6 +444,27 @@ let policies : (string, [ `Accept of portrange list | `Reject of portrange list 
 let id_lists : (string, string list) Hashtbl.t = Hashtbl.create 512
 let families : (string, string) Hashtbl.t = Hashtbl.create 512
 
+(* Families are interned by their value (the key is the value: no second
+   copy). A family is up to 10 KB, so the table is bounded in bytes too:
+   past [max_families_bytes] (about June's distinct families, 2 MB) or
+   [max_interned] entries it starts again; what microdescriptors hold
+   stays theirs. *)
+let max_families_bytes = 2 lsl 20
+let families_bytes = ref 0
+
+let intern_family packed =
+  match Hashtbl.find_opt families packed with
+  | Some v -> v
+  | None ->
+      if Hashtbl.length families >= max_interned || !families_bytes + String.length packed > max_families_bytes then begin
+        Hashtbl.reset families;
+        families_bytes := 0
+      end;
+      (* bound: max_families_bytes and max_interned entries, then the table starts again *)
+      Hashtbl.add families packed packed;
+      families_bytes := !families_bytes + String.length packed;
+      packed
+
 (* A family line: only its $-fingerprints ("$" and 40 hex digits, either
    case) are ever matched (Client.in_family), so they are kept as one
    string of their 20-byte ids, sorted and each once, shared by every line
@@ -487,8 +508,7 @@ let parse_family l =
     let b = Buffer.create (20 * k) in
     (* bound: 20 bytes an id, max_family ids *)
     Array.iteri (fun i id -> if i = 0 || id <> ids.(i - 1) then Buffer.add_string b id) ids;
-    let packed = Buffer.contents b in
-    Some (interned families packed (fun () -> packed))
+    Some (intern_family (Buffer.contents b))
   end
 
 (* [id] (20 bytes) is in [family] (as parse_family makes it): a binary
