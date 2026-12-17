@@ -115,6 +115,14 @@ let watch t =
   in
   go (-1) 0
 
+(* Cells handed to a channel and not written yet (waiting for its lock,
+   or being written), over every channel: for the memory line and
+   regress. Each writer waits for its own cell, a SENDME is pending only
+   while its window owes it (Circuit: at most 10 a circuit and 10 a
+   stream), so this is bounded by the circuits and streams there are
+   (regress drip_guard: a guard that takes one cell a second). *)
+let sends_pending = ref 0
+
 let send_with t mk =
   match t.closed with
   | Some r -> Lwt.fail (Closed r)
@@ -158,6 +166,8 @@ let send_with t mk =
                          close t why;
                          Lwt.fail (Closed why))))
       in
+      incr sends_pending;
+      Lwt.on_termination inner (fun () -> decr sends_pending);
       (* bound: one promise per cell written, resolved when its write ends *)
       let w, u = Lwt.task () in
       Lwt.on_cancel w (fun () -> if not !started then Lwt.cancel inner);
