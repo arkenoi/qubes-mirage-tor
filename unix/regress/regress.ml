@@ -3044,6 +3044,54 @@ let newnym_spam () =
     "40 rounds of 3 NEWNYMs and 2 new streams, 10 s apart: epoch %d, %d streams answered; most pooled circuits of the client %d (share %d), in all %d (cap %d); most deferred timers %d"
     e !connects !worst_own T.Client.max_circuits_per_client !worst_all T.Client.max_circuits !worst_timers
 
+(* A NEWNYM whose 250 OK is still on its way out (the IP writer holds the
+   segment, as a netfront ring can) when its qube goes and the address is
+   attached again: once the write returns, the NEWNYM is dropped with its
+   session, never applied to the client that came after (whose keys and
+   rate limit start fresh) *)
+let newnym_drop_race () =
+  let gate = ref None in
+  let term = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
+  let tcp = Lwt_main.run (Term.connect_stack term) in
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(fst (Lwt.wait ())) ~now:Mock.now ~sleep:Mock.sleep () in
+  let t = { Raw.ctx; tcp; listening = Hashtbl.create 4; sent = Hashtbl.create 64; dst = Raw.gw; dport = Control.port } in
+  term.lookup <-
+    (fun _ ->
+      Some
+        (fun fill ->
+          let buf = Cstruct.create 2048 in
+          let n = fill buf in
+          let s = Cstruct.shift buf 20 in
+          let hl = (Cstruct.get_uint8 s 12 lsr 4) * 4 in
+          let o =
+            { Raw.flags = Cstruct.get_uint8 s 13; seq = Cstruct.BE.get_uint32 s 4; ack = Cstruct.BE.get_uint32 s 8;
+              win = Cstruct.BE.get_uint16 s 14; data = Cstruct.to_string (Cstruct.sub s hl (n - 20 - hl)) }
+          in
+          let port = Cstruct.BE.get_uint16 s 2 in
+          Hashtbl.replace t.sent port (o :: Option.value ~default:[] (Hashtbl.find_opt t.sent port));
+          match !gate with Some p when o.data <> "" -> p | _ -> Lwt.return_unit));
+  let a = Raw.cli_ip in
+  Term.new_client t.ctx a;
+  let c = conn t ~sport:52000 in
+  let p, u = Lwt.wait () in
+  gate := Some p;
+  send t c "SIGNAL NEWNYM\r\n";
+  Raw.settle 0.2;
+  let held = Hashtbl.length t.ctx.control.sessions in
+  Lwt_main.run (Term.drop_client t.ctx a);
+  Raw.settle 0.2;
+  let after_drop = Hashtbl.mem t.ctx.control.epochs a in
+  Term.new_client t.ctx a;
+  gate := None;
+  Lwt.wakeup u ();
+  Raw.settle 0.5;
+  let left = Hashtbl.mem t.ctx.control.epochs a in
+  let id = Term.isolation_id t.ctx a in
+  let fresh = id = Term.client_id t.ctx a in
+  check "newnym_drop_race" (held = 1 && (not after_drop) && (not left) && fresh)
+    "sessions while the 250 OK was held %d; epoch entry right after drop_client %b; after the write went on %b; the new attachment's key name %S (fresh %b)"
+    held after_drop left id fresh
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -3090,7 +3138,7 @@ let tests =
     ("newnym_keys", 5., newnym_keys); ("newnym_rate", 5., newnym_rate); ("newnym_drop", 5., newnym_drop);
     ("newnym_other", 1., newnym_other); ("newnym_spam", 20., newnym_spam);
     (* the control port's review (2026-12-17) *)
-    ("control_inflight", 10., control_inflight) ]
+    ("control_inflight", 10., control_inflight); ("newnym_drop_race", 5., newnym_drop_race) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

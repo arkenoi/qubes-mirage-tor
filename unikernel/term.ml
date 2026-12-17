@@ -630,9 +630,12 @@ let forget_epoch ctx ip =
   Hashtbl.remove ctx.control.epochs ip
 
 (* A client that is gone takes its flows with it: each is aborted, which
-   ends its splice and so its Tor stream (RELAY_END). *)
+   ends its splice and so its Tor stream (RELAY_END). Its control sessions
+   leave the table now, so none of them acts for it later (a NEWNYM whose
+   reply is still being written: control_flow). *)
 let drop_client ctx ip =
   forget_epoch ctx ip;
+  Hashtbl.filter_map_inplace (fun _ s -> if ip_eq s.owner_ip ip then None else Some s) ctx.control.sessions;
   Hashtbl.remove ctx.client_syn ip;
   Hashtbl.remove ctx.client_gen ip;
   Automap.forget_client ctx.automap ip;
@@ -1035,7 +1038,10 @@ let control_flow ctx flow ~cli_ip =
             | Error _, _ -> until Float.infinity; TT.abort flow; Lwt.return_unit
             | Ok (), Control.Quit -> until Float.infinity; close_within ctx reply_timeout flow
             | Ok (), (Control.Newnym | Control.Nothing) ->
-                if next = Control.Newnym then newnym ctx cli_ip;
+                (* only while the session is still its client's: not once
+                   drop_client (or an eviction) took it out of the table *)
+                if next = Control.Newnym && (match Hashtbl.find_opt c.sessions sid with Some s' -> s' == s | None -> false) then
+                  newnym ctx cli_ip;
                 let* () = taken () in
                 until Float.infinity;
                 session chunk pos)
