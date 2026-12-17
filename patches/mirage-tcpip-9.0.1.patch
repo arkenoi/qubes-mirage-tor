@@ -77,7 +77,21 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      (* Compose the overall thread from the various tx/rx threads
         and the main listener function *)
      let tx_thread = (Tx.thread t pcb ~send_ack ~rx_ack) in
-@@ -510,9 +539,9 @@
+@@ -484,10 +513,9 @@
+       if is_correct_ack ~tx_isn ~ack_number then (
+         Hashtbl.remove t.connects id;
+         Stats.decr_connect ();
+-        let rx_wnd = 65535 in
+-        (* TODO: fix hardcoded value - it assumes that this value was
+-           sent in the SYN *)
+-        let rx_wnd_scaleoffer = wscale_default in
++        (* PATCH: what the SYN offered (connect): set_rx_window *)
++        let rx_wnd = t.rx_window in
++        let rx_wnd_scaleoffer = t.rx_wscale in
+         new_client_connection t
+           { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
+           id ack_number keepalive
+@@ -510,9 +538,9 @@
      match Hashtbl.find_opt t.listeners (WIRE.src_port id) with
      | Some (keepalive, process) ->
        let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -90,7 +104,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        new_server_connection t
          { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
          id process keepalive
-@@ -607,7 +636,7 @@
+@@ -607,7 +635,7 @@
    let rec writefn pcb wfn data =
      match State.state pcb.state with
      (* but it's only appropriate to send data if the connection is ready for it *)
@@ -99,7 +113,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        let len = Cstruct.length data in
        match write_available pcb with
        | 0 -> (* no room at all; we must wait *)
-@@ -621,6 +650,7 @@
+@@ -621,6 +649,7 @@
          | Ok () -> writefn pcb wfn @@ Cstruct.sub data av_len (len - av_len)
          | Error _ as e -> Lwt.return e
        end
@@ -107,7 +121,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      | _ -> Lwt.return (Error `Not_ready)
  
    let rec iter_s f = function
-@@ -641,6 +671,28 @@
+@@ -641,6 +670,38 @@
    (* Close *)
    let close pcb = Tx.shutdown `Close pcb
  
@@ -127,16 +141,37 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +  (* PATCH: resolved when the connection goes, for whatever reason *)
 +  let gone pcb = pcb.gone
 +
-+  (* PATCH: the receive window offered to connections accepted from now on:
-+     up to 65535 bytes unscaled, more with window scaling *)
++  (* PATCH: the receive window offered to connections accepted or made
++     from now on: up to 65535 bytes unscaled, more with window scaling:
++     the smallest shift from 2 (the default's) whose 65535 units reach
++     [bytes] (to within a unit), at most 14. A window over 2 MB raises the
++     stack's out-of-order budget to the window and a quarter (so one lost
++     segment does not cost the rest of the window). *)
 +  let set_rx_window t bytes =
 +    if bytes <= 65535 then (t.rx_window <- max 4096 bytes; t.rx_wscale <- 0)
-+    else (t.rx_wscale <- wscale_default; t.rx_window <- min 65535 (bytes asr wscale_default))
++    else begin
++      let rec shift s = if s >= 14 || 65535 lsl s >= bytes - (1 lsl s) then s else shift (s + 1) in
++      let s = shift wscale_default in
++      t.rx_wscale <- s;
++      t.rx_window <- min 65535 (bytes asr s);
++      RXS.set_ooo_budget (bytes + bytes / 4)
++    end
 +
    let shutdown pcb mode =
      let wr, rd = match mode with | `read -> false, true | `write -> true, false | `read_write -> true, true in
      (if wr then Tx.shutdown `Shutdown pcb else Lwt.return_unit) >>= fun () ->
-@@ -758,7 +810,8 @@
+@@ -703,8 +764,8 @@
+   let connect ?keepalive t ~dst ~dst_port =
+     let id = getid t dst dst_port in
+     let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
+-    (* TODO: This is hardcoded for now - make it configurable *)
+-    let rx_wnd_scaleoffer = wscale_default in
++    (* PATCH: configurable (set_rx_window) *)
++    let rx_wnd_scaleoffer = t.rx_wscale in
+     let options =
+       Options.MSS (Ip.mtu t.ip ~dst - Tcp_wire.sizeof_tcp) :: Options.Window_size_shift rx_wnd_scaleoffer :: []
+     in
+@@ -758,7 +819,8 @@
      Log.info (fun f -> f "TCP layer connected on %a"
                   Fmt.(list ~sep:(any ", ") Ip.pp_prefix)
                   (Ip.configured_ips ip));
@@ -149,7 +184,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 --- a/src/tcp/flow.mli
 +++ b/src/tcp/flow.mli
-@@ -23,4 +23,18 @@
+@@ -23,4 +23,19 @@
    val num_open_channels : t -> int
    (**/**)
  
@@ -164,8 +199,9 @@ diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 +
 +  val set_rx_window : t -> int -> unit
 +  (** PATCH: [set_rx_window t bytes] sets the receive window offered to
-+      connections accepted from now on (default 65535, scaled by 4 when the
-+      peer offers window scaling). *)
++      connections accepted or made from now on (default 65535, scaled by 4
++      when the peer offers window scaling); set it before connections are
++      made. Above 2 MB it raises the stack's out-of-order budget too. *)
 +
  end
 diff -ruN a/src/tcp/keepalive.ml b/src/tcp/keepalive.ml
@@ -240,7 +276,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
      end)
  
    type t = {
-@@ -85,11 +92,89 @@
+@@ -85,11 +92,96 @@
      tx_ack: (Sequence.t * int) Lwt_mvar.t; (* Acks of our transmitted segs *)
      wnd: Window.t;
      state: State.t;
@@ -261,7 +297,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
 +     does not cost the rest of the window); and over all connections of
 +     this stack. *)
 +  let max_ooo_of_window w = max 8 (w / 1460)
-+  let max_ooo_total = 1024
++  let max_ooo_total = ref 1024 (* PATCH: a ref, see set_ooo_budget *)
 +  let ooo_total = ref 0
 +  let max_parked = 32 (* batches with data waiting for a reader that stopped *)
 +
@@ -273,8 +309,15 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
 +     plus the overhead of max_ooo segments) and 2 MB over the stack
 +     (1024 full-sized segments used to be 1.7 MB). *)
 +  let charge seg = Cstruct.length seg.payload + 256
-+  let max_ooo_bytes_total = 2 lsl 20
++  let max_ooo_bytes_total = ref (2 lsl 20)
 +  let ooo_bytes_total = ref 0
++
++  (* PATCH: the stack's out-of-order budget, for a stack that offers a
++     window larger than 2 MB allows for (Flow.set_rx_window): [bytes], and
++     a segment per KB of it, never less than 2 MB and 1024 segments *)
++  let set_ooo_budget bytes =
++    max_ooo_bytes_total := max (2 lsl 20) bytes;
++    max_ooo_total := max 1024 (!max_ooo_bytes_total / 1024)
 +
    let create ~rx_data ~ack ~wnd ~state ~tx_ack =
      let segs = S.empty in
@@ -331,7 +374,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
  
    let pp fmt t =
      let pp_v fmt seg =
-@@ -142,11 +227,40 @@
+@@ -142,11 +234,40 @@
      match check_valid_segment q seg with
      | `Ok ->
        let force_ack = ref false in
@@ -362,9 +405,9 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
 -      let segs = S.add seg q.segs in
 +      let segs =
 +        if Sequence.compare (len seg) Sequence.zero = 0 then q.segs (* PATCH: a bare ACK: nothing to queue *)
-+        else if future && (before >= q.max_ooo || !ooo_total >= max_ooo_total
++        else if future && (before >= q.max_ooo || !ooo_total >= !max_ooo_total
 +                           || q.ooo_bytes + charge seg > q.max_ooo_bytes
-+                           || !ooo_bytes_total + charge seg > max_ooo_bytes_total)
++                           || !ooo_bytes_total + charge seg > !max_ooo_bytes_total)
 +        then (force_ack := true; q.segs)
 +        else S.add seg q.segs in
        (* Walk through the set and get a list of contiguous segments *)
@@ -374,7 +417,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
            | (-1) ->
              (* Sequence number is in the past, probably an overlapping
                 segment. Drop it for now, but TODO segment
-@@ -167,6 +281,10 @@
+@@ -167,6 +288,10 @@
            | _ -> assert false
          ) segs (S.empty, S.empty) in
        q.segs <- waiting;
@@ -385,7 +428,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        (* If the segment has an ACK, tell the transmit side *)
        let tx_ack =
          if seg.header.ack && (Sequence.geq seg.header.ack_number (Window.ack_seq q.wnd)) then begin
-@@ -195,14 +313,25 @@
+@@ -195,14 +320,25 @@
          let elems = List.rev elems_r in
          let w = if !force_ack || Sequence.(gt winadv zero)
            then Some winadv else None in
@@ -419,7 +462,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        in
        tx_ack <&> urx_inform
      | `ChallengeAck ->
-@@ -212,7 +341,7 @@
+@@ -212,7 +348,7 @@
      | `Reset ->
        State.tick q.state State.Recv_rst;
        (* Abandon our current segments *)
@@ -428,7 +471,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        (* Signal TX side *)
        let txalert ack_svcd =
          if not ack_svcd then Lwt.return_unit
-@@ -416,6 +545,10 @@
+@@ -416,6 +552,10 @@
      let t = rto_t q tx_ack in
      T q, t
  
@@ -442,7 +485,17 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
 diff -ruN a/src/tcp/segment.mli b/src/tcp/segment.mli
 --- a/src/tcp/segment.mli
 +++ b/src/tcp/segment.mli
-@@ -51,6 +51,9 @@
+@@ -46,11 +46,19 @@
+ 
+   val is_empty : t -> bool
+ 
++  val set_ooo_budget : int -> unit
++  (** PATCH: [set_ooo_budget bytes] sets how much out-of-order data all
++      connections of this stack may hold (at least 2 MB, the default), and
++      so a segment per KB of it (at least 1024) *)
++
+   val input : t -> segment -> unit Lwt.t
+   (** Given the current receive queue and an incoming packet,
        update the window, extract any ready segments into the
        user receive queue, and signal any acks to the Tx queue *)
  
@@ -452,7 +505,7 @@ diff -ruN a/src/tcp/segment.mli b/src/tcp/segment.mli
  end
  
  type tx_flags = No_flags | Syn | Fin | Rst | Psh
-@@ -82,4 +85,7 @@
+@@ -82,4 +90,7 @@
        The transmitter should check that the segment size will not
        be greater than the transmit window.  *)
  
