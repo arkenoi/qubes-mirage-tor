@@ -299,6 +299,44 @@ let netfront_overflow () =
 
 let () = add [ ("netback_overflow", netback_overflow); ("netfront_overflow", netfront_overflow) ]
 
+(* ==== heap ==== *)
+
+(* ---------- mirage-xen's timer heap (F3b-ii) ---------- *)
+
+let iteration () =
+  (* what the patched main.ml does on every iteration *)
+  ignore (Time.select_next ());
+  Time.restart_threads Time.time
+
+let heap_compact () =
+  Xr_fakeclock.set 0L;
+  (* a live timer earlier than every timeout below, as the unikernel always
+     has one (the 1 s budget check, the TCP timers) *)
+  let live = Mirage_sleep.ns 1_000_000_000L in
+  let peak = ref 0 in
+  for _ = 1 to 100_000 do
+    (* Io.with_timeout around work that ends soon after: the timeout's
+       sleeper reaches the heap, then the pick cancels it *)
+    let work, finish = Lwt.wait () in
+    let p = Lwt.pick [ Lwt.map (fun () -> `Timeout) (Mirage_sleep.ns 60_000_000_000L); Lwt.map (fun () -> `Done) work ] in
+    iteration ();
+    Lwt.wakeup finish ();
+    assert (Lwt.state p = Lwt.Return `Done);
+    peak := max !peak (Time.SleepQueue.length Time.sleep_queue)
+  done;
+  iteration ();
+  let after = Time.SleepQueue.length Time.sleep_queue in
+  let stats = match Api_time.stats with Some f -> let e, c = f () in Printf.sprintf "Time.stats %d entries, %d cancelled" e c | None -> "no Time.stats" in
+  let stats_ok = match Api_time.stats with Some f -> fst (f ()) = after | None -> false in
+  Xr_fakeclock.set 1_100_000_000L;
+  iteration ();
+  let fired = Lwt.state live = Lwt.Return () in
+  check "heap_compact" (!peak <= 2048 && fired && stats_ok)
+    "100,000 timeouts cancelled after reaching the heap, a live 1 s timer under them: at most %d heap entries (%d at the end; %s); the live timer fired at 1.1 s %b"
+    !peak after stats fired
+
+let () = add [ ("heap_compact", heap_compact) ]
+
 (* ==== driver ==== *)
 
 let main () =

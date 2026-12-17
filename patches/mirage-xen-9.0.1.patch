@@ -15,3 +15,86 @@ diff -ruN a/lib/main.ml b/lib/main.ml
      Time.restart_threads Time.time;
      match Lwt.poll t with
      | Some () -> ()
+diff -ruN a/lib/time.ml b/lib/time.ml
+--- a/lib/time.ml
++++ b/lib/time.ml
+@@ -72,10 +72,50 @@
+       get_next_timeout ()
+   | { time; _ } -> Some time
+ 
++(* PATCH (qubes-mirage-tor): a cancelled sleeper (the timeout of every
++   Lwt.pick that finished first, every timer a keep-alive or a watchdog
++   re-arms) only sets a flag (mirage-sleep's on_cancel), and 9.0.1 dropped
++   it only once it reached the top of the heap, that is at its deadline.
++   With any earlier live timer (there always is one), each kept a heap slot,
++   its record and its promise for up to the full timeout: about 100 bytes
++   for every timeout started, so 10 to 50 MB under steady traffic. Now a
++   sleeper cancelled before it reaches the heap never enters it, and the
++   heap is rebuilt without the cancelled ones whenever it has grown past
++   twice what was live at the last rebuild plus 1024: amortised O(log n)
++   per sleep, and at most that many entries. *)
++let live_at_rebuild = ref 0
++let rebuilds = ref 0
++
++let rebuild () =
++  let live =
++    SleepQueue.fold
++      (fun e acc -> if e.Mirage_sleep.canceled then acc else e :: acc)
++      sleep_queue []
++  in
++  (* bheap has no clear; remove shrinks its array as the heap empties *)
++  while not (SleepQueue.is_empty sleep_queue) do
++    SleepQueue.remove sleep_queue
++  done;
++  List.iter (SleepQueue.add sleep_queue) live;
++  live_at_rebuild := SleepQueue.length sleep_queue;
++  incr rebuilds
++
+ let select_next () =
+   (* Transfer all sleepers added since the last iteration to the main
+      sleep queue: *)
++  (* bound: entries <= 2 x the live sleepers at the last rebuild + 1024 (+
++     the sleepers started since the last iteration); evicts the cancelled
++     ones by rebuilding; removed at their deadline or by a rebuild *)
+   List.iter
+-    (fun e -> SleepQueue.add sleep_queue e)
++    (fun e -> if not e.Mirage_sleep.canceled then SleepQueue.add sleep_queue e)
+     (Mirage_sleep.new_sleepers ());
++  if SleepQueue.length sleep_queue > (2 * !live_at_rebuild) + 1024 then rebuild ();
+   get_next_timeout ()
++
++(* PATCH (qubes-mirage-tor): for the unikernel's memory line: sleepers in
++   the heap, and how many of them are cancelled (one pass over the heap) *)
++let stats () =
++  ( SleepQueue.length sleep_queue,
++    SleepQueue.fold
++      (fun e n -> if e.Mirage_sleep.canceled then n + 1 else n)
++      sleep_queue 0 )
+diff -ruN a/lib/xen_os.ml b/lib/xen_os.ml
+--- a/lib/xen_os.ml
++++ b/lib/xen_os.ml
+@@ -5,5 +5,6 @@
+ module Lifecycle = Lifecycle
+ module Main = Main
+ module Memory = Memory
++module Time = Time
+ module Xen = Xen
+ module Xs = Xs
+diff -ruN a/lib/xen_os.mli b/lib/xen_os.mli
+--- a/lib/xen_os.mli
++++ b/lib/xen_os.mli
+@@ -32,6 +32,14 @@
+   val run : unit Lwt.t -> unit
+ end
+ 
++(** PATCH (qubes-mirage-tor): the timer heap's size, for a memory line. *)
++module Time : sig
++  val stats : unit -> int * int
++  (** [stats ()] is [(entries, cancelled)]: the sleepers in the timer heap,
++      and how many of them are cancelled ones still waiting to be dropped.
++      One pass over the heap. *)
++end
++
+ module Memory : sig
+   (** Memory management operations. *)
+ 
