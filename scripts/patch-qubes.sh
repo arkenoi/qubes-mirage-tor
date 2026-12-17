@@ -15,7 +15,11 @@
 # to dom0) had no way to close their vchan: each call kept a shared page,
 # its grant reference and an event channel for good, on the grant table
 # the uplink needs too. The patch adds RExec.Client_flow.close, which read
-# calls once the call has ended. See the patch's PATCH comments.
+# calls once the call has ended. And a message's body length is the
+# peer's word: read_exactly took up to 2 GB for one header. The patch
+# refuses a length past the protocol's (64 KB and the exec parameters for
+# qrexec, 3 KB for QubesDB) and closes that vchan. See the patch's PATCH
+# comments.
 set -euo pipefail
 dir=${1:?usage: patch-qubes.sh MIRAGE_QUBES_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-qubes-2.1.0.patch")

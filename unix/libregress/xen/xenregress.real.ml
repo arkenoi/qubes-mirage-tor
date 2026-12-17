@@ -508,6 +508,57 @@ let rexec_close () =
 
 let () = add [ ("rexec_close", rexec_close) ]
 
+(* ==== msgchan ==== *)
+
+let vport n = match Vchan.Port.of_string n with Ok p -> p | Error (`Msg m) -> failwith m
+
+let recv_state r =
+  match Lwt.state r with
+  | Lwt.Return `Eof -> "refused (end of file)"
+  | Lwt.Return (`Ok _) -> "read"
+  | Lwt.Sleep -> "still reading"
+  | Lwt.Fail e -> "failed with " ^ Printexc.to_string e
+
+let msg_chan_body () =
+  let module QV = Qubes.Msg_chan.Make (Qubes.Formats.Qrexec.Framing) in
+  let c = Lwt_main.run (QV.server ~domid:0 ~port:(vport "600") ()) in
+  let flow = Option.get (V.find ~port:"600") in
+  let r = QV.recv c in
+  (* a header announcing a 1 GB body, then 1 MB of it *)
+  V.peer_write flow (le32 0x191 ^ le32 (1 lsl 30));
+  let chunk = String.make 65536 'x' in
+  for _ = 1 to 16 do V.peer_write flow chunk done;
+  settle ();
+  let refused = match Lwt.state r with Lwt.Return `Eof -> true | _ -> false in
+  let closed = flow.V.closed in
+  (* a length that reads as negative *)
+  let c2 = Lwt_main.run (QV.server ~domid:0 ~port:(vport "601") ()) in
+  let flow2 = Option.get (V.find ~port:"601") in
+  let r2 = QV.recv c2 in
+  V.peer_write flow2 (le32 0x191 ^ "\xff\xff\xff\xff");
+  settle ();
+  let refused2 = match Lwt.state r2 with Lwt.Return `Eof -> true | _ -> false in
+  (* the largest honest message still goes through *)
+  let c3 = Lwt_main.run (QV.server ~domid:0 ~port:(vport "602") ()) in
+  let flow3 = Option.get (V.find ~port:"602") in
+  let r3 = QV.recv c3 in
+  V.peer_write flow3 (le32 0x191 ^ le32 65536 ^ String.make 65536 'y');
+  settle ();
+  let honest = match Lwt.state r3 with Lwt.Return (`Ok (_, b)) -> String.length b = 65536 | _ -> false in
+  (* QubesDB: 3 KB at most *)
+  let module DB = Qubes.Msg_chan.Make (Qubes.Formats.QubesDB.Framing) in
+  let c4 = Lwt_main.run (DB.server ~domid:0 ~port:(vport "603") ()) in
+  let flow4 = Option.get (V.find ~port:"603") in
+  let r4 = DB.recv c4 in
+  V.peer_write flow4 (String.make 68 '\000' ^ le32 4096 ^ String.make 4096 'z');
+  settle ();
+  let db_refused = match Lwt.state r4 with Lwt.Return `Eof -> true | _ -> false in
+  check "msg_chan_body" (refused && closed && refused2 && honest && db_refused)
+    "qrexec header announcing 1 GB, then 1 MB of body: recv %s, vchan closed %b; a negative length: %s; a 64 KB body: read %b; a QubesDB body of 4 KB: %s"
+    (recv_state r) closed (recv_state r2) honest (recv_state r4)
+
+let () = add [ ("msg_chan_body", msg_chan_body) ]
+
 (* ==== driver ==== *)
 
 let main () =
