@@ -1545,15 +1545,25 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
         let over = ref false in
         let timer = t.net.sleep job.pow_left in
         Lwt.on_success timer (fun () -> over := true);
+        (* the cancels here are made later, never from inside a cancellation
+           in progress (a cancelled join): Lwt 5.9 recurses without end
+           when a promise is cancelled while a cancellation goes through a
+           protected view of it *)
+        let later f = Lwt.async (fun () -> let* () = Lwt.pause () in f (); Lwt.return_unit) in
         Lwt.finalize
           (fun () ->
             (* the turn, unless the budget runs out or the clients go first;
                a turn granted as the wait is given up is released at once *)
             let wait = pow_turn t job.j_owner in
+            (* a turn given up: released if it is granted anyway *)
+            let give_up () = Lwt.on_success wait (fun release -> release ()); later (fun () -> Lwt.cancel wait) in
             let rec await_turn () =
               let* () =
-                Lwt.choose [ Lwt.map ignore (Lwt.protected wait); Lwt.protected timer; Lwt.protected job.abandoned ]
-                |> fun p -> Lwt.catch (fun () -> p) (fun _ -> Lwt.return_unit)
+                Lwt.catch
+                  (fun () -> Lwt.choose [ Lwt.map ignore (Lwt.protected wait); Lwt.protected timer; Lwt.protected job.abandoned ])
+                  (function
+                    | Lwt.Canceled -> give_up (); Lwt.fail Lwt.Canceled
+                    | _ -> Lwt.return_unit)
               in
               let expired = !over || not (Lwt.is_sleeping timer) in
               match Lwt.state wait with
@@ -1563,8 +1573,7 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
               | Lwt.Sleep when (not expired) && job.waiters > 0 && Lwt.is_sleeping job.abandoned ->
                   await_turn () (* the clients went, and one came back *)
               | Lwt.Sleep ->
-                  Lwt.on_success wait (fun release -> release ());
-                  Lwt.cancel wait;
+                  give_up ();
                   Lwt.return_none
             in
             let* turn = await_turn () in
@@ -1611,7 +1620,7 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
                         | e -> Lwt.fail e))
                   (fun () -> release (); Lwt.return_unit))
           (fun () ->
-            Lwt.cancel timer;
+            later (fun () -> Lwt.cancel timer);
             job.pow_left <- (if !over then 0. else Float.max 0. (job.pow_left -. Float.max 0. (t.net.now () -. t0)));
             Lwt.return_unit))
 
@@ -1941,6 +1950,10 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
                 Hashtbl.replace t.hs_inflight key (result, job);
                 t.waiting <- t.waiting + 1;
                 if owner <> "" then bump t.client_waiting owner 1;
+                (* the caller waits from now: the join may reach its solve
+                   before it first waits (a cached descriptor, a free slot
+                   and a free solver), and the solve stops when nobody waits *)
+                let waiter = wait_join job result ?gone () in
                 Lwt.async (fun () ->
                     Lwt.finalize
                       (fun () ->
@@ -1971,7 +1984,7 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
                         if owner <> "" then bump t.client_waiting owner (-1);
                         Hashtbl.remove t.hs_inflight key;
                         Lwt.return_unit));
-                wait_join job result ?gone ()
+                waiter
               end))
 
 (* A stream to [port] on an onion service; a joined circuit that died

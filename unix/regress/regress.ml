@@ -2231,6 +2231,62 @@ let pow_rejoin () =
     "the only client went: %s, join abandoned %b; another came: %d waiting, wanted %b; its solve: %s" (fst left)
     (not (snd left)) (fst back) (snd back) (if r = None then "no proof" else "a proof")
 
+(* A join that needs a proof and finds everything at hand (a cached
+   descriptor, a free build slot, a free solver) reaches its solve before
+   it first waits: its client must already count as waiting for it *)
+let pow_cached_join () =
+  let flow, _r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let pubkey = Result.get_ok (T.Hs.parse_address "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion") in
+  let desc =
+    { T.Hs.intro_points = [ fake_ip 0 ]; single_onion = false; revision = 1L;
+      pow = Some { T.Hs_pow.seed = String.make 32 's'; suggested_effort = 1; expiration = Mock.now () +. 3600. } }
+  in
+  Hashtbl.replace t.hs_descs ("o\000" ^ pubkey)
+    { T.Client.hd_tp = T.Hs.current_period t.consensus; hd_desc = desc; hd_blinded = String.make 32 'b'; hd_at = Mock.now ();
+      hd_failed = false };
+  let p = outcome (T.Client.hs_circuit_for ~owner:"o" t ~isolation:"i" ~pubkey) in
+  let job = Hashtbl.fold (fun _ (_, j) _ -> Some j) t.hs_inflight None in
+  run_wait 3.;
+  let r = state p in
+  let proofs = match job with Some j -> String.concat "," j.proofs | None -> "?" in
+  let solved = match job with Some j -> j.spare <> None || j.proofs <> [] | None -> false in
+  check "pow_cached_join" ((not (contains r "no client waits")) && solved)
+    "cached descriptor (suggested effort 1), free slot and solver: the join %s; a proof solved: %b (sent: %s)" r solved proofs
+
+(* A join cancelled (its deadline) while it waits for the solver's turn
+   stops waiting, and solves nothing later *)
+let pow_cancel_wait () =
+  let t = Compat.mk_client () in
+  let hold = Lwt_main.run (T.Client.pow_turn t "x") in
+  let job = T.Client.new_job "a" in
+  job.waiters <- 1;
+  let p = T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1 in
+  let o = outcome p in
+  run_wait 0.2;
+  Lwt.cancel p;
+  run_wait 0.2;
+  hold ();
+  run_wait 0.5;
+  let r = state o and free = (not (Lwt_mutex.is_locked t.pow_lock)) && Hashtbl.length t.pow_queue = 0 in
+  check "pow_cancel_wait" (contains r "Canceled" && free && job.spare = None)
+    "cancelled while the solver was busy: %s; solver free and nothing queued once the other solve ended: %b; a proof solved later: %b" r free
+    (job.spare <> None)
+
+(* A join cancelled while it solves: the solve stops, the solver is free *)
+let pow_cancel_solve () =
+  let t = Compat.mk_client () in
+  let job = T.Client.new_job "a" in
+  job.waiters <- 1;
+  let p = T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1_000_000 in
+  let o = outcome p in
+  run_wait 0.5;
+  let busy = Lwt_mutex.is_locked t.pow_lock in
+  Lwt.cancel p;
+  run_wait 0.3;
+  let r = state o and free = (not (Lwt_mutex.is_locked t.pow_lock)) && Hashtbl.length t.pow_queue = 0 in
+  check "pow_cancel_solve" (busy && contains r "Canceled" && free) "solving: %b; cancelled: %s; solver free: %b" busy r free
+
 (* Turns: one solve at a time, each client's further requests behind its own *)
 let pow_turns () =
   let t = Compat.mk_client () in
@@ -2313,7 +2369,8 @@ let tests =
     (* proof of work for onion services (2026-12-17) *)
     ("pow_effort", 100., pow_effort); ("pow_budget", 1., pow_budget); ("pow_abandoned", 1., pow_abandoned);
     ("pow_turns", 1., pow_turns); ("pow_wait", 1., pow_wait); ("pow_off_slot", 100., pow_off_slot);
-    ("socks_gone", 1., socks_gone); ("pow_expired", 1., pow_expired); ("pow_rejoin", 1., pow_rejoin) ]
+    ("socks_gone", 1., socks_gone); ("pow_expired", 1., pow_expired); ("pow_rejoin", 1., pow_rejoin);
+    ("pow_cached_join", 1., pow_cached_join); ("pow_cancel_wait", 1., pow_cancel_wait); ("pow_cancel_solve", 1., pow_cancel_solve) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
