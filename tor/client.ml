@@ -70,7 +70,7 @@ let md_round_deadline = 600. (* one round of microdescriptor fetches *)
 let guard_down_after = 3 (* consecutive failed connections that make the guard unreachable *)
 let guard_retry = 600. (* an unpinned guard unreachable this long is replaced, until it answers again *)
 let max_guards = 3 (* guards used since boot at most, like C tor's three primary guards *)
-let build_deadline = 180. (* one circuit build, its retries included: a build slot is never held longer *)
+let build_deadline = 180. (* one circuit build, its retries included, waited for: no attempt begins later; the attempt under way at that time keeps its build slot until it ends (its steps' own deadlines, 60 s each) *)
 
 type t = {
   net : Io.net;
