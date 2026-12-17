@@ -309,12 +309,12 @@ diff -ruN a/src/tcp/keepalive.ml b/src/tcp/keepalive.ml
    match next ~configuration:t.configuration ~ns t.state with
    | `Wait ns, state ->
 +    let start = t.start in
-+    (* PATCH bound: one sleep per connection at a time ([refresh] starts
-+       none while it runs). [stop] cancels it, but a cancelled sleep stays
++    (* PATCH: one sleep per connection at a time ([refresh] starts none
++       while it runs). [stop] cancels it, but a cancelled sleep stays
 +       queued until it is due (Lwt_unix's queue, mirage-xen's), at most
-+       [after] (5 minutes) later: one per connection closed in that time,
-+       which Term's SYN rate bounds (20 a second and a burst of 100: about
-+       6,100, about 112 bytes each) *)
++       [after] (5 minutes) later: one per connection closed in that time.
++       bound: one per connection, and the closed ones' Term's SYN rate x 5
++       minutes (20 a second and a burst of 100: about 6,100, 112 B each) *)
      Mirage_sleep.ns ns >>= fun () ->
 -    t.state <- state;
 +    (* PATCH: a refresh while we slept (no new timer: see [refresh]) set
