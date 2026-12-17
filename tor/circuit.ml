@@ -31,7 +31,7 @@ type stream = {
   mutable package : int;
   mutable state : [ `Opening | `Open | `Eof of string | `Failed of string ];
   mutable reply : string option; (* CONNECTED / RESOLVED body *)
-  mutable queued : int; (* bytes in [data] *)
+  mutable queued : int; (* bytes in [data], each cell's overhead included (cell_overhead) *)
   mutable since : float; (* when its reader last took data, or data began to wait *)
   mutable on_done : (unit -> unit) option; (* run once, when the stream is closed or read to its end *)
   owner : string; (* the client it is for, "" if none was named: see [queued_by] *)
@@ -77,6 +77,11 @@ let alive t = t.dead = None && Channel.alive t.chan
 let max_queued = ref (8 lsl 20)
 let queued_total = ref 0
 
+(* What a cell held for a reader costs beside its payload: the string's
+   header and padding (about 16 bytes) and its queue cell (32): charged
+   with it, so that 500 cells of one byte count 24 KB, not 500 bytes *)
+let cell_overhead = 48
+
 (* A named client (Client.connect's owner, a qube) holds at most a
    [client_share]th of [max_queued] before it gives first: past the total,
    the streams of a client over its share are dropped before anyone else's.
@@ -92,20 +97,23 @@ let owner_add s n =
 let backlog : (int, stream) Hashtbl.t = Hashtbl.create 64 (* streams holding data, by uid *)
 let next_uid = ref 0
 
+(* bound: the stream window (500 cells) a stream, and all of them [max_queued] bytes with each cell's overhead: shed_to drops the longest-stalled reader's stream *)
 let queue_push s d now =
   if s.queued = 0 then (s.since <- now; Hashtbl.replace backlog s.uid s);
+  let n = String.length d + cell_overhead in
   Queue.push d s.data;
-  s.queued <- s.queued + String.length d;
-  owner_add s (String.length d);
-  queued_total := !queued_total + String.length d
+  s.queued <- s.queued + n;
+  owner_add s n;
+  queued_total := !queued_total + n
 
 let queue_take s now =
   match Queue.take_opt s.data with
   | None -> None
   | Some d ->
-      s.queued <- s.queued - String.length d;
-      owner_add s (- String.length d);
-      queued_total := !queued_total - String.length d;
+      let n = String.length d + cell_overhead in
+      s.queued <- s.queued - n;
+      owner_add s (- n);
+      queued_total := !queued_total - n;
       if s.queued = 0 then Hashtbl.remove backlog s.uid else s.since <- now;
       Some d
 
