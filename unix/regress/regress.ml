@@ -3827,6 +3827,38 @@ let newnym_drop_race () =
     "sessions while the 250 OK was held %d; epoch entry right after drop_client %b; after the write went on %b; the new attachment's key name %S (fresh %b)"
     held after_drop left id fresh
 
+(* ---------- the merged branches together (2026-12-17) ---------- *)
+
+(* What a client sends while its stream is being set up (watch_client,
+   from the proof-of-work branch) leaves the TCP stack's receive window,
+   which the client then fills again: it counts in the client stack's
+   budget (the memory branch's), and past the budget the connections of
+   the client holding the most are reset *)
+let watch_kept () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.on_begin <- (fun ~circ:_ ~n:_ -> `Silent);
+  let budget = 64 * 1024 in
+  let t = Raw.create ~stack_budget:budget ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let n = 8 and each = 12 * 1024 and chunk = 1024 in
+  for k = 0 to n - 1 do
+    let p = 46000 + k in
+    if not (Raw.handshake t ~sport:p) then failwith "handshake";
+    let ack = Int32.succ (Raw.isn t p) in
+    for i = 0 to (each / chunk) - 1 do
+      Raw.seg t ~sport:p ~seq:(Int32.add (Int32.succ Raw.c0) (Int32.of_int (i * chunk))) ~ack ~flags:(Raw.ack lor Raw.psh)
+        (String.make chunk 'x')
+    done
+  done;
+  Raw.settle 0.5;
+  let in_stack = Hashtbl.fold (fun _ (f : Term.flow_rec) acc -> acc + f.held ()) t.ctx.flows 0 in
+  let counted = Term.stack_held t.ctx and flows = t.ctx.n_flows in
+  Term.shed_stack t.ctx;
+  let after = Term.stack_held t.ctx in
+  check "watch_kept" (flows = n && counted >= n * each && t.ctx.stack_shed > 0 && after <= budget)
+    "%d connections waiting for their streams, %d KB sent on each: %d KB left in the TCP stack, %d KB counted for the budget (%d KB); after shed_stack %d reset, %d KB counted"
+    flows (each / 1024) (in_stack / 1024) (counted / 1024) (budget / 1024) t.ctx.stack_shed (after / 1024)
+
 (* ---------- driver ---------- *)
 
 (* ---------- memory: what grows, and its bounds (2026-12-17) ----------
@@ -4777,7 +4809,9 @@ let tests =
     ("newnym_keys", 5., newnym_keys); ("newnym_rate", 5., newnym_rate); ("newnym_drop", 5., newnym_drop);
     ("newnym_other", 1., newnym_other); ("newnym_spam", 20., newnym_spam);
     (* the control port's review (2026-12-17) *)
-    ("control_inflight", 5., control_inflight); ("control_shared", 1., control_shared); ("newnym_drop_race", 5., newnym_drop_race) ]
+    ("control_inflight", 5., control_inflight); ("control_shared", 1., control_shared); ("newnym_drop_race", 5., newnym_drop_race);
+    (* the merged branches together (2026-12-17) *)
+    ("watch_kept", 1., watch_kept) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

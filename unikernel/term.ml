@@ -504,6 +504,7 @@ type flow_rec = {
   cli : Ipaddr.V4.t;
   abort : unit -> unit;
   held : unit -> int; (* what its connection holds in the TCP stack, bytes *)
+  mutable kept : int; (* what was read from it and is kept here until its stream is open (watch_client), bytes *)
   since : float;
   mutable socks_pending : bool; (* still in the SOCKS handshake *)
 }
@@ -646,7 +647,7 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
   let fid = ctx.next_flow in
   ctx.next_flow <- ctx.next_flow + 1;
   let r =
-    { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); held = (fun () -> TT.held flow); since = ctx.mono ();
+    { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); held = (fun () -> TT.held flow); kept = 0; since = ctx.mono ();
       socks_pending = socks }
   in
   Hashtbl.replace ctx.flows fid r;
@@ -664,17 +665,22 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
    first, the one holding the most first, until they are under seven
    eighths of it (a reset each, as C tor's OOM handler closes the
    connections with the oldest data). A client that reads keeps almost
-   nothing there; one that stopped reading keeps its window. Looked at
-   every 256 KB handed to the stack (Tor's rate bounds how fast it grows)
-   and every second (unikernel.ml). *)
-let stack_held ctx = Hashtbl.fold (fun _ r n -> n + r.held ()) ctx.flows 0
+   nothing there; one that stopped reading keeps its window. What
+   watch_client has read from a connection whose stream is not open yet
+   (up to [watch_cap] and a read) counts as the connection's too: it came
+   out of the stack's receive window, which the client then fills again.
+   Looked at every 256 KB handed to the stack or kept (Tor's rate bounds
+   how fast it grows) and every second (unikernel.ml). *)
+let holds r = r.held () + r.kept
+
+let stack_held ctx = Hashtbl.fold (fun _ r n -> n + holds r) ctx.flows 0
 
 let shed_stack ctx =
   ctx.stack_written <- 0;
   let total = stack_held ctx in
   if total > ctx.stack_budget then begin
     let per = Hashtbl.create 7 in
-    let held = Hashtbl.fold (fun _ r acc -> (r, r.held ()) :: acc) ctx.flows [] in
+    let held = Hashtbl.fold (fun _ r acc -> (r, holds r) :: acc) ctx.flows [] in
     List.iter (fun (r, h) -> Hashtbl.replace per r.cli (h + Option.value ~default:0 (Hashtbl.find_opt per r.cli))) held;
     let target = ctx.stack_budget / 8 * 7 in
     let rec go total held =
@@ -706,6 +712,15 @@ let shed_stack ctx =
 let wrote ctx n =
   ctx.stack_written <- ctx.stack_written + n;
   if ctx.stack_written >= 256 * 1024 then shed_stack ctx
+
+(* [n] bytes more (or, negative, fewer) kept for the flow [fid] (see
+   [holds]); nothing once it is untracked *)
+let charge_kept ctx fid n =
+  match Hashtbl.find_opt ctx.flows fid with
+  | Some r ->
+      r.kept <- r.kept + n;
+      if n > 0 then wrote ctx n
+  | None -> ()
 
 (* A client is a qube attached here, by its address, and by which
    attachment it is: a qube that comes later with the same address (Qubes
@@ -898,15 +913,20 @@ let watch_cap = 16384
    does the connection going. Data is kept, in order, for splice. Returns
    the reader splice takes over (the data kept, then the flow) and the
    "gone" signal for Tor.Client.connect, which stops an onion connection's
-   wait (and its proof of work). *)
-let watch_client flow =
+   wait (and its proof of work). What is kept is [charge]d to the flow
+   (charge_kept) while it is kept, so the client stack's budget sees it.
+   bounds: one reader thread per connection being set up, ending at
+   [watch_cap] or the client's end of file; one wait (eof) per connection. *)
+let watch_client ?(charge = ignore) flow =
   let kept = Queue.create () and size = ref 0 and handed = ref false and ended = ref None in
   let eof, eof_u = Lwt.wait () in
   let rec loop () =
     let* r = TT.read flow in
     match r with
     | Ok (`Data b) ->
+        (* bound: watch_cap bytes and one read (at most the rx_window); charged to the flow until splice takes it *)
         Queue.push b kept;
+        charge (Cstruct.length b);
         size := !size + Cstruct.length b;
         if !size < watch_cap && not !handed then loop () else Lwt.return_unit
     | Ok `Eof | Error _ ->
@@ -920,13 +940,13 @@ let watch_client flow =
   let rec next () =
     handed := true;
     match Queue.take_opt kept with
-    | Some b -> Lwt.return (Ok (`Data b))
+    | Some b -> charge (- Cstruct.length b); Lwt.return (Ok (`Data b))
     | None when Lwt.is_sleeping reader -> let* () = reader in next ()
     | None -> ( match !ended with Some r -> Lwt.return r | None -> TT.read flow)
   in
   (next, Lwt.choose [ TT.gone flow; eof ])
 
-let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener Socks.port)) ctx flow ~cli_ip =
+let socks_flow ?(on_handshake = ignore) ?charge ?(listener = Option.get (Socks.listener Socks.port)) ctx flow ~cli_ip =
   let read () =
     let* r = TT.read flow in
     match r with Ok (`Data b) -> Lwt.return_some b | _ -> Lwt.return_none
@@ -989,7 +1009,7 @@ let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener 
       | Error why, _ -> refuse host port why
       | Ok _, (Lwt.Sleep | Lwt.Fail _) -> refuse host port "Tor is not ready yet"
       | Ok host, Lwt.Return tor -> (
-          let next, gone = watch_client flow in
+          let next, gone = watch_client ?charge flow in
           let* r =
             Lwt.catch
               (fun () ->
@@ -1234,7 +1254,7 @@ let on_flow ctx flow =
     | Some listener ->
         let fid = ctx.next_flow in
         tracked ~socks:true ctx ~cli_ip flow (fun () ->
-            socks_flow ctx flow ~cli_ip ~listener ~on_handshake:(fun () ->
+            socks_flow ctx flow ~cli_ip ~listener ~charge:(charge_kept ctx fid) ~on_handshake:(fun () ->
                 match Hashtbl.find_opt ctx.flows fid with Some r -> r.socks_pending <- false | None -> ()))
     | None -> (
     match Lwt.state ctx.tor with
@@ -1243,6 +1263,7 @@ let on_flow ctx flow =
         TT.abort flow;
         Lwt.return_unit
     | Lwt.Return tor ->
+        let fid = ctx.next_flow in
         tracked ctx ~cli_ip flow (fun () ->
             let host =
               if Ipaddr.V4.Prefix.mem dst_ip Automap.prefix then
@@ -1261,7 +1282,7 @@ let on_flow ctx flow =
                 (* torrc parity: TransPort ... IsolateClientAddr IsolateDestPort *)
                 let client = client_id ctx cli_ip in
                 let isolation = Printf.sprintf "%s/%d" (isolation_id ctx cli_ip) dst_port in
-                let next, gone = watch_client flow in
+                let next, gone = watch_client ~charge:(charge_kept ctx fid) flow in
                 let* r =
                   Lwt.catch
                     (fun () -> Lwt.map Result.ok (Tor.Client.connect tor ~owner:client ~isolation ~gone ~host ~port:dst_port ()))
