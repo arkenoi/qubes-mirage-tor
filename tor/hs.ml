@@ -243,87 +243,494 @@ let responsible ~(relays : (Netdoc.relay * string) list) ~srv ~(tp : period) ~bl
     done;
   List.rev !chosen
 
-(* ---- Descriptors (rend-spec-v3 2.4, 2.5) ---- *)
 
-let max_descriptor = 64 * 1024 (* HSDirs keep up to 50 KB *)
+(* ---- Descriptors (rend-spec-v3 2.4, 2.5), decoded as C tor decodes them ----
 
-(* A document as items: keyword, arguments, and the object that follows it
-   (type, bytes), if any. *)
-type item = { kw : string; args : string list; obj : (string * string) option }
-
-let items text =
-  let rec go acc n = function
-    | [] -> List.rev acc
-    | l :: rest ->
-        if n > 4000 then failwith "too many lines";
-        let l = if String.ends_with ~suffix:"\r" l then String.sub l 0 (String.length l - 1) else l in
-        (match List.filter (( <> ) "") (String.split_on_char ' ' l) with
-        | [] -> go acc (n + 1) rest
-        | kw :: args -> (
-            match rest with
-            | b :: _ when Wire.starts_with ~prefix:"-----BEGIN " b ->
-                let typ =
-                  let t = String.sub b 11 (String.length b - 11) in
-                  match String.index_opt t '-' with Some i -> String.sub t 0 i | None -> t
-                in
-                let body, rest = Netdoc.pem_body rest in
-                go ({ kw; args; obj = Some (typ, body) } :: acc) (n + 1) rest
-            | _ -> go ({ kw; args; obj = None } :: acc) (n + 1) rest))
-  in
-  go [] 0 (String.split_on_char '\n' text)
+   A client accepts exactly what C tor's client accepts, with the same unit
+   of failure: services and HSDirs run C tor, and a descriptor C clients
+   accept must work here too. The references are C tor's
+   src/feature/hs/hs_descriptor.c (the token tables, desc_decode_*_v3,
+   decode_introduction_point), src/feature/dirparse/parsecommon.c (the
+   tokenizer), src/lib/encoding/binascii.c (base64), parse_int.c, torcert.c
+   and hs_common.c (what a client needs to use an introduction point).
+   Failures are of three kinds, as in C: the whole descriptor (an Error:
+   the client tries the next HSDir), client authorization needed (the
+   Error [need_client_auth]: C stores the descriptor and tries no other
+   HSDir), or one introduction point skipped. *)
 
 let ( let* ) = Result.bind
 
-let one its kw =
-  match List.filter (fun i -> i.kw = kw) its with
-  | [ i ] -> Ok i
-  | [] -> Error ("no " ^ kw)
-  | _ -> Error (kw ^ " more than once")
+(* HS_DESC_MAX_LEN, the default of HSV3MaxDescriptorSize *)
+let max_descriptor_default = 50000
 
-type outer = { signing_key : string; revision : string (* INT_8 *); superencrypted : string }
+(* The consensus parameters the decoder reads, as C tor reads them
+   (hs_cache_get_max_descriptor_size, congestion_control_common.c,
+   onion.c should_include_ed25519_id_extend_cells) *)
+let max_descriptor c = param c "HSV3MaxDescriptorSize" ~default:max_descriptor_default ~min:1 ~max:0x7fff_ffff
+let sendme_inc c = param c "cc_sendme_inc" ~default:31 ~min:1 ~max:254
+let extend_by_ed25519 c = param c "ExtendByEd25519ID" ~default:0 ~min:0 ~max:1 = 1
 
-let revision_int8 s =
-  if s = "" || String.length s > 20 || not (String.for_all (fun c -> c >= '0' && c <= '9') s) then
-    failwith "bad revision-counter";
+(* base64_decode (binascii.c) of s[off, off + len) into at most [destlen]
+   bytes: tab, LF, VT, CR and space are skipped, the first '=' ends the
+   data, any other byte outside the alphabet fails, one leftover sextet
+   fails, leftover bits are not checked, and the output may not exceed
+   [destlen] (checked as C checks it, per group). *)
+let c_b64 ?(destlen = max_int) s off len =
+  let out = Buffer.create ((len * 3 / 4) + 3) in
+  let n = ref 0 and idx = ref 0 and i = ref off and stop = ref false and bad = ref false in
+  let room k = destlen >= k && Buffer.length out <= destlen - k in
+  while (not !stop) && (not !bad) && !i < off + len do
+    let c = String.unsafe_get s !i in
+    incr i;
+    let v =
+      match c with
+      | 'A' .. 'Z' -> Char.code c - 65
+      | 'a' .. 'z' -> Char.code c - 71
+      | '0' .. '9' -> Char.code c + 4
+      | '+' -> 62
+      | '/' -> 63
+      | '=' -> 65
+      | '\t' | '\n' | '\011' | '\r' | ' ' -> 64
+      | _ -> 255
+    in
+    if v = 255 then bad := true
+    else if v = 65 then stop := true
+    else if v < 64 then begin
+      n := (!n lsl 6) lor v;
+      incr idx;
+      if !idx = 4 then
+        if not (room 3) then bad := true
+        else begin
+          Buffer.add_char out (Char.chr ((!n lsr 16) land 255));
+          Buffer.add_char out (Char.chr ((!n lsr 8) land 255));
+          Buffer.add_char out (Char.chr (!n land 255));
+          idx := 0;
+          n := 0
+        end
+    end
+  done;
+  if !bad then None
+  else
+    match !idx with
+    | 1 -> None
+    | 2 -> if room 1 then (Buffer.add_char out (Char.chr ((!n lsr 4) land 255)); Some (Buffer.contents out)) else None
+    | 3 ->
+        if room 2 then begin
+          Buffer.add_char out (Char.chr ((!n lsr 10) land 255));
+          Buffer.add_char out (Char.chr ((!n lsr 2) land 255));
+          Some (Buffer.contents out)
+        end
+        else None
+    | _ -> Some (Buffer.contents out)
+
+let c_b64_string ?destlen s = c_b64 ?destlen s 0 (String.length s)
+
+(* strtoull(s, &end, 10) as glibc: leading isspace, an optional sign, at
+   least one digit; '-' negates modulo 2^64; overflow is ERANGE. Returns
+   the value (unsigned, in an int64) and the index after the digits. *)
+let strtou64 s =
+  let n = String.length s in
+  let i = ref 0 in
+  while !i < n && match s.[!i] with ' ' | '\t' | '\n' | '\011' | '\012' | '\r' -> true | _ -> false do incr i done;
+  let neg = !i < n && s.[!i] = '-' in
+  if !i < n && (s.[!i] = '+' || s.[!i] = '-') then incr i;
+  let start = !i and v = ref 0L and over = ref false in
+  while !i < n && s.[!i] >= '0' && s.[!i] <= '9' do
+    let d = Int64.of_int (Char.code s.[!i] - 48) in
+    if not !over then
+      if Int64.unsigned_compare !v (Int64.unsigned_div (Int64.sub (-1L) d) 10L) > 0 then over := true
+      else v := Int64.add (Int64.mul !v 10L) d;
+    incr i
+  done;
+  if !i = start || !over then None else Some ((if neg then Int64.neg !v else !v), !i)
+
+(* tor_parse_ulong / tor_parse_uint64 (parse_int.c), base 10: the whole
+   string, or with [~space] (C's [next] then checked with tor_strisspace)
+   only whitespace after the digits; then [min] <= v <= [max], unsigned *)
+let parse_u64 ?(space = false) s ~min ~max =
+  match strtou64 s with
+  | None -> None
+  | Some (v, e) ->
+      let rest_ok =
+        if space then
+          String.for_all (function ' ' | '\t' | '\n' | '\011' | '\012' | '\r' -> true | _ -> false)
+            (String.sub s e (String.length s - e))
+        else e = String.length s
+      in
+      if rest_ok && Int64.unsigned_compare v min >= 0 && Int64.unsigned_compare v max <= 0 then Some v else None
+
+(* tor_parse_ulong into an int, for bounds within an int *)
+let parse_int s ~min ~max = Option.map Int64.to_int (parse_u64 s ~min:(Int64.of_int min) ~max:(Int64.of_int max))
+
+(* the first [needle] in s[i, stop), as tor_memstr *)
+let find_sub s i stop needle =
+  let m = String.length needle in
+  let rec at k j = j = m || (String.unsafe_get s (k + j) = String.unsafe_get needle j && at k (j + 1)) in
+  let rec go k = if k + m > stop then None else if at k 0 then Some k else go (k + 1) in
+  if m = 0 then Some i else go i
+
+(* C's tokenizer (parsecommon.c tokenize_string, get_next_token) with its
+   token tables (parsecommon.h) *)
+module Tok = struct
+  type objr = No_obj | Need_obj | Need_key_1024 | Obj_ok
+
+  type rule = {
+    name : string;
+    min_args : int;
+    max_args : int;
+    concat : bool;
+    objr : objr;
+    min_cnt : int;
+    max_cnt : int;
+    at_start : bool;
+    at_end : bool;
+  }
+
+  let rule ?(concat = false) ?(at_start = false) ?(at_end = false) name (min_args, max_args) objr (min_cnt, max_cnt) =
+    { name; min_args; max_args; concat; objr; min_cnt; max_cnt; at_start; at_end }
+
+  (* ARGS, NO_ARGS, GE(n), EQ(n), CONCAT_ARGS; T1, T1N, T01, T0N *)
+  let args = (0, max_int)
+  let no_args = (0, 0)
+  let ge n = (n, max_int)
+  let eq n = (n, n)
+  let concat_args = (1, 1)
+  let t1 = (1, 1)
+  let t1n = (1, max_int)
+  let t01 = (0, 1)
+  let t0n = (0, max_int)
+
+  (* an RSA PUBLIC KEY object: the magnitudes of n and e, big-endian *)
+  type rsa = { n : string; e : string }
+  type kind = Kw of string | Unknown | Annotation
+  type token = { kind : kind; args : string array; obj : (string * string) option; key : rsa option }
+
+  exception Err of string
+
+  let err m = raise (Err m)
+
+  (* crypto_pk_asn1_decode (d2i_RSAPublicKey) leniently: the prefix
+     SEQUENCE { INTEGER n, INTEGER e }, any length form (indefinite for
+     the SEQUENCE), the INTEGERs' contents unsigned, anything after them
+     ignored. What OpenSSL and NSS builds accept differs at the edges;
+     this accepts at least all of it, so as not to refuse what a C client
+     takes. *)
+  let rsa_of_der b =
+    let len = String.length b in
+    let byte o = if o < len then Char.code b.[o] else raise Exit in
+    let length o =
+      let c = byte o in
+      if c < 0x80 then (Some c, o + 1)
+      else if c = 0x80 then (None, o + 1)
+      else
+        let k = c land 0x7f in
+        let v = ref 0 in
+        for j = 1 to k do
+          if !v > max_int lsr 9 then raise Exit;
+          v := (!v lsl 8) lor byte (o + j)
+        done;
+        (Some !v, o + 1 + k)
+    in
+    let strip s =
+      let i = ref 0 in
+      while !i < String.length s && s.[!i] = '\000' do incr i done;
+      String.sub s !i (String.length s - !i)
+    in
+    let integer o =
+      if byte o <> 0x02 then raise Exit;
+      match length (o + 1) with
+      | Some l, o' when l <= len - o' -> (strip (String.sub b o' l), o' + l)
+      | _ -> raise Exit
+    in
+    try
+      if byte 0 <> 0x30 then None
+      else
+        let _, o = length 1 in
+        let n, o = integer o in
+        let e, _ = integer o in
+        Some { n; e }
+    with Exit -> None
+
+  let bits s = if s = "" then 0 else ((String.length s - 1) * 8) + (Z.numbits (Z.of_int (Char.code s.[0])))
+
+  (* eat_whitespace_eos: space, tab, LF, CR, and '#' to the end of line *)
+  let eat_ws s i eos =
+    let rec go i =
+      if i >= eos then i
+      else
+        match String.unsafe_get s i with
+        | ' ' | '\t' | '\n' | '\r' -> go (i + 1)
+        | '#' ->
+            let rec skip i = if i < eos && String.unsafe_get s i <> '\000' && String.unsafe_get s i <> '\n' then skip (i + 1) else i in
+            go (skip (i + 1))
+        | _ -> i
+    in
+    go i
+
+  (* eat_whitespace_eos_no_nl *)
+  let eat_sp s i eos =
+    let rec go i = if i < eos && match String.unsafe_get s i with ' ' | '\t' | '\r' -> true | _ -> false then go (i + 1) else i in
+    go i
+
+  (* find_whitespace_eos *)
+  let find_ws s i eos =
+    let rec go i =
+      if i < eos && match String.unsafe_get s i with '\000' | '#' | ' ' | '\r' | '\n' | '\t' -> false | _ -> true then go (i + 1)
+      else i
+    in
+    go i
+
+  let index_nl s i eos = match String.index_from_opt s i '\n' with Some j when j < eos -> Some j | _ -> None
+  let at s i p = i >= 0 && i + String.length p <= String.length s && find_sub s i (i + String.length p) p = Some i
+
+  (* get_token_arguments over s[i, eol): split at space, tab, CR and '#';
+     after each split, whitespace and a '#' comment are eaten; at most 512 *)
+  let arguments s i eol =
+    let acc = ref [] and n = ref 0 and cp = ref i in
+    while !cp < eol do
+      if !n = 512 then err "Far too many arguments";
+      let j = find_ws s !cp eol in
+      acc := String.sub s !cp (j - !cp) :: !acc;
+      incr n;
+      cp := if j >= eol then eol else eat_ws s (j + 1) eol
+    done;
+    Array.of_list (List.rev !acc)
+
+  let max_line = 128 * 1024
+  let max_object = 128 * 1024
+
+  (* get_next_token: the token at [pos] and where it ends *)
+  let next_token table s pos eos =
+    let p = eat_ws s pos eos in
+    let eol = match index_nl s p eos with Some e -> e | None -> eos in
+    if eol - p > max_line then err "Line far too long";
+    let nx = find_ws s p eol in
+    let p, nx =
+      if nx - p = 3 && at s p "opt" then
+        let p = eat_sp s nx eol in
+        (p, find_ws s p eol)
+      else if p = eos then err "Unexpected EOF"
+      else (p, nx)
+    in
+    let kw = String.sub s p (nx - p) in
+    let kind, args, objr =
+      match List.find_opt (fun r -> r.name = kw) table with
+      | Some r ->
+          let a = eat_sp s nx eol in
+          let args = if r.concat then [| String.sub s a (eol - a) |] else arguments s a eol in
+          let na = Array.length args in
+          if na < r.min_args then err ("Too few arguments to " ^ kw);
+          if na > r.max_args then err ("Too many arguments to " ^ kw);
+          (Kw kw, args, r.objr)
+      | None -> ((if p < eol && s.[p] = '@' then Annotation else Unknown), [||], Obj_ok)
+    in
+    (* an object: "-----BEGIN TYPE-----" after any whitespace and comments *)
+    let q = eat_ws s eol eos in
+    let obj, key, after =
+      match index_nl s q eos with
+      | Some e when e - q >= 11 && at s q "-----BEGIN " ->
+          if e - q <= 16 || String.contains (String.sub s (q + 11) (e - q - 16)) '\000' || not (at s (e - 5) "-----") || e - q > max_object
+          then err "Malformed object: bad begin line";
+          let otype = String.sub s (q + 11) (e - q - 16) in
+          let d = e + 1 in
+          let en = match find_sub s d eos "-----END " with Some x -> x | None -> err "Malformed object: missing object end line" in
+          let e2 = match index_nl s en eos with Some x -> x | None -> eos in
+          let tl = String.length otype in
+          if e2 - en <> 9 + tl + 5 || not (at s (en + 9) otype) || not (at s (e2 - 5) "-----") then
+            err ("Malformed object: mismatched end tag " ^ otype);
+          if en - d > max_object then err "Couldn't parse object: missing footer or object much too big.";
+          let body = match c_b64 s d (en - d) with Some b -> b | None -> err "Malformed object: bad base64-encoded data" in
+          let key =
+            if otype <> "RSA PUBLIC KEY" then None
+            else begin
+              if objr <> Need_key_1024 && objr <> Obj_ok then err "Unexpected public key.";
+              match rsa_of_der body with Some k -> Some k | None -> err "Couldn't parse public key."
+            end
+          in
+          (Some (otype, body), key, e2)
+      | _ -> (None, None, q)
+    in
+    (match objr with
+    | No_obj -> if obj <> None then err ("Unexpected object for " ^ kw)
+    | Need_obj -> if obj = None then err ("Missing object for " ^ kw)
+    | Need_key_1024 -> (
+        match key with
+        | None -> err ("Missing public key for " ^ kw)
+        | Some k -> if bits k.n <> 1024 then err ("Wrong size on key for " ^ kw))
+    | Obj_ok -> ());
+    ({ kind; args; obj; key }, after)
+
+  let is name t = match t.kind with Kw k -> k = name | _ -> false
+
+  (* tokenize_string over s[start, stop): the tokens, then (flags 0) no
+     annotations, and each rule's count and position *)
+  let tokens table s start stop =
+    let toks = ref [] and pos = ref start in
+    while !pos < stop do
+      let t, after = next_token table s !pos stop in
+      toks := t :: !toks;
+      pos := eat_ws s after stop
+    done;
+    List.rev !toks
+
+  let check table toks =
+    let rev = List.rev toks in
+    if List.exists (fun t -> t.kind = Annotation) toks then err "no annotations allowed";
+    List.iter
+      (fun r ->
+        let c = List.fold_left (fun n t -> if is r.name t then n + 1 else n) 0 toks in
+        if c < r.min_cnt then err ("missing " ^ r.name);
+        if c > r.max_cnt then err ("too many " ^ r.name);
+        if r.at_start then (match toks with t :: _ when is r.name t -> () | _ -> err ("first item is not " ^ r.name));
+        if r.at_end then match rev with t :: _ when is r.name t -> () | _ -> err ("last item is not " ^ r.name))
+      table;
+    toks
+
+  let tokenize table s start stop = check table (tokens table s start stop)
+
+  let find toks name = List.find (is name) toks
+  let find_opt toks name = List.find_opt (is name) toks
+  let find_all toks name = List.filter (is name) toks
+end
+
+let outer_table =
+  Tok.
+    [ rule ~at_start:true "hs-descriptor" (eq 1) No_obj t1;
+      rule "descriptor-lifetime" (eq 1) No_obj t1;
+      rule "descriptor-signing-key-cert" no_args Need_obj t1;
+      rule "revision-counter" (eq 1) No_obj t1;
+      rule "superencrypted" no_args Need_obj t1;
+      rule ~at_end:true "signature" (eq 1) No_obj t1 ]
+
+let superencrypted_table =
+  Tok.
+    [ rule ~at_start:true "desc-auth-type" (ge 1) No_obj t1;
+      rule "desc-auth-ephemeral-key" (ge 1) No_obj t1;
+      rule "auth-client" (ge 3) No_obj t1n;
+      rule "encrypted" no_args Need_obj t1 ]
+
+let encrypted_table =
+  Tok.
+    [ rule ~at_start:true ~concat:true "create2-formats" concat_args No_obj t1;
+      rule "intro-auth-required" (ge 1) No_obj t01;
+      rule "single-onion-service" args No_obj t01;
+      rule "flow-control" (ge 2) No_obj t01;
+      rule "pow-params" (ge 1) No_obj t0n ]
+
+let intro_point_table =
+  Tok.
+    [ rule ~at_start:true "introduction-point" (eq 1) No_obj t1;
+      rule "onion-key" (ge 2) Obj_ok t1n;
+      rule "auth-key" no_args Need_obj t1;
+      rule "enc-key" (ge 2) Obj_ok t1;
+      rule "enc-key-cert" args Need_obj t1;
+      rule "legacy-key" args Need_key_1024 t01;
+      rule "legacy-key-cert" args Need_obj t01 ]
+
+(* The body as C tor sees it: a C string, up to its first NUL *)
+let c_string s = match String.index_opt s '\000' with Some i -> String.sub s 0 i | None -> s
+
+(* approx_time(): whole seconds *)
+let seconds now = int_of_float (Float.floor now)
+
+(* curve25519_public_from_base64: 43 characters, or 44 (decoded into a
+   45-byte buffer), for exactly 32 bytes *)
+let curve25519_of_b64 k =
+  let n = String.length k in
+  let v = if n = 43 then c_b64 ~destlen:32 k 0 43 else if n = 44 then c_b64 ~destlen:45 k 0 44 else None in
+  match v with Some v when String.length v = 32 -> Some v | _ -> None
+
+(* encrypted_data_length_is_valid: SALT(16) | at least one byte | MAC(32) *)
+let encrypted_length_ok n = n > 16 + 32
+
+type outer = {
+  signing_key : string; (* the descriptor signing key: the cert's certified key *)
+  revision : string; (* INT_8 *)
+  superencrypted : string;
+  blinded_included : string; (* the cert's signing key, the layers' secret data *)
+  signing_cert : Certs.ed_cert;
+}
+
+let revision_int8 v =
   let b = Bytes.create 8 in
-  Bytes.set_int64_be b 0 (Int64.of_string ("0u" ^ s));
+  Bytes.set_int64_be b 0 v;
   Bytes.unsafe_to_string b
 
-(* The outer document: its signing key certified by [blinded], its
-   signature good, before anything inside is looked at. *)
-let parse_outer ~now ~blinded text =
-  try
-    let its = items text in
-    let* () = match its with { kw = "hs-descriptor"; args = [ "3" ]; _ } :: _ -> Ok () | _ -> Error "not a v3 descriptor" in
-    let* cert_i = one its "descriptor-signing-key-cert" in
-    let* rc = one its "revision-counter" in
-    let* se = one its "superencrypted" in
-    let* sg = one its "signature" in
-    let* cert = match cert_i.obj with Some ("ED25519 CERT", b) -> Ok (Certs.parse_ed b) | _ -> Error "no signing key cert" in
+(* desc_sig_is_valid's decoding: exactly 86 characters, C base64, 64 bytes *)
+let signature_of_b64 s = if String.length s <> 86 then None else match c_b64 ~destlen:128 s 0 86 with Some v when String.length v = 64 -> Some v | _ -> None
+
+let sig_prefix = "Tor onion service descriptor sig v3"
+
+(* hs_desc_decode_plaintext and desc_decode_plaintext_v3: the size cap,
+   the tokens, the version, the lifetime, the signing-key cert (type 8,
+   good under its own included key at [now]), the revision counter, the
+   superencrypted blob, and the signature over everything up to the first
+   "\nsignature " (its newline included). The binding to the computed
+   blinded key comes after the whole decode (check_blinded). *)
+let decode_outer ~now ~max_size text =
+  let text = c_string text in
+  let n = String.length text in
+  if n >= max_size then Error (Printf.sprintf "descriptor of %d bytes, the limit is %d" n (max_size - 1))
+  else
+    let toks = Tok.tokenize outer_table text 0 n in
+    let arg name = (Tok.find toks name).args.(0) in
     let* () =
-      if cert.cert_type <> 8 then Error "signing key cert of the wrong type"
-      else if cert.signed_with <> Some blinded then Error "signing key not certified by the blinded key"
-      else Certs.check_ed ~now ~key:blinded cert
+      match parse_u64 (arg "hs-descriptor") ~min:0L ~max:0xFFFF_FFFFL with
+      | Some 3L -> Ok ()
+      | _ -> Error "not a v3 descriptor"
     in
-    let signing_key = cert.certified in
-    let* sig_end = match Netdoc.find_after text ~from:0 "\nsignature " with Some i -> Ok i | None -> Error "no signature" in
-    (* everything up to and including the newline before "signature" *)
-    let signed = String.sub text 0 (sig_end - String.length "signature ") in
-    let* sig_ = match sg.args with [ s ] -> Ok (b64 s) | _ -> Error "bad signature line" in
     let* () =
-      if Crypto.Ed25519.verify ~key:signing_key ~msg:("Tor onion service descriptor sig v3" ^ signed) sig_ then Ok ()
+      match parse_u64 (arg "descriptor-lifetime") ~min:0L ~max:0xFFFF_FFFFL with
+      | Some v when (Int64.to_int v * 60) land 0xFFFF_FFFF <= 43200 -> Ok ()
+      | _ -> Error "bad descriptor-lifetime"
+    in
+    let* cert =
+      match (Tok.find toks "descriptor-signing-key-cert").obj with
+      | Some ("ED25519 CERT", b) -> Option.to_result ~none:"unparseable signing key cert" (Certs.parse_ed_opt b)
+      | _ -> Error "signing key cert: wrong object"
+    in
+    let* () = Certs.is_valid ~now:(seconds now) ~typ:8 cert in
+    let blinded_included = Option.get cert.signed_with in
+    let* revision =
+      match parse_u64 (arg "revision-counter") ~min:0L ~max:(-1L) with
+      | Some v -> Ok (revision_int8 v)
+      | None -> Error "bad revision-counter"
+    in
+    let* superencrypted =
+      match (Tok.find toks "superencrypted").obj with
+      | Some ("MESSAGE", b) when encrypted_length_ok (String.length b) -> Ok b
+      | _ -> Error "no superencrypted blob"
+    in
+    let* sig_ = Option.to_result ~none:"bad signature" (signature_of_b64 (arg "signature")) in
+    let* sig_start = match find_sub text 0 n "\nsignature " with Some i -> Ok (i + 1) | None -> Error "Malformed signature line" in
+    let* () =
+      if Crypto.Ed25519.verify_donna ~key:cert.certified ~msg:(sig_prefix ^ String.sub text 0 sig_start) sig_ then Ok ()
       else Error "bad descriptor signature"
     in
-    let* revision = match rc.args with [ r ] -> Ok (revision_int8 r) | _ -> Error "bad revision-counter" in
-    let* superencrypted = match se.obj with Some ("MESSAGE", b) -> Ok b | _ -> Error "no superencrypted blob" in
-    Ok { signing_key; revision; superencrypted }
-  with Failure m | Invalid_argument m -> Error m
+    Ok { signing_key = cert.certified; revision; superencrypted; blinded_included; signing_cert = cert }
+
+(* hs_client_decode_descriptor: the signing-key cert must also verify under
+   the blinded key computed from the address, not expired at [now] *)
+let check_blinded ~now ~blinded o =
+  match Certs.checksig ~now:(Some (seconds now)) ~key:blinded o.signing_cert with
+  | Ok () -> Ok ()
+  | Error _ -> Error "signing key not certified by the blinded key"
+
+let guard f = try f () with Tok.Err m -> Error m | Failure m | Invalid_argument m -> Error m | e -> Error (Printexc.to_string e)
+
+(* The outer document alone, for the tests: decoded, then bound to
+   [blinded] *)
+let parse_outer ?(max_size = max_descriptor_default) ~now ~blinded text =
+  guard (fun () ->
+      let* o = decode_outer ~now ~max_size text in
+      let* () = check_blinded ~now ~blinded o in
+      Ok o)
 
 (* One encryption layer (2.5.3): SALT | ENCRYPTED | MAC, the MAC checked
-   before anything is decrypted. *)
+   before anything is decrypted (decrypt_desc_layer) *)
 let decrypt_layer ~secret_data ~subcred ~revision ~constant blob =
   let n = String.length blob in
-  if n < 16 + 32 then Error "encrypted layer too short"
+  if not (encrypted_length_ok n) then Error "encrypted layer too short"
   else
     let salt = String.sub blob 0 16 and enc = String.sub blob 16 (n - 48) and tag = String.sub blob (n - 32) 32 in
     let keys = kdf (secret_data ^ subcred ^ revision ^ salt ^ constant) (32 + 16 + 32) in
@@ -334,10 +741,31 @@ let decrypt_layer ~secret_data ~subcred ~revision ~constant blob =
       let key = C.of_secret (String.sub keys 0 32) in
       Ok (C.decrypt ~key ~ctr:(C.ctr_of_octets (String.sub keys 32 16)) enc)
 
-let strip_nul s =
-  let n = ref (String.length s) in
-  while !n > 0 && s.[!n - 1] = '\000' do decr n done;
-  String.sub s 0 !n
+(* The decrypted plaintext ends at its first NUL; an empty one is a
+   failure (decrypt_desc_layer) *)
+let layer_text p = match c_string p with "" -> None | t -> Some t
+
+(* desc_decode_superencrypted_v3, after decryption: the encrypted blob *)
+let decode_middle text =
+  let toks = Tok.tokenize superencrypted_table text 0 (String.length text) in
+  let* () = if (Tok.find toks "desc-auth-type").args.(0) = "x25519" then Ok () else Error "unknown desc-auth-type" in
+  let* _ =
+    Option.to_result ~none:"bad desc-auth-ephemeral-key" (curve25519_of_b64 (Tok.find toks "desc-auth-ephemeral-key").args.(0))
+  in
+  let sized n a = match c_b64_string ~destlen:n a with Some v -> String.length v = n | None -> false in
+  let* () =
+    if
+      List.for_all
+        (fun (t : Tok.token) -> sized 8 t.args.(0) && sized 16 t.args.(1) && sized 16 t.args.(2))
+        (Tok.find_all toks "auth-client")
+    then Ok ()
+    else Error "bad auth-client"
+  in
+  match (Tok.find toks "encrypted").obj with
+  | Some ("MESSAGE", b) when encrypted_length_ok (String.length b) -> Ok b
+  | _ -> Error "first layer: no encrypted blob"
+
+(* ---- the inner layer: introduction points ---- *)
 
 type intro_point = {
   lspecs : string; (* the link specifiers as published: NSPEC, then each *)
@@ -351,117 +779,295 @@ type intro_point = {
 }
 
 type descriptor = {
-  intro_points : intro_point list;
+  intro_points : intro_point list; (* those a client can use, in order *)
   single_onion : bool;
-  pow : bool; (* proof-of-work parameters published: the service may want PoW when busy *)
+  pow : bool; (* v1 proof-of-work parameters published: the service may want PoW when busy *)
   revision : int64; (* revision-counter, unsigned *)
 }
 
-(* Link specifiers (tor-spec 5.1.2): an IPv4 address and an RSA identity
-   are required (rend-spec-v3 0.4); unknown types are kept as they are. *)
+(* An introduction point as decode_introduction_point keeps it *)
+type decoded_ip = {
+  d_raw : string; (* the link specifiers' bytes *)
+  d_lspecs : (int * string) list; (* type, body *)
+  d_onion_key : string;
+  d_auth_key : string;
+  d_enc_key : string;
+}
+
+(* link_specifier_list_parse (trunnel), which must take every byte: NSPEC,
+   then per specifier type, length, body; the known types need their exact
+   length (IPv4 6, IPv6 18, legacy ID 20, ed25519 32) *)
 let parse_lspecs raw =
   let n = Wire.u8 raw 0 in
-  let o = ref 1 and ip = ref None and rsa = ref None and ed = ref None in
+  let o = ref 1 and acc = ref [] in
   for _ = 1 to n do
     let t = Wire.u8 raw !o and l = Wire.u8 raw (!o + 1) in
     let v = Wire.sub raw (!o + 2) l in
     (match (t, l) with
-    | 0, 6 -> ip := Some (Ipaddr.V4.of_octets_exn (String.sub v 0 4), Wire.u16 v 4)
-    | 2, 20 -> rsa := Some v
-    | 3, 32 -> ed := Some v
+    | 0, 6 | 1, 18 | 2, 20 | 3, 32 -> ()
+    | (0 | 1 | 2 | 3), _ -> failwith "link specifier of the wrong length"
     | _ -> ());
+    acc := (t, v) :: !acc;
     o := !o + 2 + l
   done;
   if !o <> String.length raw then failwith "link specifiers: trailing bytes";
-  match (!ip, !rsa) with
-  | Some (ip, port), Some rsa_id -> (ip, port, rsa_id, !ed)
-  | _ -> failwith "link specifiers without an IPv4 address or RSA identity"
+  List.rev !acc
 
-(* A curve25519 key as curve25519_public_from_base64: 43 characters, or 44
-   with the padding, for 32 bytes *)
-let key32 k =
-  let n = String.length k in
-  if not (n = 43 || (n = 44 && k.[43] = '=')) then failwith "bad ntor key";
-  let v = b64 k in
-  if String.length v <> 32 then failwith "bad ntor key" else v
+(* tor_addr_is_internal (IPv4) or multicast (224/8 only), the addresses a
+   client refuses to extend to unless ExtendAllowPrivateAddresses *)
+let private_v4 a =
+  let top = a lsr 24 in
+  top = 10 || top = 0 || top = 127
+  || a land 0xffc00000 = 0x64400000
+  || a land 0xffff0000 = 0xa9fe0000
+  || a land 0xfff00000 = 0xac100000
+  || a land 0xffff0000 = 0xc0a80000
+  || top = 0xe0
 
-(* The intro point's keys as C tor's token table (hs_descriptor.c
-   hs_desc_intro_point_v3_token_table): "onion-key" T1N and "enc-key" T1,
-   both GE(2), so further arguments are accepted. Of the onion keys the last
-   "ntor" one is used and a bad "ntor" key drops the introduction point
-   (set_intro_point_onion_key); the one enc-key must be "ntor". *)
-let onion_key_of (its : item list) =
-  if its = [] || List.exists (fun i -> List.length i.args < 2) its then None
-  else List.fold_left (fun acc i -> match i.args with "ntor" :: k :: _ -> Some (key32 k) | _ -> acc) None its
+(* What a client needs to use an introduction point
+   (hs_get_extend_info_from_lspecs with direct_conn = 0): a non-zero ntor
+   onion key, a specifier, the FIRST IPv4 with a non-zero address and port,
+   not private, and a legacy ID (the LAST one); the last ed25519 ID if any
+   (a zero one counts as none). The others stay decoded and count toward
+   the limit of 20 but are never picked (client_get_random_intro). *)
+let usable d =
+  if d.d_onion_key = String.make 32 '\000' || d.d_lspecs = [] then None
+  else
+    let v4 = List.find_map (fun (t, v) -> if t = 0 then Some (Wire.u32 v 0, Wire.u16 v 4) else None) d.d_lspecs in
+    let last t = List.fold_left (fun acc (t', v) -> if t' = t then Some v else acc) None d.d_lspecs in
+    match (v4, last 2) with
+    | Some (a, port), Some rsa_id when a <> 0 && port <> 0 && not (private_v4 a) ->
+        let ed_id = match last 3 with Some e when e <> String.make 32 '\000' -> Some e | _ -> None in
+        Some
+          { lspecs = d.d_raw; ip = Ipaddr.V4.of_int32 (Int32.of_int a); port; rsa_id; ed_id; onion_key = d.d_onion_key;
+            auth_key = d.d_auth_key; enc_key = d.d_enc_key }
+    | _ -> None
 
-let enc_key_of (its : item list) =
-  match its with [ { args = "ntor" :: k :: _; _ } ] -> Some (key32 k) | _ -> None
+(* rsa_ed25519_crosscert_check (torcert.c) of a legacy-key-cert: the whole
+   of ED25519_KEY(32) EXPIRATION(4) SIGLEN(1) SIG, the key the descriptor
+   signing key, not expired before [not_before], and SIG a PKCS#1 v1.5
+   signature by [key] whose first 32 bytes are SHA256(prefix | the first
+   36 bytes) *)
+let crosscert_ok ~(key : Tok.rsa) ~signing_key ~not_before cc =
+  String.length cc >= 37
+  && String.length cc = 37 + Wire.u8 cc 36
+  && Crypto.ct_equal (String.sub cc 0 32) signing_key
+  && Wire.u32 cc 32 * 3600 >= not_before
+  &&
+  match Mirage_crypto_pk.Rsa.pub ~e:(Crypto.z_of_be key.e) ~n:(Crypto.z_of_be key.n) with
+  | Error _ -> false
+  | Ok k ->
+      Crypto.Rsa.verify { Crypto.Rsa.key = k; der = "" }
+        ~digest:(Crypto.sha256 (Certs.crosscert_prefix ^ String.sub cc 0 36))
+        (String.sub cc 37 (String.length cc - 37))
 
-(* The second layer's plaintext: the introduction points. *)
-let parse_inner ~now ~signing_key text =
-  try
-    let its = items text in
-    let single_onion = List.exists (fun i -> i.kw = "single-onion-service") its in
-    let pow = List.exists (fun i -> i.kw = "pow-params") its in
-    (* split at each introduction-point *)
-    let rec groups acc cur = function
-      | [] -> List.rev (match cur with Some g -> List.rev g :: acc | None -> acc)
-      | i :: rest when i.kw = "introduction-point" ->
-          groups (match cur with Some g -> List.rev g :: acc | None -> acc) (Some [ i ]) rest
-      | i :: rest -> groups acc (match cur with Some g -> Some (i :: g) | None -> None) rest
-    in
-    let intro g =
-      match g with
-      | { kw = "introduction-point"; args = [ ls ]; _ } :: rest ->
-          let lspecs = b64 ls in
-          let ip, port, rsa_id, ed_id = parse_lspecs lspecs in
-          let find kw = List.filter (fun i -> i.kw = kw) rest in
-          let onion_key = onion_key_of (find "onion-key") in
-          let enc_key = enc_key_of (find "enc-key") in
-          let auth_key =
-            match find "auth-key" with
-            | [ { obj = Some ("ED25519 CERT", b); _ } ] ->
-                let c = Certs.parse_ed b in
-                if c.cert_type <> 9 || c.signed_with <> Some signing_key then None
-                else (match Certs.check_ed ~now ~key:signing_key c with Ok () -> Some c.certified | Error _ -> None)
-            | _ -> None
-          in
-          (match (onion_key, enc_key, auth_key) with
-          | Some ok, Some ek, Some ak when String.length ok = 32 && String.length ek = 32 ->
-              Some { lspecs; ip; port; rsa_id; ed_id; onion_key = ok; auth_key = ak; enc_key = ek }
-          | _ -> None)
-      | _ -> None
-    in
-    let gs = groups [] None its in
-    if List.length gs > 20 then Error "more than 20 introduction points"
-    else
-      let ips = List.filter_map (fun g -> try intro g with Failure _ | Invalid_argument _ -> None) gs in
-      Ok { intro_points = ips; single_onion; pow; revision = 0L }
-  with Failure m | Invalid_argument m -> Error m
-
-(* A whole descriptor for the service with identity [pubkey]: outer
-   signature, then the two layers (no client authorization: the second
-   layer's secret is the blinded key alone). *)
-let decrypt_descriptor ~now ~pubkey ~blinded text =
-  let subcred = subcredential ~pubkey ~blinded in
-  let* o = parse_outer ~now ~blinded text in
-  let* l1 =
-    decrypt_layer ~secret_data:blinded ~subcred ~revision:o.revision ~constant:"hsdir-superencrypted-data"
-      o.superencrypted
-    |> Result.map_error (fun e -> "first layer: " ^ e)
+(* decode_introduction_point: the section's own tokens (any failure skips
+   this introduction point), the link specifiers, the last ntor onion-key
+   (a bad one fails), the auth-key cert (type 9, good under its included
+   key at [now], then under the descriptor signing key), the ntor enc-key,
+   the enc-key-cert (type 11, the same two checks; the key it certifies is
+   compared with nothing, as in C), and a legacy key if present *)
+let decode_intro_point ~now ~signing_key section =
+  let toks = Tok.tokenize intro_point_table section 0 (String.length section) in
+  let fail m = failwith m in
+  let raw =
+    let a = (Tok.find toks "introduction-point").args.(0) in
+    match c_b64 ~destlen:(String.length a) a 0 (String.length a) with Some r -> r | None -> fail "link specifiers: base64"
   in
-  let* l1_items = try Ok (items (strip_nul l1)) with Failure m | Invalid_argument m -> Error m in
-  let* enc =
-    match one l1_items "encrypted" with
-    | Ok { obj = Some ("MESSAGE", b); _ } -> Ok b
-    | _ -> Error "first layer: no encrypted blob"
+  let d_lspecs = parse_lspecs raw in
+  let d_onion_key =
+    match
+      List.fold_left
+        (fun acc (t : Tok.token) ->
+          if t.args.(0) = "ntor" then
+            match curve25519_of_b64 t.args.(1) with Some k -> Some k | None -> fail "bad ntor onion-key"
+          else acc)
+        None (Tok.find_all toks "onion-key")
+    with
+    | Some k -> k
+    | None -> fail "no ntor onion-key"
   in
-  let* l2 =
-    decrypt_layer ~secret_data:blinded ~subcred ~revision:o.revision ~constant:"hsdir-encrypted-data" enc
-    |> Result.map_error (fun _ -> "the service requires client authorization (not supported)")
+  let cert name typ =
+    match (Tok.find toks name).obj with
+    | Some ("ED25519 CERT", b) -> (
+        match Certs.parse_ed_opt b with
+        | None -> fail (name ^ ": unparseable")
+        | Some c -> (
+            match Certs.is_valid ~now:(seconds now) ~typ c with
+            | Error e -> fail (name ^ ": " ^ e)
+            | Ok () -> (
+                match Certs.checksig ~now:None ~key:signing_key c with Ok () -> c | Error e -> fail (name ^ ": " ^ e))))
+    | _ -> fail (name ^ ": wrong object")
   in
-  parse_inner ~now ~signing_key:o.signing_key (strip_nul l2)
-  |> Result.map (fun d -> { d with revision = Bytes.get_int64_be (Bytes.unsafe_of_string o.revision) 0 })
+  let d_auth_key = (cert "auth-key" 9).certified in
+  let d_enc_key =
+    let t = Tok.find toks "enc-key" in
+    if t.args.(0) <> "ntor" then fail "enc-key not ntor"
+    else match curve25519_of_b64 t.args.(1) with Some k -> k | None -> fail "bad enc-key"
+  in
+  ignore (cert "enc-key-cert" 11);
+  (match Tok.find_opt toks "legacy-key" with
+  | None -> ()
+  | Some { Tok.key = Some key; _ } ->
+      if key.e <> "\001\000\001" then fail "legacy-key: exponent";
+      (match Tok.find_opt toks "legacy-key-cert" with
+      | Some { Tok.obj = Some ("CROSSCERT", cc); _ } ->
+          if not (crosscert_ok ~key ~signing_key ~not_before:(seconds now - (54 * 3600)) cc) then fail "legacy-key-cert"
+      | _ -> fail "legacy-key-cert")
+  | Some _ -> fail "legacy-key");
+  { d_raw = raw; d_lspecs; d_onion_key; d_auth_key; d_enc_key }
+
+(* parse_iso_time_nospace: "%u-%2u-%2uT%2u:%2u:%2u" (tor_sscanf: digits
+   only, the 2-wide fields one or two digits) and nothing after; year
+   1970 to INT32_MAX - 1, month 1-12, day 1-31 (timegm normalises the rest),
+   hour <= 23, minute <= 59, second <= 60 *)
+let iso_time_nospace_ok s =
+  let n = String.length s and i = ref 0 in
+  let num width =
+    let start = !i and v = ref 0 in
+    while !i < n && !i - start < width && s.[!i] >= '0' && s.[!i] <= '9' && !v < 1_000_000_000_000 do
+      v := (!v * 10) + Char.code s.[!i] - 48;
+      incr i
+    done;
+    if !i = start then None else if !i < n && s.[!i] >= '0' && s.[!i] <= '9' && !i - start < width then None else Some !v
+  in
+  let lit c = if !i < n && s.[!i] = c then (incr i; true) else false in
+  match num 9999 with
+  | Some y when lit '-' -> (
+      match num 2 with
+      | Some mo when lit '-' -> (
+          match num 2 with
+          | Some d when lit 'T' -> (
+              match num 2 with
+              | Some h when lit ':' -> (
+                  match num 2 with
+                  | Some mi when lit ':' -> (
+                      match num 2 with
+                      | Some sec ->
+                          !i = n && y >= 1970 && y < 0x7fff_ffff && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && h <= 23
+                          && mi <= 59 && sec <= 60
+                      | None -> false)
+                  | _ -> false)
+              | _ -> false)
+          | _ -> false)
+      | _ -> false)
+  | _ -> false
+
+(* decode_pow_params: entries other than v1 are skipped; one v1 at most,
+   with a 32-byte seed, an effort (uint32) and an expiration time. Returns
+   whether there is a v1 entry. *)
+let pow_params toks =
+  List.fold_left
+    (fun acc (t : Tok.token) ->
+      let* found = acc in
+      if t.args.(0) <> "v1" then Ok found
+      else if found then Error "duplicate v1 pow-params"
+      else if Array.length t.args < 4 then Error "pow-params v1: too few arguments"
+      else if (match c_b64_string ~destlen:32 t.args.(1) with Some v -> String.length v <> 32 | None -> true) then
+        Error "pow-params v1: bad seed"
+      else if parse_u64 t.args.(2) ~min:0L ~max:0xFFFF_FFFFL = None then Error "pow-params v1: bad effort"
+      else if not (iso_time_nospace_ok t.args.(3)) then Error "pow-params v1: bad expiration"
+      else Ok true)
+    (Ok false) toks
+
+(* congestion_control_validate_sendme_increment: not 0, and within one of
+   the consensus's cc_sendme_inc *)
+let sendme_inc_ok ~cc_sendme_inc v = v <> 0 && v <= cc_sendme_inc + 1 && v >= cc_sendme_inc - 1
+
+(* HS_CONFIG_V3_MAX_INTRO_POINTS *)
+let max_intro_points = 20
+
+(* The sections, as decode_intro_points splits them: at each
+   "\nintroduction-point " (LF, the keyword, one space), the text before
+   the first ignored, "introduction-point " put back in front of each *)
+let sections text =
+  let sep = "\nintroduction-point " in
+  let n = String.length text and m = String.length sep in
+  let rec go acc i =
+    match find_sub text i n sep with
+    | None -> List.rev ((i, n) :: acc)
+    | Some j -> go ((i, j) :: acc) (j + m)
+  in
+  match go [] 0 with
+  | [] | [ _ ] -> []
+  | _ :: chunks -> List.map (fun (i, j) -> "introduction-point " ^ String.sub text i (j - i)) chunks
+
+(* desc_decode_encrypted_v3, after decryption: the first pass over the
+   whole plaintext (its failures, and those of the fields, fail the
+   descriptor), then each introduction point (its failures skip it); more
+   than 20 decoded fails the descriptor. Returns the descriptor (with the
+   introduction points a client can use) and the number decoded. *)
+let decode_inner ~now ~signing_key ~sendme_inc text =
+  let toks = Tok.tokenize encrypted_table text 0 (String.length text) in
+  let* () =
+    let pieces = String.split_on_char ' ' (Tok.find toks "create2-formats").args.(0) in
+    if List.exists (fun p -> parse_int p ~min:1 ~max:0xffff = Some 2) pieces then Ok ()
+    else Error "create2-formats without ntor"
+  in
+  let* () =
+    match Tok.find_opt toks "intro-auth-required" with
+    | Some t when not (String.starts_with ~prefix:"ed25519" t.args.(0)) -> Error "unknown intro-auth-required"
+    | _ -> Ok ()
+  in
+  let single_onion = Tok.find_opt toks "single-onion-service" <> None in
+  let* () =
+    match Tok.find_opt toks "flow-control" with
+    | None -> Ok ()
+    | Some t -> (
+        match parse_int t.args.(1) ~min:0 ~max:255 with
+        | Some v when sendme_inc_ok ~cc_sendme_inc:sendme_inc v -> Ok ()
+        | _ -> Error "bad flow-control")
+  in
+  let* pow = pow_params (Tok.find_all toks "pow-params") in
+  let rec decode acc n = function
+    | [] -> Ok (List.rev acc, n)
+    | s :: rest -> (
+        match try Some (decode_intro_point ~now ~signing_key s) with _ -> None with
+        | None -> decode acc n rest
+        | Some d -> if n + 1 > max_intro_points then Error "more than 20 introduction points" else decode (d :: acc) (n + 1) rest)
+  in
+  let* ips, n = decode [] 0 (sections text) in
+  Ok ({ intro_points = List.filter_map usable ips; single_onion; pow; revision = 0L }, n)
+
+(* The inner layer alone, for the tests *)
+let parse_inner ?(sendme_inc = 31) ~now ~signing_key text =
+  guard (fun () -> Result.map fst (decode_inner ~now ~signing_key ~sendme_inc text))
+
+(* hs_desc_decode_descriptor's NEED_CLIENT_AUTH: the inner layer does not
+   decrypt with the blinded key alone (or decrypts to nothing). C tor
+   stores such a descriptor and tries no other HSDir. *)
+let need_client_auth = "the service requires client authorization (not supported)"
+
+(* A whole descriptor for the service with identity [pubkey], as C tor's
+   client decodes one (hs_client_decode_descriptor): the outer document,
+   both layers (their secret data is the blinded key the signing-key cert
+   includes, the subcredential is from [blinded], the key computed from
+   the address), and then the cert checked under [blinded]. [max_size]
+   and [sendme_inc]: the consensus parameters HSV3MaxDescriptorSize and
+   cc_sendme_inc. Never raises. *)
+let decode_descriptor ?(max_size = max_descriptor_default) ?(sendme_inc = 31) ~now ~pubkey ~blinded text =
+  guard (fun () ->
+      let subcred = subcredential ~pubkey ~blinded in
+      let* o = decode_outer ~now ~max_size text in
+      let secret_data = o.blinded_included in
+      let* l1 =
+        decrypt_layer ~secret_data ~subcred ~revision:o.revision ~constant:"hsdir-superencrypted-data" o.superencrypted
+        |> Result.map_error (fun e -> "first layer: " ^ e)
+      in
+      let* l1 = Option.to_result ~none:"first layer: empty" (layer_text l1) in
+      let* enc = decode_middle l1 in
+      match
+        Result.to_option (decrypt_layer ~secret_data ~subcred ~revision:o.revision ~constant:"hsdir-encrypted-data" enc)
+        |> Fun.flip Option.bind layer_text
+      with
+      | None -> Error need_client_auth
+      | Some l2 ->
+          let* d, n = decode_inner ~now ~signing_key:o.signing_key ~sendme_inc l2 in
+          let* () = check_blinded ~now ~blinded o in
+          Ok ({ d with revision = Bytes.get_int64_be (Bytes.unsafe_of_string o.revision) 0 }, n))
+
+let decrypt_descriptor ?max_size ?sendme_inc ~now ~pubkey ~blinded text =
+  Result.map fst (decode_descriptor ?max_size ?sendme_inc ~now ~pubkey ~blinded text)
 
 (* ---- Introduction and rendezvous (rend-spec-v3 3.2, 3.3, 4) ---- *)
 

@@ -162,6 +162,99 @@ let http_get ?(max = 1 lsl 20) ?(deadline = 120.) circ path =
        large, a bad head, the deadline) *)
     (fun () -> Circuit.finish s)
 
+(* An onion-service descriptor fetch, framed as C tor frames it
+   (dirclient.c with fetch_from_buf_http, proto_http.c): the head, up to
+   and including the first CRLFCRLF, under MAX_HEADERS_SIZE (50000)
+   bytes; the body under MAX_DIR_DL_SIZE (2^24 - 1) bytes; a
+   Content-Length (the first "\r\nContent-Length: ") cuts a longer body
+   and fails a shorter one, a malformed one fails. The decoder then sees
+   the body up to its first NUL, so only that much is kept, and at most
+   [keep] bytes of it: a body without a NUL in its first [keep] bytes is
+   past the size cap anyway (and fails at once when no Content-Length can
+   cut it shorter). Returns the body as kept. *)
+let max_headers_size = 50000
+let max_dir_dl_size = (1 lsl 24) - 1
+
+let http_get_hsdesc ~keep ?(deadline = 60.) circ path =
+  let net = circ.Circuit.net in
+  let* s = Circuit.begin_dir circ in
+  Lwt.finalize
+    (fun () ->
+      Io.with_timeout net deadline
+        (let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n\r\n" path) in
+         let head = Buffer.create 1024 and kept = Buffer.create 4096 in
+         let header = ref None and total = ref 0 and nul = ref false and clen = ref None in
+         let fail m = failwith (path ^ ": " ^ m) in
+         let add_body d off len =
+           total := !total + len;
+           if !total >= max_dir_dl_size then fail "reply body too large";
+           if (not !nul) && Buffer.length kept < keep then begin
+             let take = min len (keep - Buffer.length kept) in
+             match String.index_from_opt d off '\000' with
+             | Some j when j < off + take ->
+                 Buffer.add_substring kept d off (j - off);
+                 nul := true
+             | _ ->
+                 Buffer.add_substring kept d off take;
+                 (* no NUL in [keep] bytes, and no Content-Length to cut it
+                    shorter: over the cap whatever follows *)
+                 if Buffer.length kept >= keep && match !clen with None -> true | Some c -> c >= keep then
+                   fail "descriptor over the size limit"
+           end
+         in
+         let scanned = ref 0 in
+         let on_head () =
+           let h = Buffer.contents head in
+           let from = !scanned in
+           scanned := max 0 (String.length h - 3);
+           match Hs.find_sub h from (String.length h) "\r\n\r\n" with
+           | Some o when o + 4 < max_headers_size ->
+               let hdr = String.sub h 0 (o + 4) in
+               header := Some hdr;
+               (match Hs.find_sub hdr 0 (String.length hdr) "\r\nContent-Length: " with
+               | None -> ()
+               | Some p -> (
+                   let p = p + String.length "\r\nContent-Length: " in
+                   match String.index_from_opt hdr p '\n' with
+                   | None -> fail "bad Content-Length"
+                   | Some nl -> (
+                       match Hs.parse_u64 ~space:true (String.sub hdr p (nl - p)) ~min:0L ~max:0x7fff_ffffL with
+                       | Some v -> clen := Some (Int64.to_int v)
+                       | None -> fail "bad Content-Length")));
+               add_body h (o + 4) (String.length h - o - 4)
+           | Some _ -> fail "HTTP head too long"
+           | None -> if Buffer.length head >= max_headers_size then fail "HTTP head too long"
+         in
+         let rec loop () =
+           let* d = Io.with_timeout net 30. (Circuit.read s) in
+           match d with
+           | None -> Lwt.return_unit
+           | Some d ->
+               (match !header with
+               | Some _ -> add_body d 0 (String.length d)
+               | None ->
+                   Buffer.add_string head d;
+                   on_head ());
+               loop ()
+         in
+         let* () = loop () in
+         match !header with
+         | None -> fail "bad HTTP response"
+         | Some h ->
+             let code =
+               match String.split_on_char ' ' (String.sub h 0 (min 16 (String.length h))) with
+               | ("HTTP/1.0" | "HTTP/1.1") :: c :: _ when String.length c = 3 && String.for_all (fun ch -> ch >= '0' && ch <= '9') c -> c
+               | _ -> "unreadable"
+             in
+             if code <> "200" then Lwt.fail_with (Printf.sprintf "%s: HTTP status %s" path code)
+             else
+               let body = Buffer.contents kept in
+               match !clen with
+               | Some c when !total < c -> fail "reply shorter than its Content-Length"
+               | Some c when c < String.length body -> Lwt.return (String.sub body 0 c)
+               | _ -> Lwt.return body))
+    (fun () -> Circuit.finish s)
+
 (* ---------- Path selection (path-spec) ---------- *)
 
 let random_float () =
@@ -1208,8 +1301,9 @@ let shuffle l =
    responsible for it in this time period, in random order, each over a
    fresh circuit. Returns the descriptor and the blinded key. A descriptor
    [accept] refuses counts as that HSDir's failure. *)
-let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) t ~pubkey =
+let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) t ~pubkey =
   let c = t.consensus in
+  let max_size = Hs.max_descriptor c and sendme_inc = Hs.sendme_inc c in
   let tp = Hs.current_period c in
   match Hs.blind_public ~param:(Hs.blind_param ~pubkey ~period:tp.num ~length:tp.length) pubkey with
   | None -> Lwt.fail_with "onion address key is not a curve point"
@@ -1226,9 +1320,13 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) t ~pubkey =
             let* r =
               Lwt.catch
                 (fun () ->
-                  let* text = with_circuit_to t d (fun circ -> http_get ~max:Hs.max_descriptor ~deadline:60. circ path) in
+                  let* text =
+                    with_circuit_to t d (fun circ ->
+                        http_get_hsdesc ~keep:(min max_size max_dir_dl_size) ~deadline:60. circ path)
+                  in
+                  on_body d text;
                   Lwt.return
-                    (Result.bind (Hs.decrypt_descriptor ~now:(t.net.now ()) ~pubkey ~blinded text) (fun d ->
+                    (Result.bind (Hs.decrypt_descriptor ~max_size ~sendme_inc ~now:(t.net.now ()) ~pubkey ~blinded text) (fun d ->
                          Result.map (fun () -> d) (accept d))))
                 (fun e -> Lwt.return (Error (Printexc.to_string e)))
             in
@@ -1236,6 +1334,10 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) t ~pubkey =
             | Ok desc ->
                 Log.info (fun m -> m "onion descriptor from HSDir %s: %d introduction points" d.nickname (List.length desc.Hs.intro_points));
                 Lwt.return (desc, blinded)
+            | Error e when e = Hs.need_client_auth ->
+                (* C tor stores such a descriptor and asks no other HSDir *)
+                Log.info (fun m -> m "HSDir %s: %s" d.nickname e);
+                Lwt.fail_with e
             | Error e ->
                 Log.info (fun m -> m "HSDir %s: %s" d.nickname e);
                 go ((d.nickname ^ ": " ^ e) :: errs) rest)
@@ -1272,7 +1374,15 @@ let hs_rendezvous t ~pubkey ~(desc : Hs.descriptor) ~blinded =
               let* icirc, _, _ = internal_circuit ~avoid:[ (fun (x : Netdoc.relay) -> x.rsa_id = ip.rsa_id) ] t in
               Lwt.finalize
                 (fun () ->
-                  let* icirc = Circuit.extend_lspecs icirc ~lspecs:ip.lspecs ~rsa_id:ip.rsa_id ~ntor_key:ip.onion_key in
+                  (* not the published specifiers: as C tor
+                     (extend_cell_format), the IPv4 address and the legacy
+                     ID, and the ed25519 ID only when the consensus has
+                     ExtendByEd25519ID=1 *)
+                  let lspecs =
+                    Hs.lspecs_of ~ip:ip.ip ~port:ip.port ~rsa_id:ip.rsa_id
+                      ~ed_id:(if Hs.extend_by_ed25519 t.consensus then ip.ed_id else None)
+                  in
+                  let* icirc = Circuit.extend_lspecs icirc ~lspecs ~rsa_id:ip.rsa_id ~ntor_key:ip.onion_key in
                   match Hs.introduce1 ~subcred ip ~cookie ~rp_onion_key:rp_md.ntor_key ~rp_lspecs () with
                   | Error e -> Lwt.return (Error e)
                   | Ok (st, body) ->
