@@ -1072,7 +1072,7 @@ let socks_resolve () =
     [ ("www.example.com", both); ("v6only.example", Mock.rr 6 (v6b "2001:db8:1::5") 30);
       ("4.3.2.1.in-addr.arpa", Mock.rr 0 "one.example" 300);
       ("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa", Mock.rr 0 "six.example" 300);
-      ("a.example", Mock.rr 4 (v4b "93.184.215.14") 60) ]
+      ("a.example", Mock.rr 4 (v4b "93.184.215.14") 60); ("data.example", Mock.rr 4 (v4b "93.184.215.14") 60) ]
   in
   r.on_resolve <- (fun ~circ:_ ~name -> match List.assoc_opt name answers with Some b -> `Resolved b | None -> `Silent);
   let n = ref 0 in
@@ -1097,6 +1097,16 @@ let socks_resolve () =
   let ptr6, ptr6_cells = via (socks_req 0xF1 4 (v6b "2001:db8::1")) in
   let lit, lit_cells = via (socks_req 0xF0 3 "127.0.0.1") in
   let lit6, _ = via (socks_req 0xF0 4 (v6b "2001:db8::7")) in
+  (* an exit that sends DATA on the RESOLVE stream before its RESOLVED: the
+     DATA is dropped, as C tor drops it on a stream that is not open
+     (connection_edge_process_relay_cell_not_open); nothing is kept for
+     anyone (the counters are process-wide: compared before and after) *)
+  let held () = (!T.Circuit.queued_total, Hashtbl.length T.Circuit.backlog, Hashtbl.length T.Circuit.queued_by) in
+  let held0 = held () in
+  r.resolve_data <- 3;
+  let dat, dat_cells = via (socks_req 0xF0 3 "data.example") in
+  r.resolve_data <- 0;
+  let held1 = held () in
   let onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion" in
   let oni, oni_cells = via (socks_req 0xF0 3 onion) in
   let oni_ok =
@@ -1129,13 +1139,17 @@ let socks_resolve () =
         && names ptr6_cells = [ "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa\000" ];
       "an IP literal: itself, no exit asked", replied_then_fin (v4_reply "127.0.0.1") lit && lit_cells = [];
       "an IPv6 literal: itself", replied_then_fin (v6_reply "2001:db8::7") lit6;
+      "DATA before RESOLVED: dropped, nothing queued (queued_total, backlog, queued_by), the answer as usual",
+        replied_then_fin (v4_reply "93.184.215.14") dat && List.length dat_cells = 1 && held1 = held0;
       "an onion name: the client's virtual address for it, no exit asked", oni_ok && oni_cells = [];
       "torsocks' RESOLVE and CONNECT share one circuit (9050, same credentials)", replied_then_fin (v4_reply "93.184.215.14") iso_res && same_circuit;
       "no stream slot left taken, every flow gone", T.Client.n_streams tor = 0 && t.ctx.n_flows = 0 ]
   in
   let bad = List.filter (fun (_, ok) -> not ok) rules in
-  check "socks_resolve" (bad = []) "%d rules; broken: %s (IPv4 RESOLVE on 9050: %s; RESOLVE cells: %d; streams %d, flows %d; torsocks pair: RESOLVE on %s, CONNECT on %s)" (List.length rules)
+  let show_held (q, b, o) = Printf.sprintf "%d bytes, %d streams, %d owners" q b o in
+  check "socks_resolve" (bad = []) "%d rules; broken: %s (IPv4 RESOLVE on 9050: %s; RESOLVE cells: %d; streams %d, flows %d; DATA before RESOLVED: %s, queued %s -> %s; torsocks pair: RESOLVE on %s, CONNECT on %s)" (List.length rules)
     (String.concat ", " (List.map fst bad)) (show_side v4) (List.length r.resolves) (T.Client.n_streams tor) t.ctx.n_flows
+    (show_side dat) (show_held held0) (show_held held1)
     (String.concat "," (List.map (fun (c, _) -> Int32.to_string c) iso_cells)) (match conn_circ with Some c -> Int32.to_string c | None -> "-")
 
 (* A RESOLVE that fails, in each way C tor knows: the same 10 bytes (REP 4,

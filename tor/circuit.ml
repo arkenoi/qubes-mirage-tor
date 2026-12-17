@@ -214,7 +214,13 @@ let () = shed_hook := fun () -> shed_to (!max_queued * 9 / 10)
 
 (* Incoming relay message for stream [s] *)
 let stream_msg t s (m : R.msg) =
-  if m.rcmd = R.data then begin
+  if m.rcmd = R.data && s.kind = `Resolve then
+    (* a RESOLVE stream never opens: DATA on it is dropped, neither queued
+       nor counted in its window, as C tor's
+       connection_edge_process_relay_cell_not_open drops it (the circuit's
+       window has counted it, in on_relay, as C counts it before) *)
+    Log.debug (fun f -> f "%s: DATA on a RESOLVE stream dropped" t.name)
+  else if m.rcmd = R.data then begin
     s.deliver <- s.deliver - 1;
     if s.deliver < 0 then kill t "stream deliver window violated"
     else begin

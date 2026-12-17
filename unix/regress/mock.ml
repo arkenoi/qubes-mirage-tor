@@ -63,6 +63,7 @@ type relay = {
      or [`Silent]; [name] as the cell carried it, without its NUL *)
   mutable on_resolve : circ:int32 -> name:string -> [ `Resolved of string | `End of int | `Silent ];
   mutable resolves : (int32 * string) list; (* RESOLVE cells: circuit id and body, newest first *)
+  mutable resolve_data : int; (* DATA cells of 498 bytes the exit sends on a RESOLVE stream before its RESOLVED *)
 }
 
 (* a RESOLVED record: type, value, TTL *)
@@ -173,7 +174,11 @@ let on_cell r (c : T.Cell.t) =
                   match r.on_resolve ~circ:c.circ ~name with
                   | `Silent -> ()
                   | `End reason -> reply r c.circ ci ~hop { R.rcmd = R.end_; stream = m.stream; data = T.Wire.be8 reason }
-                  | `Resolved body -> reply r c.circ ci ~hop { R.rcmd = R.resolved; stream = m.stream; data = body }
+                  | `Resolved body ->
+                      for _ = 1 to r.resolve_data do
+                        reply r c.circ ci ~hop { R.rcmd = R.data; stream = m.stream; data = String.make 498 'D' }
+                      done;
+                      reply r c.circ ci ~hop { R.rcmd = R.resolved; stream = m.stream; data = body }
                 end
                 else if m.rcmd = R.begin_dir then begin
                   Hashtbl.replace ci.dirs m.stream (Buffer.create 64);
@@ -214,7 +219,8 @@ let mk_link ?(stall = ref false) () =
     { circs = Hashtbl.create 7; to_client = (fun s -> r2c_push (Some s)); creates = 0; destroys = 0; begins = 0; begin_data = [];
       ends_from_client = 0; data_from_client = 0; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
       begins_per_circ = Hashtbl.create 7; fill = 0; sent_cells = Hashtbl.create 7; fill_end = false; last_begin = None; serve = (fun ~hop:_ _ -> None); dir_requests = [];
-      trickle = None; error_status = "HTTP/1.0 404 Not found"; on_resolve = (fun ~circ:_ ~name:_ -> `Silent); resolves = [] }
+      trickle = None; error_status = "HTTP/1.0 404 Not found"; on_resolve = (fun ~circ:_ ~name:_ -> `Silent); resolves = [];
+      resolve_data = 0 }
   in
   let buf = ref "" in
   let rec loop () =
