@@ -1,0 +1,30 @@
+(* To run the memory checks (mem_ in regress.ml) on 96c8196, the tree
+   before the memory budget: in an export of it (git archive 96c8196,
+   scripts/vendor-tcpip.sh), copy this file over unix/regress/memshim.ml,
+   and this tree's unix/regress/regress.ml, mock.ml and raw.ml beside it.
+   Not built here (dune builds .ml files only). *)
+module T = Tor
+let mib = 1024 * 1024
+let clamp lo hi x = max lo (min hi x)
+let queued_budget a = clamp (2 * mib) (8 * mib) (a / 12)
+let inflight_budget a = clamp mib (8 * mib) (a / 16)
+let client_inflight_budget a = clamp mib (4 * mib) (a / 32)
+let uplink_window a = clamp (256 * 1024) (4 * mib) (a / 32)
+(* uplink.ml and clients.ml at 96c8196: a thread per frame, no gate *)
+let gate _limit = ()
+let dispatch () _n f = Lwt.async f; true
+(* 96c8196 had no budget: max_queued stayed 8 MB *)
+let configure ~arena:_ = ()
+(* unikernel/memory_pressure.ml at 96c8196, Xen_os.Memory -> the arguments *)
+let policy ~arena ~used =
+  let ok_above = 0.25 and recheck_every = 256 in
+  let fraction_free () = 1. -. (float_of_int (used ()) /. float_of_int arena) in
+  let countdown = ref 0 in
+  Gc.full_major () (* Memory_pressure.init *);
+  fun () ->
+    if fraction_free () > ok_above then ()
+    else if !countdown > 0 then decr countdown
+    else (Gc.full_major (); countdown := recheck_every)
+let chan ~net flow =
+  { T.Channel.net; flow; name = "guard"; ident = { T.Certs.rsa_id = Printf.sprintf "%020d" 1; ed_id = T.Crypto.sha256 "1" };
+    wlock = Lwt_mutex.create (); circs = Hashtbl.create 7; closed = None }

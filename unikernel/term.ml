@@ -514,7 +514,9 @@ let max_flows_per_client ctx = ctx.max_flows / client_share
 let admit_syn ctx ~cli =
   match ctx.memory () with
   | `Critical ->
-      Tor.Circuit.shed_to (!Tor.Circuit.max_queued / 4);
+      (* the memory budget has already cut max_queued for the level
+         (unikernel.ml): hold the streams to it *)
+      Tor.Circuit.shed_to !Tor.Circuit.max_queued;
       false
   | `Ok ->
       let now = ctx.mono () in

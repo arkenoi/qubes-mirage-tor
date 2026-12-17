@@ -532,13 +532,14 @@ fast download beside them, then 30 readers at 1 B/s with another:
 
 | VM | build | lowest arena free | most in use | OCaml heap high-water | most queued in streams | outcome |
 |---|---|---|---|---|---|---|
-| 96 MB | `96c8196` (o=120, the old policy) | 2% | 86.5 MB | 78.6 MB | 5.2 MB | **died** in the slow readers (`exception Out of memory`), as in two earlier runs |
+| 96 MB | `96c8196` (o=120; the test image has no client side, so the old policy's forced collection never ran: the pacing alone) | 2% | 86.5 MB | 78.6 MB | 5.2 MB | **died** in the slow readers (`exception Out of memory`), as in two earlier runs |
 | 96 MB | `96c8196` with only o=40 (earlier runs) | 43–48% | 46.6–50.2 MB | | 6.9 MB | survived |
 | 96 MB | this branch | **64%** | **31.8 MB** | 26.3 MB | 6.9 MB | survived; no forced collection; level stayed normal |
 | 64 MB | `96c8196` with only o=40 (an earlier run) | 10% | 50.5 MB | | 6.9 MB | survived, barely |
 | 64 MB | this branch | **50%** | **28.0 MB** | 22.5 MB | 4.8 MB (budget 4.7 MB) | survived; at the budget the stalled readers' streams were dropped, as meant |
 | 40 MB | this branch (32 MB arena) | 29% | 22.7 MB | 19.3 MB | 2.6 MB (budget 2.7 MB) | survived, every download intact; 40 stalled readers' streams dropped at the budget; the pacing went to 25 past 55% |
-| 34 MB | this branch (26 MB arena) | 25% | 20.0 MB | 16.3 MB | 2.1 MB (budget 2 MB, 1 MB while high) | survived, every download and onion fetch intact; past 75% twice (one line each, queued data halved, idle circuits closed), normal again in between; still high at 69% after the load (OCaml keeps its pools) |
+| 30 MB | this branch (22 MB arena) | 20% | 17.6 MB | 15.6 MB | 1.0 MB (1 MB while high) | survived, every download and onion fetch intact; high from the six downloads on (the pacing at 15); critical (90%) never reached |
+| 34 MB | this branch (26 MB arena) | 25% | 20.0 MB | 16.3 MB | 2.1 MB (budget 2 MB, 1 MB while high) | survived, every download and onion fetch intact; past 75% twice (one line each, queued data halved, idle circuits closed), normal again in between; still high at 69% after the load: that VM sits at about 67% with no load, above the 65% at which the level ends |
 
 The consensus refresh protocol of `scripts/memrefresh.sh` at 96 MB (an
 8 MB download, a refresh forced 25 s after bootstrap, a second download):
@@ -604,7 +605,7 @@ machine: `96c8196` 26.5 MB/s and 0.037 s/MB (medians), this branch 24.0
 MB/s and 0.041 s/MB, about 10% more CPU per MB; a sweep of o=40 to 120
 on this branch did not separate from the noise. Live `torcat` downloads of an
 8 MB file (torcat has the library's changes, not the budget), four rounds
-each, alternating which went first: alone 0.45–1.63 MB/s before and
+each, alternating which went first: alone 0.10–2.34 MB/s before and
 0.49–1.57 after; four at once, the sum of their rates 2.98–4.41 MB/s
 before and 1.97–5.68 after: the circuits decide. Under QEMU (TCG, three
 interleaved pairs, the one download and the six of the load above): one
@@ -614,8 +615,11 @@ with six times the major collections (87–90 against 536–559): under
 emulation, where the CPU is scarce, the pacing's cost shows a little.
 
 The 34 MB run is the one where the levels acted on the real allocator: a
-VM that small lives near them. New connections were accepted while the
-level was high; only critical refuses them, and it ends below 85%.
+VM that small lives near them, and idles at the high level (budgets halved,
+a refresh waiting until the consensus's valid-until). New connections
+were accepted while the level was high; only critical refuses them, and it
+ends below 85%. Critical was never reached, not even at 30 MB: refusing
+connections and leaving that level are untested on a real allocator.
 
 **The worst case under the bounds** (96 MB VM, 88 MB arena). What
 follows the arena: queued stream data 7.3 MB (about 7.9 MB with each
@@ -1337,7 +1341,8 @@ Nothing here has run on Xen yet.
                          timetest (offline checks of Timesync), doctest (directory documents;
                          netdoc_old.ml: the parser before round 2, for comparison), hostnet (Lwt.Unix glue)
     unix/regress/        the audit's regression checks: mock Tor network, raw TCP client, fast clocks;
-                         memshim (what the memory checks need from the budget); regress bulk (throughput)
+                         memshim (what the memory checks need from the budget; memshim_96c8196.ml.in
+                         runs them on 96c8196, where they fail); regress bulk (throughput)
     patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it),
                          mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh),
                          mirage-xen-9.0.1.patch (scripts/patch-xen.sh)
