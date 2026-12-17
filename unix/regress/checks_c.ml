@@ -214,3 +214,29 @@ let closing_cap () =
     Printf.sprintf
       "%d connections over %d s from one client, each answered with the 501 page and a FIN it never acknowledges: at most %d lingering after Term let go of them (at most %d), about %d bytes of heap each at the peak; %d of them reset instead; another client's then: %s"
       !opened secs !peak (Term.max_lingering t.ctx) per resets fin )
+
+(* ---- F15 UK11: the DNS rate bucket of a client that went ---- *)
+
+(* Automap keeps a token bucket per client address for its rate of new
+   names; Term.drop_client (a qube's vif gone) forgot the client's names
+   but not its bucket, so each address ever seen kept one. 1,000 clients
+   that each mapped a name and went: buckets left. *)
+let buckets_forget () =
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(fst (Lwt.wait ())) ~now:Mock.now ~sleep:Mock.sleep () in
+  let ip i = Ipaddr.V4.of_int32 (Int32.add (Ipaddr.V4.to_int32 (Ipaddr.V4.of_string_exn "10.137.10.0")) (Int32.of_int i)) in
+  let mapped = ref 0 in
+  for i = 1 to 1000 do
+    if Term.Automap.map ctx.automap ~client:(ip i) (Printf.sprintf "n%d.example.com" i) <> None then incr mapped
+  done;
+  let during = Hashtbl.length ctx.automap.buckets in
+  for i = 1 to 1000 do Lwt_main.run (Term.drop_client ctx (ip i)) done;
+  let left = Hashtbl.length ctx.automap.buckets and names = Term.Automap.length ctx.automap in
+  (* a client that stays keeps its bucket *)
+  ignore (Term.Automap.map ctx.automap ~client:(ip 1) "a.example.com");
+  ignore (Term.Automap.map ctx.automap ~client:(ip 2) "b.example.com");
+  Lwt_main.run (Term.drop_client ctx (ip 2));
+  let kept = Hashtbl.mem ctx.automap.buckets (ip 1) && not (Hashtbl.mem ctx.automap.buckets (ip 2)) in
+  ( !mapped = 1000 && during = 1000 && left = 0 && names = 0 && kept,
+    Printf.sprintf
+      "1,000 clients mapped a name each (%d answered): %d rate buckets; all dropped: %d buckets and %d names left; a client that stays keeps its bucket, one dropped loses it: %b"
+      !mapped during left names kept )
