@@ -1248,6 +1248,7 @@ let socks_error_fin () =
   let udp = via [ hello_no_auth; (socks_req 3 1 (v4b "0.0.0.0") ~port:0, 1) ] in
   let unknown = via [ hello_no_auth; ("\005\009\000\001", 1) ] in
   let noauth = via [ ("\005\001\001", 1) ] in
+  let nomethods = via [ ("\005\000", 0) ] in
   let ptr_name = via [ hello_no_auth; (socks_req 0xF1 3 "example.com", 1) ] in
   let not_ready = via [ hello_no_auth; (socks_req 0xF0 3 "example.com", 1) ] in
   Raw.settle 0.3;
@@ -1256,13 +1257,14 @@ let socks_error_fin () =
       "UDP ASSOCIATE: 05 07, then a FIN", replied_then_fin ("\005\000" ^ c_error 7) udp;
       "an unknown command: 05 01, then a FIN", replied_then_fin ("\005\000" ^ c_error 1) unknown;
       "no acceptable method: 05 FF, then a FIN", replied_then_fin "\005\255" noauth;
+      "an empty method list: no reply, then a FIN (C's), no reset", replied_then_fin "" nomethods;
       "RESOLVE_PTR of a name: 05 08, then a FIN", replied_then_fin ("\005\000" ^ c_error 8) ptr_name;
       "RESOLVE while Tor is not ready: 05 04 00 00..., then a FIN", replied_then_fin ("\005\000" ^ unreachable) not_ready;
       "every flow gone", t.ctx.n_flows = 0 ]
   in
   let bad = List.filter (fun (_, ok) -> not ok) rules in
-  check "socks_error_fin" (bad = []) "%d rules; broken: %s (BIND: %s; 05 FF: %s)" (List.length rules) (String.concat ", " (List.map fst bad))
-    (show_side bind) (show_side noauth)
+  check "socks_error_fin" (bad = []) "%d rules; broken: %s (BIND: %s; 05 FF: %s; no methods: %s)" (List.length rules) (String.concat ", " (List.map fst bad))
+    (show_side bind) (show_side noauth) (show_side nomethods)
 
 
 (* U2: short of memory, new connections are refused but the packets of

@@ -81,7 +81,9 @@ netvm of the torified qubes:
     Teredo outright, numeric spellings other than a plain dotted quad
     (`127.1`, `0x7f.0.0.1`, `2130706433`), `localhost`,
     `localhost.localdomain`, `local` and `*.local` (mDNS and LAN names, which
-    C tor refuses too), and `.exit` names.
+    C tor refuses too), `.exit` names, and `.virtual` names (C tor's own
+    virtual names, which it never sends to an exit and refuses unless it
+    mapped them; we map none).
 - **DNS (UDP/53) to the Qubes DNS addresses** is answered locally, never forwarded.
   - A records map the name to a virtual address in `10.192.0.0/10`, like
     `VirtualAddrNetwork` + `AutomapHostsOnResolve`. The exit receives the
@@ -144,23 +146,52 @@ netvm of the torified qubes:
   - every failure, whether the exit's error, no usable answer, a malformed
     `RESOLVED`, no answer within C tor's `SocksTimeout` (120 s; an exit
     silent for 10 s, 15 s from the third try, is replaced, and an `END` is
-    retried as C does), a refused name (`.exit`, `.local`, `localhost`, a
-    reverse lookup of an internal address), or Tor not ready, gets C tor's
-    `05 04 00 00 00 00 00 00 00 00` (the address type is 0 there too).
-    Host names a qube looks up are logged at debug level only.
-  - Two differences: a `.onion` name is answered with the client's own
-    virtual IPv4 address from `10.192.0.0/10` (the DNS responder's map,
-    which a SOCKS CONNECT maps back), where C tor, with
-    `PreferIPv6Automap` on by default, answers with one from `FE80::/10`;
-    and on 9050 the BEGIN cell still does not say that IPv6 is fine,
-    while C tor turns `IPv6Traffic` on for every SOCKS port since 0.3.0
-    (a `RESOLVE` there does take IPv6 answers, as in C).
+    retried as C does), or a name refused without asking an exit (`.exit`,
+    an unmapped `.virtual` name or virtual address, a reverse lookup of an
+    internal address, as in C; and the refusals listed below, which C does
+    not make here), gets C tor's `05 04 00 00 00 00 00 00 00 00` (the
+    address type is 0 there too). Host names a qube looks up are logged
+    at debug level only.
+  - Differences:
+    - a `.onion` name is answered with the client's own virtual IPv4
+      address from `10.192.0.0/10` (the DNS responder's map, which a SOCKS
+      CONNECT maps back), where C tor, with `PreferIPv6Automap` on by
+      default, answers with one from `FE80::/10`;
+    - on 9050 the BEGIN cell still does not say that IPv6 is fine, while C
+      tor turns `IPv6Traffic` on for every SOCKS port since 0.3.0 (a
+      `RESOLVE` there does take IPv6 answers, as in C);
+    - names the host gate refuses (`localhost`, `*.local`, numeric
+      spellings such as `127.1`, names that are not clean host names) get
+      `05 04` here without asking anyone; C sends them to an exit in
+      `RELAY_RESOLVE` (`address_is_invalid_destination` refuses only odd
+      characters, and `tor_addr_hostname_is_local` is checked for CONNECT
+      only), so the client sees the same failure only if the exit fails
+      them too;
+    - while Tor is not ready, a `RESOLVE` gets `05 04` at once; C holds it,
+      waiting for a circuit, for up to `SocksTimeout` (120 s);
+    - a circuit whose exit did not answer a `RESOLVE` in time, or ended it
+      with an `END`, is not used for resolves again; C marks it unusable
+      for every new stream (`mark_circuit_unusable_for_new_conns`);
+    - a lookup is not cancelled when its client goes away: it ends with
+      its answer or at 120 s, as a CONNECT does;
+    - CONNECT does not apply `string_is_valid_dest`: a CONNECT to a name
+      such as `_x.example` is sent on, where C answers `05 01`;
+    - SOCKS4 and SOCKS4a are not served (a first octet of 4 is reset),
+      and C's re-dispatch on the
+      version byte of a request after the method negotiation (1, 4, or an
+      HTTP method's first letter, which C answers with its 501 page) is
+      not done: such a request gets `05 01`;
+    - in the user/password sub-negotiation, C refuses a version byte other
+      than 1 and a username starting with `<torS0X>` other than
+      `<torS0X>0` (SOCKS extended parameters); we check neither, and take
+      the username as part of the isolation key.
 
   Every SOCKS error reply (`05 01`, `05 07`, `05 08`, `05 FF`, a failed
   lookup) is sent whole and followed by a FIN, as C tor's
-  `connection_mark_and_flush` does; so is every lookup's answer. A
-  connection that gets no reply (an unknown first octet, a handshake that
-  stalls) is still reset.
+  `connection_mark_and_flush` does; so is every lookup's answer. An empty
+  method list gets no reply, then a FIN, as in C; a connection with an
+  unknown first octet, or a handshake that stalls, is still reset (C
+  closes those with a FIN too).
 
   As in C tor, streams from different ports never share a circuit. Not
   served: Whonix's 40 HTTP CONNECT ports (`HTTPTunnelPort`) and the
@@ -716,8 +747,8 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   key are shared, hold a build slot, and count against the client's
   share.
 - `.onion` never reaches an exit: `Client.connect` sends a v3 address to
-  the service and fails without falling back, and `Circuit.connect` and
-  `Circuit.resolve` refuse any `.onion` name.
+  the service and fails without falling back, and `Circuit.connect`,
+  `Circuit.resolve_cell` and `Client.lookup` refuse any `.onion` name.
 - Not supported: client authorization (a service that needs it fails with
   a message saying so), proof of work (a service under attack that demands
   it may not answer), onion service hosting, SOCKS ExtendedErrors.
