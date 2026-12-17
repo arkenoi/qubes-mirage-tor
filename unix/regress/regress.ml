@@ -5369,7 +5369,9 @@ let bulk args =
    locked a third out of both: its RESOLVE and its CONNECT were refused
    ("too many open streams"). Now each other attached client keeps a
    reserve (Client.reserved). Then the same for builds waiting: two clients
-   ask for 40 new circuits each. *)
+   ask for 40 new circuits each; and for pooled circuits that carry
+   streams: two clients hold 32 silent RESOLVEs each, each on a key of its
+   own (a circuit each: 64, the pool), and a third asks for a stream. *)
 let stream_reserve () =
   let flow, r = Mock.mk_link () in
   let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
@@ -5395,12 +5397,33 @@ let stream_reserve () =
   let wb = List.init 40 (fun i -> outcome (conn "b" i)) in
   let wc = outcome (conn "c" 0) in
   let wa = Lwt_main.run (Lwt.all wa) and wb = Lwt_main.run (Lwt.all wb) and wc = Lwt_main.run wc in
+  (* pooled circuits: a key per lookup, issued in rounds as builds end *)
+  let flow3, r3 = Mock.mk_link () in
+  let t3 = Compat.mk_client ~chan:(Compat.mk_chan flow3) () in
+  T.Client.set_attached t3 (fun () -> [ "a"; "b"; "c" ]);
+  r3.on_resolve <- (fun ~circ:_ ~name:_ -> `Silent);
+  let held = Hashtbl.create 64 in
+  for _ = 1 to 6 do
+    List.iter
+      (fun o ->
+        for i = 0 to 31 do
+          if not (Hashtbl.mem held (o, i)) then
+            Hashtbl.replace held (o, i)
+              (T.Client.lookup t3 ~owner:o ~isolation:(Printf.sprintf "%s/%d" o i) (Printf.sprintf "%s%d.example" o i))
+        done)
+      [ "a"; "b" ];
+    run_wait 2.;
+    Hashtbl.filter_map_inplace (fun _ p -> if Lwt.is_sleeping p then Some p else None) held
+  done;
+  let keys o = Hashtbl.fold (fun (o', _) _ n -> if o' = o then n + 1 else n) held 0 in
+  let ka = keys "a" and kb = keys "b" in
+  let kc = Lwt_main.run (outcome (T.Client.connect t3 ~owner:"c" ~isolation:"c/443" ~host:"example.com" ~port:443 ())) in
   let reserve = T.Client.max_streams / 6 in
   check "stream_reserve"
     (na = T.Client.max_streams_per_client && nb = T.Client.max_streams - na - reserve && not (contains c "too many") && cc = "ok" && wc = "ok"
-     && count (( = ) "ok") wa >= 1 && count (( = ) "ok") wb >= 1)
-    "three clients attached; two ask for %d RESOLVEs each that the exit never answers: %d and %d held (a share: %d; the third's reserve: %d), %d streams in all; the third then: RESOLVE %s, CONNECT %s; two ask for 40 new circuits each: %s; %s; the third: %s"
-    (T.Client.max_streams_per_client + 2) na nb T.Client.max_streams_per_client reserve streams c cc (tally wa) (tally wb) wc
+     && count (( = ) "ok") wa >= 1 && count (( = ) "ok") wb >= 1 && kc = "ok")
+    "three clients attached; two ask for %d RESOLVEs each that the exit never answers: %d and %d held (a share: %d; the third's reserve: %d), %d streams in all; the third then: RESOLVE %s, CONNECT %s; two ask for 40 new circuits each: %s; %s; the third: %s; two hold silent RESOLVEs on keys of their own (a circuit each): %d and %d; the third's CONNECT: %s"
+    (T.Client.max_streams_per_client + 2) na nb T.Client.max_streams_per_client reserve streams c cc (tally wa) (tally wb) wc ka kb kc
 
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);

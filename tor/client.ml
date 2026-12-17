@@ -1339,19 +1339,22 @@ let set_attached t f = t.attached <- f
 
 (* What a named client must leave free of a [limit] for the others: each
    other client attached keeps a reserve of [limit] / (2 x clients
-   attached), less what it holds already ([tbl]), so that at most half of
-   the [limit] is ever reserved. The half share alone let two clients
+   attached), less what it holds already ([tbl], or [held]), so that at most
+   half of the [limit] is ever reserved; for streams, circuit waits and
+   pooled circuits that carry streams. The half share alone let two clients
    that filled theirs (with RESOLVEs the exit never answers, say: 120 s
    each) lock every other client out; now a third keeps its reserve (21
    streams of 128 with three attached, 8 with eight). A client alone, or
    one with none attached (the unix harness), reserves nothing: its share
    is half, as before. *)
-let reserved t tbl ~limit owner =
+let reserved_by t ~held ~limit owner =
   if owner = "" then 0
   else
     let others = List.filter (fun o -> o <> owner) (t.attached ()) in
     let r = limit / (2 * (List.length others + 1)) in
-    List.fold_left (fun acc o -> acc + max 0 (r - count tbl o)) 0 others
+    List.fold_left (fun acc o -> acc + max 0 (r - held o)) 0 others
+
+let reserved t tbl ~limit owner = reserved_by t ~held:(count tbl) ~limit owner
 
 (* Make room for one more circuit of [owner]: drop dead ones; then, if the
    owner holds its share, its own oldest idle one; then, if the pool is
@@ -1417,6 +1420,14 @@ let circuit_for ?(owner = "") t ~isolation ~port =
               else if n_circuits t - n_idle t + t.waiting >= max_circuits then
                 (* every circuit carries streams: no room, so no build *)
                 Lwt.fail_with "too many circuits"
+              else if
+                n_circuits t - n_idle t + t.waiting + 1
+                + reserved_by t ~held:(fun o -> snd (owned t o) + count t.client_waiting o) ~limit:max_circuits owner
+                > max_circuits
+              then
+                (* the same, the other clients' reserves of circuits that
+                   carry streams or wait to be built kept *)
+                Lwt.fail_with "too many circuits (the rest is kept for other clients)"
               else if owner <> "" && snd (owned t owner) + count t.client_waiting owner >= max_circuits_per_client then
                 (* the same for this client's share *)
                 Lwt.fail_with "too many circuits for this client"
