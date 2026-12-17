@@ -1080,7 +1080,7 @@ let () =
       not overwrite what the faster one stored meanwhile *)
    (let racing ~accept:_ =
       Hashtbl.replace tbl "k2"
-        { Tor.Client.hd_tp = tp; hd_desc = desc 101L; hd_blinded = "blinded"; hd_at = 6000.; hd_failed = false };
+        { Tor.Client.hd_tp = tp; hd_desc = desc 101L; hd_blinded = "blinded"; hd_at = 6000.; hd_failed = false; hd_pow_retry = 0. };
       Lwt.return (desc 100L, "blinded")
     in
     let got =
@@ -1100,7 +1100,9 @@ let () =
      fetched again (C: connection_edge.c, "Descriptor PoW parameters have
      expired"); unexpired, it is used as it is; if the fetch brings nothing
      newer, the expired one is kept and used, as the cache keeps any good
-     descriptor (C would hold the stream until a fetch succeeds) *)
+     descriptor (C would hold the stream until a fetch succeeds), and not
+     fetched again for that for 15 minutes (C asks each HSDir at most once
+     in 15 minutes) *)
   (let tbl = Hashtbl.create 3 and calls = ref 0 and offer = ref [] in
    let desc rev expiration =
      { Tor.Hs.intro_points = []; single_onion = false; revision = rev;
@@ -1131,10 +1133,17 @@ let () =
    offer := [];
    let expired_failed = get ~now:9001. and n_failed = !calls in
    offer := [ desc 100L 99999. ];
-   let expired_older = get ~now:9002. and n_older = !calls in
-   d_ "pow-params expiry: fetched, then from the cache until it expires, then fetched again (the newer one); a failed or older fetch keeps the expired one, fetched again next time"
+   let backoff = get ~now:9002. and n_backoff = !calls in
+   let backoff_end = get ~now:9900. and n_backoff_end = !calls in
+   let expired_older = get ~now:9901. and n_older = !calls in
+   offer := [ desc 101L 9000. ];
+   let same_expired = get ~now:10802. and n_same = !calls in
+   let same_backoff = get ~now:10803. and n_same_backoff = !calls in
+   d_ "pow-params expiry: fetched, then from the cache until it expires, then fetched again (the newer one); a failed, older or same fetch keeps the expired one, not fetched again for that for 15 minutes"
      (first = Some (100L, false) && before = Some (100L, true) && n_before = 1 && after = Some (101L, false) && n_after = 2
-     && again = Some (101L, true) && expired_failed = Some (101L, true) && n_failed = 3 && expired_older = Some (101L, true) && n_older = 4));
+     && again = Some (101L, true) && expired_failed = Some (101L, true) && n_failed = 3 && backoff = Some (101L, true)
+     && n_backoff = 3 && backoff_end = Some (101L, true) && n_backoff_end = 3 && expired_older = Some (101L, true) && n_older = 4
+     && same_expired = Some (101L, false) && n_same = 5 && same_backoff = Some (101L, true) && n_same_backoff = 5));
   (* ==== C-exact descriptor decoding (hs_descriptor.c, parsecommon.c,
      torcert.c, hs_common.c). "C:" values and outcomes C tor's tests
      assert (test_parsecommon.c, test_hs_descriptor.c); "C fixture:" C's

@@ -2244,7 +2244,7 @@ let pow_cached_join () =
   in
   Hashtbl.replace t.hs_descs ("o\000" ^ pubkey)
     { T.Client.hd_tp = T.Hs.current_period t.consensus; hd_desc = desc; hd_blinded = String.make 32 'b'; hd_at = Mock.now ();
-      hd_failed = false };
+      hd_failed = false; hd_pow_retry = 0. };
   let p = outcome (T.Client.hs_circuit_for ~owner:"o" t ~isolation:"i" ~pubkey) in
   let job = Hashtbl.fold (fun _ (_, j) _ -> Some j) t.hs_inflight None in
   run_wait 3.;
@@ -2522,7 +2522,7 @@ let pow_parked_share () =
     (fun o ->
       Hashtbl.replace t.hs_descs (o ^ "\000" ^ pubkey)
         { T.Client.hd_tp = T.Hs.current_period t.consensus; hd_desc = desc; hd_blinded = String.make 32 'b'; hd_at = Mock.now ();
-          hd_failed = false })
+          hd_failed = false; hd_pow_retry = 0. })
     [ "a"; "b" ];
   (* one solve under way for another client *)
   let hold = Lwt_main.run (T.Client.pow_turn t "x") in

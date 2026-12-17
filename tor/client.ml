@@ -28,6 +28,7 @@ type hs_desc = {
   hd_blinded : string;
   hd_at : float; (* fetched, or confirmed the newest, at *)
   hd_failed : bool; (* a rendezvous with it failed: not used again, but its revision stays the floor *)
+  hd_pow_retry : float; (* its PoW parameters expired, and a fetch brought none newer: not fetched again for that before *)
 }
 
 (* An onion-service join under way (see hs_circuit_for): the clients that
@@ -1846,6 +1847,13 @@ let hs_rendezvous t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
 let hs_desc_ttl = 3600.
 let max_hs_descs = 64
 
+(* A descriptor whose PoW parameters have expired is fetched again, as C
+   does; when that brings nothing newer, not again for 15 minutes (C asks
+   each HSDir at most once in that time, REND_HID_SERV_DIR_REQUERY_PERIOD),
+   and the expired parameters are used meanwhile (a C service still takes a
+   proof for its previous seed) *)
+let pow_refetch_backoff = 900.
+
 (* As C tor's client cache (hs_cache.c cache_store_as_client): a fetched
    descriptor never replaces a cached one of the same time period whose
    revision counter (unsigned) is higher; an equal one does. *)
@@ -1859,12 +1867,17 @@ let hs_revision_ok ~(floor : int64 option) (rev : int64) =
    as new, the cached one stays in use, as C tor would never have dropped
    it. Returns the descriptor, the blinded key, and whether it came from
    the cache. *)
+let pow_expired ~now (d : Hs.descriptor) = match d.pow with Some p -> Hs_pow.expired ~now p | None -> false
+
+(* when a descriptor at hand after a fetch still has expired parameters *)
+let pow_retry ~now d = if pow_expired ~now d then now +. pow_refetch_backoff else 0.
+
 let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
   let entry = Hashtbl.find_opt tbl key in
   match entry with
   | Some e
     when (not fresh) && (not e.hd_failed) && e.hd_tp = tp && now -. e.hd_at < hs_desc_ttl
-         && not (match e.hd_desc.Hs.pow with Some p -> Hs_pow.expired ~now p | None -> false) ->
+         && ((not (pow_expired ~now e.hd_desc)) || now < e.hd_pow_retry) ->
       Lwt.return (e.hd_desc, e.hd_blinded, true)
   | _ -> (
       let floor = match entry with Some e when e.hd_tp = tp -> Some e.hd_desc.Hs.revision | _ -> None in
@@ -1888,12 +1901,14 @@ let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
             | Some (k, _) -> Hashtbl.remove tbl k
             | None -> ()
           end;
-          Hashtbl.replace tbl key { hd_tp = tp; hd_desc = d; hd_blinded = b; hd_at = now; hd_failed = false };
+          Hashtbl.replace tbl key { hd_tp = tp; hd_desc = d; hd_blinded = b; hd_at = now; hd_failed = false; hd_pow_retry = pow_retry ~now d };
           Lwt.return (d, b, false)
-      | Ok _, Some e -> Lwt.return (e.hd_desc, e.hd_blinded, true)
+      | Ok _, Some e ->
+          Hashtbl.replace tbl key { e with hd_pow_retry = pow_retry ~now e.hd_desc };
+          Lwt.return (e.hd_desc, e.hd_blinded, true)
       | Ok _, None -> Lwt.fail_with "the HSDir's descriptor is older than the cached one"
       | Error _, Some e ->
-          Hashtbl.replace tbl key { e with hd_at = now };
+          Hashtbl.replace tbl key { e with hd_at = now; hd_pow_retry = pow_retry ~now e.hd_desc };
           Lwt.return (e.hd_desc, e.hd_blinded, true)
       | Error e, None -> Lwt.fail e)
 
