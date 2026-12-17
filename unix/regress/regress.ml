@@ -5690,6 +5690,37 @@ let late_onion () =
     "HSDirs answering at 50 s: %d fetches, %d of them begun after the 180 s deadline (%s; circuits left %d); introduction points failing at 25 s: %d tried, %d begun after it (%s; circuits left %d)"
     dirs dirs_late res1 circs1 (List.length intros) intros_late res2 circs2
 
+(* TC18: a connection through an exit had no deadline of its own (three
+   tries of 60 s each, after builds of up to 180 s), and went on when its
+   client had gone (Term passes [gone]; only onion connections used it).
+   Now 120 s in all (C tor's SocksTimeout), and the client going ends it
+   at once: its stream slot is free, and nothing more is sent for it *)
+let connect_deadline () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.on_begin <- (fun ~circ:_ ~n:_ -> `Silent);
+  let p = outcome (T.Client.connect t ~owner:"q" ~isolation:"c/1" ~host:"example.com" ~port:443 ()) in
+  run_wait 121.;
+  let at121 = state p and b121 = r.begins and streams121 = T.Client.n_streams t in
+  run_wait 200.;
+  let b_after = r.begins - b121 in
+  (* the client goes *)
+  let flow2, r2 = Mock.mk_link () in
+  let t2 = Compat.mk_client ~chan:(Compat.mk_chan flow2) () in
+  r2.on_begin <- (fun ~circ:_ ~n:_ -> `Silent);
+  let gone, go = Lwt.wait () in
+  let p2 = outcome (T.Client.connect t2 ~owner:"q" ~isolation:"c/2" ~host:"example.com" ~port:443 ~gone ()) in
+  run_wait 5.;
+  Lwt.wakeup go ();
+  run_wait 1.;
+  let at6 = state p2 and streams6 = T.Client.n_streams t2 and b6 = r2.begins in
+  run_wait 300.;
+  let b2_after = r2.begins - b6 in
+  check "connect_deadline"
+    (at121 <> "STILL PENDING" && streams121 = 0 && b_after = 0 && at6 <> "STILL PENDING" && streams6 = 0 && b2_after = 0)
+    "an exit that never answers BEGIN: at 121 s the connect has %s (%d BEGINs, %d stream slots held), %d BEGINs after; the client gone at 5 s: at 6 s %s, %d slots held, %d BEGINs after"
+    at121 b121 streams121 b_after at6 streams6 b2_after
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5734,7 +5765,7 @@ let tests =
     ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak);
     ("dir_sig_spaces", 1., dir_sig_spaces); ("dir_sig_longobj", 1., dir_sig_longobj); ("versions_big", 1., versions_big);
     ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., drip_guard);
-    ("late_build", 100., late_build); ("late_onion", 100., late_onion);
+    ("late_build", 100., late_build); ("late_onion", 100., late_onion); ("connect_deadline", 100., connect_deadline);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
@@ -5746,7 +5777,7 @@ let tests =
     (* the review of the proof of work (2026-12-17) *)
     ("pow_intro_state", 100., pow_intro_state); ("pow_ctx", 100., pow_ctx);
     ("gone_after_data", 1., gone_after_data); ("gone_transparent", 1., fun () -> gone_transparent ());
-    ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 100., connect_data_kept);
+    ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 10., connect_data_kept);
     ("pow_parked_share", 100., pow_parked_share); ("rendezvous_retry", 1., rendezvous_retry);
     (* the control port for Whonix workstations (2026-12-17) *)
     ("control_listen", 1., control_listen); ("control_uplink", 1., control_uplink); ("control_caps", 1., control_caps);

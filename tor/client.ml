@@ -2347,7 +2347,12 @@ let onion_stream ?gone t ~owner ~isolation ~pubkey ~port =
 
 (* [gone]: resolved when the caller's client goes away; a connection to
    an onion service then stops waiting for its circuit (and its proof of
-   work, if no other client waits for the same) *)
+   work, if no other client waits for the same), and one through an exit
+   stops at once. A connection through an exit ends within
+   [connect_deadline], its circuit waits and retries included (C tor's
+   SocksTimeout); an onion connection has its join's deadlines. *)
+let connect_deadline = 120.
+
 let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") ?gone ~host ~port () =
   if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
   else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
@@ -2365,13 +2370,34 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
         if owner <> "" then bump t.client_streams owner (-1)
       end
     in
+    let until = t.net.now () +. connect_deadline in
+    let left () = until -. t.net.now () in
+    let gone_now () = match gone with Some g -> not (Lwt.is_sleeping g) | None -> false in
+    let stop () =
+      if gone_now () then Lwt.fail_with "the client went away" else Lwt.fail (Circuit.Stream_error "no answer in time")
+    in
     let rec go n =
-      let* p = circuit_for ~owner t ~isolation ~port in
+      if gone_now () || left () <= 0. then stop ()
+      else
+      (* a build is shared and not cancelled: not waited for past the
+         deadline (a timer only while it is under way) *)
+      let pending = circuit_for ~owner t ~isolation ~port in
+      let* p =
+        if not (Lwt.is_sleeping pending) then pending
+        else
+          Lwt.catch
+            (* bound: one timer per try (3 at most), each within connect_deadline *)
+            (fun () -> Io.with_timeout t.net (left ()) pending)
+            (function Io.Timeout -> stop () | e -> Lwt.fail e)
+      in
+      (* the client may have gone, or the time run out, while it waited *)
+      if gone_now () || left () <= 0. then stop ()
+      else begin
       if keepalive then p.dirty_at <- Float.max p.dirty_at (t.net.now ());
       (* as C tor's connection_ap_get_begincell_flags: IPv6 is offered (and
          preferred) only to an exit whose IPv6 policy allows the port *)
       let flags = if flags land 1 <> 0 && not (Netdoc.policy6_allows p.exit_md port) then flags land lnot 5 else flags in
-      Lwt.catch (fun () -> Circuit.connect ~flags ~owner p.circ ~host ~port)
+      Lwt.catch (fun () -> Circuit.connect ~flags ~owner ~timeout:(Float.min 60. (left ())) p.circ ~host ~port)
         (fun e ->
           match e with
           | Circuit.Circuit_closed _ when n > 1 -> go (n - 1)
@@ -2380,6 +2406,18 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
               p.refused <- port :: p.refused;
               go (n - 1)
           | e -> Lwt.fail e)
+      end
+    in
+    (* the client going ends the connect at once: what is under way is
+       cancelled (a stream being opened is ended), and a stream opened
+       anyway is finished *)
+    let exit_stream () =
+      match gone with
+      | None -> go 3
+      | Some g ->
+          let work = go 3 in
+          Lwt.on_success work (fun s -> if gone_now () then Lwt.async (fun () -> Circuit.finish s));
+          Lwt.pick [ work; Lwt.bind (Lwt.protected g) (fun () -> Lwt.fail_with "the client went away") ]
     in
     (* .onion never goes to an exit: its own path, no fallback *)
     let open_stream () =
@@ -2387,7 +2425,7 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
         match Hs.parse_address host with
         | Error e -> Lwt.fail (Circuit.Stream_error e)
         | Ok pubkey -> onion_stream ?gone t ~owner ~isolation ~pubkey ~port
-      else go 3
+      else exit_stream ()
     in
     Lwt.catch
       (fun () ->

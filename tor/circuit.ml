@@ -572,12 +572,12 @@ let onion_name h =
   let h = if String.ends_with ~suffix:"." h then String.sub h 0 (String.length h - 1) else h in
   h = "onion" || String.ends_with ~suffix:".onion" h
 
-let connect ?(flags = 0) ?owner t ~host ~port =
+let connect ?(flags = 0) ?owner ?timeout t ~host ~port =
   if onion_name host then Lwt.fail (Stream_error "onion names are never sent to an exit")
   else if not (host_ok host) || port < 1 || port > 65535 then Lwt.fail (Stream_error "invalid host or port")
   else
     let addrport = Printf.sprintf "%s:%d\000" (String.lowercase_ascii host) port in
-    open_with ?owner t `Connect R.begin_ (if flags = 0 then addrport else addrport ^ Wire.be32 flags)
+    open_with ?owner ?timeout t `Connect R.begin_ (if flags = 0 then addrport else addrport ^ Wire.be32 flags)
 
 (* A stream to [port] on the onion service at the end of a joined
    rendezvous circuit: BEGIN with an empty address (":port"), as C tor *)
