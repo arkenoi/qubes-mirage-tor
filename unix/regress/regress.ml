@@ -5610,6 +5610,86 @@ let drip_guard () =
     "a guard that takes one cell a second for 300 s; four downloads, four uploads and a flooding exit: at most %d cells waited for the channel (%d circuit and %d stream SENDMEs written; the flooded circuit %s)"
     !peak r.circ_sendmes r.stream_sendmes (Option.value ~default:"alive" c.dead)
 
+(* F14: work goes on after its waiter's deadline. An exit build is waited
+   for 180 s (build_deadline); its retries caught everything, the
+   waiter's cancel included (wait_or_die made it a Circuit_closed), so a
+   retry started after the waiter had left, and the circuit it built went
+   to nobody and stayed registered on the guard's channel. As the policy
+   shapes it: each step answers just under its own deadline (wait_or_die's
+   60 s), only the build's 180 s runs out. The first attempt's CREATE2 is
+   answered at 25 s and its EXTEND2 by a DESTROY; the retry's three steps
+   take 55 s each, so it would end at 190 s *)
+let late_build () =
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let t = Compat.mk_client ~chan () in
+  r.answer <-
+    (fun ~create ~n ~hop:_ -> if create && n = 1 then `After 25. else if (not create) && n = 1 then `Destroy_after 0. else `After 55.);
+  let circs0 = Hashtbl.length chan.circs in
+  let p = outcome (T.Client.circuit_for t ~isolation:"late/1" ~port:443) in
+  run_wait 179.;
+  let c179 = r.creates in
+  run_wait 6.;
+  let at185 = (state p, t.building) in
+  run_wait 215.;
+  let c400 = r.creates and circs400 = Hashtbl.length chan.circs in
+  check "late_build"
+    (contains (fst at185) "Timeout" && c400 = c179 && snd at185 = 1 && circs400 = circs0 && t.building = 0 && t.waiting = 0)
+    "a build whose retry ends at 190 s, waited for 180 s: at 185 s the waiter has %s and %d build slot is held; CREATE2s by 179 s: %d, by 400 s: %d; circuits on the guard's channel at 400 s: %d (before: %d); slots %d, waiting %d"
+    (fst at185) (snd at185) c179 c400 circs400 circs0 t.building t.waiting
+
+(* The same for an onion-service join (180 s, more while it solves a
+   proof of work): the next HSDir, the next introduction point or a fresh
+   descriptor came after the deadline, from catch-alls that took the
+   cancel as one more failure. Eight HSDirs that answer at 50 s (their
+   reads fail at 30-40 s, the idle guard), and, with a cached descriptor,
+   introduction points whose EXTEND2 is answered by a DESTROY at 25 s
+   (black-holed, under wait_or_die's 60 s) *)
+let late_onion () =
+  let pubkey = Result.get_ok (T.Hs.parse_address "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion") in
+  (* HSDirs *)
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let gf = [ "Guard"; "Stable"; "V2Dir" ] in
+  let relays =
+    Array.of_list
+      ((Mock.relay_rec 1 gf :: List.init 8 (fun i -> Mock.relay_rec (2 + i) [ "V2Dir"; "HSDir" ]))
+      @ List.init 5 (fun i -> Mock.relay_rec (1000 + i) [ "Exit"; "V2Dir" ]))
+  in
+  let t = Compat.mk_client ~chan ~relays () in
+  (* every one of the eight HSDirs asked, one after the other *)
+  t.consensus <- { t.consensus with params = [ ("hsdir_n_replicas", 4) ] };
+  r.dir_delay <- 50.;
+  let t0 = Mock.now () in
+  let p = outcome (T.Client.hs_circuit_for ~owner:"o" t ~isolation:"i" ~pubkey) in
+  run_wait 600.;
+  let dirs_late = count (fun at -> at > t0 +. 181.) r.dir_at and dirs = List.length r.dir_at in
+  let res1 = state p and circs1 = Hashtbl.length chan.circs in
+  (* introduction points *)
+  let flow2, r2 = Mock.mk_link () in
+  let chan2 = Compat.mk_chan flow2 in
+  let t2 = Compat.mk_client ~chan:chan2 () in
+  r2.answer <- (fun ~create ~n:_ ~hop -> if (not create) && hop = 2 then `Destroy_after 25. else `Now);
+  let ip n =
+    { T.Hs.lspecs = ""; ip = Ipaddr.V4.of_string_exn (Printf.sprintf "10.99.%d.1" n); port = 9001;
+      rsa_id = Printf.sprintf "%020d" (9000 + n); ed_id = None; onion_key = Mock.b_pub; auth_key = String.make 32 (Char.chr (65 + n));
+      enc_key = Mock.b_pub }
+  in
+  let desc = { T.Hs.intro_points = List.init 10 ip; single_onion = false; revision = 1L; pow = None } in
+  Hashtbl.replace t2.hs_descs ("o\000" ^ pubkey)
+    { T.Client.hd_tp = T.Hs.current_period t2.consensus; hd_desc = desc; hd_blinded = String.make 32 'b'; hd_at = Mock.now ();
+      hd_failed = false; hd_pow_retry = 0. };
+  let t0 = Mock.now () in
+  let p2 = outcome (T.Client.hs_circuit_for ~owner:"o" t2 ~isolation:"i" ~pubkey) in
+  run_wait 600.;
+  let intros = List.filter (fun (_, create, hop) -> (not create) && hop = 2) r2.handshakes_at in
+  let intros_late = count (fun (at, _, _) -> at > t0 +. 181.) intros in
+  let res2 = state p2 and circs2 = Hashtbl.length chan2.circs in
+  check "late_onion"
+    (dirs_late = 0 && intros_late = 0 && circs1 = 0 && circs2 = 0 && t.building = 0 && t2.building = 0)
+    "HSDirs answering at 50 s: %d fetches, %d of them begun after the 180 s deadline (%s; circuits left %d); introduction points failing at 25 s: %d tried, %d begun after it (%s; circuits left %d)"
+    dirs dirs_late res1 circs1 (List.length intros) intros_late res2 circs2
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5654,6 +5734,7 @@ let tests =
     ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak);
     ("dir_sig_spaces", 1., dir_sig_spaces); ("dir_sig_longobj", 1., dir_sig_longobj); ("versions_big", 1., versions_big);
     ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., drip_guard);
+    ("late_build", 100., late_build); ("late_onion", 100., late_onion);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

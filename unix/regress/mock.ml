@@ -87,6 +87,14 @@ type relay = {
   mutable circ_sendmes : int; (* circuit SENDMEs from the client *)
   mutable sendme_bad : int; (* ... whose digest was not the one expected, or that came with nothing to acknowledge *)
   mutable stream_sendmes : int; (* stream SENDMEs from the client *)
+  (* handshakes: how the [n]th CREATE2 or CREATE_FAST ([create]) or EXTEND2
+     (arriving at hop [hop]) is answered: at once, after a delay, or by a
+     DESTROY after a delay (a hop that is black-holed, or refuses) *)
+  mutable answer : create:bool -> n:int -> hop:int -> [ `Now | `After of float | `Destroy_after of float ];
+  mutable extends : int;
+  mutable handshakes_at : (float * bool * int) list; (* CREATEs (true) and EXTEND2s: when, at which hop; newest first *)
+  mutable dir_delay : float; (* each directory reply waits this long *)
+  mutable dir_at : float list; (* when each directory request came, newest first *)
 }
 
 (* a RESOLVED record: type, value, TTL *)
@@ -114,7 +122,11 @@ let flood r ~circ:id ~stream:sid n =
         reply r id ci ~hop { R.rcmd = R.data; stream = sid; data = String.make 498 'F' }
       done
 
-let http_reply ?(req = "") r id c ~hop sid path =
+let rec http_reply ?(req = "") ?(delayed = false) r id c ~hop sid path =
+  if not delayed then r.dir_at <- now () :: r.dir_at;
+  if r.dir_delay > 0. && not delayed then
+    Lwt.async (fun () -> let* () = sleep r.dir_delay in http_reply ~req ~delayed:true r id c ~hop sid path; Lwt.return_unit)
+  else begin
   r.dir_requests <- (hop, path) :: r.dir_requests;
   r.dir_heads <- req :: r.dir_heads;
   let ims = T.Netdoc.find_after req ~from:0 "\r\nIf-Modified-Since: " <> None in
@@ -150,6 +162,7 @@ let http_reply ?(req = "") r id c ~hop sid path =
               go (i + 1))
           in
           go 0)
+  end
 
 (* [n] more DATA cells of credit for a stream, and as many sent as the
    windows allow, until [r.fill] in all; then END if [fill_end] *)
@@ -168,12 +181,22 @@ let send_fill r id ci ~hop sid n =
       if sent + k >= r.fill && k > 0 || (r.fill = 0 && sent = 0) then
         if r.fill_end then (Hashtbl.remove r.sent_cells (id, sid); reply r id ci ~hop { R.rcmd = R.end_; stream = sid; data = "\006" })
 
+(* a handshake's answer, as [r.answer] says *)
+let answering r ~create ~n ~hop id f =
+  r.handshakes_at <- (now (), create, hop) :: r.handshakes_at;
+  let destroy () = Hashtbl.remove r.circs id; send_cell r { T.Cell.circ = id; cmd = T.Cell.destroy; body = "\000" } in
+  match r.answer ~create ~n ~hop with
+  | `Now -> f ()
+  | `After d -> Lwt.async (fun () -> let* () = sleep d in if Hashtbl.mem r.circs id then f (); Lwt.return_unit)
+  | `Destroy_after d -> Lwt.async (fun () -> let* () = sleep d in destroy (); Lwt.return_unit)
+
 let on_cell r (c : T.Cell.t) =
   if c.cmd = T.Cell.create2 then begin
     r.creates <- r.creates + 1;
     let layer, rep = ntor_server (String.sub c.body 4 84) in
     Hashtbl.replace r.circs c.circ { layers = [| layer |]; dirs = Hashtbl.create 1; cpackage = 1000; data_sent = 0; digests = Queue.create () };
-    send_cell r { T.Cell.circ = c.circ; cmd = T.Cell.created2; body = T.Wire.be16 64 ^ rep }
+    answering r ~create:true ~n:r.creates ~hop:0 c.circ (fun () ->
+        send_cell r { T.Cell.circ = c.circ; cmd = T.Cell.created2; body = T.Wire.be16 64 ^ rep })
   end
   else if c.cmd = T.Cell.create_fast then begin
     r.creates <- r.creates + 1;
@@ -201,9 +224,13 @@ let on_cell r (c : T.Cell.t) =
                 if m.rcmd = R.extend2 then begin
                   let n = String.length m.data in
                   let layer, rep = ntor_server (String.sub m.data (n - 84) 84) in
-                  reply r c.circ ci ~hop { R.rcmd = R.extended2; stream = 0; data = T.Wire.be16 64 ^ rep };
-                  ci.layers <- Array.append ci.layers [| layer |]
+                  r.extends <- r.extends + 1;
+                  ci.layers <- Array.append ci.layers [| layer |];
+                  answering r ~create:false ~n:r.extends ~hop c.circ (fun () ->
+                      reply r c.circ ci ~hop { R.rcmd = R.extended2; stream = 0; data = T.Wire.be16 64 ^ rep })
                 end
+                else if m.rcmd = R.establish_rendezvous then
+                  reply r c.circ ci ~hop { R.rcmd = R.rendezvous_established; stream = 0; data = "" }
                 else if m.rcmd = R.begin_ then begin
                   r.begins <- r.begins + 1;
                   r.begin_data <- (c.circ, m.data) :: r.begin_data;
@@ -288,7 +315,8 @@ let mk_link ?(stall = ref false) ?(gate = fun () -> Lwt.return_unit) () =
       begins_per_circ = Hashtbl.create 7; fill = 0; sent_cells = Hashtbl.create 7; fill_end = false; last_begin = None; serve = (fun ~hop:_ _ -> None); dir_requests = [];
       trickle = None; error_status = "HTTP/1.0 404 Not found"; not_modified = false; dir_bytes = 0; dir_heads = [];
       on_resolve = (fun ~circ:_ ~name:_ -> `Silent); resolves = []; resolve_data = 0; windowed = false; credit = Hashtbl.create 7;
-      circ_sendmes = 0; sendme_bad = 0; stream_sendmes = 0 }
+      circ_sendmes = 0; sendme_bad = 0; stream_sendmes = 0; answer = (fun ~create:_ ~n:_ ~hop:_ -> `Now); extends = 0;
+      handshakes_at = []; dir_delay = 0.; dir_at = [] }
   in
   let buf = ref "" in
   let rec loop () =

@@ -1383,12 +1383,16 @@ let release_slot ?(owner = "") t =
   if owner <> "" then bump t.client_building owner (-1);
   Lwt_condition.broadcast t.slot ()
 
-let build_with_retries t ~port =
+(* Up to three attempts, none begun at or after [deadline] (an absolute
+   time): whoever waited for the build has gone by then *)
+let build_with_retries t ~port ~deadline =
   let rec retry n =
-    Lwt.catch (fun () -> build_circuit t ~port)
-      (fun e ->
-        Log.warn (fun m -> m "circuit build failed: %s" (Printexc.to_string e));
-        if n <= 1 then Lwt.fail e else retry (n - 1))
+    if t.net.now () >= deadline then Lwt.fail Io.Timeout
+    else
+      Lwt.catch (fun () -> build_circuit t ~port)
+        (fun e ->
+          Log.warn (fun m -> m "circuit build failed: %s" (Printexc.to_string e));
+          if n <= 1 then Lwt.fail e else retry (n - 1))
   in
   retry 3
 
@@ -1443,10 +1447,20 @@ let circuit_for ?(owner = "") t ~isolation ~port =
                           (fun () ->
                             (* the wait for a slot is bounded too: whoever waits gets an answer *)
                             let* () = Io.with_timeout t.net build_deadline (acquire_slot ~owner t) in
+                            (* The build is not cancelled at the deadline (a
+                               cancel only half stops it: its retries took it
+                               as a failure): it begins no attempt after the
+                               deadline, holds its slot until it ends, and a
+                               circuit it builds after the waiter left is
+                               destroyed *)
+                            let work = build_with_retries t ~port ~deadline:(t.net.now () +. build_deadline) in
+                            Lwt.on_termination work (fun () -> release_slot ~owner t);
+                            let abandoned = ref false in
+                            Lwt.on_success work (fun p -> if !abandoned then Lwt.async (fun () -> Circuit.destroy p.circ));
                             let* p =
-                              Lwt.finalize
-                                (fun () -> Io.with_timeout t.net build_deadline (build_with_retries t ~port))
-                                (fun () -> release_slot ~owner t; Lwt.return_unit)
+                              Lwt.catch
+                                (fun () -> Io.with_timeout t.net build_deadline (Lwt.protected work))
+                                (fun e -> abandoned := true; Lwt.fail e)
                             in
                             p.owner <- owner;
                             if make_room ~owner t then begin
@@ -1565,7 +1579,11 @@ let shuffle l =
    of it *)
 let printable s = String.escaped (if String.length s > 200 then String.sub s 0 200 ^ "..." else s)
 
-let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) t ~pubkey =
+(* A join that has run past its deadline ([late] in fetch_hs_descriptor,
+   hs_rendezvous, join_rounds): nothing more is begun for it *)
+exception Late
+
+let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(late = fun () -> false) t ~pubkey =
   let c = t.consensus in
   let max_size = Hs.max_descriptor c and sendme_inc = Hs.sendme_inc c in
   let tp = Hs.current_period c in
@@ -1580,6 +1598,7 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) t 
       let path = "/tor/hs/3/" ^ Wire.b64_encode_nopad blinded in
       let rec go errs = function
         | [] -> Lwt.fail_with ("no usable descriptor (" ^ String.concat "; " (List.rev errs) ^ ")")
+        | _ when late () -> Lwt.fail Late
         | (d : Netdoc.relay) :: rest -> (
             let* r =
               Lwt.catch
@@ -1592,7 +1611,7 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) t 
                   Lwt.return
                     (Result.bind (Hs.decrypt_descriptor ~max_size ~sendme_inc ~now:(t.net.now ()) ~pubkey ~blinded text) (fun d ->
                          Result.map (fun () -> d) (accept d))))
-                (fun e -> Lwt.return (Error (Printexc.to_string e)))
+                (function Lwt.Canceled | Late as e -> Lwt.fail e | e -> Lwt.return (Error (Printexc.to_string e)))
             in
             match r with
             | Ok desc ->
@@ -1843,7 +1862,7 @@ let intro_failure ~sent = function
 
 (* Failures that end a join at once: no other introduction point, no second
    round with a fresh descriptor *)
-let final_failure = function Lwt.Canceled | Abandoned | Hs_pow.Stopped _ -> true | _ -> false
+let final_failure = function Lwt.Canceled | Abandoned | Late | Hs_pow.Stopped _ -> true | _ -> false
 
 (* One request through the introduction point [ip]: [attempt ~sent] builds
    its circuit and sends INTRODUCE1 (calling [sent] just before), and gives
@@ -1904,7 +1923,7 @@ let rendezvous_side what f =
    work, each INTRODUCE1 carries a proof (see above), the first solved
    before any circuit is built. Every wait has a deadline; on failure
    every circuit built here is destroyed. No client authorization. *)
-let hs_rendezvous t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
+let hs_rendezvous ?(late = fun () -> false) t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
   let owner = job.j_owner in
   let now = t.net.now () in
   let ips = List.filter (fun ip -> Hs_pow.Intro_state.usable t.hs_intro ~now (intro_key ~owner ~pubkey ip)) desc.intro_points in
@@ -1914,6 +1933,7 @@ let hs_rendezvous t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
     let ips = shuffle ips in
     let subcred = Hs.subcredential ~pubkey ~blinded in
     let* _ = proof t ~job ~pubkey ~blinded desc (List.hd ips) in
+    let* () = if late () then Lwt.fail Late else Lwt.return_unit in
     let* rcirc, rp, rp_md = rendezvous_side "rendezvous circuit" (fun () -> internal_circuit t) in
     let joined = ref false in
     Lwt.finalize
@@ -1973,6 +1993,7 @@ let hs_rendezvous t ~job ~pubkey ~(desc : Hs.descriptor) ~blinded =
               (* not through a dead rendezvous circuit (nor its proof) *)
               Lwt.fail (Rendezvous_failed "the rendezvous circuit closed")
           | [] -> Lwt.fail_with ("no introduction point took the request (" ^ String.concat "; " (List.rev errs) ^ ")")
+          | _ when late () -> Lwt.fail Late
           | (ip : Hs.intro_point) :: rest -> (
               let* r = try_intro ip in
               match r with
@@ -2068,11 +2089,11 @@ let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
 let hs_descriptor_failed tbl key =
   match Hashtbl.find_opt tbl key with Some e -> Hashtbl.replace tbl key { e with hd_failed = true } | None -> ()
 
-let hs_descriptor ?(fresh = false) t ~owner ~pubkey =
+let hs_descriptor ?(fresh = false) ?late t ~owner ~pubkey =
   (* per client: a shared cache would let one qube time whether another
      visited a service lately *)
   hs_cached_descriptor ~now:(t.net.now ()) ~tp:(Hs.current_period t.consensus) ~fresh
-    ~fetch:(fun ~accept -> fetch_hs_descriptor ~accept t ~pubkey)
+    ~fetch:(fun ~accept -> fetch_hs_descriptor ~accept ?late t ~pubkey)
     t.hs_descs (owner ^ "\000" ^ pubkey)
 
 (* Rendezvous attempts with one descriptor: C tor never gives a stream up
@@ -2087,11 +2108,11 @@ let rendezvous_rounds = 3
    descriptor counts as failed ([failed ()]), and if it came from the cache
    ([cached]) a fresh one ([fresh ()]) gets the same rounds. A rendezvous
    failure never counts against the descriptor. *)
-let join_rounds ?(on_retry = ignore) ~cached ~failed ~fresh attempt d =
+let join_rounds ?(on_retry = ignore) ?(late = fun () -> false) ~cached ~failed ~fresh attempt d =
   let rounds d =
     let rec go n =
       Lwt.catch
-        (fun () -> attempt d)
+        (fun () -> if late () then Lwt.fail Late else attempt d)
         (function
           | Rendezvous_failed why when n < rendezvous_rounds ->
               Log.info (fun m -> m "onion service: %s; another rendezvous (%d of %d)" why (n + 1) rendezvous_rounds);
@@ -2110,6 +2131,7 @@ let join_rounds ?(on_retry = ignore) ~cached ~failed ~fresh attempt d =
       | e ->
           failed ();
           if not cached then Lwt.fail e
+          else if late () then Lwt.fail Late
           else
             let* d = fresh () in
             rounds d)
@@ -2127,16 +2149,16 @@ let shown_failure job e =
   | Failure m when job.proofs <> [] -> Failure (m ^ " (proof of work sent: " ^ String.concat ", " (List.rev job.proofs) ^ ")")
   | e -> e
 
-let hs_join t ~job ~pubkey =
+let hs_join ?late t ~job ~pubkey =
   let owner = job.j_owner in
-  let* d, b, cached = hs_descriptor t ~owner ~pubkey in
+  let* d, b, cached = hs_descriptor ?late t ~owner ~pubkey in
   let shown = shown_failure job in
   Lwt.catch
     (fun () ->
-      join_rounds ~on_retry:(fun why -> job.last_rendezvous <- Some why) ~cached
+      join_rounds ~on_retry:(fun why -> job.last_rendezvous <- Some why) ?late ~cached
         ~failed:(fun () -> hs_descriptor_failed t.hs_descs (owner ^ "\000" ^ pubkey))
-        ~fresh:(fun () -> let* d, b, _ = hs_descriptor ~fresh:true t ~owner ~pubkey in Lwt.return (d, b))
-        (fun (desc, blinded) -> hs_rendezvous t ~job ~pubkey ~desc ~blinded)
+        ~fresh:(fun () -> let* d, b, _ = hs_descriptor ~fresh:true ?late t ~owner ~pubkey in Lwt.return (d, b))
+        (fun (desc, blinded) -> hs_rendezvous ?late t ~job ~pubkey ~desc ~blinded)
         (d, b))
     (fun e -> Lwt.fail (shown e))
 
@@ -2265,12 +2287,28 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
                             let st = { holding = true; solving = false; excluded = 0. } in
                             let start = t.net.now () in
                             job.off_slot <- off_slot t ~owner st;
+                            (* past the deadlines join_deadline and the
+                               timeout below keep: checked before each
+                               HSDir, introduction point and round, as a
+                               cancel may be taken by a step for one more
+                               failure *)
+                            let late () =
+                              let ran = t.net.now () -. start in
+                              ((not st.solving) && build_deadline +. st.excluded -. ran <= 0.) || ran >= build_deadline +. pow_budget +. 10.
+                            in
+                            let join = hs_join ~late t ~job ~pubkey in
+                            (* the slot goes when the join ends, not when
+                               its waiter stops waiting; a circuit joined
+                               after that goes too *)
+                            Lwt.on_termination join (fun () -> if st.holding then (st.holding <- false; release_slot ~owner t));
+                            let abandoned = ref false in
+                            Lwt.on_success join (fun c -> if !abandoned then Lwt.async (fun () -> Circuit.destroy c));
                             let* c =
-                              Lwt.finalize
+                              Lwt.catch
                                 (fun () ->
                                   Io.with_timeout t.net (build_deadline +. pow_budget +. 10.)
-                                    (Lwt.pick [ hs_join t ~job ~pubkey; join_deadline t ~start st ]))
-                                (fun () -> if st.holding then release_slot ~owner t; Lwt.return_unit)
+                                    (Lwt.pick [ join; join_deadline t ~start st ]))
+                                (fun e -> abandoned := true; Lwt.fail (match e with Late -> Io.Timeout | e -> e))
                             in
                             (* an older one for this key stays listed until its streams are done (sweep_hs) *)
                             Hashtbl.replace t.hs_circs key
