@@ -1635,7 +1635,7 @@ let pow_budget = 120.
    (max_waiting, max_waiting_per_client) and count here instead: at most 8,
    4 per client. Past that, a request goes without a proof at once (the
    solver could not get to it within the budget anyway: one solve at
-   effort 800 takes 28 s on average). *)
+   effort 800 takes 36 s on average, 400 x 0.09 s). *)
 let max_pow_parked = 8
 let max_pow_parked_per_client = max_pow_parked / Circuit.client_share
 

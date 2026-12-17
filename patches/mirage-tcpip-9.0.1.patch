@@ -294,7 +294,7 @@ diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 diff -ruN a/src/tcp/keepalive.ml b/src/tcp/keepalive.ml
 --- a/src/tcp/keepalive.ml
 +++ b/src/tcp/keepalive.ml
-@@ -55,16 +55,22 @@
+@@ -55,16 +55,27 @@
    mutable state: state;
    mutable timer: unit Lwt.t;
    mutable start: int64;
@@ -309,7 +309,12 @@ diff -ruN a/src/tcp/keepalive.ml b/src/tcp/keepalive.ml
    match next ~configuration:t.configuration ~ns t.state with
    | `Wait ns, state ->
 +    let start = t.start in
-+    (* PATCH bound: one sleep per connection at a time ([refresh] starts none while it runs); ended by [stop] *)
++    (* PATCH bound: one sleep per connection at a time ([refresh] starts
++       none while it runs). [stop] cancels it, but a cancelled sleep stays
++       queued until it is due (Lwt_unix's queue, mirage-xen's), at most
++       [after] (5 minutes) later: one per connection closed in that time,
++       which Term's SYN rate bounds (20 a second and a burst of 100: about
++       6,100, about 112 bytes each) *)
      Mirage_sleep.ns ns >>= fun () ->
 -    t.state <- state;
 +    (* PATCH: a refresh while we slept (no new timer: see [refresh]) set
@@ -318,7 +323,7 @@ diff -ruN a/src/tcp/keepalive.ml b/src/tcp/keepalive.ml
      restart t
    | `SendProbe, state ->
      t.callback `SendProbe >>= fun () ->
-@@ -78,13 +84,27 @@
+@@ -78,13 +89,27 @@
    let state = alive in
    let timer = Lwt.return_unit in
    let start = Mirage_mtime.elapsed_ns () in

@@ -81,7 +81,7 @@ type t = {
   tcp : Term.TT.t;
   listening : (int, unit) Hashtbl.t;
   ctx : Term.ctx;
-  client_gate : Tor.Membudget.Gate.t; (* all clients' frames in flight; each client has half *)
+  client_gate : Tor.Membudget.Gate.t; (* all clients' frames in flight; each client a share: limit / (clients + 1) *)
 }
 
 let status t =

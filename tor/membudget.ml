@@ -234,7 +234,7 @@ let check t =
       if t.credit_until = 0 then t.credit_until <- u + min (t.arena / 32) ((t.arena - u) / 2);
       Log.info (fun m ->
           m "memory: %s; no growth for %.0f s, and about %.1f MB of it is OCaml's free pools (kept for the heap, never given back): counted as free until use passes %.1f MB"
-            (describe t u) quiet (mb kept) (mb t.credit_until))
+            (describe t u) quiet_for (mb kept) (mb t.credit_until))
     end
   end;
   let f = float_of_int (u - t.credit) /. float_of_int t.arena in

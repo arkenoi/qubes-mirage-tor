@@ -833,17 +833,10 @@ let drop_client ctx ip =
 let close_within ctx secs flow =
   Lwt.catch (fun () -> with_deadline ctx secs (TT.close flow)) (fun _ -> TT.abort flow; Lwt.return_unit)
 
-(* Tor has no half-close: whichever side ends first ends the stream, as
-   tor's own connection_edge_reached_eof does. A client EOF sends RELAY_END
-   at once; what the exit sent before still goes to the client. The exit's
-   END lets the queue drain, then the client gets a FIN. A circuit that dies,
-   or a client that is gone (reset, timeout, keep-alive), ends the other
-   side with a reset. While the stream is open nothing times out (a paused
-   download is fine); once it is over, [drain_timeout] without progress
-   ends it. [leftover] (what a SOCKS client sent along with its request)
-   goes first, as client data under the same watch: with the circuit's
-   window used up, its write waits like any other; then what [next] (the
-   reads watch_client started, then the flow's) brings. *)
+(* One debug line for a stream with no data from Tor for [stall_after]
+   seconds (splice's watchdog calls it once per quiet spell), at most
+   [stall_notes] a minute: its windows and its circuit's, the channel's
+   write state, and what its client connection holds in the stack. *)
 let stall_note ctx flow s ~quiet ~up_quiet =
   match Logs.Src.level src with
   | Some Logs.Debug ->
@@ -857,6 +850,17 @@ let stall_note ctx flow s ~quiet ~up_quiet =
       end
   | _ -> ()
 
+(* Tor has no half-close: whichever side ends first ends the stream, as
+   tor's own connection_edge_reached_eof does. A client EOF sends RELAY_END
+   at once; what the exit sent before still goes to the client. The exit's
+   END lets the queue drain, then the client gets a FIN. A circuit that dies,
+   or a client that is gone (reset, timeout, keep-alive), ends the other
+   side with a reset. While the stream is open nothing times out (a paused
+   download is fine); once it is over, [drain_timeout] without progress
+   ends it. [leftover] (what a SOCKS client sent along with its request)
+   goes first, as client data under the same watch: with the circuit's
+   window used up, its write waits like any other; then what [next] (the
+   reads watch_client started, then the flow's) brings. *)
 let splice ?(leftover = "") ?next ctx flow s =
   let next = match next with Some f -> f | None -> fun () -> TT.read flow in
   let finished = ref false and last = ref (ctx.mono ()) and client_eof = ref false in
