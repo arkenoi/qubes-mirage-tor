@@ -271,7 +271,7 @@ netvm of the torified qubes:
   10 s and each reply within 10 s more (a `RESOLVE` waits up to 120 s for
   its answer, C tor's `SocksTimeout`), a client that is gone through TCP
   (retransmission timeout, or keep-alive: 5 minutes idle, then 5 probes a
-  minute apart), and a stream that is over (the exit's END, or the
+  minute apart, the first at 6 minutes, gone at 11), and a stream that is over (the exit's END, or the
   client's EOF) within 60 s of the client's last progress. A stream that
   is open is never timed out: a paused download stays. The limits that
   hold data in bytes, and the connection, half-open and name tables,
@@ -862,7 +862,8 @@ bounds the error to arena / 32. After 10 minutes with no growth the mark
 is set again where use is then, so a lapsed credit cannot leave a level
 for good either (it did: no new credit came until use fell under 65%,
 which with the pools kept may be never); with less than arena / 32 left
-a credit comes only after those 10 minutes. And with a credit the level
+a credit comes only after those 10 minutes, and lapses after half of what
+is left (growth must be able to end it). And with a credit the level
 is never below high while less than arena / 8 is left to malloc: quiet
 spells cannot walk malloc's use to the top at the normal level (`regress
 mem_latch`).
@@ -1178,7 +1179,9 @@ merged and 95.5 before (94.8 to 95.8, 94.6 to 95.7). No regression.
 The final review of `feat/mem-bound` left eight issues open, two of them
 found by the control port's review; all are fixed here, after the
 merges, each with a `unix/regress` check that fails on the commit before
-its fix (logs of both runs kept with the work):
+its fix (logs of both runs kept with the work; `tcp_keepalive` shows
+behaviour kept, and `stall_note` a debug line, so neither of those two
+fails before):
 
 - **A connection held its handshake frame for its whole life**
   (`regress gate_latch`). mirage-tcpip hands a new connection to its
@@ -1199,16 +1202,21 @@ its fix (logs of both runs kept with the work):
   the same: a client's FIN during a `RESOLVE` whose cell waited on the
   link closed the guard channel (found while checking this; the check
   shows both). `Gate.retire` cancels nothing now (the client's writes end
-  when it goes, and its connections are aborted), and `send_with` writes
-  under `Lwt.no_cancel`: a cancelled writer gives up only while it waits
-  for the lock, and a cancel never closes the channel.
+  when it goes, its connections are aborted, and its ARP replies end as
+  its other writes do), and `send_with` never cuts a cell: a writer
+  cancelled while it waits for the lock gives up its write; one cancelled
+  after gets its cancel at once while its cell is written whole behind it
+  (a first version that ignored such a cancel left a `RESOLVE` whose client
+  had gone holding its stream slot and sending another cell); a cancel
+  never closes the channel.
 - **Half-open connections** (`regress half_open_three`): each client had a
   fixed half, so two clients that never completed their handshakes locked
   every other out. A share is now limit / (clients attached + 1), as the
   frame gate shares.
 - **A level could still last until reboot** (`regress mem_latch`): see the
   levels above (a new mark after 10 minutes without growth; high, not
-  normal, with less than arena / 8 left to malloc).
+  normal, with less than arena / 8 left to malloc; near the top, a credit
+  that half of what is left ends).
 - **340 bytes per segment for 5 minutes, on every client connection**
   (`regress ack_flood`). The control port's review measured 7.3 MB of
   heap for 21,740 segments that did not advance their ACK (29 MB over four
@@ -1240,16 +1248,16 @@ its fix (logs of both runs kept with the work):
   RFC 5681: only an ACK of new data grows it, in slow start by at most
   what it acknowledges (no ACK division either), from RFC 5681's initial
   window (3 MSS; it was 2, and the ACK of our SYN used to add an MSS).
-  Fast recovery's inflation is unchanged. The caps stay: 128 KB per
+  Fast recovery still inflates cwnd by an MSS per duplicate (RFC 5681
+  3.2), but no further than its entry window plus the flight at its
+  start: 2000 duplicates of one ACK put 2.9 MB in flight with the cap
+  lifted, now 8 KB. The caps stay: 128 KB per
   client connection (control sessions included), the uplink window on the
   uplink (set on the stack before any connection); the image has no other
-  stack. Measured against the tree just
-  before, interleaved, five runs each (`regress bulk upload`, new: our
-  stack sends to a relay over a simulated link): at 100 Mbit/s and
-  100 ms, 8.4 MB acknowledged 2 s in (7.96 to 9.02) against 7.3 (6.78 to
-  7.67); at 20 ms, 21.2 MB against 20.9; 97.2 Mbit/s after either way;
-  `regress bulk term 16 policy` 28.3 MB/s against 29.1 (25.2 to 32.0
-  against 25.6 to 31.8): no cost.
+  stack. The upload ramp is measured by `regress bulk upload` (new: our
+  stack sends to a relay over a simulated link, the relay's ACKs handed
+  over in batches each millisecond as the netfront does; optionally one
+  segment lost): below, no cost.
 - **A stalled stream says why** (`regress stall_note`): a stream with no
   data from Tor for 30 s gets one debug line from splice's watchdog (no
   timer of its own), at most 10 a minute: its windows and its circuit's,
@@ -1258,14 +1266,26 @@ its fix (logs of both runs kept with the work):
   QEMU right after a 304 refresh; the 304 checks pass.
 - The control port's counts in this README (above).
 
-**Throughput**, the fixed tree against the merge (`cde5df5`), interleaved:
-`regress bulk term 16 policy` six runs each, medians 25.9 MB/s and
-0.037 CPU s/MB fixed against 25.4 MB/s and 0.038 (23.6 to 28.2 against
-24.2 to 28.4: within the noise); `regress bulk uplink 100 100 0 5`, five
-runs each, 95.6 Mbit/s both (95.3 to 95.8 both); `regress bulk upload 100
-100 8`, five runs each, 8.96 MB acknowledged 2 s in against 7.9 (8.7 to
-9.35 against 7.33 to 8.21), 97.2 Mbit/s after both. No regression; the
-upload ramp is faster (the initial window).
+**Throughput**, interleaved (the order rotated each round): the merge
+(`cde5df5`), the tree just before the cwnd rule (`6a487fa`) and the fixed
+tree (`0cd7199`), medians (ranges):
+
+| harness | `cde5df5` | `6a487fa` | fixed |
+|---|---|---|---|
+| `bulk term 16 policy` (6 runs), MB/s | 27.1 (24.8 to 31.2) | 28.3 (21.8 to 31.1) | 28.5 (27.4 to 32.3) |
+| the same, CPU s/MB | 0.036 | 0.035 | 0.034 |
+| `bulk uplink 100 100 0 5` (5 runs), Mbit/s | 95.1 (94.7 to 95.5) | 95.6 (94.8 to 95.8) | 95.5 (95.1 to 95.8) |
+| `bulk upload 100 100 8`: MB acknowledged at 1 s / 2 s; Mbit/s after | 0.21 / 1.76; 86.5 | 0.21 / 1.93; 87.5 | 0.28 / 2.35; 88.9 |
+| `bulk upload 100 20 5`: at 1 s / 2 s; Mbit/s after | 8.23 / 19.82; 97.2 | 8.34 / 19.92; 97.2 | 8.41 / 19.99; 97.2 |
+| `bulk upload 100 100 8 4` (a segment lost at 4 MB): the relay has it after, s; MB in all | 0.104; 20.9 | 0.103; 20.5 | 0.104 (0.102 to 0.159); 20.6 |
+
+No regression: downloads, the uplink's downloads and uploads as before,
+the upload ramp a little faster (the initial window), and a loss still
+recovered by a fast retransmission within a round trip, the relay's
+duplicate ACKs arriving in batches (the one ACK waiting for the transmit
+side folds those that arrive together; three still get through). After
+a loss at 100 ms all three settle near 26 Mbit/s: mirage-tcpip's
+congestion avoidance, unchanged here.
 
 **Not yet** (known, deferred): retiring a client's old circuits at
 NEWNYM (`Tor.Client.newnym ~owner`); a probe or latch for the control
