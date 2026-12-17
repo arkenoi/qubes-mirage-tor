@@ -568,9 +568,11 @@ of one qube could pass 96 MB within seconds (the stack grows its
 congestion window on every segment that carries an ACK, moving or not). `regress control_inflight` checks the bound at
 window scales 0, 3 and 14. Measured (`regress control_memory`): 32
 sessions each holding a 10240-byte partial line, heap +0.73 MB and RSS
-+1.75 MB; 32 sessions each with replies piled up (a client that takes
-none) and its input unread, heap +0.63 MB and RSS +1.52 MB: about 55 KB
-per session and under 2 MB at the caps, about 2% of the 96 MB VM. These
++1.76 MB; 32 sessions each with replies piled up (a client that takes
+none) and its input unread, heap +0.63 MB and RSS +1.52 MB; the same with
+the consensus times, the only replies made per write (every other reply
+is one buffer all sessions share), heap +0.35 MB and RSS +0.91 MB: about
+55 KB per session and under 2 MB at the caps, about 2% of the 96 MB VM. These
 are measurements of the worst states found, on unix, not a proof; the
 arithmetic behind them is 10240 bytes of line, one 1460-byte segment in
 hand, up to 16 KB unread in the receive window and 1 KB of replies plus

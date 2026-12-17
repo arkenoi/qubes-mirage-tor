@@ -2718,8 +2718,8 @@ let control_memory () =
     let rec go o = if o < n then (let k = min 1400 (n - o) in send ~win:0 ~ack_all:false t c (String.sub data o k); go (o + k)) in
     go 0
   in
-  let phase ~base ~input =
-    let t = Raw.create ~dport:Control.port () in
+  let phase ?tor ~base ~input () =
+    let t = Raw.create ?tor ~dport:Control.port () in
     Raw.settle 0.1;
     Gc.compact ();
     let w0 = (Gc.stat ()).live_words and r0 = vm_rss_mb () in
@@ -2736,12 +2736,17 @@ let control_memory () =
     Raw.settle 0.3;
     (n, heap, rss, held, answered)
   in
-  let na, ha, ra, buf_a, _ = phase ~base:50000 ~input:(String.make 10240 'X') in
-  let nb, hb, rb, _, ans_b = phase ~base:51000 ~input:(String.concat "" (List.init 15000 (fun _ -> "x\n"))) in
+  let na, ha, ra, buf_a, _ = phase ~base:50000 ~input:(String.make 10240 'X') () in
+  let nb, hb, rb, _, ans_b = phase ~base:51000 ~input:(String.concat "" (List.init 15000 (fun _ -> "x\n"))) () in
+  (* the replies made per write (the consensus' times, Tor ready), the
+     longest that are not shared *)
+  let tor, _ = mock_tor () in
+  let va = "GETINFO consensus/valid-after\n" in
+  let nc, hc, rc, _, ans_c = phase ~tor:(Lwt.return tor) ~base:52000 ~input:(String.concat "" (List.init 500 (fun _ -> va))) () in
   let budget = 4. in
-  check "control_memory" (na = 32 && nb = 32 && buf_a = 32 * 10240 && ha < budget && hb < budget && ra < budget && rb < budget)
-    "32 sessions with a 10240-byte partial line: %d sessions, line buffers %d bytes, heap +%.2f MB, RSS +%.2f MB; 32 sessions with replies piled up and input unread: %d sessions, %d replies (%d bytes) queued, heap +%.2f MB, RSS +%.2f MB (budget %.0f MB each)"
-    na buf_a ha ra nb ans_b (ans_b * 22) hb rb budget
+  check "control_memory" (na = 32 && nb = 32 && nc = 32 && buf_a = 32 * 10240 && ha < budget && hb < budget && hc < budget && ra < budget && rb < budget && rc < budget)
+    "32 sessions with a 10240-byte partial line: %d sessions, line buffers %d bytes, heap +%.2f MB, RSS +%.2f MB; 32 sessions with replies piled up and input unread: %d sessions, %d replies (%d bytes) queued, heap +%.2f MB, RSS +%.2f MB; the same with consensus times (a buffer each): %d sessions, %d replies, heap +%.2f MB, RSS +%.2f MB (budget %.0f MB each)"
+    na buf_a ha ra nb ans_b (ans_b * 22) hb rb nc ans_c hc rc budget
 
 (* A client that advertises a large window, never advances its ACK, and
    sends line after line (each data segment an ACK that does not move): the
@@ -2817,6 +2822,26 @@ let control_inflight () =
             Printf.sprintf "window 65535<<%d, %d session(s) (alive %d): %d replies (%d bytes), heap +%.2f MB, RSS +%.2f MB, reset and gone %.0f s later %b (heap then +%.2f MB)"
               ws n alive most (most * reply) heap rss (Control.write_timeout +. 5.) ended after)
           results))
+
+(* Every reply that is the same for every session is one buffer that all
+   writes of it share (Control.step makes a new string for some of them):
+   what a session holds in the stack is a view, not a copy *)
+let control_shared () =
+  let fixed =
+    Control.
+      [ ok; filtered; closing; no_consensus; owning; protocolinfo version; info "version" version;
+        info "net/listeners/socks" socks_listeners; info "status/circuit-established" "0";
+        info "status/circuit-established" "1" ]
+  in
+  let copy r = Bytes.to_string (Bytes.of_string r) in
+  let unshared = List.filter (fun r -> not (Term.control_wire (copy r) == Term.control_wire (copy r))) fixed in
+  let bytes = List.for_all (fun r -> Cstruct.to_string (Term.control_wire (copy r)) = r) fixed in
+  let other = "250-consensus/valid-after=2026-12-17 12:00:00\r\n250 OK\r\n" in
+  let made = Cstruct.to_string (Term.control_wire other) = other in
+  check "control_shared" (unshared = [] && bytes && made) "fixed replies not shared: %d of %d (%s); bytes as given %b; a consensus reply made per write %b"
+    (List.length unshared) (List.length fixed)
+    (String.concat ", " (List.map String.escaped unshared))
+    bytes made
 
 (* ---------- NEWNYM on the control port, per client (2026-12-17) ---------- *)
 
@@ -3138,7 +3163,7 @@ let tests =
     ("newnym_keys", 5., newnym_keys); ("newnym_rate", 5., newnym_rate); ("newnym_drop", 5., newnym_drop);
     ("newnym_other", 1., newnym_other); ("newnym_spam", 20., newnym_spam);
     (* the control port's review (2026-12-17) *)
-    ("control_inflight", 10., control_inflight); ("newnym_drop_race", 5., newnym_drop_race) ]
+    ("control_inflight", 10., control_inflight); ("control_shared", 1., control_shared); ("newnym_drop_race", 5., newnym_drop_race) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

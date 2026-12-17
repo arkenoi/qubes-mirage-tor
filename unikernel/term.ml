@@ -944,13 +944,24 @@ let newnym ctx ip =
               e.timer <- None;
               Lwt.return_unit))
 
-(* The two replies a client can have answered most cheaply (250 OK and
-   510), as one buffer each that every write of them shares: replies a
-   client never takes pile up in the TCP stack as views of these, not as a
-   buffer each. *)
-let control_ok = Cstruct.of_string Control.ok
-let control_filtered = Cstruct.of_string Control.filtered
-let control_wire r = if r == Control.ok then control_ok else if r == Control.filtered then control_filtered else Cstruct.of_string r
+(* Every reply that is the same for every session, as one buffer that
+   every write of it shares: the stack holds views of these, not a buffer
+   each. Only the consensus times, three replies that change hourly, are
+   made per write. *)
+let control_fixed =
+  List.map
+    (fun r -> (r, Cstruct.of_string r))
+    (Control.
+       [ ok; filtered; closing; no_consensus; owning; protocolinfo version; info "version" version;
+         info "net/listeners/socks" socks_listeners; info "status/circuit-established" "0";
+         info "status/circuit-established" "1" ])
+
+let control_wire r =
+  match List.assoc_opt r control_fixed with
+  | Some b -> b
+  | None ->
+      (* bound: one reply's bytes, at most Control.max_unacked plus one reply held per session (control_flow) *)
+      Cstruct.of_string r
 
 (* A session's watchdog looks this often while a line is partial or a
    reply waits to be taken: the session is reset within a tick of the
