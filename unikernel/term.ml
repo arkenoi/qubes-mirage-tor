@@ -374,9 +374,13 @@ let dns_reply automap ~(ip : Ipv4_packet.t) ~(udp : Udp_packet.t) query =
           20 + total)
 
 (* TCP keep-alive for client connections: a client that has been silent
-   for 5 minutes is probed, and one that does not answer 5 probes a minute
-   apart is gone (a killed qube, a restarted fw-tor): its connection and
-   Tor stream are dropped. A live client that just reads slowly answers. *)
+   for 5 minutes is probed (mirage-tcpip sends the first probe a minute
+   later, at 6 minutes), and one that does not answer 5 probes a minute
+   apart is gone (a killed qube, a restarted fw-tor; at 11 minutes): its
+   connection and Tor stream are dropped. A live client that just reads
+   slowly answers. One timer per connection, not one per segment it sends
+   (patches/mirage-tcpip-9.0.1.patch, Keepalive.refresh; regress
+   ack_flood, tcp_keepalive). *)
 let keepalive = { Tcpip.Tcp.Keepalive.after = Duration.of_sec 300; interval = Duration.of_sec 60; probes = 5 }
 
 (* Receive window offered to clients: a client's unread data costs at most
@@ -442,7 +446,7 @@ let max_listeners = 256
    frame's thread ends with the handshake. What it does up to its first wait
    still runs before the next segment is handled. An exception outside
    Term.tracked (which catches its own) resets the connection.
-   bound: one thread per connection, ended by the connection's end (every
+   bounds: one thread per connection, ended by the connection's end (every
    wait in on_flow ends on TT.abort or TT.gone); connections are bounded by
    max_flows (make_room) *)
 let run_flow on_flow flow =
