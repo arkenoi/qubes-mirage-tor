@@ -51,11 +51,13 @@ let inflight_budget a = clamp mib (8 * mib) (a / 16)
 let client_inflight_budget a = clamp mib (4 * mib) (a / 32)
 
 (* the receive window offered to relays on the uplink: the bandwidth-delay
-   product of a fast guard link (100 Mbit/s x 160 ms = 2 MB) where the
-   arena allows; 256 KB (the old fixed value) at least. Unread data costs
-   at most this per connection, and the guard link's reader never waits:
-   cells are handled as they come *)
-let uplink_window a = clamp (256 * kib) (2 * mib) (a / 32)
+   product of a fast guard link where the arena allows (2.75 MB at 96 MB:
+   100 Mbit/s at up to 230 ms; 1.75 MB at 64 MB: up to 145 ms); 256 KB
+   (the old fixed value) at least. It costs memory only as out-of-order
+   data after a loss (the stack's budget for that is the window and a
+   quarter): the guard link's reader never waits, cells are handled as
+   they come *)
+let uplink_window a = clamp (256 * kib) (4 * mib) (a / 32)
 
 (* ---- Levels ---- *)
 

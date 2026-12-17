@@ -2223,7 +2223,7 @@ let mem_window () =
       Raw.settle 0.1;
       let ok = match Lwt.state conn with Lwt.Return (Ok _) -> true | _ -> false in
       let offered = match Raw.last t port with Some o when o.flags land Raw.syn = 0 -> o.win lsl shift | _ -> 0 in
-      check "mem_window" (ok && offered >= want - (1 lsl shift))
+      check "mem_window" (ok && offered >= want - (1 lsl shift) && want >= 2 lsl 20)
         "a connection we make offers window scale %d and a window of %d KB (wanted %d KB; connected: %b)" shift (offered / 1024)
         (want / 1024) ok
 
@@ -2353,7 +2353,7 @@ let mem_gc_peak () =
      timeout after 4 round trips). Our side made the connection, as the
      uplink does, and offers WINDOW_KB (Memshim.uplink_window's share when
      0); its reader copies what it reads, as uplink.ml does. LOSS: the
-     frame at that share of the run is lost once. Prints MB/s.
+     frame at that many MB into the stream is lost once. Prints MB/s.
    regress bulk term MB
      A download of MB through the terminating stack: Tor stream (the mock
      network, its window and SENDMEs) -> Term's splice -> a client's TCP
@@ -2361,6 +2361,9 @@ let mem_gc_peak () =
 
 let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
   let d = rtt /. 2. and bps = rate *. 1e6 /. 8. in
+  (* SEG=n: frames of n bytes of payload (1448: a netvm that does not
+     aggregate) *)
+  let seg_max = match Sys.getenv_opt "SEG" with Some v -> int_of_string v | None -> 65495 in
   let term = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
   let tcp = Lwt_main.run (Term.connect_stack term) in
   Term.TT.set_rx_window tcp window;
@@ -2411,7 +2414,7 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
         if !dup = 3 then begin
           (* fast retransmit: the segment at una *)
           incr rexmits;
-          let n = min 65495 (!nxt - !una) in
+          let n = min seg_max (!nxt - !una) in
           deliver (frame ~seq:(Int32.add (Int32.succ isn) (Int32.of_int !una)) ~flags:Raw.ack (String.make n 'r'))
         end
       end;
@@ -2437,7 +2440,7 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
     go ()
   in
   let total_bytes = int_of_float (bps *. (secs +. 2.)) in
-  let loss_at = match loss with Some f -> int_of_float (f *. float_of_int total_bytes) | None -> max_int in
+  let loss_at = match loss with Some f -> int_of_float (f *. 1048576.) | None -> max_int in
   let rec pump () =
     let now = Unix.gettimeofday () in
     if !una >= total_bytes then Lwt.return_unit
@@ -2450,7 +2453,7 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
       if avail < 1460 || !nxt >= total_bytes then
         let* () = Lwt.pick [ Lwt_condition.wait wake; Lwt_unix.sleep 0.05 ] in pump ()
       else begin
-        let n = min 65495 (min avail (total_bytes - !nxt)) in
+        let n = min seg_max (min avail (total_bytes - !nxt)) in
         let seq = !nxt in
         nxt := !nxt + n;
         let* () = Lwt_unix.sleep (float_of_int n /. bps) in
@@ -2473,26 +2476,28 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
         Lwt.return (float_of_int (!got - !got_start) /. (Unix.gettimeofday () -. !t_start) /. 1048576.)
   in
   let mbs = Lwt_main.run run in
-  Printf.printf "bulk uplink: %.0f Mbit/s link, %.0f ms RTT, window %d KB offered (scale %d): %.2f MB/s (%.1f Mbit/s)%s; %d retransmissions\n%!"
-    rate (rtt *. 1000.) (window / 1024) !scale mbs (mbs *. 8.388608)
-    (match loss with Some f -> Printf.sprintf ", one frame lost at %.0f%%" (f *. 100.) | None -> "") !rexmits
+  Printf.printf "bulk uplink: %.0f Mbit/s link, %.0f ms RTT, %d-byte frames, window %d KB asked, scale %d offered: %.2f MB/s (%.1f Mbit/s)%s; %d retransmissions\n%!"
+    rate (rtt *. 1000.) seg_max (window / 1024) !scale mbs (mbs *. 8.388608)
+    (match loss with Some f -> Printf.sprintf ", one frame lost %.0f MB in" f | None -> "") !rexmits
 
 let bulk_term ~mb =
   let r, _, _, c = tor_setup () in
   let total = mb * 1048576 in
   r.fill <- (total / 498) + 1;
   r.fill_end <- true;
-  let t0 = Unix.gettimeofday () in
+  let cpu () = let t = Unix.times () in t.Unix.tms_utime +. t.Unix.tms_stime in
+  let t0 = Unix.gettimeofday () and c0 = cpu () in
   let got =
     Lwt_main.run
       (let* f = dial c 80 in
        let* _ = Term.TT.write f (Cstruct.of_string "GET / HTTP/1.0\r\n\r\n") in
        read_n f total 0)
   in
-  let dt = Unix.gettimeofday () -. t0 in
+  let dt = Unix.gettimeofday () -. t0 and dc = cpu () -. c0 in
   let st = Gc.quick_stat () in
-  Printf.printf "bulk term: %d MB through Tor stream -> Term splice -> client TCP: %.2f MB/s (%.1f s; space_overhead %d; heap peak %.1f MB)\n%!"
-    (got / 1048576) (float_of_int got /. dt /. 1048576.) dt (Gc.get ()).space_overhead
+  let mb = float_of_int got /. 1048576. in
+  Printf.printf "bulk term: %d MB through Tor stream -> Term splice -> client TCP: %.2f MB/s (%.1f s), CPU %.3f s/MB (%.1f MB per CPU second); space_overhead %d; heap peak %.1f MB\n%!"
+    (got / 1048576) (mb /. dt) dt (dc /. mb) (mb /. dc) (Gc.get ()).space_overhead
     (float_of_int (st.top_heap_words * 8) /. 1048576.)
 
 let bulk args =
@@ -2507,7 +2512,27 @@ let bulk args =
       let poll = Memshim.policy ~arena:(88 lsl 20) ~used:(fun () -> (Gc.quick_stat ()).heap_words * 8) in
       poll ();
       bulk_term ~mb:(int_of_string mb)
-  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk term MB [policy]"; exit 2
+  | "netdoc" :: consensus :: mds :: rest ->
+      (* what the directory holds once parsed: a consensus and
+         microdescriptors from files (C tor's or torcat's caches);
+         "nofamily": without their family lines, as today's network
+         serves them *)
+      let read f = In_channel.with_open_bin f In_channel.input_all in
+      let mb w = float_of_int (w * 8) /. 1048576. in
+      let c = T.Netdoc.parse_body (T.Netdoc.split_consensus (read consensus)) in
+      let cw = Obj.reachable_words (Obj.repr c) in
+      let text = read mds in
+      let text =
+        if rest = [ "nofamily" ] then String.concat "\n" (List.filter (fun l -> not (String.starts_with ~prefix:"family " l)) (String.split_on_char '\n' text))
+        else text
+      in
+      let tbl = Hashtbl.create 16384 in
+      List.iter (fun (m : T.Netdoc.microdesc) -> Hashtbl.replace tbl m.digest m) (T.Netdoc.parse_microdescs text);
+      let mw = Obj.reachable_words (Obj.repr tbl) in
+      Printf.printf "netdoc: consensus %d relays: %.2f MB (%d bytes each); %d microdescriptors%s: %.2f MB (%d bytes each)\n%!"
+        (Array.length c.relays) (mb cw) (cw * 8 / max 1 (Array.length c.relays)) (Hashtbl.length tbl)
+        (if rest = [ "nofamily" ] then " without family lines" else "") (mb mw) (mw * 8 / max 1 (Hashtbl.length tbl))
+  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
 
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
