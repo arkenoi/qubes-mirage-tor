@@ -98,7 +98,8 @@ let port_map_size = 196
 let max_retries = 1
 let log2_branch_prob = 4
 
-(* siphash_rng: one counter, two buffers *)
+(* siphash_rng: one counter, two buffers. [on_block] sees each new 64-bit
+   block and may replace it (C's HASHX_RNG_CALLBACK, for the tests only) *)
 type rng = {
   key : Siphash.key;
   mutable counter : int;
@@ -106,14 +107,19 @@ type rng = {
   mutable count8 : int;
   mutable buf32 : int64;
   mutable count32 : int;
+  on_block : (int64 -> int64) option;
 }
 
-let rng key = { key; counter = 0; buf8 = 0L; count8 = 0; buf32 = 0L; count32 = 0 }
+let rng ?on_block key = { key; counter = 0; buf8 = 0L; count8 = 0; buf32 = 0L; count32 = 0; on_block }
+
+let block g =
+  let v = Siphash.ctr13 g.key (Int64.of_int g.counter) in
+  g.counter <- g.counter + 1;
+  match g.on_block with None -> v | Some f -> f v
 
 let u8 g =
   if g.count8 = 0 then begin
-    g.buf8 <- Siphash.ctr13 g.key (Int64.of_int g.counter);
-    g.counter <- g.counter + 1;
+    g.buf8 <- block g;
     g.count8 <- 8
   end;
   g.count8 <- g.count8 - 1;
@@ -121,8 +127,7 @@ let u8 g =
 
 let u32 g =
   if g.count32 = 0 then begin
-    g.buf32 <- Siphash.ctr13 g.key (Int64.of_int g.counter);
-    g.counter <- g.counter + 1;
+    g.buf32 <- block g;
     g.count32 <- 2
   end;
   g.count32 <- g.count32 - 1;
@@ -132,8 +137,8 @@ type instr = { mutable opcode : int; mutable src : int; mutable dst : int; mutab
 
 type program = { code : instr array; accepted : bool; size : int; mul_count : int; latency : int; rng_blocks : int }
 
-let generate (gen_key : Siphash.key) =
-  let g = rng gen_key in
+let generate ?on_block (gen_key : Siphash.key) =
+  let g = rng ?on_block gen_key in
   let ports = Array.make (port_map_size * 3) 0 in
   let reg_latency = Array.make 8 0 and reg_last_op = Array.make 8 (-1) and reg_last_op_par = Array.make 8 0xFFFF_FFFF in
   let cycle = ref 0 and sub_cycle = ref 0 and mul_count = ref 0 and chain_mul = ref false and latency = ref 0 in
@@ -335,13 +340,13 @@ let keys seed =
   let w i = String.get_int64_le k (8 * i) in
   (Siphash.key_of_words [| w 0; w 1; w 2; w 3 |], Siphash.key_of_words [| w 4; w 5; w 6; w 7 |])
 
-let generate_seed seed =
+let generate_seed ?on_block seed =
   let gen_key, reg_key = keys seed in
-  (generate gen_key, gen_key, reg_key)
+  (generate ?on_block gen_key, gen_key, reg_key)
 
 (* None when C refuses the seed (HASHX_FAIL_SEED) *)
-let make seed =
-  let program, gen_key, reg_key = generate_seed seed in
+let make ?on_block seed =
+  let program, gen_key, reg_key = generate_seed ?on_block seed in
   if not program.accepted then None
   else Some { program; flat = flatten program.code; gen_key; reg_key; regs = Bytes.make 96 '\000' }
 

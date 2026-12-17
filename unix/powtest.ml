@@ -111,6 +111,31 @@ let hashx () =
     (fun (seed, ok, src) ->
       check (Printf.sprintf "HashX seed %S %s (%s)" (unhex seed) (if ok then "accepted" else "refused") src) ((Tor.Hashx.make (unhex seed) <> None) = ok))
     V.hashx_seeds;
+  (* C tor's Rust binding tests: the generator's RNG stream read, or
+     replaced (a constant forces many destination retries; a sequence makes
+     a seed the generator refuses otherwise accepted), block by block *)
+  let run_outputs hx outs = List.for_all (fun (input, out, _) -> hex (Tor.Hashx.hash8 hx input) = out) outs in
+  let seed, n, first, outs, src = V.rng_read in
+  let seen = ref [] in
+  let hx = Tor.Hashx.make ~on_block:(fun v -> seen := v :: !seen; v) (unhex seed) in
+  let seen = List.rev !seen in
+  check (Printf.sprintf "HashX seed \"abc\", its RNG stream read: %d blocks, the first four, H(12345) (%s)" n src)
+    (match hx with
+     | Some hx -> List.length seen = n && List.filteri (fun i _ -> i < 4) seen = Array.to_list first && run_outputs hx outs
+     | None -> false);
+  let seed, value, n, outs, src = V.rng_replace in
+  let count = ref 0 in
+  let hx = Tor.Hashx.make ~on_block:(fun _ -> incr count; value) (unhex seed) in
+  check (Printf.sprintf "HashX seed \"abc\", every RNG block replaced by %016Lx: accepted, %d blocks, H(12345) (%s)" value n src)
+    (match hx with Some hx -> !count = n && run_outputs hx outs | None -> false);
+  let seed, blocks, outs, src = V.rng_sequence in
+  let count = ref 0 in
+  let refused = Tor.Hashx.make (unhex seed) = None in
+  let hx = Tor.Hashx.make ~on_block:(fun _ -> let v = blocks.(!count) in incr count; v) (unhex seed) in
+  check
+    (Printf.sprintf "HashX seed %S, refused, accepted with its RNG stream replaced by %d given blocks, all drawn; H(0), H(123), H(12345) (%s)"
+       (unhex seed) (Array.length blocks) src)
+    (refused && match hx with Some hx -> !count = Array.length blocks && run_outputs hx outs | None -> false);
   (* the interpreter allocates nothing per hash *)
   let hx = hx_exn "abc" in
   let w0 = Gc.minor_words () in

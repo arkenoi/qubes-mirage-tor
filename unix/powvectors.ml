@@ -249,6 +249,164 @@ let rng_abc = ([
   (false, 0x7d);
   (true, 0x38c983eb);
 ], "arti:crates/hashx/src/rand.rs:149-233")
+(* C tor's src/ext/equix/src/lib.rs, HashX with an RNG callback on each 64-bit
+   block. Read: seed, blocks drawn, the first four, (input, 8-byte output).
+   Replaced by a constant: seed, constant, blocks drawn, outputs. Replaced by
+   a sequence (a seed the generator refuses otherwise): seed, the blocks, outputs. *)
+let rng_read = ("616263", 563, [| 0xf695edd02205449dL; 0x51c1ac51cd19a7d1L; 0xadf4cb303b9814cfL; 0x79793a52d965083dL |], [
+  (12345L, "c0bc95da7cc30f37", "tor:src/ext/equix/src/lib.rs:347");
+], "tor:src/ext/equix/src/lib.rs:333-358")
+let rng_replace = ("616263", 0x0807060504030201L, 575, [
+  (12345L, "825a9b6dd5d074af", "tor:src/ext/equix/src/lib.rs:376");
+], "tor:src/ext/equix/src/lib.rs:361-378")
+let rng_sequence = ("71666a736676",
+  [|
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xfbfefefbfbfeffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffffffffffdffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffefffffffdL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfefffffeffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfefbfcfdfefffefbL;
+    0xfffffffffffffffcL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffffffffefffeL; 0xfffffefffbfefbfeL; 0xffffffffffffffffL;
+    0xfefeffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffeffffffffL; 0xffffffffffffffffL;
+    0xfffffffffffffffeL; 0xffffffffffffffffL; 0xfbfbfffefffbffffL; 0xffffffffffffffffL;
+    0xfffffffffffffffeL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffffeffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfefefffdffffffffL; 0xfefbfefefefcfdffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfefffffffefefffcL;
+    0xfffffffeffffffffL; 0xfbfefffefbfefefbL; 0xfffffffeffffffffL; 0xffffffffffffffffL;
+    0xfffffffffffffefcL; 0xfffffffffffffffcL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffefdffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfefbfefbfefbfbfeL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffefeffffffffffL; 0xfffffffffffffffeL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfeffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffefcfdfeffL; 0xffffffffffffffffL;
+    0xfefeffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffdffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfefbfffefefbfbfeL; 0xffffffffffffffffL; 0xfffffffeffffffffL; 0xfffffffffefeffffL;
+    0xffffffffffffffffL; 0xfffffffffffffffeL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffffffffffffeL; 0xfffffffffeffffffL; 0xfdfdffffffffffffL;
+    0xfbfefbfefefefefeL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffffffffffdL;
+    0xfefffffffffefdffL; 0xfffffffffefffffeL; 0xfffffffffffffffeL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfbfefef8fffefefbL; 0xfffffffcffffffffL; 0xfefefefdffffffffL;
+    0xffffffffffffffffL; 0xfffffffdffffffffL; 0xfffffffffdfdfdfbL; 0xffffffffffffffffL;
+    0xfffdfdffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffffffffffdL;
+    0xfdfffefffffcfffeL; 0xfcfefffffffefeffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffbf8f8fbf8fefeL; 0xfffffffffefcfdffL; 0xfffffffffffffffdL;
+    0xffffffffffffffffL; 0xfffffffffcfcffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffffdfefdffL; 0xffffffffffffffffL; 0xfcfefbfdfffffffeL; 0xfffffffffeffffffL;
+    0xf8fbfefefefffeffL; 0xffffffffffffffffL; 0xfefefefffefffffeL; 0xffffffffffffffffL;
+    0xfffffffffcfefeffL; 0xffffffffffffffffL; 0xfffffffffffffffeL; 0xfffffffffffffffeL;
+    0xffffffffffffffffL; 0xfffffffffefffeffL; 0xfffefffeffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffbfefffffcffL; 0xffffffffffffffffL; 0xfdfefefaffffffffL;
+    0xffffffffffffffffL; 0xfffffffffffffffdL; 0xfffffffffffffffeL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfdfefefbfffbfffeL; 0xfffffffefffffffeL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfeffffffffffffffL; 0xfffdfffdffffffffL; 0xfffffffdffffffffL;
+    0xfeffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfcfffefefffefbfeL; 0xffffffffffffffffL; 0xfffffffffffeffffL; 0xffffffffffffffffL;
+    0xfffffffffffffffeL; 0xfffffffffdfefdfdL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffdffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfbfffefffefefbfdL; 0xfffffffffffeffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffdfeffffffffffL;
+    0xffffffffffffffffL; 0xfffffffeffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffefeffffffL; 0xfcfefff8fefffbfeL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfbfbfefbfefefeffL; 0xffffffffffffffffL; 0xfffeffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffffffefeffffL; 0xfefefefeffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffffffefeffffL; 0xfbfefbfefffefefbL; 0xffffffffffffffffL;
+    0xfffffffffffffffeL; 0xfffffffefdfffefeL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffefffcffffffffL; 0xfffffefffffdfdffL; 0xfffefeffffffffffL;
+    0xfffffeffffffffffL; 0xffffffffffffffffL; 0xfffffffffefefefdL; 0xfcfdfefffefffffeL;
+    0xfefdffffffffffffL; 0xfffffffeffffffffL; 0xfdfefdffffffffffL; 0xffffffffffffffffL;
+    0xfdfefffeffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfbfffffefbfefefeL;
+    0xfefcfdffffffffffL; 0xfffffffffffffffeL; 0xfffffffefefdfefdL; 0xffffffffffffffffL;
+    0xfffeffffffffffffL; 0xffffffffffffffffL; 0xfffffffeffffffffL; 0xffffffffffffffffL;
+    0xfffffffffefefeffL; 0xfffffffdfefffefeL; 0xfffefeffffffffffL; 0xffffffffffffffffL;
+    0xfbfbfefefefbfffeL; 0xffffffffffffffffL; 0xfffffffeffffffffL; 0xfffffffeffffffffL;
+    0xfefffeffffffffffL; 0xfffffdffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffffdfffdffL; 0xfffffffffefffffeL; 0xfefffffffffffefeL; 0xfefffcfdfffefefbL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffffeffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfefbfefbfbfefefeL;
+    0xfffffffffffffdffL; 0xfffffffffffffffeL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffcfcfffffeffL; 0xffffffffffffffffL; 0xfbf8fefefbfbfeffL; 0xfffffffffffffffeL;
+    0xfffffffffffffffeL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfefefdfcfdfefffeL; 0xfffffffeffffffffL; 0xffffffffffffffffL; 0xfffffeffffffffffL;
+    0xffffffffffffffffL; 0xfffefffffefefffeL; 0xfffffffeffffffffL; 0xffffffffffffffffL;
+    0xfbfffefefbfefffeL; 0xffffffffffffffffL; 0xfffffffffffeffffL; 0xffffffffffffffffL;
+    0xfffeffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffeffffffffL; 0xfbfefbfbfefbfeffL; 0xffffffffffffffffL; 0xfffffffefefeffffL;
+    0xfffffffeffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffffffefefeffL; 0xfefefefefbfdfeffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffffffeffffffL; 0xffffffffffffffffL; 0xfefffffffffffffeL;
+    0xfcfbfefffefbfefeL; 0xfffffffffffefeffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfeffffffffffffffL; 0xfffdfeffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffdffffffffL; 0xffffffffffffffffL;
+    0xfefbfbfefbfeffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffeffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfefbfefffefffbffL;
+    0xffffffffffffffffL; 0xfefffffffffffffeL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffefdffffffffL; 0xfffffffeffffffffL; 0xffffffffffffffffL;
+    0xfffefefefffffffeL; 0xfffffffffffffffeL; 0xfffffffffffffffcL; 0xfcfdfffefefbfffeL;
+    0xfcfdfcfcfffffffeL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfdfdfffeffffffffL; 0xfffffffffffffeffL; 0xfffffffeffffffffL; 0xfbfefefbfbfefefbL;
+    0xfffffffdffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffffffffffeL;
+    0xfffffffffffffffeL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfefefbfbfefffeffL; 0xfffffffffffffffeL; 0xffffffffffffffffL; 0xfffffffffffffffdL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffeffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffefeffffffffL; 0xfefdfcfefffffeffL;
+    0xffffffffffffffffL; 0xfffffffffffffffeL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffeffffffffL; 0xffffffffffffffffL; 0xfffffffffefeffffL; 0xfefefbfbfefbfefeL;
+    0xfffffffffffefffeL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffffffffffeL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffffffffffeL; 0xfffffffffffffffeL;
+    0xfffffffffffffffeL; 0xffffffffffffffffL; 0xfffffffefffeffffL; 0xfffffffeffffffffL;
+    0xfffffffeffffffffL; 0xfefefefefefbfbfeL; 0xfffffffffdfffefbL; 0xfffffffeffffffffL;
+    0xfffffffeffffffffL; 0xfffdfdfffffffffeL; 0xfef8fffbfefbfeffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfffffffffffefdfeL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xfefffeffffffffffL; 0xfcfdfefbfffefefbL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffefeffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffeffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xfefbfbfefffffffeL; 0xffffffffffffffffL;
+    0xfffffffffeffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffffffeffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffefffffffeL; 0xfbfefefbfffbfbfeL; 0xfffffffffffffffeL; 0xffffffffffffffffL;
+    0xfefdfeffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfefffefeffffffffL; 0xfffffffffeffffffL; 0xffffffffffffffffL; 0xfffffffdffffffffL;
+    0xffffffffffffffffL; 0xfffffffffdfbfbfeL; 0xfcfdfefffefbfffeL; 0xfffffffffffdfffeL;
+    0xfffffffffefdffffL; 0xffffffffffffffffL; 0xfefffffeffffffffL; 0xfdfffefdfefffefdL;
+    0xffffffffffffffffL; 0xfffbfefbfefbfefbL; 0xfbfcfdfdffffffffL; 0xfffffffffffffffeL;
+    0xfffffffffffffffeL; 0xffffffffffffffffL; 0xfffffffffffffffeL; 0xfffffefffffffffeL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfbfefefbfffef8feL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xfffffffeffffffffL; 0xffffffffffffffffL; 0xfffffffffffffffeL; 0xffffffffffffffffL;
+    0xfffffffffffffffeL; 0xffffffffffffffffL; 0xfffffffffffffffeL; 0xfcfdfffffefefbffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfefbfefefefefbfeL; 0xffffffffffffffffL; 0xfffffeffffffffffL;
+    0xffffffffffffffffL; 0xfffffffeffffffffL; 0xfffffffeffffffffL; 0xfffffffeffffffffL;
+    0xfffffffefefeffffL; 0xffffffffffffffffL; 0xfefbfbfefbfefefbL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xfffefefbfcfdfeffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xfbfbfefffefefbfbL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xfefefbffffffffffL; 0xffffffffffffffffL; 0xffffffffffffffffL;
+    0xffffffffffffffffL; 0xffffffffffffffffL;
+  |],
+  [
+  (0L, "7d7442b95fc9ea3d", "tor:src/ext/equix/src/lib.rs:992");
+  (123L, "1519ee923bf1e699", "tor:src/ext/equix/src/lib.rs:993");
+  (12345L, "726c4073ff1bb595", "tor:src/ext/equix/src/lib.rs:994");
+], "tor:src/ext/equix/src/lib.rs:381-996")
 (* a pow-params line written by C tor (Arti testdata), its seed, effort, expiration *)
 let desc_line = ("pow-params v1 FE6QHfCEGDOm6FkhkISbRBLzB9FWXy8TeypbwhoxCSo= 614 2024-04-11T05:15:37", "144e901df0841833a6e8592190849b4412f307d1565f2f137b2a5bc21a31092a", 614, 1712812537.)
 
