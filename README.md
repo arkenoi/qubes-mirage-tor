@@ -29,6 +29,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
 | GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
+| memory budget (2026-12-17, branch `feat/mem-bound`): GC pacing and every data bound from the domain's memory, gates on frames in flight, no timer per cell, a larger uplink window, a `[mem]` line | after the out-of-memory crash on Xen (see [Memory](#memory)); the QEMU load that killed a 96 MB VM three times in three runs now leaves it more than half free; 10 new checks in `unix/regress`, each failing on `96c8196`; **the image is not booted yet** |
 | onion services v3, client side (2026-12-16, branch `feat/onion-client`) | works against the live network from the unix harness (see [Onion services](#onion-services)); cross-checked against C tor's source and unit tests; since 2026-12-17 a descriptor is decoded as C tor's client decodes it (certificates, token tables, link specifiers, size cap); 384 offline checks (`unix/hstest`); **unaudited**, not yet in a released image |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
@@ -137,10 +138,11 @@ netvm of the torified qubes:
   - 128 Tor streams, 64 per client, each counted from the connect until its
     user is done with it (closed, or read to its end), so a stream holding
     data for a reader still counts;
-  - 8 MB of data queued in Tor streams for readers that do not take it;
-    above that the streams whose readers waited longest are dropped (C
-    tor's OOM handler does the same for cells), first those of a client
-    that holds more than 4 MB;
+  - data queued in Tor streams for readers that do not take it: a share
+    of the memory (7.3 MB in a 96 MB VM, 4.7 MB at 64 MB; see
+    [Memory](#memory)); above that the streams whose readers waited
+    longest are dropped (C tor's OOM handler does the same for cells),
+    first those of a client that holds more than half;
   - 64 pooled circuits, 32 per client; 4 built at once, 2 per client, and
     a build waits at most 3 minutes for a slot; 32 waiting to be built, 16
     per client. A key whose circuits all carry streams is refused before
@@ -319,11 +321,12 @@ neither; all three fail on the code before).
 (1 MB, as in 2.1.6); each frame is assembled into one buffer of its size,
 up to 64 KB, held only as long as the stack keeps its segments; per
 uplink connection (one guard link, a few during bootstrap) at most about
-a 256 KB receive buffer, a window of parked batches and a window of
-out-of-order data; 2 MB of out-of-order data per stack; each client vif
-two scratch pages (8 KB) and its mapped rings. Against the 54.6 MB peak
-measured under QEMU (which has no Xen netfront), the worst case adds a
-few MB; 96 MB stands. A Xen measurement is still to do.
+a receive window (2.75 MB in a 96 MB VM since the memory budget; 256 KB
+before), a window of parked batches and a window of out-of-order data;
+out-of-order data per stack: the window and a quarter, at least 2 MB;
+each client vif two scratch pages (8 KB) and its mapped rings. Frames
+whose threads wait in the stack pass a gate with a budget in bytes (see
+[Memory](#memory)). A Xen measurement is still to do.
 
 ## Isolation: each qube, or a shared firewall
 
@@ -425,6 +428,180 @@ Not exercised anywhere yet:
 
 ## Memory
 
+### The memory budget (2026-12-17, branch `feat/mem-bound`)
+
+**The crash.** On 2026-12-17 a `feat/onion-gso` image (96 MB, Xen PVH,
+behind fw-net; a Whonix workstation with Tor Browser and Signal, torsocks
+tools, sdwdate) logged eight `[Frontend-RX] Dropping a packet that failed
+to assemble: Out of memory` in one second after 20 minutes, then `Fatal
+error: allocation failure during minor GC`; the next boot died the same
+way after 4 minutes. The arena (what malloc can hand out: the domain's
+memory less the image, 88 MB of 96) was full: first the netfront could not
+allocate a frame buffer, then the OCaml heap could not grow.
+
+**Why** (measured under QEMU with the solo5 test unikernel: the same Tor
+code, OCaml 5.3 and allocator; not measured on Xen, whose console showed
+no memory figures):
+- Live data after bootstrap is about 13 MB, the directory almost all of it
+  (consensus 4.4 MB, microdescriptors 8.9 MB). But OCaml's major heap and
+  every Cstruct share the one malloc arena, the receive path copies each
+  byte about ten times (TCP segment, TLS record, cells), and at OCaml's
+  default `space_overhead` (120) the heap grew to four times the live data.
+  OCaml 5.3 keeps the pools it frees for itself (only `Gc.compact` returns
+  them, and it must not be called), so the high-water mark is held for
+  good. Under a load of downloads, onion fetches and slow readers the 96 MB
+  VM died in three runs of three (two of investigation C's and one here:
+  86.5 of 87.9 MB in use, heap 66.7 MB).
+- The memory policy made it worse. Below 25% free, a client SYN ran
+  `Gc.full_major` and `Memory.trim`. In OCaml 5.3 a forced full major counts
+  its work ahead of the allocation, and no automatic major slice runs for
+  tens of MB: a copy of that policy took a QEMU VM from 62% free to dead in
+  3 s, with the Xen crash's message. Tor Browser opens connections all the
+  time, so it fired.
+- Not the cause of this crash, but without a bound in bytes: a 60 s timer
+  for every cell sent (on Xen and solo5 a cancelled timer stays queued until
+  it would have fired: about 13 MB at 1 MB/s of upload); threads of frames
+  waiting while output is stalled; IPv4 fragments from the netvm (over 100 MB
+  in mirage-tcpip's reassembly cache); a refresh that downloaded the whole
+  consensus every 5 to 10 minutes while the network had nothing newer. And
+  under sustained traffic mirage-xen's main loop armed no new timer at all.
+
+**The budget** (`tor/membudget.ml`, `unikernel/memory_pressure.ml`). One
+figure is read at boot, the arena, and the rest follows from it:
+
+| what | how much | 96 MB VM (88 MB arena) | 64 MB VM (56 MB arena) | past it |
+|---|---|---|---|---|
+| GC pacing | `space_overhead` 40 (OCaml's default 120; a `--space-overhead` boot option wins), 25 past 55% of the arena in use, 15 past 70%; `custom_major_ratio` 20 | | | costs CPU only |
+| data queued in Tor streams for readers that do not take it | arena / 12, 2 to 8 MB | 7.3 MB | 4.7 MB | the streams whose readers waited longest are dropped (C tor's OOM handler) |
+| uplink frames whose thread has not finished | arena / 16, 1 to 8 MB, each frame charged its length + 1 KB | 5.5 MB | 3.5 MB | the frame is dropped, as a NIC drops what it has no buffer for; TCP sends it again |
+| a client's frames whose thread has not finished | arena / 32, 1 to 4 MB | 2.75 MB | 1.75 MB | the same |
+| receive window offered to relays (uplink) | arena / 32, 256 KB to 4 MB | 2.75 MB | 1.75 MB | (a window) |
+| out-of-order data on the uplink | the window and a quarter, at least 2 MB | 3.4 MB | 2.2 MB | the segment is dropped and sent again |
+| IPv4 fragments from the netvm | none | | | dropped (Tor's TCP never needs them) |
+
+Levels: past 75% of the arena in use the level is high: queued stream data
+is cut to half its budget, idle circuits are closed, the uplink's frame
+budget is halved, and a consensus refresh waits (the consensus held stays
+usable until valid-until + 24 h). Past 90% it is critical: queued data is
+cut to a quarter and new connections are refused (packets of existing
+connections always pass, so they can end). Under 65% it is normal again.
+Each crossing is logged once (`memory: past 75% of the arena: ...`). The
+guard's channel and the consensus are never shed. Nothing forces a
+collection at run time: no `Gc.full_major`, no `Gc.compact`, and no
+`Gc.stat` (a full major in OCaml 5.3); the figures come from
+`Gc.quick_stat` and ocaml-solo5's allocator counter. The budget is looked
+at every second and every 256 KB of frames, so it follows a burst when
+timers are late.
+
+Also: a channel's write deadline is one watchdog per channel, and a
+directory reply's idle limit one per reply, not a timer per cell or read;
+`patches/mirage-xen-9.0.1.patch` arms new timers on every iteration of the
+main loop; a refresh sends `If-Modified-Since` as C tor does, and a cache
+with nothing newer answers 304 with no body; flag sets and exit policies
+are shared between the records that repeat them.
+
+**The memory line.** Every minute on the console, one line of this form
+(wrapped here; the first part is from a QEMU run, the rest shows the
+fields):
+
+    [mem] heap=12730KB top-heap=17788KB arena-used=20450KB/89992KB (23%) peak=21141KB gc-o=40 level=normal
+      malloc=NKB uplink-frames-inflight=NKB (N, peak NKB, budget 5632KB) uplink-frames-dropped=N
+      client-frames-inflight=NKB client-frames-dropped=N flows=N/N circuits=N streams=N onion-descs=N
+      onion-circs=N queued-for-clients=NKB/7509KB
+
+`heap`, `top-heap`: the OCaml major heap now and its high-water mark;
+`arena-used`: what malloc has handed out, OCaml heap and bigarrays
+included, plus the stack, of the arena; `peak`: the most in use seen;
+`gc-o`: the `space_overhead` in force; `malloc`: the allocator's counter
+alone; frames in flight and dropped at the gates; `flows`: Tor's TCP
+connections on the uplink / client connections; circuits, streams, onion
+descriptors cached and rendezvous circuits held; data queued for clients
+and its budget now. The status line (`liteqube.TorStatus`) keeps its
+start (`ready guard=FP ...`, which `lq-mirage-tor.sh pin-guard` reads)
+and ends with `mem=23% heap=12MB peak=20MB frames-dropped=0`.
+
+**Measured** under QEMU (TCG, the solo5 test unikernel with the same
+budget; investigation C's scripts, `NOPROBE=1 qload.sh MB ... --refresh-at=0`:
+one 8 MB download, six in parallel, 24 onion fetches, 30 readers at 2 KB/s
+and a fast download, 30 readers at 1 B/s and a fast download):
+
+| VM | build | lowest arena free | most in use | OCaml heap high-water | most queued in streams | outcome |
+|---|---|---|---|---|---|---|
+| 96 MB | `96c8196` (o=120, the old policy) | 2% | 86.5 MB | 78.6 MB | 5.2 MB | **died** in the slow readers (`exception Out of memory`), as in C's two runs |
+| 96 MB | `96c8196` with only o=40 (C's runs) | 43–48% | 46.6–50.2 MB | | 6.9 MB | survived |
+| 96 MB | this branch | **64%** | **31.8 MB** | 26.3 MB | 6.9 MB | survived; no forced collection; level stayed normal |
+| 64 MB | `96c8196` with only o=40 (C's run) | 10% | 50.5 MB | | 6.9 MB | survived, barely |
+| 64 MB | this branch | **50%** | **28.0 MB** | 22.5 MB | 4.8 MB (budget 4.7 MB) | survived; at the budget the stalled readers' streams were dropped, as meant |
+
+The consensus refresh protocol (`qrefresh.sh 96`: an 8 MB download, a
+forced refresh 25 s after bootstrap, a second download):
+
+| build | after bootstrap | lowest free | most in use | OCaml heap high-water |
+|---|---|---|---|---|
+| `96c8196` | 38.9 MB in use (56% free), heap 33.3 MB | 25% | 66.1 MB | 58.7 MB |
+| this branch | 14.4 MB in use (84% free), heap 9.3 MB | 70% | 26.5 MB | 22.6 MB |
+
+Both downloads were intact in both runs (408 and 510 KB/s before, 452 and
+530 KB/s after). On this branch the bootstrap's fallback served an older
+consensus and the refresh found a newer one, a full download and parse;
+before, the refresh downloaded the same consensus again (now a 304).
+
+The directory, parsed (unix, the December consensus and C tor's cached
+microdescriptors without their family lines, as today's network serves
+them): consensus 4.39 MB (456 bytes a relay) and 9,842 microdescriptors
+8.87 MB (945 bytes each) before, 2.00 MB (207) and 3.01 MB (320) now: 13.3
+to 5.0 MB. With the family lines the June network still served, 67.3 MB
+before and 28.2 MB now (family members are shared strings; an array per
+family would save about 12 MB more).
+
+**Throughput.** Would smaller buffers hurt? They would if they carried
+traffic, so none that do was made smaller; the one buffer that limited
+throughput was made larger. A relay can send at most one receive window
+per round trip, and the uplink offered 256 KB to every relay: 21 Mbit/s at
+100 ms. Measured with `regress bulk uplink` (a relay on a simulated link
+sending 64 KB frames as fast as the window lets it, into a stack of ours
+that made the connection, as the uplink does):
+
+| link, round trip | `96c8196` (256 KB) | this branch (2.75 MB at 96 MB) |
+|---|---|---|
+| 100 Mbit/s, 50 ms | 37.1 Mbit/s | 95.1 Mbit/s |
+| 100 Mbit/s, 100 ms | 19.7 Mbit/s | 93.5 Mbit/s |
+| 100 Mbit/s, 200 ms | 10.3 Mbit/s | 93.6 Mbit/s |
+| 100 Mbit/s, 100 ms, one frame lost | 19.2 Mbit/s | 92.8 Mbit/s |
+| 50 Mbit/s, 200 ms | 10.1 Mbit/s | 48.0 Mbit/s |
+
+The window costs memory only as out-of-order data after a loss (bounded
+above): the guard link's reader never waits, every cell is handled as it
+comes. With 1448-byte frames (a netvm that does not aggregate) one loss
+cost nothing measurable either (53.0 and 52.4 Mbit/s, the simulator's own
+limit at that frame rate). On the client side a vif's round trip is
+microseconds: 16 KB windows stay. Tor's own windows (500 cells a stream,
+1000 a circuit) are the protocol's and unchanged. The gates and the
+queued-data budget bite only on threads that wait or readers that stall:
+a reader that keeps up holds nothing.
+
+What the pacing costs is CPU: the major GC runs more often.
+Investigation C measured the unix SOCKS path at 0.064 s/MB with o=120
+and 0.078 s/MB with o=40 (+20%; one core still moves about 12.8 MB/s,
+100 Mbit/s of Tor payload). `regress bulk term 16` (a download through
+Term's splice to a client stack, the mock network's Tor stream) took
+0.046 s/MB on `96c8196` and 0.044–0.048 s/MB on this branch with o=120 to
+o=40, within the noise of a loaded machine. Live `torcat` downloads of
+an 8 MB file, before and after, alone and four at once, ran at the
+circuits' rates either way (0.45–1.63 MB/s alone). QEMU's downloads under
+TCG emulation differ from run to run more than between builds.
+
+**Recommendation: 96 MB**, what `lq-mirage-tor.sh` and liteqube use; it
+leaves about two thirds of the arena free under the load above. 64 MB
+passed the same load with half its arena free (`96c8196` with only the
+pacing went down to 10%), so it looks feasible: try it with
+`LQ_MIRAGE_TOR_MEM=64`, and keep 96 MB the default until a Xen run with
+several client qubes says otherwise. Xen netback buffers for each client
+vif are not in these numbers, and the figures are from QEMU: the `[mem]`
+line is there to check them on Xen.
+
+### Before the budget (measurements up to 2026-12-16)
+
 These are measured numbers, not guesses. The first table was taken before
 the audit fixes of 2026-12-14 (see [Audit](#audit-2026-12-14)); the second,
 after them, with every microdescriptor held. They come from the solo5 test
@@ -493,7 +670,9 @@ What the numbers say:
 - **The firewall's memory policy did not fit.** `unikernel/memory_pressure.ml`
   started as qubes-mirage-firewall's: a full GC on *every packet* below 50%
   free, and packet drops below 60% free. At 64 MB that would drop every
-  client packet after the first download. It is retuned to the numbers above:
+  client packet after the first download. It was retuned to the numbers
+  above (and on 2026-12-17 replaced by the budget: its forced full GC
+  stopped OCaml 5.3's automatic collection, see above):
   - below 25% free, run a full GC (at most once per 256 new connections);
   - below 12% free, refuse new connections and drop the queued data of
     the Tor streams whose readers waited longest. Packets of existing
@@ -502,11 +681,9 @@ What the numbers say:
     could not arrive either, which latched (the recheck's U2). The
     thresholds still need a measurement on Xen.
 
-**Recommendation: 96 MB** (what `lq-mirage-tor.sh` and the branch use). After
-the audit fixes, 64 MB is too small. 64 MB
-passed every QEMU test, refresh included, but in one run it went down to 20%
-arena free with a single client. Xen netback buffers for each client vif are
-not in these numbers.
+The recommendation then was 96 MB: after the audit fixes 64 MB passed
+every QEMU test, refresh included, but in one run it went down to 20%
+arena free with a single client.
 
 Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get 64.
 
@@ -894,7 +1071,9 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
     ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (384)
-    ./_build/default/unix/regress/regress.exe   # the regression checks (76; about 7 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (86; about 8 minutes)
+    ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
+    ./_build/default/unix/regress/regress.exe bulk term 8 policy        # throughput: 8 MB through Term, the VM's GC pacing
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
 
@@ -904,7 +1083,8 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     opam install --no-depexts -y ./mirage/qubes-tor-xen.opam --deps-only
     env OPAMVAR_monorepo=opam-monorepo opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r .
     make                                        # -> dist/qubes-tor.xen (Makefile.user repacks tor/*.ml into tor.ml
-                                                #    and patches duniverse/mirage-tcpip and duniverse/mirage-net-xen first)
+                                                #    and patches duniverse/mirage-tcpip, duniverse/mirage-net-xen
+                                                #    and duniverse/mirage-xen first)
 
 `config.ml` pins mirage-qubes 2.1.0 to a commit, since the pinned
 opam-repository stops at 2.0.0, and mirage-net-xen 2.1.9 and mirage-xen
@@ -918,9 +1098,13 @@ pull: the GSO build tree was the v0.2.0 one with mirage-net-xen and
 mirage-xen replaced by hand from their release tarballs (hashes checked
 against opam-repository) and the lock edited to match. A pull brings both
 patched libraries back pristine; `make` (`Makefile.user`) patches them again,
-or run `scripts/patch-tcpip.sh duniverse/mirage-tcpip` and
-`scripts/patch-netxen.sh duniverse/mirage-net-xen` from `unikernel/`
-before `dune build --profile release --root . dist`. 2.0.0's calls from
+or run `scripts/patch-tcpip.sh duniverse/mirage-tcpip`,
+`scripts/patch-netxen.sh duniverse/mirage-net-xen` and
+`scripts/patch-xen.sh duniverse/mirage-xen` from `unikernel/`
+before `dune build --profile release --root . dist`. Each script refuses
+a tree stamped with another version of its patch: reverse the old
+version (`patch -R -p1`), delete the tree's `.qubes-mirage-tor-patch` and
+run the script again. 2.0.0's calls from
 the unikernel to dom0 were broken (the protocol-3 request carried the
 request id as the service name, and the reply raised an exception). 2.1.0
 speaks qrexec protocol 4 only: Qubes 4.3; on an older dom0 the qrexec
@@ -1084,13 +1268,16 @@ Nothing here has run on Xen yet.
 ## Layout
 
     tor/                 Tor client library (no Mirage or Unix dependency; I/O through Tor.Io.net);
-                         timesync: relay clock measurement (not packed into the Xen image yet)
+                         timesync: relay clock measurement (not packed into the Xen image yet);
+                         membudget: the unikernels' memory budget (GC pacing, bounds, gates, [mem] line)
     unix/                torcat (CLI + SOCKS + time), termtest (tests of unikernel/term.ml),
                          timetest (offline checks of Timesync), doctest (directory documents;
                          netdoc_old.ml: the parser before round 2, for comparison), hostnet (Lwt.Unix glue)
-    unix/regress/        the audit's regression checks: mock Tor network, raw TCP client, fast clocks
+    unix/regress/        the audit's regression checks: mock Tor network, raw TCP client, fast clocks;
+                         memshim (what the memory checks need from the budget); regress bulk (throughput)
     patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it),
-                         mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh)
+                         mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh),
+                         mirage-xen-9.0.1.patch (scripts/patch-xen.sh)
     vendor/mirage-tcpip  patched tcpip for the unix harness (scripts/vendor-tcpip.sh; not in git)
     unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, frames (uplink frame checks), clients, term, socks, command;
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
