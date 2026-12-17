@@ -2742,6 +2742,232 @@ let control_memory () =
     "32 sessions with a 10240-byte partial line: %d sessions, line buffers %d bytes, heap +%.2f MB, RSS +%.2f MB; 32 sessions with replies piled up and input unread: %d sessions, %d replies (%d bytes) queued, heap +%.2f MB, RSS +%.2f MB (budget %.0f MB each)"
     na buf_a ha ra nb ans_b (ans_b * 22) hb rb budget
 
+(* ---------- NEWNYM on the control port, per client (2026-12-17) ---------- *)
+
+(* SIGNAL NEWNYM [n] times on a control session from [cli], then QUIT *)
+let newnym_via ?(cli = Raw.cli_ip) ?(n = 1) (t : Raw.t) ~sport =
+  let saved = t.dport in
+  t.dport <- Control.port;
+  let c = conn ~cli t ~sport in
+  send t c (String.concat "" (List.init n (fun _ -> "SIGNAL NEWNYM\r\n")) ^ "QUIT\r\n");
+  let want = String.concat "" (List.init n (fun _ -> "250 OK\r\n")) ^ "250 closing connection\r\n" in
+  let d, _, _ = wait_for t c (String.length want) in
+  t.dport <- saved;
+  d = want
+
+let epoch_of (t : Raw.t) ip = match Hashtbl.find_opt t.ctx.control.epochs ip with Some e -> e.nym.epoch | None -> 0
+let abort_flows (t : Raw.t) = Hashtbl.iter (fun _ (f : Term.flow_rec) -> f.abort ()) t.ctx.flows; Raw.settle 0.1
+
+(* the isolation keys Tor.Client holds: exit circuits (pool) and onion
+   setups (hs_inflight) and joined circuits (hs_circs) *)
+let tor_keys (tor : T.Client.t) =
+  let ks tbl = Hashtbl.fold (fun k _ acc -> k :: acc) tbl [] in
+  ks tor.pool @ ks tor.hs_inflight @ ks tor.hs_circs
+
+(* a raw SOCKS request (no auth) to t.dport: the reply's first bytes *)
+let socks_once (t : Raw.t) ~sport req want =
+  let c = conn t ~sport in
+  send t c "\005\001\000";
+  ignore (wait_for t c 2);
+  send t c req;
+  let d, _, _ = wait_for t c (2 + want) in
+  String.length d >= 2 + want
+
+(* Every place the client's traffic gets an isolation key, before and
+   after a NEWNYM: CONNECT on each of the 60 SOCKS ports, RESOLVE,
+   RESOLVE_PTR, the transparent path to an address and to a name mapped
+   by our DNS, and onion services through SOCKS and through the
+   transparent path. Each must get a new key (the epoch in it), while
+   Tor.Client's owner (shares, limits) stays the client. *)
+let newnym_keys () =
+  (* exits and lookups on the mock network *)
+  let tor, r = mock_tor () in
+  r.on_resolve <- (fun ~circ:_ ~name:_ -> `Resolved (Mock.rr 4 (v4b "93.184.215.14") 60));
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  let owner = Term.client_id t.ctx Raw.cli_ip in
+  let sp = ref 49000 in
+  let next () = incr sp; !sp in
+  let use f =
+    let before = tor_keys tor in
+    let ok = f () in
+    Raw.settle 0.05;
+    let added = List.filter (fun k -> not (List.mem k before)) (tor_keys tor) in
+    abort_flows t;
+    (ok, added)
+  in
+  let via_port p host () = t.dport <- p; socks_via t ~sport:(next ()) ~host ~port:443 () in
+  let dial ip port () =
+    let saved = (t.dst, t.dport) in
+    t.dst <- ip; t.dport <- port;
+    let ok = Raw.handshake t ~sport:(next ()) in
+    Raw.settle 0.3;
+    t.dst <- fst saved; t.dport <- snd saved;
+    ok
+  in
+  let mapped = Option.get (Term.Automap.map t.ctx.automap ~client:Raw.cli_ip "m.example") in
+  let sites =
+    List.map (fun (l : Socks.listener) -> (Printf.sprintf "CONNECT on %d" l.lport, via_port l.lport "a.example")) Socks.listeners
+    @ [ ("RESOLVE (9101)", fun () -> t.dport <- 9101; socks_once t ~sport:(next ()) (socks_req 0xF0 3 "r.example") 10);
+        ("RESOLVE_PTR (9160)", fun () -> t.dport <- 9160; socks_once t ~sport:(next ()) (socks_req 0xF1 1 (v4b "1.2.3.4")) 10);
+        ("transparent to an address", dial (Ipaddr.V4.of_string_exn "93.184.216.34") 443);
+        ("transparent to a name of our DNS", dial mapped 8443) ]
+  in
+  let pace () = run_wait 0.2 (* the client's share of the SYN rate *) in
+  let before = List.map (fun (name, f) -> let k = use f in pace (); (name, k)) sites in
+  let nym = newnym_via t ~sport:(next ()) in
+  let after = List.map (fun (name, f) -> let k = use f in pace (); (name, k)) sites in
+  let owners_kept =
+    Hashtbl.fold (fun _ ps acc -> acc && List.for_all (fun (p : T.Client.pooled) -> p.owner = owner) ps) tor.pool true
+  in
+  (* onion services: the mock network has none (its consensus has no
+     shared random value, so a setup fails at once). With the guard link
+     taking no more writes, two exit circuits of the client hang in its
+     two build slots, and every onion setup then waits for a slot, listed
+     under its key *)
+  let stall = ref false in
+  let flow2, _ = Mock.mk_link ~stall () in
+  let tor2 = Compat.mk_client ~chan:(Compat.mk_chan flow2) () in
+  stall := true;
+  let t2 = Raw.create ~tor:(Lwt.return tor2) () in
+  List.iter
+    (fun p ->
+      t2.dport <- p;
+      let c = conn t2 ~sport:(next ()) in
+      send t2 c "\005\001\000";
+      ignore (wait_for t2 c 2);
+      send t2 c (socks_req ~port:443 1 3 "a.example"))
+    [ 9050; 9100 ];
+  Raw.settle 0.2;
+  let slots_held = T.Client.count tor2.client_building owner in
+  let onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion" in
+  let ovip = Option.get (Term.Automap.map t2.ctx.automap ~client:Raw.cli_ip onion) in
+  let use2 f =
+    let before = tor_keys tor2 in
+    ignore (f ());
+    Raw.settle 0.3;
+    List.filter (fun k -> not (List.mem k before)) (tor_keys tor2)
+  in
+  let osites =
+    [ ("onion through SOCKS (9050)", fun () -> t2.dport <- 9050; ignore (Raw.handshake t2 ~sport:(next ()));
+        let c = { sport = !sp; cli = Raw.cli_ip; sent = 1 } in
+        send t2 c "\005\001\000"; ignore (wait_for t2 c 2);
+        send t2 c (socks_req ~port:80 1 3 onion); true);
+      ("onion through the transparent path", fun () -> t2.dst <- ovip; t2.dport <- 80; let ok = Raw.handshake t2 ~sport:(next ()) in t2.dst <- Raw.gw; ok) ]
+  in
+  let obefore = List.map (fun (name, f) -> (name, (true, use2 f))) osites in
+  let nym2 = newnym_via t2 ~sport:(next ()) in
+  let oafter = List.map (fun (name, f) -> (name, (true, use2 f))) osites in
+  let judge (name, (ok0, k0)) (_, (ok1, k1)) =
+    let moved = ok0 && ok1 && k0 <> [] && k1 <> [] && List.for_all (fun k -> not (List.mem k k0)) k1
+                && List.for_all (fun k -> contains k (owner ^ "~1")) k1 && List.for_all (fun k -> not (contains k "~")) k0 in
+    (name, moved, k0, k1)
+  in
+  let res = List.map2 judge before after @ List.map2 judge obefore oafter in
+  let bad = List.filter (fun (_, ok, _, _) -> not ok) res in
+  let show (n, _, k0, k1) = Printf.sprintf "%s: %s -> %s" n (String.concat "|" (List.map String.escaped k0)) (String.concat "|" (List.map String.escaped k1)) in
+  check "newnym_keys" (nym && nym2 && owners_kept && bad = [] && List.length res = 66 && slots_held = T.Client.max_building_per_client)
+    "NEWNYM answered %b %b; %d key sites, a new key after it at %d (owner kept on every pooled circuit %b; onion setups waiting behind %d held build slots)%s; e.g. %s; %s"
+    nym nym2 (List.length res) (List.length res - List.length bad) owners_kept slots_held
+    (if bad = [] then "" else "; unchanged: " ^ String.concat "; " (List.map show bad))
+    (show (List.hd res)) (show (List.nth res 64))
+
+(* C tor's rate limit, per client: one NEWNYM at once, then one deferred
+   to 10 s after it, the rest folded into that one; one timer *)
+let newnym_rate () =
+  let t = Raw.create () in
+  let a = Raw.cli_ip in
+  let max_timers = ref 0 in
+  let watch () = max_timers := max !max_timers t.ctx.control.timers in
+  let r1 = newnym_via ~n:5 t ~sport:49500 in
+  watch ();
+  let e1 = epoch_of t a and timers1 = t.ctx.control.timers in
+  run_wait 4.;
+  let r2 = newnym_via ~n:3 t ~sport:49501 and r3 = newnym_via t ~sport:49502 in
+  watch ();
+  let e2 = epoch_of t a in
+  run_wait 7.;
+  watch ();
+  let e3 = epoch_of t a and timers3 = t.ctx.control.timers in
+  run_wait 20.;
+  let e4 = epoch_of t a in
+  check "newnym_rate" (r1 && r2 && r3 && e1 = 1 && timers1 = 1 && e2 = 1 && e3 = 2 && timers3 = 0 && e4 = 2 && !max_timers = 1)
+    "5 NEWNYMs at once: all 250 OK %b, epoch %d, timers %d; 4 more 4 s later on two sessions: epoch %d; at 11 s: epoch %d, timers %d; at 31 s: epoch %d; most timers at once %d"
+    (r1 && r2 && r3) e1 timers1 e2 e3 timers3 e4 !max_timers
+
+(* drop_client takes the epoch and the deferred NEWNYM's timer; the next
+   attachment of the address starts afresh *)
+let newnym_drop () =
+  let t = Raw.create () in
+  let a = Raw.cli_ip in
+  Term.new_client t.ctx a;
+  let ok = newnym_via ~n:2 t ~sport:49600 in
+  let id1 = Term.isolation_id t.ctx a and e1 = epoch_of t a and timers1 = t.ctx.control.timers in
+  Lwt_main.run (Term.drop_client t.ctx a);
+  Raw.settle 0.1;
+  let gone = not (Hashtbl.mem t.ctx.control.epochs a) and timers2 = t.ctx.control.timers in
+  Term.new_client t.ctx a;
+  run_wait 12.;
+  let id2 = Term.isolation_id t.ctx a in
+  check "newnym_drop" (ok && e1 = 1 && timers1 = 1 && gone && timers2 = 0 && id2 = Term.client_id t.ctx a && not (contains id2 "~"))
+    "after NEWNYM x2: key name %S, epoch %d, timers %d; drop_client: epoch gone %b, timers %d; attached again, 12 s later: key name %S"
+    id1 e1 timers1 gone timers2 id2
+
+(* one client's NEWNYM is its own: another's keys and circuits stay *)
+let newnym_other () =
+  let tor, _ = mock_tor () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  let a = qube 90 and b = qube 91 in
+  let circ_of cli port =
+    let saved = t.dport in
+    t.dport <- 9050;
+    let c = conn ~cli t ~sport:port in
+    send t c "\005\001\000";
+    ignore (wait_for t c 2);
+    send t c (socks_req ~port:443 1 3 "a.example");
+    ignore (wait_for t c 12);
+    t.dport <- saved;
+    let key = Term.isolation_id t.ctx cli ^ " socks9050" in
+    let c' = match Hashtbl.find_opt tor.pool key with Some (p :: _) -> Some p.circ.T.Circuit.id | _ -> None in
+    abort_flows t;
+    (key, c')
+  in
+  let kb0, cb0 = circ_of b 49700 and ka0, ca0 = circ_of a 49701 in
+  let ok = newnym_via ~cli:a t ~sport:49702 in
+  let kb1, cb1 = circ_of b 49703 and ka1, ca1 = circ_of a 49704 in
+  check "newnym_other" (ok && kb0 = kb1 && cb0 = cb1 && cb0 <> None && ka0 <> ka1 && ca0 <> ca1 && ca1 <> None)
+    "a's NEWNYM: b's key %S -> %S, its circuit %s -> %s; a's key %S -> %S"
+    kb0 kb1 (match cb0 with Some c -> Int32.to_string c | None -> "-") (match cb1 with Some c -> Int32.to_string c | None -> "-") ka0 ka1
+
+(* A NEWNYM every 10 s (the most the rate limit lets through), each
+   followed by new streams on two ports: the client's pooled circuits stay
+   within its share, the pool within its total, the client's streams
+   within theirs; one timer at most *)
+let newnym_spam () =
+  let tor, _ = mock_tor () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  let owner = Term.client_id t.ctx Raw.cli_ip in
+  let worst_own = ref 0 and worst_all = ref 0 and worst_timers = ref 0 and connects = ref 0 in
+  let sp = ref 49800 in
+  for _ = 1 to 40 do
+    incr sp;
+    ignore (newnym_via ~n:3 t ~sport:!sp);
+    List.iter
+      (fun p ->
+        t.dport <- p;
+        incr sp;
+        if socks_via t ~sport:!sp ~host:"a.example" ~port:443 () then incr connects;
+        abort_flows t)
+      [ 9050; 9100 ];
+    worst_own := max !worst_own (fst (T.Client.owned tor owner));
+    worst_all := max !worst_all (T.Client.n_circuits tor);
+    worst_timers := max !worst_timers t.ctx.control.timers;
+    run_wait 10.
+  done;
+  let e = epoch_of t Raw.cli_ip in
+  check "newnym_spam" (e >= 40 && !connects = 80 && !worst_own <= T.Client.max_circuits_per_client && !worst_all <= T.Client.max_circuits && !worst_timers <= 1)
+    "40 rounds of 3 NEWNYMs and 2 new streams, 10 s apart: epoch %d, %d streams answered; most pooled circuits of the client %d (share %d), in all %d (cap %d); most deferred timers %d"
+    e !connects !worst_own T.Client.max_circuits_per_client !worst_all T.Client.max_circuits !worst_timers
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -2784,7 +3010,9 @@ let tests =
     (* the control port for Whonix workstations (2026-12-17) *)
     ("control_listen", 1., control_listen); ("control_uplink", 1., control_uplink); ("control_caps", 1., control_caps);
     ("control_drop", 1., control_drop); ("control_slowloris", 10., control_slowloris);
-    ("control_write_deadline", 10., control_write_deadline); ("control_reaper", 1., control_reaper); ("control_memory", 1., control_memory) ]
+    ("control_write_deadline", 10., control_write_deadline); ("control_reaper", 1., control_reaper); ("control_memory", 1., control_memory);
+    ("newnym_keys", 5., newnym_keys); ("newnym_rate", 5., newnym_rate); ("newnym_drop", 5., newnym_drop);
+    ("newnym_other", 1., newnym_other); ("newnym_spam", 20., newnym_spam) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
