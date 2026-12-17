@@ -90,6 +90,9 @@ let status t =
 
 let n_flows t = t.ctx.n_flows
 
+(* control-port sessions open (Term.control_flow) *)
+let control_sessions t = Hashtbl.length t.ctx.control.sessions
+
 (* frames of all clients in flight: bytes charged, and frames dropped at
    the gates since boot (the shared gate counts its shares' drops too, so
    a client that leaves does not take its count with it) *)

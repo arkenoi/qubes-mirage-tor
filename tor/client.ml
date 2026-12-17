@@ -1299,9 +1299,13 @@ let drop_oldest_idle t mine =
 
 (* Memory is short (the unikernel's Membudget): every pooled or joined
    rendezvous circuit that carries no stream is closed; the pool builds
-   again when asked. The guard's channel stays. Returns how many. *)
+   again when asked. The proof-of-work solver's context (3.4 MB, see
+   [solve_proof]) goes too unless a solve holds it (that solve stops at
+   its next yield and drops it). The guard's channel stays. Returns how
+   many circuits. *)
 let shed_idle t =
   sweep t;
+  if not (Lwt_mutex.is_locked t.pow_lock) then t.pow_ctx <- None;
   let n = ref 0 in
   let idle c = Circuit.n_streams c = 0 in
   Hashtbl.filter_map_inplace
@@ -1321,6 +1325,10 @@ let shed_idle t =
 (* for the memory line: onion-service descriptors cached, joined
    rendezvous circuits held *)
 let n_onion t = (Hashtbl.length t.hs_descs, Hashtbl.fold (fun _ cs acc -> acc + List.length cs) t.hs_circs 0)
+
+(* for the memory line: whether the proof-of-work solver's context is held
+   (3.4 MB), and the onion joins parked for the solver *)
+let pow_state t = (t.pow_ctx <> None, t.pow_parked)
 
 (* Make room for one more circuit of [owner]: drop dead ones; then, if the
    owner holds its share, its own oldest idle one; then, if the pool is
@@ -1643,11 +1651,19 @@ let pow_turn t owner =
     (fun e -> forget (); Lwt.fail e)
 
 (* A proof at [effort], within what is left of the job's budget; None if
-   it ran out. Fails with Abandoned when no client waits any more. *)
+   it ran out. Fails with Abandoned when no client waits any more. While
+   memory is short (the unikernel's Membudget at its high or critical
+   level, [memory_short]) no solve starts and one under way stops at its
+   next yield: the request goes without a proof, as when the budget runs
+   out, and the solver's context (3.4 MB) is dropped (see shed_idle). *)
 let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
   let owner = job.j_owner in
   if job.pow_left <= 0. then begin
     Log.debug (fun m -> m "proof of work: no solving time left for this connection; the request goes without a proof");
+    Lwt.return_none
+  end
+  else if !memory_short () then begin
+    Log.info (fun m -> m "proof of work: memory is short; the request goes without a proof");
     Lwt.return_none
   end
   else if t.pow_parked >= max_pow_parked || (owner <> "" && count t.pow_parked_by owner >= max_pow_parked_per_client) then begin
@@ -1712,7 +1728,10 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
                     let check () =
                       let now = t.net.now () in
                       longest := Float.max !longest (now -. !last);
-                      if job.waiters <= 0 then Some "abandoned" else if !over then Some "budget" else None
+                      if job.waiters <= 0 then Some "abandoned"
+                      else if !over then Some "budget"
+                      else if !memory_short () then Some "memory"
+                      else None
                     in
                     let yield () = let* () = Lwt.pause () in last := t.net.now (); Lwt.return_unit in
                     Lwt.catch
@@ -1738,9 +1757,18 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
                                 m "proof of work: effort %d not reached in %.1f s (%d Equi-X challenges); the request goes without a proof" effort
                                   (t.net.now () -. started) stats.challenges);
                             Lwt.return_none
+                        | Hs_pow.Stopped "memory" ->
+                            Log.info (fun m ->
+                                m "proof of work: effort %d stopped after %.1f s (%d Equi-X challenges): memory is short; the request goes without a proof"
+                                  effort (t.net.now () -. started) stats.challenges);
+                            Lwt.return_none
                         | Hs_pow.Stopped _ -> Lwt.fail Abandoned
                         | e -> Lwt.fail e))
-                  (fun () -> t.pow_ctx_used <- t.net.now (); release (); Lwt.return_unit))
+                  (fun () ->
+                    t.pow_ctx_used <- t.net.now ();
+                    if !memory_short () then t.pow_ctx <- None;
+                    release ();
+                    Lwt.return_unit))
           (fun () ->
             later (fun () -> Lwt.cancel timer);
             job.pow_left <- (if !over then 0. else Float.max 0. (job.pow_left -. Float.max 0. (t.net.now () -. t0)));

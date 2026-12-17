@@ -22,6 +22,8 @@ let client_stack_budget = B.client_stack_budget
 let max_flows = B.max_flows
 let max_half_open = B.max_half_open
 let automap_cap = B.automap_cap
+(* the share of the arena in use where the high level begins *)
+let high_at = B.high_at
 let configure ~arena = T.Circuit.max_queued := B.queued_budget arena
 
 (* the memory policy, asked as the unikernel asks it (each second, every

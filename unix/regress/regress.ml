@@ -3883,6 +3883,45 @@ let resolve_gone () =
     "a silent exit; the client's FIN after its RESOLVE: 2 s later %d streams, %d flows (its side: %s); another RESOLVE: %d streams, %d flows while it waits; its reset: 2 s later %d streams, %d flows; RESOLVE cells %d"
     (fst after_fin) (snd after_fin) (show_side fin_side) (fst during) (snd during) (fst after_rst) (snd after_rst) resolves
 
+(* Proof of work under the memory budget's levels (Client.memory_short,
+   true at high and critical): no solve starts and no solver context is
+   made, a solve under way stops at its next yield, the request goes
+   without a proof, and the context (live size measured here) is dropped,
+   by shed_idle too when no solve holds it *)
+let pow_memory () =
+  let t = Compat.mk_client () in
+  let short = ref false in
+  let saved = !T.Client.memory_short in
+  T.Client.memory_short := (fun () -> !short);
+  Fun.protect
+    ~finally:(fun () -> T.Client.memory_short := saved)
+    (fun () ->
+      let job = T.Client.new_job "a" in
+      job.waiters <- 1;
+      let solve effort = T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort in
+      let r1 = Lwt_main.run (solve 1) in
+      let ctx_bytes = match t.pow_ctx with Some c -> Obj.reachable_words (Obj.repr c) * (Sys.word_size / 8) | None -> 0 in
+      short := true;
+      ignore (T.Client.shed_idle t);
+      let dropped_idle = t.pow_ctx = None in
+      let t0 = Unix.gettimeofday () in
+      let r2 = Lwt_main.run (solve 1) in
+      let refused = r2 = None && t.pow_ctx = None && Unix.gettimeofday () -. t0 < 0.1 in
+      short := false;
+      let p = solve 1_000_000 in
+      run_wait 0.3;
+      let busy = t.pow_ctx <> None && Lwt.is_sleeping p in
+      ignore (T.Client.shed_idle t);
+      let kept_busy = t.pow_ctx <> None in
+      short := true;
+      run_wait 0.3;
+      let stopped = (match Lwt.state p with Lwt.Return None -> true | _ -> false) && t.pow_ctx = None in
+      let free = not (Lwt_mutex.is_locked t.pow_lock) in
+      check "pow_memory"
+        (r1 <> None && ctx_bytes > 3_000_000 && dropped_idle && refused && busy && kept_busy && stopped && free)
+        "a proof at normal: %b, the solver's context %d KB live; memory short: shed_idle drops it %b; a new solve goes without a proof at once, no context made: %b; a solve under way: shed_idle keeps its context %b, it stops when memory turns short, without a proof, context dropped: %b; solver free: %b"
+        (r1 <> None) (ctx_bytes / 1024) dropped_idle refused kept_busy stopped free)
+
 (* ---------- driver ---------- *)
 
 (* ---------- memory: what grows, and its bounds (2026-12-17) ----------
@@ -4527,6 +4566,10 @@ let mem_latch () =
    arena before the GC's slack *)
 let client_bounds () =
   let flow_b, half_b, name_b = measure_costs () in
+  (* the proof-of-work solver's context, live (Client keeps one, made at the
+     first solve), and a control session's line buffer at its bound *)
+  let pow_b = Obj.reachable_words (Obj.repr (T.Equix.create ())) * (Sys.word_size / 8) in
+  let control_b = Control.max_line + 512 in
   let mb x = float_of_int x /. 1048576. in
   let total arena =
     let cooling = 40 * 600 * 120 (* names cooling for 600 s at two clients' rate (20/s each), 120 B each *) in
@@ -4543,16 +4586,25 @@ let client_bounds () =
         ("rings and onion caches", 3 lsl 20);
         ("uplink frames in flight", Memshim.inflight_budget arena);
         ("uplink out-of-order data", Memshim.uplink_window arena * 5 / 4);
-        ("uplink sent and unacknowledged", Memshim.uplink_window arena) ]
+        ("uplink sent and unacknowledged", Memshim.uplink_window arena);
+        ("control sessions' lines", Control.max_sessions * control_b) ]
     in
     (List.fold_left (fun a (_, b) -> a + b) 0 parts, parts)
   in
+  (* what exists only below the high level: entering it drops it
+     (Client.shed_idle, solve_proof), so it must fit under the high mark
+     with everything else *)
+  let below_high = pow_b in
   let t96, parts = total (88 lsl 20) and t64, _ = total (56 lsl 20) in
-  check "client_bounds" (float_of_int t96 <= 0.70 *. float_of_int (88 lsl 20))
-    "measured: a connection %d B, a half-open one %d B, a name %d B; at 96 MB (88 MB arena) everything at its bound: %.1f MB (%.0f%%: %s); at 64 MB: %.1f MB of 56 MB (%.0f%%)"
-    flow_b half_b name_b (mb t96) (100. *. float t96 /. float (88 lsl 20))
+  check "client_bounds"
+    (float_of_int t96 <= 0.70 *. float_of_int (88 lsl 20)
+    && float_of_int (t96 + below_high) <= Memshim.high_at *. float_of_int (88 lsl 20))
+    "measured: a connection %d B, a half-open one %d B, a name %d B, the proof-of-work solver %d KB; at 96 MB (88 MB arena) everything at its bound: %.1f MB (%.0f%%: %s), and below the high level the solver: %.1f MB (%.0f%%, high at %.0f%%); at 64 MB: %.1f MB of 56 MB (%.0f%%), with the solver %.1f MB (%.0f%%)"
+    flow_b half_b name_b (pow_b / 1024) (mb t96) (100. *. float t96 /. float (88 lsl 20))
     (String.concat ", " (List.map (fun (n, b) -> Printf.sprintf "%s %.1f" n (mb b)) parts))
+    (mb (t96 + below_high)) (100. *. float (t96 + below_high) /. float (88 lsl 20)) (100. *. Memshim.high_at)
     (mb t64) (100. *. float t64 /. float (56 lsl 20))
+    (mb (t64 + below_high)) (100. *. float (t64 + below_high) /. float (56 lsl 20))
 
 (* ---------- throughput (not a check): regress bulk ... ----------
 
@@ -4835,7 +4887,7 @@ let tests =
     (* the control port's review (2026-12-17) *)
     ("control_inflight", 5., control_inflight); ("control_shared", 1., control_shared); ("newnym_drop_race", 5., newnym_drop_race);
     (* the merged branches together (2026-12-17) *)
-    ("watch_kept", 1., watch_kept); ("resolve_gone", 20., resolve_gone) ]
+    ("watch_kept", 1., watch_kept); ("resolve_gone", 20., resolve_gone); ("pow_memory", 1., pow_memory) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
