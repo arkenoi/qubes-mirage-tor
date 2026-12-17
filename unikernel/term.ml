@@ -593,6 +593,15 @@ let make_ctx ?(max_flows = max_flows) ?(max_half_open = max_half_open) ?(stack_b
 
 let max_flows_per_client ctx = ctx.max_flows / client_share
 
+(* A client's share of the half-open connections, as the gate shares
+   frames in flight (Membudget.Gate.share): [max_half_open] / (clients
+   attached + 1), so that however many clients fill theirs, room is left
+   for one more. A fixed half each let two clients that never complete
+   their handshakes lock every other out (regress half_open_three). One
+   client (or none attached: the unix harness) gets half, as before; at
+   least one each. *)
+let half_open_share ctx = max 1 (ctx.max_half_open / (max 1 (Hashtbl.length ctx.client_gen) + 1))
+
 (* A new connection attempt (a SYN without ACK) from [cli] gets in if the
    rate allows, the total and the client's share, and memory is not short.
    Short of memory, the Tor streams whose readers have waited longest give
@@ -629,7 +638,7 @@ let admit_syn ?tcp ctx ~cli =
       | None -> true
       | Some tcp ->
           TT.half_open tcp < ctx.max_half_open
-          && TT.half_open ~from:(fun ip -> Ipaddr.V4.compare ip cli = 0) tcp < ctx.max_half_open / client_share
+          && TT.half_open ~from:(fun ip -> Ipaddr.V4.compare ip cli = 0) tcp < half_open_share ctx
 
 let ip_eq a b = Ipaddr.V4.compare a b = 0
 

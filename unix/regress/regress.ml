@@ -4621,6 +4621,25 @@ let retire_inflight () =
     writing open_a closed_a !result other (show_side side) open_b
     (Option.value ~default:"-" chan.T.Channel.closed)
 
+(* Half-open connections are shared as the gate is: with three clients
+   attached each may have max_half_open / 4, so two that never complete
+   their handshakes leave room for the third (with a fixed half each, two
+   filled the stack's count and locked everyone else out) *)
+let half_open_three () =
+  let t = Raw.create ~max_half_open:24 () in
+  let a = qube 61 and b = qube 62 and c = qube 63 in
+  List.iter (Term.new_client t.ctx) [ a; b; c ];
+  let flood cli base = for i = 0 to 29 do Raw.seg ~cli t ~sport:(base + i) ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "" done in
+  flood a 45300;
+  flood b 45400;
+  Raw.settle 0.2;
+  let answered base = count (fun i -> Raw.any t (base + i) (fun o -> o.flags land Raw.syn <> 0)) (List.init 30 Fun.id) in
+  let na = answered 45300 and nb = answered 45400 in
+  let third = Raw.handshake ~cli:c t ~sport:45500 in
+  check "half_open_three" (third && na <= 24 / 4 && nb <= 24 / 4)
+    "three clients attached, 24 half-open connections allowed: two send 30 SYNs each and never complete: %d and %d answered (a share: %d); the third client then: answered %b"
+    na nb (24 / 4) third
+
 (* The level must not latch on OCaml's kept pools: [used] (malloc's count)
    stays at 92% of the arena after a burst while the OCaml heap falls to
    10 MB of a 60 MB high-water mark. Critical ends once nothing grows for
@@ -4987,7 +5006,8 @@ let tests =
     (* the merged branches together (2026-12-17) *)
     ("watch_kept", 1., watch_kept); ("resolve_gone", 20., resolve_gone); ("pow_memory", 1., pow_memory);
     (* the open issues of the memory budget's review, on the merged branches (2026-12-17) *)
-    ("gate_latch", 1., gate_latch); ("retire_inflight", 1., retire_inflight) ]
+    ("gate_latch", 1., gate_latch); ("retire_inflight", 1., retire_inflight);
+    ("half_open_three", 1., half_open_three) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
