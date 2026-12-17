@@ -1,0 +1,17 @@
+diff -ruN a/lib/main.ml b/lib/main.ml
+--- a/lib/main.ml
++++ b/lib/main.ml
+@@ -33,6 +33,13 @@
+ let run t =
+   let rec aux () =
+     Lwt.wakeup_paused ();
++    (* PATCH (qubes-mirage-tor): move the sleeps started since the last
++       iteration into the timer heap on every iteration. Upstream does it
++       only in the blocking branch below (no paused thread, no event
++       pending), so under sustained traffic no sleep started meanwhile ever
++       fired (timeouts, the memory budget's checks), and every one of them,
++       cancelled or not, stayed in a list until the loop idled. *)
++    ignore (Time.select_next ());
+     Time.restart_threads Time.time;
+     match Lwt.poll t with
+     | Some () -> ()

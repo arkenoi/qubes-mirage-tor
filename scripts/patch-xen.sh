@@ -1,0 +1,43 @@
+#!/bin/bash
+# Apply patches/mirage-xen-9.0.1.patch to a mirage-xen 9.0.1 source tree
+# (the Xen build's unikernel/duniverse/mirage-xen). Idempotent: a tree
+# patched with this version of the patch is left alone
+# (.qubes-mirage-tor-patch in it holds the patch's sha256). A tree that
+# carries another version of the patch is refused, never built half
+# patched: start again from a pristine one (make depend, or the release
+# tarball the lock names).
+#
+# Why: mirage-xen 9.0.1's main loop moves the sleeps started since its last
+# iteration into the timer heap only when it is about to block (no paused
+# thread, no event channel pending). Under sustained traffic it rarely is:
+# no timer started meanwhile fired (timeouts, the memory budget's checks),
+# and every such sleep, cancelled or not, waited in a list until the loop
+# idled. The patch moves them on every iteration. See the patch's PATCH
+# comment and README "Memory".
+set -euo pipefail
+dir=${1:?usage: patch-xen.sh MIRAGE_XEN_DIR}
+p=$(realpath "$(dirname "$0")/../patches/mirage-xen-9.0.1.patch")
+stamp=$dir/.qubes-mirage-tor-patch
+want=$(sha256sum < "$p" | cut -d' ' -f1)
+grep -q '^(version v9.0.1)' "$dir/dune-project" || { echo "patch-xen: $dir is not mirage-xen 9.0.1" >&2; exit 1; }
+pristine="start again from a pristine mirage-xen 9.0.1 (make depend, or the release tarball)"
+if [ -e "$stamp" ]; then
+    if [ "$(cat "$stamp")" = "$want" ]; then
+        echo "patch-xen: $dir already patched"
+        exit 0
+    fi
+    echo "patch-xen: $dir carries another version of the patch: $pristine" >&2
+    exit 1
+fi
+if patch -d "$dir" -p1 -R --dry-run -s -f < "$p" >/dev/null 2>&1; then
+    # patched with this version before the stamp existed
+    echo "$want" > "$stamp"
+    echo "patch-xen: $dir already patched"
+elif patch -d "$dir" -p1 -N --dry-run -s -f < "$p" >/dev/null 2>&1; then
+    patch -d "$dir" -p1 -N -s -f < "$p"
+    echo "$want" > "$stamp"
+    echo "patch-xen: patched $dir"
+else
+    echo "patch-xen: the patch does not apply to $dir (another version of it, or local changes): $pristine" >&2
+    exit 1
+fi

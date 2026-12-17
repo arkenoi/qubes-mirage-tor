@@ -1,4 +1,4 @@
-# Repack the Tor client and patch mirage-tcpip and mirage-net-xen before
+# Repack the Tor client and patch mirage-tcpip, mirage-net-xen and mirage-xen before
 # every build. This file is included before the generated rules, so these
 # double-colon "build" rules run before the generated one (dune).
 #
@@ -9,7 +9,7 @@
 # tor.ml is repacked every time (cheap): a source copied with an older
 # mtime must not be missed (RU6)
 .PHONY: tor.ml
-build:: tor.ml tcpip-patched netxen-patched
+build:: tor.ml tcpip-patched netxen-patched xen-patched
 	@:
 
 tor.ml:
@@ -26,3 +26,9 @@ tcpip-patched:
 netxen-patched:
 	@if [ -d duniverse/mirage-net-xen ]; then ../scripts/patch-netxen.sh duniverse/mirage-net-xen; \
 	else echo "no duniverse/mirage-net-xen: run make pull first" >&2; exit 1; fi
+
+# `make pull` fetches mirage-xen unpatched too; see ../patches/.
+.PHONY: xen-patched
+xen-patched:
+	@if [ -d duniverse/mirage-xen ]; then ../scripts/patch-xen.sh duniverse/mirage-xen; \
+	else echo "no duniverse/mirage-xen: run make pull first" >&2; exit 1; fi
