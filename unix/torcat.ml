@@ -4,7 +4,7 @@
      torcat hsdesc [--save DIR] ADDR.onion... - fetch, check and decrypt onion services' descriptors
      torcat hsparse FILE ADDR TIME [BLINDED] - decode a saved descriptor offline, as at TIME
      torcat hscorpus DIR            - decode every descriptor DIR/replay.tsv lists, offline
-     torcat onion [--pow-effort N] [--pow-tamper] ADDR.onion PORT [PATH] - plain HTTP GET from an
+     torcat onion [--pow-effort N] [--pow-tamper | --twice] ADDR.onion PORT [PATH] - plain HTTP GET from an
                                     onion service; tests only, not in the unikernel: --pow-effort
                                     solves at N whenever the descriptor has v1 proof-of-work
                                     parameters, --pow-tamper sends each proof with a byte changed
@@ -143,7 +143,7 @@ let hscorpus dir =
 
 (* Stage 2: a GET over an onion service. [pow_effort]: the test-only
    forced effort (never sent to a service without v1 parameters). *)
-let onion ?pow_effort ?(pow_tamper = false) addr port path =
+let onion ?pow_effort ?(pow_tamper = false) ?(twice = false) addr port path =
   match Tor.Hs.parse_address addr with
   | Error e -> prerr_endline e; exit 2
   | Ok pubkey ->
@@ -151,14 +151,24 @@ let onion ?pow_effort ?(pow_tamper = false) addr port path =
       let* c = client () in
       c.Tor.Client.pow_test_effort <- pow_effort;
       c.pow_test_tamper <- pow_tamper;
-      let* s = Tor.Client.connect c ~host:addr ~port () in
-      let* () =
-        Tor.Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: torcat\r\n\r\n" path addr)
+      let get isolation =
+        let* s = Tor.Client.connect c ~isolation ~host:addr ~port () in
+        let* () =
+          Tor.Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: torcat\r\n\r\n" path addr)
+        in
+        read_all s
       in
-      let* body = read_all s in
+      let* body = get "" in
       print_string body;
       print_newline ();
-      Lwt.return_unit
+      if not twice then Lwt.return_unit
+      else
+        (* again on another circuit (another isolation key), with the
+           descriptor now cached *)
+        let* body = get "second" in
+        Printf.printf "second connection: %s, %d bytes\n%!"
+          (match String.index_opt body '\r' with Some i -> String.sub body 0 i | None -> "?") (String.length body);
+        Lwt.return_unit
 
 (* Flow control over the hop to a service: [n] GETs of [path], all on one
    joined circuit (more than its 1000-cell window in all: the service must
@@ -407,6 +417,8 @@ let () =
     | [ "onion"; addr; port; path ] -> onion addr (int_of_string port) path
     | [ "onion"; "--pow-effort"; e; addr; port ] -> onion ~pow_effort:(int_of_string e) addr (int_of_string port) "/"
     | [ "onion"; "--pow-effort"; e; addr; port; path ] -> onion ~pow_effort:(int_of_string e) addr (int_of_string port) path
+    | [ "onion"; "--pow-effort"; e; "--twice"; addr; port; path ] ->
+        onion ~pow_effort:(int_of_string e) ~twice:true addr (int_of_string port) path
     | [ "onion"; "--pow-effort"; e; "--pow-tamper"; addr; port; path ] ->
         onion ~pow_effort:(int_of_string e) ~pow_tamper:true addr (int_of_string port) path
     | [ "onionload"; addr; port; path; n; up ] -> onionload addr (int_of_string port) path (int_of_string n) (int_of_string up)

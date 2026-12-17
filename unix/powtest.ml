@@ -343,8 +343,12 @@ let coop () =
       (Tor.Hs_pow.solve ~stats ~yield:(fun () -> incr yields; Lwt.pause ()) ~check:(fun () -> None) ~blinded_id ~seed ~effort:v.effort
          ~nonce:(unhex v.first_nonce) ())
   in
-  check (Printf.sprintf "cooperative solve: C's nonce and solution (%s), %d challenges, %d yields" v.src stats.challenges !yields)
-    (hex r.nonce = v.nonce && hex r.equix = v.sol && !yields = stats.slices && !yields >= 33 * stats.challenges);
+  (* per challenge: one yield before it, 64 in stage 0 (1,024 hashes each),
+     9 in each pairing stage (16 buckets each, of 129) *)
+  check
+    (Printf.sprintf "cooperative solve: C's nonce and solution (%s), %d challenges, %d yields (92 a challenge)" v.src stats.challenges !yields)
+    (hex r.nonce = v.nonce && hex r.equix = v.sol && !yields = stats.slices && stats.refused = 0 && !yields = 92 * stats.challenges
+    && Tor.Hs_pow.slice_hashes = 1024 && Tor.Hs_pow.slice_buckets = 16);
   (* stopped: at the first check that says so, with nothing more done *)
   let calls = ref 0 in
   let stats = Tor.Hs_pow.new_stats () in
