@@ -478,6 +478,15 @@ type flow_rec = {
   mutable socks_pending : bool; (* still in the SOCKS handshake *)
 }
 
+(* A control-port session (see control_flow): its client, when it last
+   answered a line, how to end it, and its line machine. *)
+type control_session = { sid : int; owner_ip : Ipaddr.V4.t; mutable used : float; kill : unit -> unit; machine : Control.t }
+
+type control = {
+  sessions : (int, control_session) Hashtbl.t; (* by sid: at most Control.max_sessions *)
+  mutable next_sid : int;
+}
+
 type ctx = {
   gw : Ipaddr.V4.t; (* our own address: SOCKS lives on gw:9050 *)
   tor : Tor.Client.t Lwt.t; (* resolved once bootstrap succeeds *)
@@ -499,6 +508,7 @@ type ctx = {
   mutable log_window : float;
   mutable log_count : int;
   mutable suppressed : int;
+  control : control; (* the control port (control_flow) *)
 }
 
 let make_ctx ?(max_flows = max_flows) ?(memory = fun () -> `Ok) ?mono ~gw ~tor ~now ~sleep () =
@@ -507,7 +517,8 @@ let make_ctx ?(max_flows = max_flows) ?(memory = fun () -> `Ok) ?mono ~gw ~tor ~
     flows = Hashtbl.create 64; client_flows = Hashtbl.create 7; next_flow = 0;
     syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = mono () }; client_syn = Hashtbl.create 7;
     client_gen = Hashtbl.create 7; next_gen = 1;
-    log_window = mono (); log_count = 0; suppressed = 0 }
+    log_window = mono (); log_count = 0; suppressed = 0;
+    control = { sessions = Hashtbl.create 8; next_sid = 0 } }
 
 let max_flows_per_client ctx = ctx.max_flows / client_share
 
@@ -854,6 +865,109 @@ let make_room ctx ~cli =
   in
   room ~cli (flows_of ctx cli >= max_flows_per_client ctx) && room (ctx.n_flows >= ctx.max_flows)
 
+(* ---- the control port (Control): Whonix workstations' sdwdate, systemcheck, Tor Browser ---- *)
+
+(* What the control port says now: the same for every client. Ready as
+   the SOCKS and transparent paths see it. *)
+let control_answers ctx =
+  let ready, consensus =
+    match Lwt.state ctx.tor with
+    | Lwt.Return t ->
+        let c = t.Tor.Client.consensus in
+        (Result.is_ok (Tor.Client.ready t), Some (c.valid_after, c.fresh_until, c.valid_until))
+    | Lwt.Sleep | Lwt.Fail _ -> (false, None)
+  in
+  { Control.version = Control.version; circuit_established = ready; consensus; socks = Control.socks_listeners; now = ctx.mono () }
+
+(* The two replies a client can have answered most cheaply (250 OK and
+   510), as one buffer each that every write of them shares: replies a
+   client never takes pile up in the TCP stack as views of these, not as a
+   buffer each. *)
+let control_ok = Cstruct.of_string Control.ok
+let control_filtered = Cstruct.of_string Control.filtered
+let control_wire r = if r == Control.ok then control_ok else if r == Control.filtered then control_filtered else Cstruct.of_string r
+
+(* A session's watchdog looks this often while a line is partial or a
+   reply waits to be taken: the session is reset within a tick of the
+   deadline. *)
+let control_tick = 1.
+
+(* A session at gw:9051 or 10.152.152.10:9051, answered whether Tor is
+   ready or not. It is a tracked flow (counted in its client's share,
+   never taken for a stale SOCKS handshake), within Control's caps: a
+   refused one gets a FIN, an evicted one a reset. One line is read and
+   answered at a time: the next is read only once the reply is with the
+   TCP stack. Nothing but its watchdog times it out: one thread, alive
+   while a line is partial (Control.line_timeout from its first byte) or
+   a reply is being written (Control.write_timeout), that resets the
+   connection once either has passed; an idle session is never timed out
+   (TCP keep-alive and drop_client end a gone one). One note line when it
+   ends: counts, never what the client sent. *)
+let control_flow ctx flow ~cli_ip =
+  let c = ctx.control in
+  let held = Hashtbl.fold (fun _ s acc -> (s.owner_ip, s.used, s) :: acc) c.sessions [] in
+  match Control.admit ~sessions:held ~client:cli_ip () with
+  | Control.Refuse why ->
+      note ctx (fun f -> f "control %a: refused: %s" Ipaddr.V4.pp cli_ip why);
+      tracked ctx ~cli_ip flow (fun () -> close_within ctx reply_timeout flow)
+  | (Control.Admit | Control.Evict _) as admitted ->
+      (match admitted with
+       | Control.Evict old ->
+           note ctx (fun f -> f "control %a: sessions full: an idle one of %a closed" Ipaddr.V4.pp cli_ip Ipaddr.V4.pp old.owner_ip);
+           Hashtbl.remove c.sessions old.sid;
+           old.kill ()
+       | _ -> ());
+      let sid = c.next_sid and since = ctx.mono () in
+      c.next_sid <- sid + 1;
+      let m = Control.create () in
+      let s = { sid; owner_ip = cli_ip; used = since; kill = (fun () -> TT.abort flow); machine = m } in
+      (* bound: Control.max_sessions (Control.admit above); removed when the session ends, or evicted *)
+      Hashtbl.replace c.sessions sid s;
+      let deadline = ref Float.infinity and ticking = ref false in
+      let rec watchdog () =
+        (* bound: one sleep of control_tick at a time, per session *)
+        let* () = ctx.sleep control_tick in
+        if !deadline = Float.infinity then (ticking := false; Lwt.return_unit)
+        else if ctx.mono () >= !deadline then (ticking := false; TT.abort flow; Lwt.return_unit)
+        else watchdog ()
+      in
+      let until d =
+        deadline := d;
+        if d < Float.infinity && not !ticking then begin
+          ticking := true;
+          (* bound: one per session (ticking): it ends at its first tick with no deadline *)
+          Lwt.async watchdog
+        end
+      in
+      let rec session chunk pos =
+        match Control.step m (control_answers ctx) chunk pos with
+        | _, Control.Close -> close_within ctx reply_timeout flow
+        | _, Control.Input -> (
+            until (match Control.partial_since m with Some t -> t +. Control.line_timeout | None -> Float.infinity);
+            let* r = TT.read flow in
+            match r with
+            | Ok (`Data b) -> session (Cstruct.to_string b) 0
+            | Ok `Eof | Error _ -> close_within ctx reply_timeout flow)
+        | pos, Control.Reply (reply, next) -> (
+            s.used <- ctx.mono ();
+            until (s.used +. Control.write_timeout);
+            let* w = TT.write flow (control_wire reply) in
+            until Float.infinity;
+            match w, next with
+            | Error _, _ -> TT.abort flow; Lwt.return_unit
+            | Ok (), Control.Quit -> close_within ctx reply_timeout flow
+            | Ok (), (Control.Newnym | Control.Nothing) -> session chunk pos)
+      in
+      Lwt.finalize
+        (fun () -> tracked ctx ~cli_ip flow (fun () -> session "" 0))
+        (fun () ->
+          (match Hashtbl.find_opt c.sessions sid with Some s' when s' == s -> Hashtbl.remove c.sessions sid | _ -> ());
+          until Float.infinity;
+          note ctx (fun f ->
+              f "control %a: closed after %.0f s, %d commands, %d filtered" Ipaddr.V4.pp cli_ip (ctx.mono () -. since)
+                (Control.commands m) (Control.filtered_count m));
+          Lwt.return_unit)
+
 let on_flow ctx flow =
   let dst_ip, dst_port = TT.src flow in
   let cli_ip, _ = TT.dst flow in
@@ -863,6 +977,7 @@ let on_flow ctx flow =
     TT.abort flow;
     Lwt.return_unit
   end
+  else if dst_port = Control.port && (ip_eq dst_ip ctx.gw || ip_eq dst_ip Socks.whonix_gateway) then control_flow ctx flow ~cli_ip
   else
     match socks with
     | Some listener ->

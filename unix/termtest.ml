@@ -7,18 +7,27 @@
 
      termtest          offline tests: DNS automap, TCP termination, unknown
                        virtual address, an HTTP request on the SOCKS port,
-                       SOCKS RESOLVE / RESOLVE_PTR and error replies
+                       SOCKS RESOLVE / RESOLVE_PTR and error replies, the
+                       control port
      termtest live     also: transparent HTTP and TLS, SOCKS5 on gw:9050
                        (CONNECT, RESOLVE, RESOLVE_PTR), through the live Tor
                        network
-     termtest bridge PORT [N] [live]
+     termtest bridge PORT [N] [live] [HPORT=ADDR:DPORT ...]
                        no tests: 127.0.0.1:PORT on this host relayed to
                        gw:9050, for N connections (default 1, served at the
-                       same time), so a real client can be pointed at the
-                       SOCKS code, e.g. Whonix uwt's probe:
+                       same time; 0: no limit), so a real client can be
+                       pointed at the SOCKS code, e.g. Whonix uwt's probe:
                        curl --disable --noproxy '*' http://127.0.0.1:PORT/
+                       Each HPORT=ADDR:DPORT adds 127.0.0.1:HPORT relayed to
+                       ADDR:DPORT (gw is 10.137.0.99), from the same client
+                       qube to the same terminating stack: e.g.
+                       19051=10.152.152.10:9051 for the control port.
                        Tor is never ready, unless "live": then the live Tor
-                       network, once bootstrapped ("bridge: ready"). *)
+                       network; "bridge: ready" once it is bootstrapped.
+                       The control port answers from the start (0, 551
+                       until Tor is ready); SOCKS refuses until then.
+                       With "live", the client's circuits (isolation key,
+                       circuit id) are printed after each connection. *)
 
 open Lwt.Syntax
 
@@ -241,6 +250,42 @@ let test_socks_http () =
   pass "HTTP GET to gw:9050: C tor's 501 page and its NUL (730 bytes), then a FIN";
   Lwt.return_unit
 
+(* The control port at gw:9051 and 10.152.152.10:9051, Tor not ready:
+   stem's handshake and a Whonix helper's question, Tor Browser 16's
+   session, then QUIT and a FIN; the other end's bytes as Control makes
+   them (checked byte for byte in controltest). *)
+let test_control () =
+  let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
+  let* c = pair ~on_flow:(Term.on_flow ctx) in
+  let stem =
+    "PROTOCOLINFO 1\r\nAUTHENTICATE\r\nSETEVENTS \r\nGETCONF __OwningControllerProcess\r\nGETINFO version\r\n\
+     SETEVENTS SIGNAL\r\nSETEVENTS SIGNAL CONF_CHANGED\r\nSETEVENTS SIGNAL CONF_CHANGED STATUS_SERVER\r\n\
+     GETINFO status/circuit-established\r\nGETINFO consensus/valid-after\r\nQUIT\r\n"
+  in
+  let want =
+    Control.protocolinfo Control.version ^ "250 OK\r\n250 OK\r\n250 __OwningControllerProcess\r\n"
+    ^ Printf.sprintf "250-version=%s\r\n250 OK\r\n" Control.version
+    ^ "250 OK\r\n250 OK\r\n250 OK\r\n250-status/circuit-established=0\r\n250 OK\r\n551 No consensus available\r\n\
+       250 closing connection\r\n"
+  in
+  let tb = "AUTHENTICATE\r\nSETEVENTS CIRC STREAM\r\nGETINFO circuit-status\r\nSIGNAL NEWNYM\r\nQUIT\r\n" in
+  let tb_want = "250 OK\r\n250 OK\r\n510 Command filtered\r\n250 OK\r\n250 closing connection\r\n" in
+  let* () =
+    Lwt_list.iter_s
+      (fun (ip, input, want) ->
+        let* f = connect c ip Control.port in
+        let* () = send f input in
+        let* r = timeout 10. (recv f) in
+        let finned = Lwt.is_sleeping (Term.TT.gone f) in
+        let* () = Term.TT.close f in
+        if r <> want then fail "control port at %s: %S" (pp_ip ip) r;
+        if not finned then fail "control port at %s: the replies, then a reset instead of a FIN" (pp_ip ip);
+        Lwt.return_unit)
+      [ (gw, stem, want); (Socks.whonix_gateway, stem, want); (Socks.whonix_gateway, tb, tb_want) ]
+  in
+  pass "control port at gw:9051 and 10.152.152.10:9051, Tor not ready: stem's handshake, circuit-established 0, C tor's 551, Tor Browser 16's session; QUIT, then a FIN";
+  Lwt.return_unit
+
 (* SOCKS RESOLVE (F0) and RESOLVE_PTR (F1) as torsocks sends them, and
    BIND / UDP ASSOCIATE, with Tor not ready: what C tor answers without an
    exit (an IP literal: itself; an onion name: a virtual address, here the
@@ -311,40 +356,73 @@ let test_socks_resolve () =
 
 (* ---- a host socket in front of the SOCKS port ---- *)
 
-(* termtest bridge PORT [N] [live]: each connection to 127.0.0.1:PORT is
-   relayed to gw:9050 of a terminating stack, as a Whonix workstation's
-   127.0.0.1:9050 is forwarded to its gateway's. The server's FIN becomes
-   a FIN to the host client, its reset a reset. Connections are served at
-   the same time (torsocks resolves on one while a client holds another). *)
-let bridge ?(live = false) port n =
-  let* tor =
+(* termtest bridge PORT [N] [live] [HPORT=ADDR:DPORT ...]: each connection
+   to 127.0.0.1:PORT is relayed to gw:9050 of a terminating stack, as a
+   Whonix workstation's 127.0.0.1:9050 is forwarded to its gateway's (and
+   each HPORT to its ADDR:DPORT, e.g. the control port). The server's FIN
+   becomes a FIN to the host client, its reset a reset. Connections are
+   served at the same time (torsocks resolves on one while a client holds
+   another). *)
+let bridge ?(live = false) ?(extra = []) port n =
+  let tor, ready_u = Lwt.wait () in
+  let* () =
     if live then begin
-      (* the SOCKS code refuses until Tor is ready, so wait for that; and
-         log its lines (no host names at Info) *)
+      (* log Term's lines (no host names at Info); Tor is bootstrapped in
+         the background, and the stack sees it once it is ready *)
       Logs.set_level (Some Logs.Info);
-      let* t = Hostnet.client () in
-      let rec ready n =
-        match Tor.Client.ready t with
-        | Ok () -> Lwt.return_unit
-        | Error why when n > 0 -> Printf.printf "bridge: Tor not ready yet: %s\n%!" why; let* () = Lwt_unix.sleep 2. in ready (n - 1)
-        | Error why -> fail "Tor not ready: %s" why
-      in
-      let* () = ready 150 in
-      Lwt.return (Lwt.return t)
+      Lwt.async (fun () ->
+          let* t = Hostnet.client () in
+          (* as the unikernel after its bootstrap: the janitor fetches
+             microdescriptors still missing (the guard's among them) *)
+          Lwt.async (fun () -> Tor.Client.janitor t);
+          let rec ready n =
+            match Tor.Client.ready t with
+            | Ok () -> Lwt.return_unit
+            | Error why when n > 0 -> Printf.printf "bridge: Tor not ready yet: %s\n%!" why; let* () = Lwt_unix.sleep 2. in ready (n - 1)
+            | Error why -> fail "Tor not ready: %s" why
+          in
+          let* () = ready 150 in
+          Lwt.wakeup ready_u t;
+          print_endline "bridge: ready";
+          Lwt.return_unit);
+      Lwt.return_unit
     end
-    else Lwt.return (fst (Lwt.wait ()))
+    else Lwt.return_unit
   in
   let ctx = Term.make_ctx ~gw ~tor ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
   let* c = pair ~on_flow:(Term.on_flow ctx) in
-  let sock = Lwt_unix.socket Lwt_unix.PF_INET Lwt_unix.SOCK_STREAM 0 in
-  Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
-  let* () = Lwt_unix.bind sock (Lwt_unix.ADDR_INET (Unix.inet_addr_loopback, port)) in
-  Lwt_unix.listen sock 8;
-  Printf.printf "bridge: 127.0.0.1:%d -> %s:%d, %d connection(s), %s\n%!" port (pp_ip gw) Socks.port n
+  let maps = (port, (gw, Socks.port)) :: extra in
+  let listen (hport, _) =
+    let sock = Lwt_unix.socket Lwt_unix.PF_INET Lwt_unix.SOCK_STREAM 0 in
+    Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
+    let* () = Lwt_unix.bind sock (Lwt_unix.ADDR_INET (Unix.inet_addr_loopback, hport)) in
+    Lwt_unix.listen sock 8;
+    Lwt.return sock
+  in
+  let* socks = Lwt_list.map_s listen maps in
+  List.iter
+    (fun (hport, (ip, dport)) -> Printf.printf "bridge: 127.0.0.1:%d -> %s:%d\n%!" hport (pp_ip ip) dport)
+    maps;
+  Printf.printf "bridge: %s connection(s), %s\n%!" (if n = 0 then "any number of" else string_of_int n)
     (if live then "the live Tor network" else "Tor never ready");
-  print_endline "bridge: ready";
-  let relay i fd =
-    let* f = connect c gw Socks.port in
+  print_endline "bridge: listening";
+  if not live then print_endline "bridge: ready";
+  (* the client's circuits: isolation key and circuit id, from Tor.Client's pool *)
+  let circuits () =
+    match Lwt.state tor with
+    | Lwt.Return t ->
+        let owner = Term.client_id ctx cli_ip in
+        Hashtbl.fold
+          (fun k ps acc ->
+            List.fold_left
+              (fun acc (p : Tor.Client.pooled) -> if p.owner = owner then Printf.sprintf "%S=circ:%ld" k p.circ.Tor.Circuit.id :: acc else acc)
+              acc ps)
+          t.Tor.Client.pool []
+        |> List.sort compare |> String.concat " "
+    | _ -> "-"
+  in
+  let relay i (ip, dport) fd =
+    let* f = connect c ip dport in
     let buf = Bytes.create 4096 in
     let rec up () =
       let* k = Lwt.catch (fun () -> Lwt_unix.read fd buf 0 4096) (fun _ -> Lwt.return 0) in
@@ -366,7 +444,8 @@ let bridge ?(live = false) port n =
     in
     let upper = up () in
     let* total, how = Lwt.catch (fun () -> down 0) (fun e -> Lwt.return (0, Printexc.to_string e)) in
-    Printf.printf "bridge: connection %d: %d bytes from the SOCKS port, then %s\n%!" i total how;
+    Printf.printf "bridge: connection %d to %s:%d: %d bytes from the server, then %s\n%!" i (pp_ip ip) dport total how;
+    if live then Printf.printf "bridge: circuits of %s: %s\n%!" (Term.client_id ctx cli_ip) (circuits ());
     (* the host client may be gone already (torsocks closes as soon as it
        has read what it wants): nothing here may end the bridge *)
     let* () =
@@ -382,14 +461,23 @@ let bridge ?(live = false) port n =
     in
     Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return_unit)
   in
-  let rec serve i running =
-    if i > n then Lwt.join running
+  let count = ref 0 in
+  let finished, finish = Lwt.wait () in
+  (* every listener stops once N connections came, then waits for its own *)
+  let rec serve sock target running =
+    if n > 0 && !count >= n then Lwt.join running
     else
-      let* fd, _ = Lwt_unix.accept sock in
-      serve (i + 1) (relay i fd :: running)
+      let* a = Lwt.pick [ Lwt.map Option.some (Lwt_unix.accept sock); Lwt.map (fun () -> None) finished ] in
+      match a with
+      | None -> Lwt.join running
+      | Some (fd, _) ->
+          incr count;
+          let i = !count in
+          if n > 0 && i >= n then Lwt.wakeup_later finish ();
+          serve sock target (relay i target fd :: running)
   in
-  let* () = serve 1 [] in
-  Lwt_unix.close sock
+  let* () = Lwt.join (List.map2 (fun sock (_, target) -> serve sock target []) socks maps) in
+  Lwt_list.iter_s Lwt_unix.close socks
 
 (* The host gate, the automap and the SOCKS key, without Tor. *)
 let test_hosts () =
@@ -605,7 +693,15 @@ let () =
   let main =
     match Array.to_list Sys.argv with
     | _ :: "bridge" :: port :: rest ->
-        bridge ~live:(List.mem "live" rest) (int_of_string port)
+        let maps, rest = List.partition (fun a -> String.contains a '=') rest in
+        let extra =
+          List.map
+            (fun m ->
+              Scanf.sscanf m "%d=%[^:]:%d" (fun h a d ->
+                  (h, ((if a = "gw" then gw else Ipaddr.V4.of_string_exn a), d))))
+            maps
+        in
+        bridge ~live:(List.mem "live" rest) ~extra (int_of_string port)
           (match List.filter (( <> ) "live") rest with n :: _ -> int_of_string n | [] -> 1)
     | _ ->
         let* () = test_dns () in
@@ -614,6 +710,7 @@ let () =
         let* () = test_unknown_virtual () in
         let* () = test_socks_http () in
         let* () = test_socks_resolve () in
+        let* () = test_control () in
         let* () = test_hosts () in
         if live then test_live () else Lwt.return_unit
   in

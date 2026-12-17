@@ -2387,6 +2387,361 @@ let gso_fin_overlap () =
     "FIN past the window taken: %b; at the end %d acknowledged (want %d), intact %b (%d bytes)" finned a2 (size + 1) intact
     (Buffer.length buf)
 
+(* ---------- the control port (2026-12-17) ----------
+
+   Whonix workstations' control port at gw:9051 and 10.152.152.10:9051
+   (unikernel/control.ml; the bytes are checked in unix/controltest): how
+   Term serves it. Raw control clients, Tor pending or on the mock
+   network. *)
+
+let ctl_stem =
+  "PROTOCOLINFO 1\r\nAUTHENTICATE\r\nSETEVENTS \r\nGETCONF __OwningControllerProcess\r\nGETINFO version\r\n\
+   SETEVENTS SIGNAL\r\nSETEVENTS SIGNAL CONF_CHANGED\r\nSETEVENTS SIGNAL CONF_CHANGED STATUS_SERVER\r\n"
+
+let ctl_vinfo = Printf.sprintf "250-version=%s\r\n250 OK\r\n" Control.version
+
+let ctl_stem_reply =
+  Control.protocolinfo Control.version ^ "250 OK\r\n250 OK\r\n250 __OwningControllerProcess\r\n" ^ ctl_vinfo
+  ^ "250 OK\r\n250 OK\r\n250 OK\r\n"
+
+let ctl_ce b = Printf.sprintf "250-status/circuit-established=%d\r\n250 OK\r\n" (if b then 1 else 0)
+
+(* the server's side of a connection, as server_side, for more than 4 KB *)
+let server_bytes (t : Raw.t) sport =
+  let isn = Raw.isn t sport in
+  let off (o : Raw.out) = Int32.to_int (Int32.sub o.seq isn) - 1 in
+  let size = List.fold_left (fun a (o : Raw.out) -> if o.data = "" then a else max a (off o + String.length o.data)) 0 (Raw.outs t sport) in
+  let b = Bytes.make (max 0 size) '\255' in
+  List.iter (fun (o : Raw.out) -> if o.data <> "" && off o >= 0 then Bytes.blit_string o.data 0 b (off o) (String.length o.data)) (Raw.outs t sport);
+  let fin =
+    match List.find_opt (fun (o : Raw.out) -> o.flags land Raw.fin <> 0) (Raw.outs t sport) with
+    | Some o -> off o + String.length o.data
+    | None -> -1
+  in
+  (Bytes.to_string b, fin, Raw.any t sport (fun o -> o.flags land Raw.rst <> 0))
+
+(* A raw control client from [cli] to t.dst:t.dport: [conn] connects,
+   [send] sends more of the stream (acknowledging what came), [wait_for]
+   waits (at most [secs] of code time) until [n] bytes came or the server
+   ended it. *)
+type ctl_conn = { sport : int; cli : Ipaddr.V4.t; mutable sent : int }
+
+let conn ?(cli = Raw.cli_ip) ?(win = 65535) (t : Raw.t) ~sport =
+  if not (Raw.handshake ~cli ~win t ~sport) then failwith "handshake";
+  { sport; cli; sent = 1 }
+
+let send ?(win = 65535) ?(ack_all = true) (t : Raw.t) c data =
+  let isn = Raw.isn t c.sport in
+  let got = let d, _, _ = server_bytes t c.sport in String.length d in
+  Raw.seg ~cli:c.cli t ~sport:c.sport ~seq:(Int32.add Raw.c0 (Int32.of_int c.sent))
+    ~ack:(Int32.add isn (Int32.of_int (1 + if ack_all then got else 0))) ~flags:(Raw.ack lor Raw.psh) ~win data;
+  c.sent <- c.sent + String.length data
+
+(* as a client does: what came is acknowledged (the stack holds back a
+   small reply while an earlier one is unacknowledged) *)
+let ack_what_came (t : Raw.t) c =
+  let d, _, _ = server_bytes t c.sport in
+  Raw.seg ~cli:c.cli t ~sport:c.sport ~seq:(Int32.add Raw.c0 (Int32.of_int c.sent))
+    ~ack:(Int32.add (Raw.isn t c.sport) (Int32.of_int (1 + String.length d))) ~flags:Raw.ack ""
+
+let wait_for ?(secs = 2.) (t : Raw.t) c n =
+  let until = Unix.gettimeofday () +. (secs /. Mock.scale ()) +. 0.3 in
+  let rec loop seen =
+    let d, fin, rst = server_bytes t c.sport in
+    if String.length d > seen then ack_what_came t c;
+    if String.length d < n && fin < 0 && (not rst) && Unix.gettimeofday () < until then (Raw.settle 0.02; loop (String.length d))
+  in
+  loop 0;
+  server_bytes t c.sport
+
+let ask ?cli ?secs (t : Raw.t) ~sport input want =
+  let c = conn ?cli t ~sport in
+  send t c input;
+  wait_for ?secs t c (String.length want)
+
+let answered want (d, fin, rst) = d = want && fin < 0 && not rst
+let sessions ?cli (t : Raw.t) =
+  Hashtbl.fold (fun _ (s : Term.control_session) n -> if match cli with None -> true | Some c -> Term.ip_eq c s.owner_ip then n + 1 else n)
+    t.ctx.control.sessions 0
+
+let mock_tor () =
+  let flow, r = Mock.mk_link () in
+  (Compat.mk_client ~chan:(Compat.mk_chan flow) (), r)
+
+(* 9051 at our address and at Whonix's gateway address answers before Tor
+   is ready (0, C tor's 551) and once it is (1, the consensus' times);
+   any other port at 10.152.152.10, and 9051 elsewhere, is what it was *)
+let control_listen () =
+  let stem_ce_va = ctl_stem ^ "GETINFO status/circuit-established\r\nGETINFO consensus/valid-after\r\n" in
+  let early = ctl_stem_reply ^ ctl_ce false ^ "551 No consensus available\r\n" in
+  let pending dst =
+    let t = Raw.create ~dst ~dport:Control.port () in
+    answered early (ask t ~sport:45000 stem_ce_va early)
+  in
+  let tor, _ = mock_tor () in
+  let ready dst =
+    let t = Raw.create ~tor:(Lwt.return tor) ~dst ~dport:Control.port () in
+    let want =
+      ctl_stem_reply ^ ctl_ce true
+      ^ Printf.sprintf "250-consensus/valid-after=%s\r\n250 OK\r\n" (Control.iso_time tor.consensus.valid_after)
+    in
+    answered want (ask t ~sport:45001 stem_ce_va want)
+  in
+  let reset ?tor dst dport =
+    let t = Raw.create ?tor ~dst ~dport () in
+    ignore (Raw.handshake t ~sport:45002);
+    Raw.settle 0.3;
+    Raw.any t 45002 (fun o -> o.flags land Raw.rst <> 0) && Raw.channels t = 0
+  in
+  let other = Ipaddr.V4.of_string_exn "93.184.216.34" in
+  let rules =
+    [ "gw:9051 before Tor is ready: the stem handshake, 0, 551", pending Raw.gw;
+      "10.152.152.10:9051 before Tor is ready", pending Socks.whonix_gateway;
+      "gw:9051 with Tor ready: 1, the consensus' valid-after", ready Raw.gw;
+      "10.152.152.10:9051 with Tor ready", ready Socks.whonix_gateway;
+      "10.152.152.10:9999, Tor not ready: reset", reset Socks.whonix_gateway 9999;
+      "10.152.152.10:80, Tor ready: reset (internal address)", reset ~tor:fake_ready Socks.whonix_gateway 80;
+      "10.152.152.10:9052, Tor ready: reset", reset ~tor:fake_ready Socks.whonix_gateway 9052;
+      "93.184.216.34:9051, Tor not ready: reset (an exit's port, not ours)", reset other 9051 ]
+  in
+  let bad = List.filter (fun (_, ok) -> not ok) rules in
+  check "control_listen" (bad = []) "%d rules; broken: %s" (List.length rules) (String.concat ", " (List.map fst bad))
+
+(* a TCP segment, as Raw.seg makes it *)
+let tcp_seg ~sport ~dport ~seq ~flags =
+  let s = Cstruct.create (20 + String.length Raw.syn_opts) in
+  Cstruct.BE.set_uint16 s 0 sport;
+  Cstruct.BE.set_uint16 s 2 dport;
+  Cstruct.BE.set_uint32 s 4 seq;
+  Cstruct.set_uint8 s 12 (((20 + String.length Raw.syn_opts) / 4) lsl 4);
+  Cstruct.set_uint8 s 13 flags;
+  Cstruct.BE.set_uint16 s 14 65535;
+  Cstruct.blit_from_string Raw.syn_opts 0 s 20 (String.length Raw.syn_opts);
+  s
+
+let repo_root () =
+  let rec up d n = if Sys.file_exists (Filename.concat d "unikernel/uplink.ml") then Some d else if n = 0 then None else up (Filename.dirname d) (n - 1) in
+  up (Sys.getcwd ()) 6
+
+let read_file f = In_channel.with_open_bin f In_channel.input_all
+
+(* OCaml source without its comments (nested), for the checks that read sources *)
+let code_of s =
+  let b = Buffer.create (String.length s) and n = String.length s in
+  let rec go i depth =
+    if i < n then
+      if i + 1 < n && s.[i] = '(' && s.[i + 1] = '*' then go (i + 2) (depth + 1)
+      else if i + 1 < n && s.[i] = '*' && s.[i + 1] = ')' && depth > 0 then go (i + 2) (depth - 1)
+      else (if depth = 0 then Buffer.add_char b s.[i]; go (i + 1) depth)
+  in
+  go 0 0;
+  Buffer.contents b
+
+(* Only a qube attached here reaches the control port. The uplink's TCP
+   stack (uplink.ml) is a Tcp.Flow of its own with no listener: a SYN to
+   our 9051 from the netvm's side is reset there and never reaches Term.
+   uplink.ml needs Xen and does not build here, so this is checked on a
+   stack built the same way (no listen), plus the sources: only clients.ml
+   feeds Term.tcp_input / Term.on_flow, from a client vif, after dropping
+   a spoofed source. *)
+let control_uplink () =
+  let t = Raw.create ~dport:Control.port () in
+  let client_side = answered ctl_vinfo (ask t ~sport:45100 "GETINFO version\r\n" ctl_vinfo) in
+  let out = ref [] in
+  let ip = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> Some (fun fill ->
+      let buf = Cstruct.create 2048 in
+      let n = fill buf in
+      out := Cstruct.to_string (Cstruct.sub buf 20 (n - 20)) :: !out;
+      Lwt.return_unit)) } in
+  let up = Lwt_main.run (Term.TT.connect ip) in
+  let netvm = Ipaddr.V4.of_string_exn "10.137.0.1" in
+  Lwt.async (fun () -> Term.TT.input up ~src:netvm ~dst:Raw.gw (tcp_seg ~sport:45101 ~dport:Control.port ~seq:Raw.c0 ~flags:Raw.syn));
+  Raw.settle 0.2;
+  let uplink_reset = match !out with [ o ] -> Char.code o.[13] land Raw.rst <> 0 | _ -> false in
+  let sources =
+    match repo_root () with
+    | None -> None
+    | Some root ->
+        let src f = code_of (read_file (Filename.concat root ("unikernel/" ^ f))) in
+        let uplink = src "uplink.ml" and clients = src "clients.ml" in
+        let others = List.filter (fun f -> Filename.check_suffix f ".ml" && f <> "clients.ml" && f <> "term.ml" && f <> "tor.ml")
+            (Array.to_list (Sys.readdir (Filename.concat root "unikernel"))) in
+        Some
+          ((not (contains uplink "listen t.tcp" || contains uplink "T.listen" || contains uplink "Term."))
+           && contains clients "Term.tcp_input" && contains clients "Term.on_flow" && contains clients "if not (ip_eq ip.src client.ip) then Lwt.return_unit"
+           && List.for_all (fun f -> let s = src f in not (contains s "Term.tcp_input" || contains s "Term.on_flow")) others)
+  in
+  check "control_uplink" (client_side && uplink_reset && sources <> Some false && sessions t = 1)
+    "from a client: answered %b; a SYN to gw:9051 on an uplink-like stack (no listener): reset %b, sessions %d (the client's); sources (uplink.ml has no TCP listener and no Term, only clients.ml feeds Term): %s"
+    client_side uplink_reset (sessions t) (match sources with Some b -> string_of_bool b | None -> "not found")
+
+(* 8 sessions per client, 32 in all; at the total, the longest-idle
+   session of a client over its fair share makes room, else a refusal *)
+let control_caps () =
+  let t = Raw.create ~dport:Control.port () in
+  let port = ref 46000 in
+  let open_one cli =
+    incr port;
+    let c = conn ~cli t ~sport:!port in
+    send t c "AUTHENTICATE\r\n";
+    let r = wait_for t c 8 in
+    (c, r)
+  in
+  let a = qube 60 in
+  let mine = List.init 8 (fun _ -> open_one a) in
+  let ninth_c, ninth = open_one a in
+  let refused_ninth = (match ninth with "", fin, false -> fin = 0 | _ -> false) && sessions ~cli:a t = 8 in
+  ignore ninth_c;
+  (* three more clients fill the table: 32 *)
+  let others = List.concat_map (fun n -> List.init 8 (fun _ -> (n, open_one (qube n)))) [ 61; 62; 63 ] in
+  let full = sessions t = 32 in
+  (* a fifth client: fair share 32/5; the longest idle session of a largest
+     holder (a's first) is reset, the newcomer answered *)
+  let first, _ = List.hd mine in
+  let _, newcomer = open_one (qube 64) in
+  Raw.settle 0.2;
+  let _, _, first_reset = server_bytes t first.sport in
+  let evicted = first_reset && answered "250 OK\r\n" newcomer && sessions t = 32 && sessions ~cli:a t = 7 in
+  ignore others;
+  (* 8 clients with 4 each: all at their share (32/8) *)
+  let t2 = Raw.create ~dport:Control.port () in
+  let port2 = ref 47000 in
+  let open2 cli = incr port2; let c = conn ~cli t2 ~sport:!port2 in send t2 c "AUTHENTICATE\r\n"; (c, wait_for t2 c 8) in
+  List.iter (fun n -> List.iter (fun _ -> ignore (open2 (qube n))) [ 1; 2; 3; 4 ]) [ 70; 71; 72; 73; 74; 75; 76; 77 ];
+  let even = sessions t2 = 32 in
+  let _, more = open2 (qube 72) in
+  let at_share_refused = (match more with "", fin, false -> fin = 0 | _ -> false) && sessions ~cli:(qube 72) t2 = 4 in
+  let _, ninth_client = open2 (qube 78) in
+  let ninth_in = answered "250 OK\r\n" ninth_client && sessions ~cli:(qube 78) t2 = 1 && sessions t2 = 32 in
+  check "control_caps" (refused_ninth && full && evicted && even && at_share_refused && ninth_in)
+    "a 9th session of one client: refused with a FIN %b; 4 clients x 8: %b; a 5th client: the longest idle session of the first reset, the newcomer answered %b; 8 clients x 4 (their share): %b, one asks for a 5th: refused %b, a 9th client: answered %b"
+    refused_ninth full evicted even at_share_refused ninth_in
+
+(* drop_client: that client's sessions go (reset), others stay *)
+let control_drop () =
+  let t = Raw.create ~dport:Control.port () in
+  let a = qube 80 and b = qube 81 in
+  let mk cli sport = let c = conn ~cli t ~sport in send t c "AUTHENTICATE\r\n"; ignore (wait_for t c 8); c in
+  let ca = List.map (mk a) [ 48001; 48002; 48003 ] and cb = mk b 48004 in
+  let before = (sessions ~cli:a t, sessions ~cli:b t) in
+  Lwt_main.run (Term.drop_client t.ctx a);
+  Raw.settle 0.3;
+  let reset c = let _, _, r = server_bytes t c.sport in r in
+  send t cb "GETINFO version\r\n";
+  let b_after = wait_for t cb (8 + String.length ctl_vinfo) in
+  let ok = before = (3, 1) && List.for_all reset ca && sessions ~cli:a t = 0 && sessions ~cli:b t = 1
+           && answered ("250 OK\r\n" ^ ctl_vinfo) b_after in
+  check "control_drop" ok "sessions before (a, b): (%d, %d); after drop_client a: a's reset %b, a %d, b %d, b still answers %b"
+    (fst before) (snd before) (List.for_all reset ca) (sessions ~cli:a t) (sessions ~cli:b t) (answered ("250 OK\r\n" ^ ctl_vinfo) b_after)
+
+(* A partial line has Control.line_timeout from its first byte, more
+   bytes of it or not; an idle session between lines has no timeout *)
+let control_slowloris () =
+  let t = Raw.create ~dport:Control.port () in
+  let loris = conn t ~sport:48100 and drip = conn t ~sport:48101 and idle = conn t ~sport:48102 in
+  send t idle "AUTHENTICATE\r\n";
+  send t loris "GETIN";
+  send t drip "G";
+  let alive c = let _, fin, rst = server_bytes t c.sport in fin < 0 && not rst in
+  for _ = 1 to 5 do run_wait 5.; send t drip "E" done;
+  run_wait 4.;
+  (* 29 s after the first byte *)
+  let at29 = alive loris && alive drip in
+  run_wait 2.5;
+  let at31 = (not (alive loris)) && not (alive drip) in
+  run_wait 200.;
+  send t idle "GETINFO version\r\n";
+  let r = wait_for t idle (8 + String.length ctl_vinfo) in
+  let idle_ok = answered ("250 OK\r\n" ^ ctl_vinfo) r in
+  check "control_slowloris" (at29 && at31 && idle_ok && sessions t = 1)
+    "a partial line (one held, one growing a byte every 5 s): open at 29 s %b, reset by 31.5 s %b; a session idle between lines for 230 s still answers %b (sessions left %d)"
+    at29 at31 idle_ok (sessions t)
+
+(* A client that sends lines and never takes the replies (window 0 after
+   the first): the replies wait in the TCP stack, the session stops
+   reading, and Control.write_timeout after its write blocked it is reset.
+   What the stack holds stays bounded: every reply answered sits in the
+   stack (none was acknowledged), and their number stops growing. *)
+let control_write_deadline () =
+  let t = Raw.create ~dport:Control.port () in
+  let c = conn ~win:0 t ~sport:48200 in
+  let line = "x\n" (* 510 Command filtered: 22 bytes each *) in
+  let chunk = String.concat "" (List.init 700 (fun _ -> line)) in
+  let machine () =
+    Hashtbl.fold (fun _ (s : Term.control_session) acc -> if s.owner_ip = Raw.cli_ip then Some s.machine else acc) t.ctx.control.sessions None
+  in
+  let answered () = match machine () with Some m -> Control.commands m | None -> -1 in
+  (* 14 KB of lines a second, as long as the receive window lets them in *)
+  for _ = 1 to 20 do send ~win:0 ~ack_all:false t c chunk; run_wait 1. done;
+  let n20 = answered () in
+  for _ = 1 to 10 do send ~win:0 ~ack_all:false t c chunk; run_wait 1. done;
+  let n30 = answered () in
+  run_wait 35.;
+  let gone = machine () = None and _, _, rst = server_bytes t c.sport in
+  let held = n30 * 22 in
+  check "control_write_deadline" (n20 > 0 && n20 = n30 && held <= 16384 + 2 * 1460 && gone && rst)
+    "replies answered and unacknowledged after 20 s: %d, after 30 s: %d (%d bytes held: the stack's 16 KB send buffer and a segment in flight); 65 s after: session gone %b, reset %b"
+    n20 n30 held gone rst
+
+(* make_room takes stale SOCKS handshakes for room; a control session is
+   never one, however long it has been open *)
+let control_reaper () =
+  let t = Raw.create ~max_flows:8 () in
+  t.dport <- Control.port;
+  let a = conn t ~sport:48300 and b = conn t ~sport:48301 in
+  send t a "AUTHENTICATE\r\n";
+  send t b "AUTHENTICATE\r\n";
+  t.dport <- Socks.port;
+  ignore (Raw.handshake t ~sport:48302);
+  ignore (Raw.handshake t ~sport:48303);
+  Raw.settle 0.2;
+  run_wait 3.;
+  (* at the client's share (4 of 8): new SOCKS clients, one after another *)
+  let tries = List.map (fun p -> polite t ~cli:Raw.cli_ip ~sport:p) [ 48304; 48305; 48306 ] in
+  t.dport <- Control.port;
+  let still c = send t c "GETINFO version\r\n"; answered ("250 OK\r\n" ^ ctl_vinfo) (wait_for t c (8 + String.length ctl_vinfo)) in
+  let sa = still a and sb = still b in
+  check "control_reaper" (sa && sb && sessions t = 2)
+    "a client at its share with 2 control sessions and 2 stalled SOCKS handshakes; 3 new SOCKS clients (%s): both control sessions still answer %b %b"
+    (String.concat " " (List.map string_of_bool tries)) sa sb
+
+(* What the control port can hold at its caps: 32 sessions (4 clients x
+   8), first each with a partial line of 10240 bytes (the most a line may
+   have), then each with replies piled up in the TCP stack (a client that
+   takes none) and its input unread: the OCaml heap (line buffers,
+   sessions) and the process's RSS (the stack's segments are outside the
+   heap), against a 4 MB budget, 4% of the unikernel's 96 MB *)
+let control_memory () =
+  let seg_in (t : Raw.t) c data =
+    let n = String.length data in
+    let rec go o = if o < n then (let k = min 1400 (n - o) in send ~win:0 ~ack_all:false t c (String.sub data o k); go (o + k)) in
+    go 0
+  in
+  let phase ~base ~input =
+    let t = Raw.create ~dport:Control.port () in
+    Raw.settle 0.1;
+    Gc.compact ();
+    let w0 = (Gc.stat ()).live_words and r0 = vm_rss_mb () in
+    let conns = List.concat_map (fun q -> List.init 8 (fun i -> conn ~win:0 ~cli:(qube q) t ~sport:(base + (q * 10) + i))) [ 30; 31; 32; 33 ] in
+    List.iter (fun c -> seg_in t c input; Raw.settle 0.01) conns;
+    Raw.settle 1.;
+    let heap = live_mb w0 and rss = vm_rss_mb () -. r0 in
+    let n = sessions t in
+    let held =
+      Hashtbl.fold (fun _ (s : Term.control_session) acc -> acc + Control.buffered s.machine) t.ctx.control.sessions 0
+    in
+    let answered = Hashtbl.fold (fun _ (s : Term.control_session) acc -> acc + Control.commands s.machine) t.ctx.control.sessions 0 in
+    Hashtbl.iter (fun _ (f : Term.flow_rec) -> f.abort ()) t.ctx.flows;
+    Raw.settle 0.3;
+    (n, heap, rss, held, answered)
+  in
+  let na, ha, ra, buf_a, _ = phase ~base:50000 ~input:(String.make 10240 'X') in
+  let nb, hb, rb, _, ans_b = phase ~base:51000 ~input:(String.concat "" (List.init 15000 (fun _ -> "x\n"))) in
+  let budget = 4. in
+  check "control_memory" (na = 32 && nb = 32 && buf_a = 32 * 10240 && ha < budget && hb < budget && ra < budget && rb < budget)
+    "32 sessions with a 10240-byte partial line: %d sessions, line buffers %d bytes, heap +%.2f MB, RSS +%.2f MB; 32 sessions with replies piled up and input unread: %d sessions, %d replies (%d bytes) queued, heap +%.2f MB, RSS +%.2f MB (budget %.0f MB each)"
+    na buf_a ha ra nb ans_b (ans_b * 22) hb rb budget
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -2425,7 +2780,11 @@ let tests =
     (* sequence numbers across 2^31 and 2^32, and the second review's large-segment cases (2026-12-17) *)
     ("wrap_client", 1., wrap_client); ("wrap_uplink", 1., wrap_uplink); ("wrap_honest", 1., wrap_honest);
     ("gso_zero_window", 1., gso_zero_window); ("gso_vanish_ooo", 1., gso_vanish_ooo);
-    ("gso_many_unread", 1., gso_many_unread); ("gso_fin_overlap", 1., gso_fin_overlap) ]
+    ("gso_many_unread", 1., gso_many_unread); ("gso_fin_overlap", 1., gso_fin_overlap);
+    (* the control port for Whonix workstations (2026-12-17) *)
+    ("control_listen", 1., control_listen); ("control_uplink", 1., control_uplink); ("control_caps", 1., control_caps);
+    ("control_drop", 1., control_drop); ("control_slowloris", 10., control_slowloris);
+    ("control_write_deadline", 10., control_write_deadline); ("control_reaper", 1., control_reaper); ("control_memory", 1., control_memory) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
