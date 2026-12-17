@@ -556,9 +556,11 @@ let fetch_mds_into tbl circ digests =
     let asked = Hashtbl.create (List.length digests) in
     List.iter (fun d -> Hashtbl.replace asked d ()) digests;
     (* a piece is parsed only if its digest is one we asked for *)
-    List.iter
-      (fun (md : Netdoc.microdesc) -> Hashtbl.replace tbl md.digest md)
-      (Netdoc.parse_microdescs ~wanted:(Hashtbl.mem asked) body);
+    let got = Netdoc.parse_microdescs ~wanted:(Hashtbl.mem asked) body in
+    List.iter (fun (md : Netdoc.microdesc) -> Hashtbl.replace tbl md.digest md) got;
+    Log.debug (fun m ->
+        m "microdescriptors from %s: %d asked, %d received (%d bytes)" circ.Circuit.name (List.length digests)
+          (List.length got) (String.length body));
     Lwt.return_unit
 
 let rec take n = function
@@ -771,6 +773,9 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
     let tbl = Hashtbl.create 512 in
     let pool = Array.fold_left (fun acc (r : Netdoc.relay) -> if usable r then r.md_digest :: acc else acc) [] c.relays in
     let* () = if problem = None then fetch_mds_into tbl circ (batch_with g.md_digest pool) else Lwt.return_unit in
+    if problem = None then
+      Log.debug (fun m -> m "guard %s's microdescriptor %s: %s" g.nickname (Wire.b64_encode_nopad g.md_digest)
+        (if Hashtbl.mem tbl g.md_digest then "received" else "NOT in the reply"));
     Lwt.return (g, problem, tbl)
   in
   let* consensus, certs, (guard, blocked, first_mds) =
@@ -781,7 +786,9 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
            at bootstrap: no guard channel opens without its Ed25519 identity *)
         let* x =
           Lwt.catch (fun () -> with_fallback_circ ~connect net (fun circ -> guard_md c circ))
-            (fun _ -> let g, problem = resolve_guard c ~pinned ~current:None in Lwt.return (g, problem, Hashtbl.create 1))
+            (fun e ->
+              Log.debug (fun m -> m "the guard's microdescriptor from a fallback: %s" (Printexc.to_string e));
+              let g, problem = resolve_guard c ~pinned ~current:None in Lwt.return (g, problem, Hashtbl.create 1))
         in
         Lwt.return (c, certs, x)
     | None -> bootstrap_dir ~connect net ~cache ~certs ~extra:guard_md 5
