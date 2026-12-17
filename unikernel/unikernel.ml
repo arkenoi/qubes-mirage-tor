@@ -46,33 +46,59 @@ let printable why =
 (* ---- liteqube's Tor status notices to dom0 (see torsignal.ml) ---- *)
 
 (* One qrexec call to dom0's liteqube.SignalTor+N. The handler takes no
-   input: our side ends its stdin and waits for the exit, 30 s at most. *)
+   input: our side ends its stdin and waits for the exit, 30 s at most.
+   The call's vchan is closed when it ends (RExec.Client_flow.read does on
+   the exit code) and at the 30 s, whether dom0 connected the call before
+   or connects it later: mirage-qubes 2.1.0 never closed it, and each call
+   kept a grant reference, a page and an event channel. *)
 let signal_tor qrexec n =
   let service = Torsignal.service n in
+  let flow = ref None and abandoned = ref false in
+  let close_flow () =
+    match !flow with
+    | Some f ->
+        flow := None;
+        RExec.Client_flow.close f
+    | None -> Lwt.return_unit
+  in
   let call =
     let finished, u = Lwt.wait () in
+    let over () = if Lwt.is_sleeping finished then Lwt.wakeup_later u () in
     let client = function
-      | `Ok flow ->
-          let* _ = RExec.Client_flow.write flow "" in
-          let rec drain () =
-            let* r = RExec.Client_flow.read flow in
-            match r with `Stdout _ | `Stderr _ -> drain () | `Eof | `Exit_code _ -> Lwt.return_unit
-          in
-          let* () = drain () in
-          Lwt.wakeup_later u ();
-          Lwt.return_unit
+      | `Ok f when !abandoned -> RExec.Client_flow.close f (* connected after the 30 s *)
+      | `Ok f ->
+          flow := Some f;
+          Lwt.finalize
+            (fun () ->
+              Lwt.catch
+                (fun () ->
+                  let* _ = RExec.Client_flow.write f "" in
+                  let rec drain () =
+                    let* r = RExec.Client_flow.read f in
+                    match r with `Stdout _ | `Stderr _ -> drain () | `Eof | `Exit_code _ -> Lwt.return_unit
+                  in
+                  drain ())
+                (fun e -> Log.warn (fun m -> m "%s: %s" service (Printexc.to_string e)); Lwt.return_unit))
+            (fun () -> over (); close_flow ())
       | `Permission_denied ->
           Log.warn (fun f -> f "dom0 refused %s: no qrexec policy for this qube? (lq-mirage-tor.sh install adds one)" service);
-          Lwt.wakeup_later u ();
+          over ();
           Lwt.return_unit
-      | `Closed | `Error _ -> Lwt.wakeup_later u (); Lwt.return_unit
+      | `Closed | `Error _ -> over (); Lwt.return_unit
     in
     let* r = RExec.qrexec qrexec ~vm:"dom0" ~service client in
     match r with `Ok -> finished | `Closed -> Lwt.return_unit
   in
-  Lwt.catch
-    (fun () -> Lwt.pick [ call; Mirage_sleep.ns (Duration.of_sec 30) ])
-    (fun e -> Log.warn (fun f -> f "%s: %s" service (Printexc.to_string e)); Lwt.return_unit)
+  Lwt.finalize
+    (fun () ->
+      Lwt.catch
+        (fun () ->
+          (* bound: one 30 s timer per call, cancelled with the pick *)
+          Lwt.pick [ call; Mirage_sleep.ns (Duration.of_sec 30) ])
+        (fun e -> Log.warn (fun f -> f "%s: %s" service (Printexc.to_string e)); Lwt.return_unit))
+    (fun () ->
+      abandoned := true;
+      close_flow ())
 
 (* Every 5 s: the state now, and a notice when core-tor's rule says so. *)
 let rec watch_tor qrexec ~current ~last =

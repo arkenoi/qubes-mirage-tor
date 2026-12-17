@@ -453,6 +453,61 @@ let netfront_teardown () =
 
 let () = add [ ("netfront_teardown", netfront_teardown) ]
 
+(* ==== qubes ==== *)
+
+(* ---------- mirage-qubes over glue/vchan_xen (F7 LB17, F16 LB18) ---------- *)
+
+module V = Vchan_xen
+
+let le32 n = let b = Bytes.create 4 in Bytes.set_int32_le b 0 (Int32.of_int n); Bytes.to_string b
+let qmsg ty body = le32 ty ^ le32 (String.length body) ^ body
+let hello = qmsg 0x300 (le32 4)
+
+(* ==== rexec ==== *)
+
+let rexec_close () =
+  let conn = Qubes.RExec.connect ~domid:0 () in
+  settle ();
+  let base = Option.get (V.find ~port:"512") in
+  V.peer_write base hello;
+  settle ();
+  let t = match Lwt.state conn with Lwt.Return t -> t | _ -> failwith ("connect " ^ state conn) in
+  let _listener = Qubes.RExec.listen t () in
+  let ended = ref 0 in
+  (* as the unikernel's signal_tor: end stdin, read until the exit code *)
+  let client = function
+    | `Ok flow ->
+        Lwt.bind (Qubes.RExec.Client_flow.write flow "") (fun _ ->
+            let rec drain () =
+              Lwt.bind (Qubes.RExec.Client_flow.read flow) (function
+                | `Stdout _ | `Stderr _ -> drain ()
+                | `Eof | `Exit_code _ -> incr ended; Lwt.return_unit)
+            in
+            drain ())
+    | _ -> Lwt.return_unit
+  in
+  let calls = 3 in
+  for i = 0 to calls - 1 do
+    ignore (Qubes.RExec.qrexec t ~vm:"dom0" ~service:"liteqube.SignalTor+100" client);
+    settle ();
+    (* dom0 connects the call on its own port, says hello, takes the
+       empty stdin and answers with an exit code *)
+    let port = string_of_int (513 + i) in
+    V.peer_write base (qmsg 0x202 (le32 0 ^ le32 (513 + i) ^ Printf.sprintf "MIRAGE%025u\000" i));
+    settle ();
+    let data = Option.get (V.find ~port) in
+    V.peer_write data hello;
+    settle ();
+    V.peer_write data (qmsg 0x193 (le32 0));
+    settle ()
+  done;
+  let open_now = V.open_now () in
+  check "rexec_close" (!ended = calls && open_now = 1)
+    "%d qrexec calls to dom0, each ended with its exit code (%d ended): %d vchans opened, %d still open (the agent's own is 1)" calls
+    !ended !V.opened open_now
+
+let () = add [ ("rexec_close", rexec_close) ]
+
 (* ==== driver ==== *)
 
 let main () =
