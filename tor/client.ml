@@ -116,6 +116,8 @@ type t = {
   hs_intro : Hs_pow.Intro_state.t;
   pow_lock : Lwt_mutex.t;
   pow_queue : (string, Lwt_mutex.t) Hashtbl.t;
+  mutable pow_ctx : Equix.ctx option; (* the solver's tables and HashX scratch (3.4 MB), kept while in use *)
+  mutable pow_ctx_used : float; (* last used at *)
   mutable pow_test_effort : int option; (* torcat's --pow-effort only: this effort whenever a descriptor has v1 parameters *)
   mutable pow_test_tamper : bool; (* torcat's --pow-tamper only: each proof sent with its last byte changed *)
 }
@@ -774,7 +776,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
       md_failures = 0; md_retry_at = 0.; hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
-      pow_queue = Hashtbl.create 7; pow_test_effort = None; pow_test_tamper = false }
+      pow_queue = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
   Lwt.return t
@@ -1179,9 +1181,14 @@ let owned t owner =
 (* Joined rendezvous circuits: the dead go, and one past max_dirtiness
    goes once its streams have; until then it stays here, so nothing is left
    open untracked. Run by the janitor every minute. *)
+(* The solver's context is dropped after this long unused *)
+let pow_ctx_idle = 300.
+
 let sweep_hs t =
   let now = t.net.now () in
   Hs_pow.Intro_state.expire t.hs_intro ~now;
+  if t.pow_ctx <> None && (not (Lwt_mutex.is_locked t.pow_lock)) && not (now -. t.pow_ctx_used < pow_ctx_idle) then
+    t.pow_ctx <- None;
   let keys = Hashtbl.fold (fun k _ acc -> k :: acc) t.hs_circs [] in
   List.iter
     (fun k ->
@@ -1592,8 +1599,12 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
             | Some release ->
                 Lwt.finalize
                   (fun () ->
-                    let ctx = Equix.create () and stats = Hs_pow.new_stats () in
+                    (* one context for every solve (they take turns): a
+                       solve then leaves next to nothing on the major heap *)
+                    let ctx = match t.pow_ctx with Some c -> c | None -> let c = Equix.create () in t.pow_ctx <- Some c; c in
+                    let stats = Hs_pow.new_stats () in
                     let started = t.net.now () in
+                    t.pow_ctx_used <- started;
                     let last = ref started and longest = ref 0. in
                     let check () =
                       let now = t.net.now () in
@@ -1611,8 +1622,9 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
                         match Hs_pow.verify ~blinded_id:blinded ~seed:params.seed s with
                         | Hs_pow.Valid ->
                             Log.info (fun m ->
-                                m "proof of work: effort %d solved in %.1f s (%d Equi-X challenges; longest stretch without yielding %.0f ms)" effort
-                                  (t.net.now () -. started) stats.challenges (!longest *. 1000.));
+                                m "proof of work: effort %d solved in %.1f s (%d Equi-X challenges; longest stretch without yielding %.0f ms; OCaml heap %.1f MB)"
+                                  effort (t.net.now () -. started) stats.challenges (!longest *. 1000.)
+                                  (float (Gc.quick_stat ()).heap_words *. 8. /. 1e6));
                             Lwt.return_some s
                         | _ ->
                             Log.warn (fun m -> m "proof of work: a solution at effort %d does not verify; the request goes without a proof" effort);
@@ -1625,7 +1637,7 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
                             Lwt.return_none
                         | Hs_pow.Stopped _ -> Lwt.fail Abandoned
                         | e -> Lwt.fail e))
-                  (fun () -> release (); Lwt.return_unit))
+                  (fun () -> t.pow_ctx_used <- t.net.now (); release (); Lwt.return_unit))
           (fun () ->
             later (fun () -> Lwt.cancel timer);
             job.pow_left <- (if !over then 0. else Float.max 0. (job.pow_left -. Float.max 0. (t.net.now () -. t0)));

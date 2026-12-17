@@ -43,13 +43,18 @@ type ctx = {
   sols : int array; (* max_sols * 8 *)
   mutable nsols : int;
   drops : int array; (* items dropped from full buckets: stage 1, scratch, stage 2, stage 3 (for the tests) *)
+  hx : Hashx.scratch; (* where each challenge's HashX program is made *)
 }
 
 let create () =
   let table () = Array.make (num_coarse * coarse_items) 0 in
   { s1cnt = Array.make num_coarse 0; s1idx = table (); s1data = table (); s2cnt = Array.make num_coarse 0; s2idx = table ();
     s2data = table (); s3cnt = Array.make num_coarse 0; s3idx = table (); ftcnt = Array.make num_fine 0;
-    ft = Array.make (num_fine * fine_items) 0; sols = Array.make (max_sols * 8) 0; nsols = 0; drops = Array.make 4 0 }
+    ft = Array.make (num_fine * fine_items) 0; sols = Array.make (max_sols * 8) 0; nsols = 0; drops = Array.make 4 0;
+    hx = Hashx.scratch () }
+
+(* The HashX of [challenge], made in [ctx]'s scratch: valid until the next *)
+let hashx ctx challenge = Hashx.make ~scratch:ctx.hx challenge
 
 let reset ctx =
   Array.fill ctx.s1cnt 0 num_coarse 0;
@@ -181,7 +186,7 @@ let solve_hashx ctx hx =
   solutions ctx
 
 (* None: HashX refuses the challenge (EQUIX_FAIL_CHALLENGE) *)
-let solve ?(ctx = create ()) challenge = Option.map (solve_hashx ctx) (Hashx.make challenge)
+let solve ?(ctx = create ()) challenge = Option.map (solve_hashx ctx) (hashx ctx challenge)
 
 (* tree_cmp1/2/4 (solver.h): equality allowed *)
 let order_ok s = le4 s 0 4 && idx2 s 0 <= idx2 s 2 && idx2 s 4 <= idx2 s 6 && s.(0) <= s.(1) && s.(2) <= s.(3) && s.(4) <= s.(5) && s.(6) <= s.(7)

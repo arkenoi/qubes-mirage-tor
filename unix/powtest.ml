@@ -402,7 +402,33 @@ let coop () =
            Lwt.return (if !ticks = n then "cancelled, no more work" else "still running"))
          (fun e -> Lwt.return (Printexc.to_string e)))
   in
-  check (Printf.sprintf "a solve cancelled by Lwt.pick stops working (%s)" r) (r = "cancelled, no more work" && Lwt.state p = Lwt.Fail Lwt.Canceled)
+  check (Printf.sprintf "a solve cancelled by Lwt.pick stops working (%s)" r) (r = "cancelled, no more work" && Lwt.state p = Lwt.Fail Lwt.Canceled);
+  (* the major heap: a solver context reused, a minor collection at every
+     yield (what a busy unikernel does to the solve's live data), so that
+     whatever a challenge keeps across slices is promoted: the slice's
+     continuation, a few words each of its 92 yields. Its HashX program is
+     made in the context's scratch and adds nothing (with a fresh program
+     each challenge, this was 9,285 words) *)
+  let ctx = Tor.Equix.create () in
+  let run n =
+    let stats = Tor.Hs_pow.new_stats () in
+    Lwt_main.run
+      (Lwt.catch
+         (fun () ->
+           let* _ =
+             Tor.Hs_pow.solve ~ctx ~stats ~yield:(fun () -> Gc.minor (); Lwt.return_unit)
+               ~check:(fun () -> if stats.challenges > n then Some "enough" else None) ~blinded_id ~seed ~effort:1_000_000
+               ~nonce:(unhex v.first_nonce) ()
+           in
+           Lwt.return_unit)
+         (fun _ -> Lwt.return_unit));
+    stats.challenges - 1
+  in
+  ignore (run 1);
+  let m0 = (Gc.quick_stat ()).major_words in
+  let n = run 20 in
+  let per = ((Gc.quick_stat ()).major_words -. m0) /. float n in
+  check (Printf.sprintf "a challenge in a reused solver context, a minor collection at each yield, puts %.0f words on the major heap (%d challenges)" per n) (per < 1000.)
 
 (* A ticker every millisecond, alongside a solve: the longest gap it sees *)
 let longest_gap ~effort ~nonce =

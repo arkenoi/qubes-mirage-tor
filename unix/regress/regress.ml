@@ -2381,6 +2381,34 @@ let pow_intro_state () =
     "noted: %s (want - T0x T0x E0x E0x 1 1 - - - -); after 4 more failed extends: %s; 121 s later: %s, all usable %b; results: %s"
     got five later usable_later (String.concat " | " r)
 
+(* The solver's context (3.4 MB of tables and the HashX scratch) is made
+   once and shared by the solves, which take turns; the janitor drops it
+   after 5 idle minutes, never during a solve *)
+let pow_ctx () =
+  let t = Compat.mk_client () in
+  let job = T.Client.new_job "a" in
+  job.waiters <- 1;
+  let solve () = Lwt_main.run (T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1) in
+  let r1 = solve () in
+  let c1 = t.pow_ctx in
+  let r2 = solve () in
+  let same = match c1, t.pow_ctx with Some a, Some b -> a == b | _ -> false in
+  run_wait 200.;
+  T.Client.sweep_hs t;
+  let kept = t.pow_ctx <> None in
+  let hold = Lwt_main.run (T.Client.pow_turn t "x") in
+  run_wait 110.;
+  T.Client.sweep_hs t;
+  let kept_busy = t.pow_ctx <> None in
+  hold ();
+  T.Client.sweep_hs t;
+  let dropped = t.pow_ctx = None in
+  let r3 = solve () in
+  check "pow_ctx"
+    (r1 <> None && r2 <> None && r3 <> None && same && kept && kept_busy && dropped && t.pow_ctx <> None)
+    "two solves, one context: %b; kept 200 s later: %b; 310 s, solver busy: kept %b; free: dropped %b; the next solve makes one: %b" same
+    kept kept_busy dropped (t.pow_ctx <> None)
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -2423,7 +2451,7 @@ let tests =
     ("socks_gone", 1., socks_gone); ("pow_expired", 1., pow_expired); ("pow_rejoin", 1., pow_rejoin);
     ("pow_cached_join", 1., pow_cached_join); ("pow_cancel_wait", 1., pow_cancel_wait); ("pow_cancel_solve", 1., pow_cancel_solve);
     (* the review of the proof of work (2026-12-17) *)
-    ("pow_intro_state", 100., pow_intro_state) ]
+    ("pow_intro_state", 100., pow_intro_state); ("pow_ctx", 100., pow_ctx) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

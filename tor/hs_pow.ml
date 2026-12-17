@@ -130,7 +130,7 @@ let solve_sync ?(ctx = Equix.create ()) ?(stats = new_stats ()) ?max_challenges 
     | _ -> (
         let c = challenge ~blinded_id ~seed ~nonce ~effort in
         stats.challenges <- stats.challenges + 1;
-        match Hashx.make c with
+        match Equix.hashx ctx c with
         | None ->
             stats.refused <- stats.refused + 1;
             go (next_nonce nonce) (n + 1)
@@ -151,7 +151,9 @@ let slice_buckets = 16
 
 (* hs_pow_solve, cooperatively: [yield] between slices; [check] before
    each, which stops the solve (Stopped) when it returns a reason. [ctx]:
-   the solver's tables (3.4 MB), which one solve at a time should hold. *)
+   the solver's tables (3.4 MB) and HashX scratch, which one solve at a
+   time may hold, and the next reuse: a challenge then puts nothing on the
+   major heap. *)
 let solve ?(ctx = Equix.create ()) ?(stats = new_stats ()) ~yield ~check ~blinded_id ~seed ~effort ~nonce () =
   let pause () =
     match check () with
@@ -180,7 +182,7 @@ let solve ?(ctx = Equix.create ()) ?(stats = new_stats ()) ~yield ~check ~blinde
     let* () = pause () in
     let c = challenge ~blinded_id ~seed ~nonce ~effort in
     stats.challenges <- stats.challenges + 1;
-    match Hashx.make c with
+    match Equix.hashx ctx c with
     | None ->
         stats.refused <- stats.refused + 1;
         go (next_nonce nonce)

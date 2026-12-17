@@ -137,12 +137,47 @@ type instr = { mutable opcode : int; mutable src : int; mutable dst : int; mutab
 
 type program = { code : instr array; accepted : bool; size : int; mul_count : int; latency : int; rng_blocks : int }
 
-let generate ?on_block (gen_key : Siphash.key) =
+(* Where a program is generated and flattened: allocated once and reused
+   for every challenge of a solve (C's hashx_ctx holds the same), so that a
+   challenge leaves nothing on the major heap. One generation at a time per
+   scratch; a [t] made in it is valid until the next. *)
+type scratch = {
+  ports : int array; (* port_map_size cycles x 3 ports *)
+  reg_latency : int array;
+  reg_last_op : int array;
+  reg_last_op_par : int array;
+  avail : int array;
+  cur : instr; (* the instruction being generated *)
+  opcode : int array; (* the program so far, requirement_size at most *)
+  src : int array;
+  dst : int array;
+  imm32 : int array;
+  op_par : int array;
+  pos : int array;
+  flat : int array;
+  sregs : Bytes.t;
+}
+
+let scratch () =
+  let a () = Array.make requirement_size 0 in
+  { ports = Array.make (port_map_size * 3) 0; reg_latency = Array.make 8 0; reg_last_op = Array.make 8 0;
+    reg_last_op_par = Array.make 8 0; avail = Array.make 8 0; cur = { opcode = 0; src = 0; dst = 0; imm32 = 0; op_par = 0 };
+    opcode = a (); src = a (); dst = a (); imm32 = a (); op_par = a (); pos = Array.make (requirement_size + 1) 0;
+    flat = Array.make (4 * requirement_size) 0; sregs = Bytes.make 96 '\000' }
+
+type summary = { s_accepted : bool; s_size : int; s_mul_count : int; s_latency : int; s_rng_blocks : int }
+
+(* program.c's hashx_program_generate, into [sc] *)
+let generate_into ?on_block sc (gen_key : Siphash.key) =
   let g = rng ?on_block gen_key in
-  let ports = Array.make (port_map_size * 3) 0 in
-  let reg_latency = Array.make 8 0 and reg_last_op = Array.make 8 (-1) and reg_last_op_par = Array.make 8 0xFFFF_FFFF in
+  let ports = sc.ports and reg_latency = sc.reg_latency and reg_last_op = sc.reg_last_op
+  and reg_last_op_par = sc.reg_last_op_par and ins = sc.cur in
+  Array.fill ports 0 (port_map_size * 3) 0;
+  Array.fill reg_latency 0 8 0;
+  Array.fill reg_last_op 0 8 (-1);
+  Array.fill reg_last_op_par 0 8 0xFFFF_FFFF;
   let cycle = ref 0 and sub_cycle = ref 0 and mul_count = ref 0 and chain_mul = ref false and latency = ref 0 in
-  let code = ref [] and size = ref 0 in
+  let size = ref 0 in
   let attempt = ref 0 and last_instr = ref (-1) in
   let schedule_uop uop start commit =
     let rec go c =
@@ -192,7 +227,7 @@ let generate ?on_block (gen_key : Siphash.key) =
     done;
     !mask
   in
-  let instr_from_template t ins =
+  let instr_from_template t =
     ins.opcode <- t.op;
     if t.imm_mask <> 0 then begin
       if t.imm_mask = branch_marker then ins.imm32 <- branch_mask ()
@@ -207,9 +242,11 @@ let generate ?on_block (gen_key : Siphash.key) =
     if not t.has_src then ins.src <- -1;
     if not t.has_dst then ins.dst <- -1
   in
-  let select_register avail n = if n = 0 then None else if n > 1 then Some avail.(u32 g mod n) else Some avail.(0) in
-  let select_source t ins c =
-    let avail = Array.make 8 0 and n = ref 0 in
+  (* -1: none available *)
+  let avail = sc.avail in
+  let select_register n = if n = 0 then -1 else if n > 1 then avail.(u32 g mod n) else avail.(0) in
+  let select_source t c =
+    let n = ref 0 in
     for i = 0 to 7 do
       if reg_latency.(i) <= c then (avail.(!n) <- i; incr n)
     done;
@@ -220,15 +257,16 @@ let generate ?on_block (gen_key : Siphash.key) =
       true
     end
     else
-      match select_register avail !n with
-      | Some r ->
-          ins.src <- r;
-          if t.op_par_src then ins.op_par <- r;
-          true
-      | None -> false
+      let r = select_register !n in
+      if r < 0 then false
+      else begin
+        ins.src <- r;
+        if t.op_par_src then ins.op_par <- r;
+        true
+      end
   in
-  let select_destination t ins c =
-    let avail = Array.make 8 0 and n = ref 0 in
+  let select_destination t c =
+    let n = ref 0 in
     for i = 0 to 7 do
       if
         reg_latency.(i) <= c
@@ -238,7 +276,8 @@ let generate ?on_block (gen_key : Siphash.key) =
         && (ins.opcode <> add_rs || i <> register_needs_displacement)
       then (avail.(!n) <- i; incr n)
     done;
-    match select_register avail !n with Some r -> ins.dst <- r; true | None -> false
+    let r = select_register !n in
+    if r < 0 then false else (ins.dst <- r; true)
   in
   (* a failed attempt: retry once at the same sub-cycle, then stall a cycle *)
   let failed () =
@@ -254,28 +293,37 @@ let generate ?on_block (gen_key : Siphash.key) =
   while (not !stop) && !size < requirement_size do
     let t = select_template () in
     last_instr := t.group;
-    let ins = { opcode = 0; src = 0; dst = 0; imm32 = 0; op_par = 0 } in
-    instr_from_template t ins;
-    let sc = schedule_instr t false in
-    if sc < 0 then stop := true
+    ins.opcode <- 0;
+    ins.src <- 0;
+    ins.dst <- 0;
+    ins.imm32 <- 0;
+    ins.op_par <- 0;
+    instr_from_template t;
+    let c = schedule_instr t false in
+    if c < 0 then stop := true
     else begin
       chain_mul := !attempt > 0;
-      if t.has_src && not (select_source t ins sc) then failed ()
-      else if t.has_dst && not (select_destination t ins sc) then failed ()
+      if t.has_src && not (select_source t c) then failed ()
+      else if t.has_dst && not (select_destination t c) then failed ()
       else begin
         attempt := 0;
-        let sc = schedule_instr t true in
-        if sc < 0 || sc >= target_cycle then stop := true
+        let c = schedule_instr t true in
+        if c < 0 || c >= target_cycle then stop := true
         else begin
           if t.has_dst then begin
-            let retire = sc + t.latency in
+            let retire = c + t.latency in
             reg_latency.(ins.dst) <- retire;
             reg_last_op.(ins.dst) <- t.group;
             reg_last_op_par.(ins.dst) <- ins.op_par;
             latency := max retire !latency
           end;
-          code := ins :: !code;
-          incr size;
+          let k = !size in
+          sc.opcode.(k) <- ins.opcode;
+          sc.src.(k) <- ins.src;
+          sc.dst.(k) <- ins.dst;
+          sc.imm32.(k) <- ins.imm32;
+          sc.op_par.(k) <- ins.op_par;
+          size := k + 1;
           if ins.opcode <= mul_r then incr mul_count;
           sub_cycle := !sub_cycle + 1 + (if t.uop2 <> port_none then 1 else 0);
           cycle := !sub_cycle / 3
@@ -284,49 +332,59 @@ let generate ?on_block (gen_key : Siphash.key) =
     end
   done;
   let accepted = !size = requirement_size && !mul_count = requirement_mul_count && !latency = requirement_latency - 1 in
-  { code = Array.of_list (List.rev !code); accepted; size = !size; mul_count = !mul_count; latency = !latency; rng_blocks = g.counter }
+  { s_accepted = accepted; s_size = !size; s_mul_count = !mul_count; s_latency = !latency; s_rng_blocks = g.counter }
 
-(* An accepted program flattened for the interpreter: four ints per
-   instruction (opcode, dst and src as byte offsets into the register file,
-   immediate), TARGETs dropped. A BRANCH holds its mask and, in the src
-   slot, where execution resumes when it is taken: after the last TARGET
-   before it (C's [target], 0 if none), as the first taken branch is the
-   only one (branch_enable). ADD_C and XOR_C hold their immediate sign
-   extended. *)
-let flatten (code : instr array) =
-  let n = Array.length code in
-  let pos = Array.make (n + 1) 0 in
+(* The program generated in [sc], as records (for the tests) *)
+let program_of sc (m : summary) =
+  { code =
+      Array.init m.s_size (fun i ->
+          { opcode = sc.opcode.(i); src = sc.src.(i); dst = sc.dst.(i); imm32 = sc.imm32.(i); op_par = sc.op_par.(i) });
+    accepted = m.s_accepted; size = m.s_size; mul_count = m.s_mul_count; latency = m.s_latency; rng_blocks = m.s_rng_blocks }
+
+let generate ?on_block gen_key =
+  let sc = scratch () in
+  program_of sc (generate_into ?on_block sc gen_key)
+
+(* The program of [sc] ([n] instructions) flattened for the interpreter into
+   [sc.flat]: four ints per instruction (opcode, dst and src as byte
+   offsets into the register file, immediate), TARGETs dropped. A BRANCH
+   holds its mask and, in the src slot, where execution resumes when it is
+   taken: after the last TARGET before it (C's [target], 0 if none), as the
+   first taken branch is the only one (branch_enable). ADD_C and XOR_C hold
+   their immediate sign extended. Returns the flat length. *)
+let flatten_into sc n =
+  let pos = sc.pos and flat = sc.flat in
+  pos.(0) <- 0;
   for i = 0 to n - 1 do
-    pos.(i + 1) <- (pos.(i) + if code.(i).opcode = target then 0 else 4)
+    pos.(i + 1) <- (pos.(i) + if sc.opcode.(i) = target then 0 else 4)
   done;
-  let flat = Array.make pos.(n) 0 in
   let last_target = ref 0 in
-  Array.iteri
-    (fun i ins ->
-      if ins.opcode = target then last_target := i
+  for i = 0 to n - 1 do
+    let op = sc.opcode.(i) and imm = sc.imm32.(i) in
+    if op = target then last_target := i
+    else begin
+      let o = pos.(i) in
+      flat.(o) <- op;
+      if op = branch then begin
+        flat.(o + 1) <- 0;
+        flat.(o + 2) <- pos.(!last_target + 1);
+        flat.(o + 3) <- imm
+      end
       else begin
-        let o = pos.(i) in
-        flat.(o) <- ins.opcode;
-        if ins.opcode = branch then begin
-          flat.(o + 2) <- pos.(!last_target + 1);
-          flat.(o + 3) <- ins.imm32
-        end
-        else begin
-          flat.(o + 1) <- 8 * ins.dst;
-          if ins.src >= 0 then flat.(o + 2) <- 8 * ins.src;
-          flat.(o + 3) <-
-            (if ins.opcode = add_c || ins.opcode = xor_c then
-               if ins.imm32 land 0x8000_0000 <> 0 then ins.imm32 - 0x1_0000_0000 else ins.imm32
-             else if ins.opcode = add_rs || ins.opcode = ror_c then ins.imm32
-             else 0)
-        end
-      end)
-    code;
-  flat
+        flat.(o + 1) <- 8 * sc.dst.(i);
+        flat.(o + 2) <- (if sc.src.(i) >= 0 then 8 * sc.src.(i) else 0);
+        flat.(o + 3) <-
+          (if op = add_c || op = xor_c then if imm land 0x8000_0000 <> 0 then imm - 0x1_0000_0000 else imm
+           else if op = add_rs || op = ror_c then imm
+           else 0)
+      end
+    end
+  done;
+  pos.(n)
 
 type t = {
-  program : program;
   flat : int array;
+  flat_len : int;
   gen_key : Siphash.key;
   reg_key : Siphash.key;
   regs : Bytes.t; (* r0..r7, then SipHash scratch *)
@@ -344,11 +402,14 @@ let generate_seed ?on_block seed =
   let gen_key, reg_key = keys seed in
   (generate ?on_block gen_key, gen_key, reg_key)
 
-(* None when C refuses the seed (HASHX_FAIL_SEED) *)
-let make ?on_block seed =
-  let program, gen_key, reg_key = generate_seed ?on_block seed in
-  if not program.accepted then None
-  else Some { program; flat = flatten program.code; gen_key; reg_key; regs = Bytes.make 96 '\000' }
+(* None when C refuses the seed (HASHX_FAIL_SEED). With [scratch], the
+   result lives in it (valid until its next use); without, in a fresh one. *)
+let make ?on_block ?scratch:sc seed =
+  let sc = match sc with Some sc -> sc | None -> scratch () in
+  let gen_key, reg_key = keys seed in
+  let m = generate_into ?on_block sc gen_key in
+  if not m.s_accepted then None
+  else Some { flat = sc.flat; flat_len = flatten_into sc m.s_size; gen_key; reg_key; regs = sc.sregs }
 
 let[@inline] umulh a b =
   let m32 = 0xFFFF_FFFFL in
@@ -370,8 +431,7 @@ let[@inline] smulh a b =
   if Int64.compare b 0L < 0 then Int64.sub h a else h
 
 (* hashx_program_execute on the registers at the start of [r] *)
-let run (flat : int array) (r : Bytes.t) =
-  let n = Array.length flat in
+let run (flat : int array) n (r : Bytes.t) =
   let pc = ref 0 and enabled = ref true and result = ref 0 in
   while !pc < n do
     let i = !pc in
@@ -417,12 +477,12 @@ let[@inline] finish t =
 
 let eval t (input : int) =
   Siphash.state512_into_int t.reg_key input t.regs 0;
-  run t.flat t.regs;
+  run t.flat t.flat_len t.regs;
   finish t
 
 let eval64 t (input : int64) =
   Siphash.state512_into t.reg_key input t.regs 0;
-  run t.flat t.regs;
+  run t.flat t.flat_len t.regs;
   finish t
 
 (* The 8-byte output tor uses, as a word: r0 ^ r4 *)
