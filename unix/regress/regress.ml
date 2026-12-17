@@ -5773,6 +5773,30 @@ let refused_cap () =
     "an exit that refuses every port, 20 ports one after the other and one twice at once (%s; %s): %d ports kept with its circuit (duplicates: %b), circuit still taking streams: %b"
     (tally rs) (tally rs2) (List.length refused) dup fresh
 
+(* TC07: channels to a guard we left while it worked were kept until no
+   circuit was left on them, with no cap and no age limit: at most 2 now,
+   and none past 2 hours *)
+let retired_cap () =
+  let relays = Mock.relays ~guards:4 () in
+  let chan_with_circ () =
+    let flow, _ = Mock.mk_link () in
+    let c = Compat.mk_chan flow in
+    T.Channel.register c 1l (fun _ -> ());
+    c
+  in
+  let t = Compat.mk_client ~chan:(chan_with_circ ()) ~relays () in
+  let chans = List.init 5 (fun _ -> chan_with_circ ()) in
+  List.iteri
+    (fun i c -> Lwt_main.run (T.Client.switch_guard ~retire:true t relays.(1 + (i mod 4)) ~chan:(Some c)))
+    chans;
+  let n5 = List.length t.retired in
+  let first = match t.guard_chan with Some _ -> true | None -> false in
+  run_wait 7300.;
+  T.Client.sweep t;
+  let n2h = List.length t.retired in
+  check "retired_cap" (n5 <= 2 && n2h = 0 && first)
+    "five guards left while they worked, each channel with a circuit on it: %d channels kept; 2 hours later: %d" n5 n2h
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5819,6 +5843,7 @@ let tests =
     ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., drip_guard);
     ("late_build", 100., late_build); ("late_onion", 100., late_onion); ("connect_deadline", 100., connect_deadline);
     ("queue_tiny_cells", 1., queue_tiny_cells); ("make_raises", 1., make_raises); ("refused_cap", 100., refused_cap);
+    ("retired_cap", 1000., retired_cap);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

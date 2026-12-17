@@ -91,7 +91,7 @@ type t = {
   pin : (string, string) result option; (* --guard: Ok fingerprint, or Error for a malformed value *)
   mutable blocked : string option; (* when set, no circuits are built, and this says why *)
   mutable guard_chan : Channel.t option;
-  mutable retired : Channel.t list; (* channels to a guard we left while it worked: closed once nothing is on them *)
+  mutable retired : (Channel.t * float) list; (* channels to a guard we left while it worked, and when: closed once nothing is on them, 2 h after, or past [max_retired] *)
   chan_lock : Lwt_mutex.t; (* held by guard_channel while it connects, and while the guard changes *)
   pool : (string, pooled list) Hashtbl.t; (* isolation key -> circuits *)
   inflight : (string, pooled Lwt.t) Hashtbl.t; (* isolation key + port -> build under way *)
@@ -985,10 +985,20 @@ let ensure_mds t =
    guard's channel is closed; with [retire] (leaving a guard that works,
    for the first guard) it is kept until no circuit is left on it (sweep),
    so the streams on it go on. *)
+let max_retired = 2
+let retired_for = 7200.
+
 let switch_guard ?(retire = false) t (g : Netdoc.relay) ~chan =
   Lwt_mutex.with_lock t.chan_lock (fun () ->
       (match t.guard_chan with
-       | Some c when Channel.alive c -> if retire then t.retired <- c :: t.retired else Channel.close c "guard changed"
+       | Some c when Channel.alive c ->
+           if retire then begin
+             (* bound: max_retired channels, the oldest closed past it; closed with their last circuit or after retired_for (sweep) *)
+             let kept = (c, t.net.now ()) :: t.retired in
+             List.iteri (fun i (c, _) -> if i >= max_retired then Channel.close c "a guard we left: more than two kept") kept;
+             t.retired <- List.filteri (fun i _ -> i < max_retired) kept
+           end
+           else Channel.close c "guard changed"
        | _ -> ());
       t.guard <- g;
       t.guard_chan <- chan;
@@ -1108,7 +1118,7 @@ let check_guard t =
 let uplink_changed t =
   (match t.guard_chan with Some c when Channel.alive c -> Channel.close c "uplink changed" | _ -> ());
   t.guard_chan <- None;
-  List.iter (fun c -> if Channel.alive c then Channel.close c "uplink changed") t.retired;
+  List.iter (fun (c, _) -> if Channel.alive c then Channel.close c "uplink changed") t.retired;
   t.retired <- [];
   t.guard_failures <- 0;
   t.guard_down_since <- 0.;
@@ -1272,12 +1282,15 @@ let sweep t =
       List.iter (fun p -> Lwt.async (fun () -> Circuit.destroy p.circ)) drop;
       if keep = [] then Hashtbl.remove t.pool k else Hashtbl.replace t.pool k keep)
     keys;
-  (* a guard we left while it worked: its channel goes with its last circuit *)
+  (* a guard we left while it worked: its channel goes with its last
+     circuit, or 2 hours after we left it *)
+  let now = t.net.now () in
   t.retired <-
     List.filter
-      (fun (c : Channel.t) ->
+      (fun ((c : Channel.t), at) ->
         if not (Channel.alive c) then false
         else if Hashtbl.length c.circs = 0 then (Channel.close c "a guard we left: nothing left on it"; false)
+        else if now -. at >= retired_for then (Channel.close c "a guard we left 2 hours ago"; false)
         else true)
       t.retired
 
