@@ -195,3 +195,44 @@ let solve ?(ctx = Equix.create ()) ?(stats = new_stats ()) ~yield ~check ~blinde
         | None -> go (next_nonce nonce))
   in
   go nonce
+
+(* The seed's validity (connection_edge.c): a descriptor whose parameters
+   expired before [now] is not used for a new stream; it is fetched again *)
+let expired ~now (p : params) = p.expiration < now
+
+(* C's client intro-state cache (hs_cache.c), as far as proof of work uses
+   it: per introduction point, the failures of its introduction circuits
+   that were not timeouts (unreachable_count), forgotten 120 s after the
+   first (HS_CACHE_CLIENT_INTRO_STATE_MAX_AGE); at 5
+   (MAX_INTRO_POINT_REACHABILITY_FAILURES) the point is not used. Keys
+   name the client, the service and the point's auth key; at most
+   [max_entries] are kept, the oldest dropped first. *)
+module Intro_state = struct
+  let max_age = 120.
+  let max_failures = 5
+  let max_entries = 1024
+
+  type entry = { created : float; mutable unreachable : int }
+  type t = (string, entry) Hashtbl.t
+
+  let create () : t = Hashtbl.create 16
+  let fresh ~now e = now -. e.created < max_age && now >= e.created
+
+  let expire (t : t) ~now = Hashtbl.filter_map_inplace (fun _ e -> if fresh ~now e then Some e else None) t
+
+  let unreachable (t : t) ~now key = match Hashtbl.find_opt t key with Some e when fresh ~now e -> e.unreachable | _ -> 0
+
+  let usable t ~now key = unreachable t ~now key < max_failures
+
+  let note_unreachable (t : t) ~now key =
+    match Hashtbl.find_opt t key with
+    | Some e when fresh ~now e -> e.unreachable <- e.unreachable + 1
+    | _ ->
+        expire t ~now;
+        if Hashtbl.length t >= max_entries then begin
+          match Hashtbl.fold (fun k e acc -> match acc with Some (_, c) when c <= e.created -> acc | _ -> Some (k, e.created)) t None with
+          | Some (k, _) -> Hashtbl.remove t k
+          | None -> ()
+        end;
+        Hashtbl.replace t key { created = now; unreachable = 1 }
+end

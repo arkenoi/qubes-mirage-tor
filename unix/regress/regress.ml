@@ -2048,6 +2048,198 @@ let gso_fin_overlap () =
     "FIN past the window taken: %b; at the end %d acknowledged (want %d), intact %b (%d bytes)" finned a2 (size + 1) intact
     (Buffer.length buf)
 
+(* ---------- proof of work for onion services (2026-12-17) ---------- *)
+
+let pow_params ?(suggested = 0) () = { T.Hs_pow.seed = String.make 32 's'; suggested_effort = suggested; expiration = 0. }
+
+let fake_ip n =
+  { T.Hs.lspecs = ""; ip = Ipaddr.V4.localhost; port = 1; rsa_id = String.make 20 'r'; ed_id = None; onion_key = "";
+    auth_key = String.make 32 (Char.chr (65 + n)); enc_key = "" }
+
+(* The effort for a request: C's (the suggested effort, raised by the
+   introduction point's circuit failures for 120 s, per client), capped;
+   torcat's forced one, capped too; an introduction point unusable at 5 *)
+let pow_effort () =
+  let t = Compat.mk_client () in
+  let e ?(owner = "a") s ip = T.Client.pow_effort t ~owner ~pubkey:"P" (pow_params ~suggested:s ()) ip in
+  let key ?(owner = "a") ip = T.Client.intro_key ~owner ~pubkey:"P" ip in
+  let note ip = T.Hs_pow.Intro_state.note_unreachable t.hs_intro ~now:(Mock.now ()) (key ip) in
+  let ip0 = fake_ip 0 and ip1 = fake_ip 1 in
+  let fresh = (e 0 ip0, e 64 ip0, e 5000 ip0) in
+  note ip0; note ip0; note ip0;
+  let raised = (e 0 ip0, e 0 ip1, e ~owner:"b" 0 ip0, e 600 ip0) in
+  note ip0;
+  let usable4 = T.Hs_pow.Intro_state.usable t.hs_intro ~now:(Mock.now ()) (key ip0) in
+  note ip0;
+  let usable5 = T.Hs_pow.Intro_state.usable t.hs_intro ~now:(Mock.now ()) (key ip0) in
+  run_wait 121.;
+  let later = (e 0 ip0, T.Hs_pow.Intro_state.usable t.hs_intro ~now:(Mock.now ()) (key ip0)) in
+  t.pow_test_effort <- Some 77;
+  let forced = (e 0 ip0, e 5000 ip1) in
+  t.pow_test_effort <- Some 50000;
+  let forced_cap = e 0 ip0 in
+  check "pow_effort"
+    (fresh = (0, 64, 800) && raised = (32, 0, 0, 800) && usable4 && (not usable5) && later = (0, true) && forced = (77, 77)
+    && forced_cap = 800)
+    "suggested 0/64/5000 -> %d/%d/%d; after 3 failures of one point 0 -> %d (other point %d, other client %d, 600 -> %d); usable after 4: %b, after 5: %b; 121 s later %d, usable %b; forced 77 -> %d/%d, 50000 -> %d"
+    (let a, _, _ = fresh in a) (let _, b, _ = fresh in b) (let _, _, c = fresh in c)
+    (let a, _, _, _ = raised in a) (let _, b, _, _ = raised in b) (let _, _, c, _ = raised in c) (let _, _, _, d = raised in d)
+    usable4 usable5 (fst later) (snd later) (fst forced) (snd forced) forced_cap
+
+(* A join's solving time is bounded: past it, no proof (the request goes
+   without), and nothing left for the next *)
+let pow_budget () =
+  let t = Compat.mk_client () in
+  let job = T.Client.new_job "a" in
+  job.waiters <- 1;
+  job.pow_left <- 2.;
+  let t0 = Unix.gettimeofday () in
+  let r = Lwt_main.run (T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1_000_000) in
+  let dt = Unix.gettimeofday () -. t0 in
+  let t1 = Unix.gettimeofday () in
+  let r2 = Lwt_main.run (T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1) in
+  let dt2 = Unix.gettimeofday () -. t1 in
+  check "pow_budget"
+    (r = None && dt >= 1.9 && dt < 3. && job.pow_left = 0. && r2 = None && dt2 < 0.1 && not (Lwt_mutex.is_locked t.pow_lock))
+    "effort 10^6 with 2 s left: %s after %.2f s, %.1f s left; then effort 1: %s in %.3f s; solver free: %b"
+    (if r = None then "no proof" else "a proof") dt job.pow_left (if r2 = None then "no proof" else "a proof") dt2
+    (not (Lwt_mutex.is_locked t.pow_lock))
+
+(* A client that goes away stops its wait; the last one stops the solve *)
+let pow_abandoned () =
+  let t = Compat.mk_client () in
+  let job = T.Client.new_job "a" in
+  let result, _ = Lwt.wait () in
+  let gone1, go1 = Lwt.wait () and gone2, go2 = Lwt.wait () in
+  let w1 = outcome (T.Client.wait_join job result ~gone:gone1 ()) and w2 = outcome (T.Client.wait_join job result ~gone:gone2 ()) in
+  let solving = outcome (T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1_000_000) in
+  run_wait 0.3;
+  Lwt.wakeup go1 ();
+  run_wait 0.3;
+  let after_one = (state w1, state solving, job.waiters) in
+  Lwt.wakeup go2 ();
+  run_wait 0.3;
+  let after_two = (state w2, state solving, job.waiters, Lwt_mutex.is_locked t.pow_lock) in
+  let a1, s1, n1 = after_one and a2, s2, n2, locked = after_two in
+  check "pow_abandoned"
+    (contains a1 "went away" && s1 = "STILL PENDING" && n1 = 1 && contains a2 "went away" && s2 = "Tor.Client.Abandoned" && n2 = 0 && not locked)
+    "one of two clients gone: %s, solve %s, %d waiting; both: %s, solve %s, %d waiting, solver held: %b" a1 s1 n1 a2 s2 n2 locked
+
+(* Waiting for the solver's turn counts toward the budget, and ends when the
+   clients go; a wait given up leaves nothing queued *)
+let pow_wait () =
+  let t = Compat.mk_client () in
+  let hold = Lwt_main.run (T.Client.pow_turn t "x") in
+  let job = T.Client.new_job "a" in
+  job.waiters <- 1;
+  job.pow_left <- 1.;
+  let t0 = Unix.gettimeofday () in
+  let r = Lwt_main.run (T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:10) in
+  let dt = Unix.gettimeofday () -. t0 in
+  let queued = Hashtbl.mem t.pow_queue "a" in
+  let job2 = T.Client.new_job "b" in
+  let result, _ = Lwt.wait () and gone, go = Lwt.wait () in
+  let w = outcome (T.Client.wait_join job2 result ~gone ()) in
+  let p = outcome (T.Client.solve_proof t ~job:job2 ~blinded:(String.make 32 'b') (pow_params ()) ~effort:10) in
+  run_wait 0.2;
+  Lwt.wakeup go ();
+  run_wait 0.2;
+  let ab = state p and wa = state w in
+  hold ();
+  let free = (not (Lwt_mutex.is_locked t.pow_lock)) && Hashtbl.length t.pow_queue = 0 in
+  check "pow_wait"
+    (r = None && dt >= 0.9 && dt < 1.5 && job.pow_left = 0. && (not queued) && contains ab "Abandoned" && contains wa "went away" && free)
+    "solver busy, 1 s left: %s after %.2f s, still queued: %b; client gone while waiting: %s / %s; solver free afterwards: %b"
+    (if r = None then "no proof" else "a proof") dt queued ab wa free
+
+(* A SOCKS client that goes away while its onion connection waits (as for a
+   proof of work) stops its wait: an end of file (FIN) or a reset. The last
+   client to go abandons the join (its solve stops). *)
+let socks_gone () =
+  let flow, _r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  let host = "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion" in
+  let pubkey = Result.get_ok (T.Hs.parse_address host) in
+  (* this client's join for the service, under way and never done *)
+  let job = T.Client.new_job "x" in
+  let result, _ = Lwt.wait () in
+  let iso = Socks.isolation (Option.get (Socks.listener Socks.port)) ~client:(Term.client_id t.ctx Raw.cli_ip) ~auth:"" ~host ~dport:80 in
+  Hashtbl.replace tor.hs_inflight (iso ^ "\000onion\000" ^ pubkey) (result, job);
+  let req = "\005\001\000\003" ^ String.make 1 (Char.chr (String.length host)) ^ host ^ "\000\080" in
+  let open_one p =
+    if not (Raw.handshake t ~sport:p) then failwith "handshake";
+    Raw.settle 0.1;
+    Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t p)) ~flags:(Raw.ack lor Raw.psh) hello;
+    Raw.settle 0.2;
+    Raw.seg t ~sport:p ~seq:(Int32.add Raw.c0 4l) ~ack:(Int32.add (Raw.isn t p) 3l) ~flags:(Raw.ack lor Raw.psh) req;
+    Raw.settle 0.3
+  in
+  let after = Int32.add (Int32.add Raw.c0 4l) (Int32.of_int (String.length req)) in
+  let replied p = Raw.any t p (fun o -> String.length o.data >= 2 && String.sub o.data 0 2 = "\005\001") in
+  let closed p = Raw.any t p (fun o -> o.flags land (Raw.fin lor Raw.rst) <> 0) in
+  let a = 36000 and b = 36001 in
+  open_one a;
+  open_one b;
+  let both = job.waiters in
+  run_wait 5.;
+  let still = (job.waiters, replied a || replied b) in
+  (* b closes its side (FIN) *)
+  Raw.seg t ~sport:b ~seq:after ~ack:(Int32.add (Raw.isn t b) 3l) ~flags:(Raw.ack lor Raw.fin) "";
+  run_wait 2.;
+  let after_fin = (job.waiters, replied b || closed b, Lwt.is_sleeping job.abandoned) in
+  (* a resets *)
+  Raw.seg t ~sport:a ~seq:after ~ack:0l ~flags:Raw.rst "";
+  run_wait 2.;
+  let w1, r1, s1 = after_fin in
+  check "socks_gone"
+    (both = 2 && still = (2, false) && w1 = 1 && r1 && s1 && job.waiters = 0 && not (Lwt.is_sleeping job.abandoned) && t.ctx.n_flows = 0)
+    "two SOCKS clients wait for the same onion join: %d waiting, after 5 s %d (replied: %b); one sends FIN: %d waiting, it is answered/closed %b, join still wanted %b; the other resets: %d waiting, join abandoned %b, %d flows"
+    both (fst still) (snd still) w1 r1 s1 job.waiters (not (Lwt.is_sleeping job.abandoned)) t.ctx.n_flows
+
+(* Turns: one solve at a time, each client's further requests behind its own *)
+let pow_turns () =
+  let t = Compat.mk_client () in
+  let order = ref [] in
+  let take name owner =
+    let* release = T.Client.pow_turn t owner in
+    order := name :: !order;
+    let* () = Lwt_unix.sleep 0.02 in
+    release ();
+    Lwt.return_unit
+  in
+  (* asked for in this order (a list's elements are evaluated right to left) *)
+  let ps = List.map (fun (n, o) -> take n o) [ ("a1", "a"); ("a2", "a"); ("a3", "a"); ("b1", "b"); ("c1", "c"); ("b2", "b") ] in
+  Lwt_main.run (Lwt.join ps);
+  let got = String.concat " " (List.rev !order) in
+  check "pow_turns" (got = "a1 b1 c1 a2 b2 a3" && Hashtbl.length t.pow_queue = 0) "turns: %s; queues left: %d" got (Hashtbl.length t.pow_queue)
+
+(* While it solves a join holds no build slot, and the time is not counted
+   toward its build deadline *)
+let pow_off_slot () =
+  let t = Compat.mk_client () in
+  Lwt_main.run (T.Client.acquire_slot ~owner:"a" t);
+  let st = { T.Client.holding = true; solving = false; excluded = 0. } in
+  let during = ref (-1) in
+  let start = Mock.now () in
+  let dl = T.Client.join_deadline t ~start st in
+  let dl_state = outcome dl in
+  let r = Lwt_main.run (T.Client.off_slot t ~owner:"a" st (fun () -> during := t.building; let* () = wait 100. in Lwt.return 7)) in
+  let back = (t.building, st.holding, st.excluded) in
+  let fired_at = ref 0. in
+  Lwt.on_failure dl (fun _ -> fired_at := Mock.now () -. start);
+  run_wait 175.;
+  let early = state dl_state in
+  run_wait 115.;
+  let late = state dl_state in
+  let r2 = Lwt_main.run (outcome (T.Client.off_slot t ~owner:"a" st (fun () -> Lwt.fail T.Client.Abandoned))) in
+  let b, h, x = back in
+  check "pow_off_slot"
+    (r = 7 && !during = 0 && b = 1 && h && x >= 99. && x < 102. && early = "STILL PENDING" && contains late "Timeout"
+    && !fired_at >= 279. && !fired_at < 292. && contains r2 "Abandoned" && t.building = 0 && not st.holding)
+    "slots during the solve: %d, after: %d (holding %b), %.1f s excluded; deadline at 175 s: %s, fired at %.0f s; an abandoned solve leaves %d slots"
+    !during b h x early !fired_at t.building
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -2083,7 +2275,11 @@ let tests =
     (* sequence numbers across 2^31 and 2^32, and the second review's large-segment cases (2026-12-17) *)
     ("wrap_client", 1., wrap_client); ("wrap_uplink", 1., wrap_uplink); ("wrap_honest", 1., wrap_honest);
     ("gso_zero_window", 1., gso_zero_window); ("gso_vanish_ooo", 1., gso_vanish_ooo);
-    ("gso_many_unread", 1., gso_many_unread); ("gso_fin_overlap", 1., gso_fin_overlap) ]
+    ("gso_many_unread", 1., gso_many_unread); ("gso_fin_overlap", 1., gso_fin_overlap);
+    (* proof of work for onion services (2026-12-17) *)
+    ("pow_effort", 100., pow_effort); ("pow_budget", 1., pow_budget); ("pow_abandoned", 1., pow_abandoned);
+    ("pow_turns", 1., pow_turns); ("pow_wait", 1., pow_wait); ("pow_off_slot", 100., pow_off_slot);
+    ("socks_gone", 1., socks_gone) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
