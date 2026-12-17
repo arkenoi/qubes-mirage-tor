@@ -479,7 +479,7 @@ figure is read at boot, the arena, and the rest follows from it:
 | sent and not acknowledged, per connection | 128 KB on a client connection; the receive window on the uplink | 128 KB / 2.75 MB | 128 KB / 1.75 MB | writes wait (the data stays in Tor's queue, where the queued-data budget counts it) |
 | client connections | arena / 176 KB, 64 to 512 | 512 | 325 | refused (a reset) |
 | half-open client connections (SYN-ACK sent) | arena / 344 KB, 32 to 256; a client at most half | 256 | 166 | the SYN is dropped; the client retries |
-| names in the DNS map | arena / 32 / 768 B, 1,024 to 8,192 | 3,754 | 2,389 | the least recently used name older than its TTL goes; else SERVFAIL |
+| names in the DNS map | arena / 32 / 768 B, 1,024 to 8,192 (8,192 before: a client at the full rate, 20 new names a second for the 60 s TTL plus a burst of 300, holds about 1,500, so three such clients now fill it where six did) | 3,754 | 2,389 | the least recently used name older than its TTL goes; else SERVFAIL |
 | listeners (one per destination port dialled) | 256 | | | all removed and registered again as SYNs come (connections keep theirs) |
 | receive window offered to relays (uplink) | arena / 32, 256 KB to 4 MB | 2.75 MB | 1.75 MB | (a window) |
 | out-of-order data on the uplink | the window and a quarter, at least 2 MB | 3.4 MB | 2.2 MB | the segment is dropped and sent again |
@@ -569,8 +569,9 @@ fast download beside them, then 30 readers at 1 B/s with another:
 | 64 MB | this branch | **50%** | **28.0 MB** | 22.5 MB | 4.8 MB (budget 4.7 MB) | survived; at the budget the stalled readers' streams were dropped, as meant |
 | 40 MB | this branch (32 MB arena) | 29% | 22.7 MB | 19.3 MB | 2.6 MB (budget 2.7 MB) | survived, every download intact; 40 stalled readers' streams dropped at the budget; the pacing went to 25 past 55% |
 | 30 MB | this branch (22 MB arena) | 20% | 17.6 MB | 15.6 MB | 1.0 MB (1 MB while high) | survived, every download and onion fetch intact; high from the six downloads on (the pacing at 15); critical (90%) never reached |
-| 34 MB | this branch (26 MB arena) | 25% | 20.0 MB | 16.3 MB | 2.1 MB (budget 2 MB, 1 MB while high) | survived, every download and onion fetch intact; past 75% twice (one line each, queued data halved, idle circuits closed), normal again in between; still high at 69% after the load: that VM sits at about 67% with no load, above the 65% at which the level ends (before the kept-pools credit, which ends a level held up by OCaml's kept pools; not rerun) |
+| 34 MB | this branch (26 MB arena) | 25% | 20.0 MB | 16.3 MB | 2.1 MB (budget 2 MB, 1 MB while high) | survived, every download and onion fetch intact; past 75% twice (one line each, queued data halved, idle circuits closed), normal again in between; still high at 69% after the load: that VM sits at about 67% with no load, above the 65% at which the level ends (before the kept-pools credit; rerun below) |
 | 96 MB | this branch with the second round's budget (kept-pools credit; the test image has no client side) | 60% | 35.1 MB | 29.6 MB | 6.9 MB | survived, every download and onion fetch intact; level stayed normal, no credit taken |
+| 34 MB | the same | 24% | 19.7 MB | 16.2 MB | 2.2 MB | survived, every download intact, 23 of 24 onion fetches (one onion service's setup failed); 52 stalled readers' streams dropped at the budget; past 75% twice, and each time, after 30 s without growth, about 2.2 and 2.6 MB of OCaml's kept pools were counted as free and the level was normal again (at 62% and 72% in use); normal at 69% after the load, `space_overhead` 25 |
 
 Downloads that broke without a cause found (this branch's test image, at
 96 MB, not out of memory): in the first load run above, P5's fast download
@@ -580,17 +581,21 @@ stopped at 1.8 MB for 900 s, nothing logged. Rerun as P2 and P5 alone, with
 branch side by side: `96c8196` ran out of memory in two of three (in P5,
 which ended one of its downloads), this branch had one P2 download stop
 at 3.2 MB (no data for 60 s; nothing logged, the uplink quiet, other
-streams fine afterwards) and, in the same round, P5's fast download end
-at 4.1 MB, after which the VM logged nothing until it was stopped 45 s
-later (the test image lacks the main-loop timer fix, so timers can starve
-under load). Five more rounds of P2 alone, with the consensus refresh
-(which lands in P2, and on this branch is a 304 where `96c8196`
-downloads the whole consensus) and without it: 60 downloads, none
-broken. Nothing on the stream path differs between the two trees (the
-branch changed the channel's write deadline into one watchdog, and a
-directory reply's idle limit). One stall in the 84 P2 downloads of these
-runs on this branch (the table's last row: all intact), none in the 18 on `96c8196`: too few to tell the trees apart, or
-either from the live network's own stalls. Unexplained.
+streams fine afterwards) and, in the same round, P5's fast download end at
+4.1 MB with an unclean end of TLS (the stream ended; nothing logged). Both
+P2 stalls began within seconds of the consensus refresh, which lands in
+P2 and on this branch is answered 304 where `96c8196` downloads the whole
+consensus: the first at about 14:22:20 (refresh 14:22:17 to 22), the
+second at about 15:09:45 (refresh 15:09:35 to 41, its directory circuit
+closed at 41). Five more rounds of P2 alone, with that refresh and
+without it: 60 downloads, none broken; in the mock, six streams of 2 MB
+while 30 refreshes in a row were answered 304 all came whole (`regress
+refresh_304_streams`). Nothing on the stream path differs between the two
+trees (the branch changed the channel's write deadline into one watchdog,
+and a directory reply's idle limit). One stall in the 84 P2 downloads of
+these runs on this branch (the table's last row: all intact), none in the
+18 on `96c8196`: too few to tell. Unexplained; the timing points at the
+304 refresh, which a VM takes every 5 to 10 minutes.
 
 The consensus refresh protocol of `scripts/memrefresh.sh` at 96 MB (an
 8 MB download, a refresh forced 25 s after bootstrap, a second download):
@@ -739,7 +744,11 @@ peaked at 32 MB in use at 96 MB.
   uplink's upload ramp, which `regress bulk` does not measure;
 - the client side's gates (frames in flight, each client's share), the
   stack budget, the half-open limit and the listener table are measured
-  only in the unix harness: the virtio test image has no client side.
+  only in the unix harness: the virtio test image has no client side. A
+  client's share of the frame gate shrinks with the clients attached
+  (312 KB with 8); a well client's frames did not pile up at that share
+  (`regress gate_batch`), but that client's reader takes data at once: an
+  upload faster than Tor takes it parks frames, at that share unmeasured.
 
 **Recommendation: 96 MB**, what `lq-mirage-tor.sh` and liteqube use; it
 leaves about two thirds of the arena free under the load above. 64 MB
