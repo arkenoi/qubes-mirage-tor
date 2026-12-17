@@ -450,8 +450,8 @@ no memory figures):
   OCaml 5.3 keeps the pools it frees for itself (only `Gc.compact` returns
   them, and it must not be called), so the high-water mark is held for
   good. Under a load of downloads, onion fetches and slow readers the 96 MB
-  VM died in three runs of three (two of investigation C's and one here:
-  86.5 of 87.9 MB in use, heap 66.7 MB).
+  VM died in three runs of three (in the last, with 86.5 of 87.9 MB in
+  use and a heap of 66.7 MB).
 - The memory policy made it worse. Below 25% free, a client SYN ran
   `Gc.full_major` and `Memory.trim`. In OCaml 5.3 a forced full major counts
   its work ahead of the allocation, and no automatic major slice runs for
@@ -471,15 +471,17 @@ figure is read at boot, the arena, and the rest follows from it:
 
 | what | how much | 96 MB VM (88 MB arena) | 64 MB VM (56 MB arena) | past it |
 |---|---|---|---|---|
-| GC pacing | `space_overhead` 40 (OCaml's default 120; a `--space-overhead` boot option wins), 25 past 55% of the arena in use, 15 past 70%; `custom_major_ratio` 20 | | | costs CPU only |
+| GC pacing | `space_overhead` 40 (OCaml's default 120; a `--space-overhead` boot option other than 120 is taken instead, by reading mirage's GC options: not tried), 25 past 55% of the arena in use, 15 past 70%; `custom_major_ratio` 20 | | | costs CPU only |
 | data queued in Tor streams for readers that do not take it | arena / 12, 2 to 8 MB | 7.3 MB | 4.7 MB | the streams whose readers waited longest are dropped (C tor's OOM handler) |
 | uplink frames whose thread has not finished | arena / 16, 1 to 8 MB, each frame charged its length + 1 KB | 5.5 MB | 3.5 MB | the frame is dropped, as a NIC drops what it has no buffer for; TCP sends it again |
-| a client's frames whose thread has not finished | arena / 32, 1 to 4 MB | 2.75 MB | 1.75 MB | the same |
+| client frames whose thread has not finished, all clients | arena / 32, 1 to 4 MB; each client at most half | 2.75 MB | 1.75 MB | the same |
 | receive window offered to relays (uplink) | arena / 32, 256 KB to 4 MB | 2.75 MB | 1.75 MB | (a window) |
 | out-of-order data on the uplink | the window and a quarter, at least 2 MB | 3.4 MB | 2.2 MB | the segment is dropped and sent again |
 | IPv4 fragments from the netvm | none | | | dropped (Tor's TCP never needs them) |
 
-Levels: past 75% of the arena in use the level is high: queued stream data
+Levels, by the share of the arena in use (what malloc has handed out,
+OCaml heap and bigarrays together, plus the stack; not the OCaml heap
+alone): past 75% the level is high: queued stream data
 is cut to half its budget, idle circuits are closed, the uplink's frame
 budget is halved, and a consensus refresh waits (the consensus held stays
 usable until valid-until + 24 h). Past 90% it is critical: queued data is
@@ -521,20 +523,22 @@ start (`ready guard=FP ...`, which `lq-mirage-tor.sh pin-guard` reads)
 and ends with `mem=23% heap=12MB peak=20MB frames-dropped=0`.
 
 **Measured** under QEMU (TCG, the solo5 test unikernel with the same
-budget; investigation C's scripts, `NOPROBE=1 qload.sh MB ... --refresh-at=0`:
-one 8 MB download, six in parallel, 24 onion fetches, 30 readers at 2 KB/s
-and a fast download, 30 readers at 1 B/s and a fast download):
+budget, not the Xen image: no netfront, no gates, no uplink window there),
+with a load through its SOCKS port: one 8 MB HTTPS download, six in
+parallel, 24 fetches from two onion services, 30 readers at 2 KB/s with a
+fast download beside them, then 30 readers at 1 B/s with another:
 
 | VM | build | lowest arena free | most in use | OCaml heap high-water | most queued in streams | outcome |
 |---|---|---|---|---|---|---|
-| 96 MB | `96c8196` (o=120, the old policy) | 2% | 86.5 MB | 78.6 MB | 5.2 MB | **died** in the slow readers (`exception Out of memory`), as in C's two runs |
-| 96 MB | `96c8196` with only o=40 (C's runs) | 43–48% | 46.6–50.2 MB | | 6.9 MB | survived |
+| 96 MB | `96c8196` (o=120, the old policy) | 2% | 86.5 MB | 78.6 MB | 5.2 MB | **died** in the slow readers (`exception Out of memory`), as in two earlier runs |
+| 96 MB | `96c8196` with only o=40 (earlier runs) | 43–48% | 46.6–50.2 MB | | 6.9 MB | survived |
 | 96 MB | this branch | **64%** | **31.8 MB** | 26.3 MB | 6.9 MB | survived; no forced collection; level stayed normal |
-| 64 MB | `96c8196` with only o=40 (C's run) | 10% | 50.5 MB | | 6.9 MB | survived, barely |
+| 64 MB | `96c8196` with only o=40 (an earlier run) | 10% | 50.5 MB | | 6.9 MB | survived, barely |
 | 64 MB | this branch | **50%** | **28.0 MB** | 22.5 MB | 4.8 MB (budget 4.7 MB) | survived; at the budget the stalled readers' streams were dropped, as meant |
+| 40 MB | this branch (32 MB arena) | 29% | 22.7 MB | 19.3 MB | 2.6 MB (budget 2.7 MB) | survived, every download intact; 40 stalled readers' streams dropped at the budget; the pacing went to 25 past 55% |
 
-The consensus refresh protocol (`qrefresh.sh 96`: an 8 MB download, a
-forced refresh 25 s after bootstrap, a second download):
+The consensus refresh protocol of `scripts/memrefresh.sh` at 96 MB (an
+8 MB download, a refresh forced 25 s after bootstrap, a second download):
 
 | build | after bootstrap | lowest free | most in use | OCaml heap high-water |
 |---|---|---|---|---|
@@ -572,24 +576,70 @@ that made the connection, as the uplink does):
 
 The window costs memory only as out-of-order data after a loss (bounded
 above): the guard link's reader never waits, every cell is handled as it
-comes. With 1448-byte frames (a netvm that does not aggregate) one loss
-cost nothing measurable either (53.0 and 52.4 Mbit/s, the simulator's own
-limit at that frame rate). On the client side a vif's round trip is
+comes. A connection whose reader did stop would hold up to its window:
+with the regression checks run at 2.75 MB instead of 256 KB, eight
+unread connections held 20 MB of frames (1.5 MB before), and 40
+connections with out-of-order frames 3.4 MB (the stack's budget at this
+window; the check expects the old 2 MB). The same harness, with every
+frame through the gate in ring batches of up to 1 MB: at most 65 KB in
+flight and none refused, at the full and at the halved budget. With 1448-byte frames (a netvm that does not aggregate) one loss
+cost nothing measurable either (53.0 and 52.4 Mbit/s; something other than
+the window limited both, likely the simulator's one timer per frame,
+about 4,600 a second). On the client side a vif's round trip is
 microseconds: 16 KB windows stay. Tor's own windows (500 cells a stream,
 1000 a circuit) are the protocol's and unchanged. The gates and the
 queued-data budget bite only on threads that wait or readers that stall:
 a reader that keeps up holds nothing.
 
-What the pacing costs is CPU: the major GC runs more often.
-Investigation C measured the unix SOCKS path at 0.064 s/MB with o=120
-and 0.078 s/MB with o=40 (+20%; one core still moves about 12.8 MB/s,
-100 Mbit/s of Tor payload). `regress bulk term 16` (a download through
-Term's splice to a client stack, the mock network's Tor stream) took
-0.046 s/MB on `96c8196` and 0.044–0.048 s/MB on this branch with o=120 to
-o=40, within the noise of a loaded machine. Live `torcat` downloads of
+What the pacing costs is CPU: the major GC runs more often. An earlier
+measurement of the unix SOCKS path (torcat, two 8 MB downloads, three runs
+each) gave 0.064 s/MB with o=120 and 0.078 s/MB with o=40 (+20%; one core
+still moves about 12.8 MB/s, 100 Mbit/s of Tor payload). `regress bulk term 16 policy` (a download through
+Term's splice to a client stack, the mock network's Tor stream, with each
+tree's memory policy), six runs each, interleaved, on a lightly loaded
+machine: `96c8196` 26.5 MB/s and 0.037 s/MB (medians), this branch 24.0
+MB/s and 0.041 s/MB, about 10% more CPU per MB; a sweep of o=40 to 120
+on this branch did not separate from the noise. Live `torcat` downloads of
 an 8 MB file, before and after, alone and four at once, ran at the
 circuits' rates either way (0.45–1.63 MB/s alone). QEMU's downloads under
 TCG emulation differ from run to run more than between builds.
+
+**The worst case under the bounds** (96 MB VM, 88 MB arena). What
+follows the arena: queued stream data 7.3 MB (about 7.9 MB with each
+cell's overhead), uplink frames in flight 5.5 MB, client frames in flight
+2.75 MB, uplink out-of-order data 3.4 MB: about 20 MB. The guard link's
+receive buffer holds nothing for long (its reader never waits). What is
+fixed: the directory, 5 MB (and for a refresh that finds a newer
+consensus about 9.5 MB more for a moment: its text, the pieces it came
+in, the second consensus); rings, circuits and onion caches, about 3 MB.
+What only hostile clients reach, still fixed rather than a share of the
+arena: 512 client connections with every window full, about 20 MB;
+half-open connections at the SYN rate (20 a second, about 170 s of SYN-ACK
+retries, 6 KB each), about 20 MB; the name table, 6 to 9 MB; a listener
+entry per destination port ever dialled, never removed, a few MB. All of
+it at once is about 80 MB of data before the GC's slack: it does not fit
+96 MB. What stops it is the levels: new connections are refused past 90%
+and queued data is cut. The heaviest honest load measured (above) peaked at
+32 MB in use.
+
+**Next steps** (not done here):
+- give the client side's fixed limits (512 connections, half-open
+  connections, 8,192 names, the listener table) shares of the arena;
+- fewer copies on the receive path: each byte from the guard is copied
+  about ten times (tls-mirage to a string, the TLS fragment buffer, the
+  record, the plaintext, back to a Cstruct, to a string, the cell buffer);
+  that is the churn the pacing pays for in CPU;
+- a consensus fetch into one buffer instead of pieces joined (3.9 MB less
+  at the switch), and a parser that does not hold the whole text;
+- family lines (none on today's network; June's would hold 25 MB here,
+  58 MB before): each family as one shared array or set, as C tor's
+  `nodefamily` does;
+- an onion-service setup abandoned at its deadline goes on to the next
+  directory or introduction point (kilobytes each);
+- a client frame's declared size is allocated before it is checked (up to
+  64 KB, transient; a netback change in mirage-net-xen);
+- the virtio test image's main loop has mirage-xen's timer problem too
+  (mirage-solo5).
 
 **Recommendation: 96 MB**, what `lq-mirage-tor.sh` and liteqube use; it
 leaves about two thirds of the arena free under the load above. 64 MB
