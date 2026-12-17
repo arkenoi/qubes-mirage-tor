@@ -640,6 +640,10 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   rules.
 - TestingTorNetwork's short time periods are not modelled; INTRODUCE_ACK
   extensions are not parsed (a bare `00 00` is taken as success).
+- A test Xen image with these rules (`tor/` as of `7d2e5fd`, the rest as
+  `637c1de`, release profile): 15,468,624 bytes, sha256
+  `543ddfa6864489f5850430ea10b21668edc49a1a7fbb163d31ac241ebaf7ff22`.
+  **Never booted**; not a release.
 
 Evidence, 2026-12-16 and 17, from this AppVM:
 
