@@ -58,6 +58,9 @@ type relay = {
   mutable serve : hop:int -> string -> string option;
   mutable dir_requests : (int * string) list; (* (hop, path), newest first *)
   mutable trickle : float option; (* seconds between bytes of a directory reply *)
+  mutable not_modified : bool; (* a directory request with If-Modified-Since gets 304, as C tor's caches answer one for the consensus they hold *)
+  mutable dir_bytes : int; (* bytes of directory replies sent *)
+  mutable dir_heads : string list; (* directory requests as sent (head), newest first *)
   mutable error_status : string; (* the status line when [serve] has nothing *)
 }
 
@@ -67,13 +70,18 @@ let reply r id (c : circ) ~hop (m : R.msg) =
   let body, _ = T.Crypto.seal (Array.sub c.layers 0 (hop + 1)) hop (R.encode_plain m) in
   send_cell r { T.Cell.circ = id; cmd = T.Cell.relay; body }
 
-let http_reply r id c ~hop sid path =
+let http_reply ?(req = "") r id c ~hop sid path =
   r.dir_requests <- (hop, path) :: r.dir_requests;
+  r.dir_heads <- req :: r.dir_heads;
+  let ims = T.Netdoc.find_after req ~from:0 "\r\nIf-Modified-Since: " <> None in
   let resp =
+    if ims && r.not_modified then "HTTP/1.0 304 Not modified\r\n\r\n"
+    else
     match r.serve ~hop path with
     | Some body -> "HTTP/1.0 200 OK\r\n\r\n" ^ body
     | None -> r.error_status ^ "\r\n\r\n"
   in
+  r.dir_bytes <- r.dir_bytes + String.length resp;
   let send_data s =
     let rec go o =
       if o < String.length s then begin
@@ -174,7 +182,7 @@ let on_cell r (c : T.Cell.t) =
                       if T.Netdoc.find_after req ~from:0 "\r\n\r\n" <> None then begin
                         Hashtbl.remove ci.dirs m.stream;
                         let path = match String.split_on_char ' ' req with _ :: p :: _ -> p | _ -> "" in
-                        http_reply r c.circ ci ~hop m.stream path
+                        http_reply ~req r c.circ ci ~hop m.stream path
                       end
                 end
                 else if m.rcmd = R.sendme && m.stream <> 0 then send_fill r c.circ ci ~hop m.stream 50
@@ -199,7 +207,7 @@ let mk_link ?(stall = ref false) () =
     { circs = Hashtbl.create 7; to_client = (fun s -> r2c_push (Some s)); creates = 0; destroys = 0; begins = 0; begin_data = [];
       ends_from_client = 0; data_from_client = 0; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
       begins_per_circ = Hashtbl.create 7; fill = 0; sent_cells = Hashtbl.create 7; fill_end = false; last_begin = None; serve = (fun ~hop:_ _ -> None); dir_requests = [];
-      trickle = None; error_status = "HTTP/1.0 404 Not found" }
+      trickle = None; error_status = "HTTP/1.0 404 Not found"; not_modified = false; dir_bytes = 0; dir_heads = [] }
   in
   let buf = ref "" in
   let rec loop () =

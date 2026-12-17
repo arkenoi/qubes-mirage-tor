@@ -2050,6 +2050,465 @@ let gso_fin_overlap () =
 
 (* ---------- driver ---------- *)
 
+(* ---------- memory: what grows, and its bounds (2026-12-17) ----------
+
+   The crash of 2026-12-17 (a 96 MB VM, Tor Browser and Signal behind it,
+   "allocation failure during minor GC" after 20 minutes, and after 4 the
+   next boot). Each check fails on 96c8196, where these grew without a
+   bound in bytes (Memshim says what the checks need from the memory
+   budget). *)
+
+(* Timers started per cell. On Xen and solo5 a cancelled timer stays
+   queued until it would have fired (about 112 bytes): 96c8196 started a
+   60 s timer for every cell written to a channel and a 30 s timer for
+   every read of a directory reply, so an upload at 1 MB/s kept about
+   13 MB of them. *)
+let mem_timers () =
+  let started = ref 0 in
+  let net = { Mock.net with T.Io.sleep = (fun s -> incr started; Mock.net.T.Io.sleep s) } in
+  let flow, r = Mock.mk_link () in
+  let chan = Memshim.chan ~net flow in
+  Lwt.async (fun () -> T.Channel.reader chan (ref ("", 0)));
+  let c0 = !started in
+  Lwt_main.run
+    (Lwt_list.iter_s (fun _ -> T.Channel.send chan { T.Cell.circ = 0l; cmd = T.Cell.padding; body = "" }) (List.init 2000 Fun.id));
+  let cells = !started - c0 in
+  let size = 1 lsl 20 in
+  r.serve <- (fun ~hop:_ _ -> Some (String.make size 'x'));
+  let c = Lwt_main.run (T.Circuit.create_fast net chan) in
+  let c1 = !started in
+  let got = Lwt_main.run (outcome (T.Client.http_get ~max:(2 * size) c "/x")) in
+  let reads = !started - c1 in
+  check "mem_timers" (cells <= 10 && reads <= 20 && got = "ok")
+    "timers started for 2,000 cells written: %d; for a 1 MB directory reply (%d cells read): %d (%s)" cells
+    (size / T.Cell.Relay.max_data) reads got
+
+(* Frames in flight while output is stalled. uplink.ml and clients.ml give
+   each frame a thread of its own; a thread that waits in the stack holds
+   its frame, and when nothing can be sent (a client that never refills
+   its receive ring; an uplink whose transmit ring is full) every frame
+   that wants an ACK waits. [client]: 1460-byte segments through
+   Term.tcp_input, a 16 KB window; else 64 KB (GSO) segments straight into
+   the stack, with the uplink's window. *)
+let gate_flood ~client ~limit ~frames =
+  let stall = ref false in
+  let t = Raw.create ~stall ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let window = if client then Term.rx_window else Memshim.uplink_window (88 lsl 20) in
+  Term.TT.set_rx_window t.tcp window;
+  let sport = 47000 in
+  (* the application writes and never reads (a download to the client; Tor
+     cells to a relay): once output stalls, its writes wait in the stack,
+     and so does every segment's ACK processing behind them *)
+  let writer flow =
+    let rec w () = let* _ = Term.TT.write flow (Cstruct.of_string (String.make 514 'c')) in let* () = Lwt_unix.sleep 0.005 in w () in
+    w ()
+  in
+  if not (Raw.handshake ~on_flow:writer t ~sport) then failwith "handshake";
+  Raw.settle 0.1;
+  stall := true;
+  Raw.settle 0.05;
+  let size = if client then 1460 else 65495 in
+  let g = Memshim.gate limit in
+  Gc.full_major ();
+  let w0 = (Gc.stat ()).live_words in
+  let pending = ref 0 and held = ref 0 and peak = ref 0 and peak_n = ref 0 and dropped = ref 0 in
+  let isn = Int32.succ (Raw.isn t sport) in
+  for i = 0 to frames - 1 do
+    (* new data, then the first segment again (a retransmission): each
+       wants an ACK that cannot leave *)
+    let off = if i land 1 = 0 then i / 2 * size else 0 in
+    let data = String.make size 'f' in
+    let frame = Cstruct.create (34 + 20 + size) in
+    let seg = Cstruct.shift frame 34 in
+    Cstruct.BE.set_uint16 seg 0 sport;
+    Cstruct.BE.set_uint16 seg 2 t.dport;
+    Cstruct.BE.set_uint32 seg 4 (Int32.add (Int32.succ Raw.c0) (Int32.of_int off));
+    Cstruct.BE.set_uint32 seg 8 isn;
+    Cstruct.set_uint8 seg 12 (5 lsl 4);
+    Cstruct.set_uint8 seg 13 (Raw.ack lor Raw.psh);
+    Cstruct.BE.set_uint16 seg 14 65535;
+    Cstruct.blit_from_string data 0 seg 20 size;
+    let n = Cstruct.length frame in
+    let input () =
+      if client then
+        Term.tcp_input ~admit:(fun () -> true) t.tcp t.listening ~on_flow:writer ~src:Raw.cli_ip ~dst:t.dst seg
+      else Term.TT.input t.tcp ~src:Raw.cli_ip ~dst:t.dst seg
+    in
+    let ran =
+      Memshim.dispatch g n (fun () ->
+          incr pending;
+          held := !held + n;
+          if !held > !peak then (peak := !held; peak_n := !pending);
+          Lwt.finalize input (fun () -> decr pending; held := !held - n; Lwt.return_unit))
+    in
+    if not ran then incr dropped;
+    if i mod 64 = 63 then Raw.settle 0.002
+  done;
+  Raw.settle 0.3;
+  (* what the waiting threads really keep (their frames, if they still
+     reference them, and themselves) *)
+  let kept = live_mb w0 in
+  (!peak, !peak_n, !pending, !dropped, kept)
+
+let mem_gate name ~client ~frames () =
+  let limit = if client then Memshim.client_inflight_budget (88 lsl 20) else Memshim.inflight_budget (88 lsl 20) in
+  let peak, peak_n, pending, dropped, kept = gate_flood ~client ~limit ~frames in
+  (* what the gate charges: the frame and 1 KB for its thread *)
+  check name (peak + (peak_n * 1024) <= limit && kept <= float_of_int limit /. 1048576.)
+    "%d frames of %s while nothing can be sent: at most %d threads waiting at once, charged %d KB (budget %d KB: the frame and 1 KB a thread); %d still waiting, keeping %.1f MB; %d dropped at the gate"
+    frames (if client then "1514 bytes from a client" else "64 KB from the netvm") peak_n ((peak + (peak_n * 1024)) / 1024) (limit / 1024) pending
+    kept dropped
+
+(* IPv4 fragments from the netvm: mirage-tcpip's reassembly cache charges
+   a fragment its payload only, so 1-byte fragments, each holding its frame
+   and the cache's bookkeeping, are cheap to send and dear to keep. Frames
+   as the uplink takes them: Frames.check, then the IPv4 layer's
+   reassembly (Static_ipv4.input, with its default 256 KB cache) *)
+let mem_fragments () =
+  let n = 40_000 in
+  let cache = ref (Fragments.Cache.empty (256 * 1024)) in
+  let passed = ref 0 in
+  Gc.full_major ();
+  let w0 = (Gc.stat ()).live_words in
+  for i = 0 to n - 1 do
+    let frame = Cstruct.create 60 in
+    Cstruct.BE.set_uint16 frame 12 0x0800;
+    let ip = Cstruct.shift frame 14 in
+    Cstruct.set_uint8 ip 0 0x45;
+    Cstruct.BE.set_uint16 ip 2 21;
+    Cstruct.BE.set_uint16 ip 4 (i land 0xffff);
+    Cstruct.BE.set_uint16 ip 6 0x2000 (* more fragments, offset 0 *);
+    Cstruct.set_uint8 ip 8 64;
+    Cstruct.set_uint8 ip 9 (if i < 0x10000 then 6 else 17);
+    Cstruct.blit_from_string (Ipaddr.V4.to_octets (Ipaddr.V4.of_string_exn "203.0.113.7")) 0 ip 12 4;
+    Cstruct.blit_from_string (Ipaddr.V4.to_octets (Ipaddr.V4.of_string_exn "10.137.0.20")) 0 ip 16 4;
+    Cstruct.BE.set_uint16 ip 10 (Tcpip_checksum.ones_complement (Cstruct.sub ip 0 20));
+    match Frames.check frame with
+    | Frames.Drop _ -> ()
+    | Frames.Pass f -> (
+        incr passed;
+        match Ipv4_packet.Unmarshal.of_cstruct (Cstruct.shift f 14) with
+        | Ok (hdr, payload) -> cache := fst (Fragments.process !cache (Int64.of_int i) hdr payload)
+        | Error _ -> ())
+  done;
+  let mb = live_mb w0 in
+  ignore (Sys.opaque_identity !cache) (* the IPv4 layer keeps its cache *);
+  check "mem_fragments" (mb < 1.) "%d one-byte IPv4 fragments from the netvm: %d passed to reassembly, which then held %.1f MB" n !passed mb
+
+(* The receive window offered on connections we make (the uplink's to
+   relays): 96c8196 set one only for connections accepted, so every
+   relay saw 65535 << 2 = 256 KB, 21 Mbit/s at 100 ms *)
+let mem_window () =
+  let want = Memshim.uplink_window (88 lsl 20) in
+  let t = Raw.create () in
+  Term.TT.set_rx_window t.tcp want;
+  let port = 9001 in
+  let conn = Term.TT.create_connection t.tcp (Raw.cli_ip, port) in
+  Raw.settle 0.05;
+  let syn = List.find_opt (fun (o : Raw.out) -> o.flags land Raw.syn <> 0) (Raw.outs t port) in
+  let scale_of opts =
+    let rec go i = if i + 2 >= String.length opts then 0 else match Char.code opts.[i] with
+      | 0 -> 0 | 1 -> go (i + 1)
+      | 3 -> Char.code opts.[i + 2]
+      | _ -> go (i + Char.code opts.[i + 1]) in
+    go 0
+  in
+  match syn with
+  | None -> check "mem_window" false "no SYN"
+  | Some s ->
+      let shift = scale_of s.opts in
+      (* the relay's SYN-ACK, scaling too (7, as Linux), then what we ACK *)
+      t.dport <- s.sport;
+      Raw.seg t ~sport:port ~seq:Raw.c0 ~ack:(Int32.succ s.seq) ~flags:(Raw.syn lor Raw.ack) ~opts:"\002\004\005\180\001\003\003\007" "";
+      Raw.settle 0.1;
+      let ok = match Lwt.state conn with Lwt.Return (Ok _) -> true | _ -> false in
+      let offered = match Raw.last t port with Some o when o.flags land Raw.syn = 0 -> o.win lsl shift | _ -> 0 in
+      check "mem_window" (ok && offered >= want - (1 lsl shift))
+        "a connection we make offers window scale %d and a window of %d KB (wanted %d KB; connected: %b)" shift (offered / 1024)
+        (want / 1024) ok
+
+(* A consensus refresh that finds nothing newer: C tor asks with
+   If-Modified-Since, and a cache that holds nothing newer answers 304
+   with no body; 96c8196 downloaded the whole consensus (3.6 MB, and a
+   second one parsed beside the first) every 5 to 10 minutes while the
+   network had nothing new *)
+let mem_ims () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.not_modified <- true;
+  r.serve <- (fun ~hop:_ p -> if contains p "consensus" then Some (String.make (3 lsl 20) 'c') else Mock.serve_mds p);
+  let res = Lwt_main.run (T.Client.refresh_result t) in
+  let ims = List.exists (fun h -> contains h "If-Modified-Since: ") r.dir_heads in
+  check "mem_ims" (r.dir_bytes < 4096 && res = `Same)
+    "a refresh while the cache has nothing newer: If-Modified-Since sent %b; %d bytes of replies; %s" ims r.dir_bytes
+    (match res with `Same -> "nothing new" | `Newer -> "newer" | `Failed -> "failed")
+
+(* What the directory documents hold, as parsed: a consensus of 10,000
+   relays with 40 distinct flag sets, and 9,500 microdescriptors with 200
+   distinct exit policies (as the network has them: measured on the
+   December consensus, 456 bytes a relay and 900 a microdescriptor, flag
+   lists and policies most of it) *)
+let mem_netdoc () =
+  let flagsets = Array.init 40 (fun i ->
+      String.concat " " (List.filteri (fun j _ -> (i lsr (j mod 7)) land 1 = 1 || j < 3)
+        [ "Fast"; "Running"; "Valid"; "Guard"; "HSDir"; "Stable"; "V2Dir"; "Exit"; "StaleDesc" ])) in
+  let b64 s = Base64.encode_string ~pad:false s in
+  let n = 10_000 in
+  let buf = Buffer.create (4 lsl 20) in
+  Buffer.add_string buf "network-status-version 3 microdesc\nvalid-after 2026-12-17 10:00:00\nfresh-until 2026-12-17 11:00:00\nvalid-until 2026-12-17 13:00:00\n";
+  for i = 0 to n - 1 do
+    Printf.bprintf buf "r relay%d %s 2026-12-17 09:00:00 %d.%d.%d.%d 9001 0\nm %s\ns %s\nv Tor 0.4.8.21\npr Conflux=1 Cons=1-2 Desc=1-2 DirCache=2 FlowCtrl=1-2 HSDir=2 HSIntro=4-5 HSRend=1-2 Link=1-5 LinkAuth=1,3 Microdesc=1-2 Padding=2 Relay=1-4\nw Bandwidth=%d\n"
+      i (b64 (T.Crypto.sha1 (string_of_int i))) (1 + i mod 200) (i / 200 mod 256) (i mod 256) (1 + i mod 250)
+      (b64 (T.Crypto.sha256 (string_of_int i))) flagsets.(i mod 40) (i * 7)
+  done;
+  Buffer.add_string buf
+    ("directory-footer\ndirectory-signature sha256 " ^ String.make 40 'A' ^ " " ^ String.make 40 'B'
+   ^ "\n-----BEGIN SIGNATURE-----\n" ^ Base64.encode_string (String.make 256 's') ^ "\n-----END SIGNATURE-----\n");
+  let c = T.Netdoc.parse_consensus (Buffer.contents buf) in
+  let per_relay = Obj.reachable_words (Obj.repr c.relays) * 8 / n in
+  let policies = Array.init 200 (fun i -> Printf.sprintf "p accept %s" (String.concat "," (List.init (5 + i mod 30) (fun j -> string_of_int (20 + (j * 97) + i))))) in
+  let md i =
+    Printf.sprintf "onion-key\nntor-onion-key %s\nfamily-ids ed25519:%s\nid ed25519 %s\n%s\n" (b64 (T.Crypto.sha256 ("n" ^ string_of_int i)))
+      (b64 (T.Crypto.sha256 ("f" ^ string_of_int (i / 3)))) (b64 (T.Crypto.sha256 ("e" ^ string_of_int i))) policies.(i mod 200)
+  in
+  let m = 9_500 in
+  let mds = List.concat_map (fun k -> T.Netdoc.parse_microdescs (String.concat "" (List.init 500 (fun j -> md ((k * 500) + j))))) (List.init (m / 500) Fun.id) in
+  let per_md = Obj.reachable_words (Obj.repr mds) * 8 / m in
+  check "mem_netdoc" (per_relay <= 300 && per_md <= 450 && Array.length c.relays = n && List.length mds = m)
+    "parsed: %d relays, %d bytes each; %d microdescriptors, %d bytes each" (Array.length c.relays) per_relay (List.length mds) per_md
+
+(* Data queued in streams for readers that do not take it: a budget that
+   follows the arena (a 64 MB VM's is 56 MB), 8 MB whatever the memory on
+   96c8196 *)
+let mem_queued () =
+  let arena = 56 lsl 20 in
+  Memshim.configure ~arena;
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 500;
+  let ss = Lwt_main.run (Lwt_list.map_s (fun i -> T.Client.connect t ~isolation:(Printf.sprintf "q/%d" i) ~host:"example.com" ~port:(200 + i) ()) (List.init 40 Fun.id)) in
+  Raw.settle 0.5;
+  let held = !T.Circuit.queued_total in
+  ignore ss;
+  check "mem_queued" (held <= Memshim.queued_budget arena)
+    "40 streams of 250 KB nobody reads, in a VM whose arena is %d MB: %d KB queued (budget %d KB)" (arena lsr 20) (held / 1024)
+    (Memshim.queued_budget arena / 1024)
+
+(* The memory policy at run time. 96c8196 ran Gc.full_major (and trimmed)
+   when a client SYN found less than 25% free: on OCaml 5.3 that leaves
+   the GC's pacing ahead of the allocation, and the heap then grew with no
+   automatic collection (under QEMU: 19 to 66 MB in 3 s, then "allocation
+   failure during minor GC"). Here the arena fills and empties as under
+   load, the policy asked as the unikernel asks it: no forced collection,
+   and the pacing tighter than OCaml's default. *)
+let mem_gc () =
+  let arena = 88 lsl 20 and used = ref (20 lsl 20) in
+  let poll = Memshim.policy ~arena ~used:(fun () -> !used) in
+  let f0 = (Gc.quick_stat ()).forced_major_collections in
+  let os = ref [] in
+  for i = 0 to 3999 do
+    (* up to 96% and back down, four times *)
+    let phase = i mod 1000 in
+    let f = if phase < 500 then 0.2 +. (0.76 *. float phase /. 500.) else 0.96 -. (0.76 *. float (phase - 500) /. 500.) in
+    used := int_of_float (f *. float arena);
+    poll ();
+    let o = (Gc.get ()).space_overhead in
+    if not (List.mem o !os) then os := o :: !os
+  done;
+  let forced = (Gc.quick_stat ()).forced_major_collections - f0 in
+  let worst = List.fold_left max 0 !os in
+  check "mem_gc" (forced = 0 && worst <= 40)
+    "the arena filled to 96%% and emptied 4 times: %d forced major collections; space_overhead went through %s"
+    forced (String.concat ", " (List.map string_of_int (List.rev !os)))
+
+(* What the pacing does: the receive path's churn (each 16 KB TLS record
+   copied about ten times, 64 KB frames in bigarrays) beside 13 MB of live
+   data (the directory after bootstrap) *)
+let mem_gc_peak () =
+  let arena = 88 lsl 20 in
+  let poll = Memshim.policy ~arena ~used:(fun () -> (Gc.quick_stat ()).heap_words * 8) in
+  let live = Array.init (13 * 1024) (fun i -> String.make 1000 (Char.chr (i land 255))) in
+  let keep = ref [] in
+  for i = 1 to 20_000 do
+    let frame = Cstruct.create 65536 in
+    Cstruct.set_uint8 frame 0 i;
+    let s = Cstruct.to_string frame in
+    let copies = List.init 8 (fun k -> String.sub s (k * 1024) 16384) in
+    keep := List.hd copies :: (match !keep with _ :: _ :: _ :: _ :: r -> List.filteri (fun j _ -> j < 3) r | r -> r);
+    if i mod 4 = 0 then poll ()
+  done;
+  ignore (Sys.opaque_identity live);
+  let st = Gc.quick_stat () in
+  let top = float_of_int (st.top_heap_words * 8) /. 1048576. in
+  check "mem_gc_peak" (top <= 30.)
+    "13 MB live, 1.3 GB of 64 KB frames and their copies churned: heap peak %.1f MB (space_overhead %d)" top (Gc.get ()).space_overhead
+
+(* ---------- throughput (not a check): regress bulk ... ----------
+
+   regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS]
+     A relay sends to a stack of ours over a link of RATE_MBIT with a round
+     trip of RTT_MS, in aggregated frames of up to 64 KB (what fw-net hands
+     the uplink), as fast as the window we offer lets it (an ideal sender:
+     no congestion window, fast retransmit on three duplicate ACKs, a
+     timeout after 4 round trips). Our side made the connection, as the
+     uplink does, and offers WINDOW_KB (Memshim.uplink_window's share when
+     0); its reader copies what it reads, as uplink.ml does. LOSS: the
+     frame at that share of the run is lost once. Prints MB/s.
+   regress bulk term MB
+     A download of MB through the terminating stack: Tor stream (the mock
+     network, its window and SENDMEs) -> Term's splice -> a client's TCP
+     stack on a link of no delay. Prints MB/s (the CPU's rate). *)
+
+let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
+  let d = rtt /. 2. and bps = rate *. 1e6 /. 8. in
+  let term = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
+  let tcp = Lwt_main.run (Term.connect_stack term) in
+  Term.TT.set_rx_window tcp window;
+  let relay_port = 9001 in
+  let isn = 1000l in
+  let our_isn = ref 0l and our_port = ref 0 and scale = ref 0 in
+  let una = ref 0 and nxt = ref 0 and wnd = ref 0 and dup = ref 0 and last_progress = ref (Unix.gettimeofday ()) in
+  let established = ref false and lost = ref false and rexmits = ref 0 in
+  let wake = Lwt_condition.create () in
+  let frame ~seq ~flags ?(opts = "") data =
+    let hl = 20 + String.length opts in
+    let n = String.length data in
+    let seg = Cstruct.create (hl + n) in
+    Cstruct.BE.set_uint16 seg 0 relay_port;
+    Cstruct.BE.set_uint16 seg 2 !our_port;
+    Cstruct.BE.set_uint32 seg 4 seq;
+    Cstruct.BE.set_uint32 seg 8 (Int32.succ !our_isn);
+    Cstruct.set_uint8 seg 12 ((hl / 4) lsl 4);
+    Cstruct.set_uint8 seg 13 flags;
+    Cstruct.BE.set_uint16 seg 14 65535;
+    Cstruct.blit_from_string opts 0 seg 20 (String.length opts);
+    Cstruct.blit_from_string data 0 seg hl n;
+    seg
+  in
+  let deliver seg = Lwt.async (fun () -> let* () = Lwt_unix.sleep d in Term.TT.input tcp ~src:Raw.cli_ip ~dst:Raw.gw seg) in
+  let scale_of opts =
+    let rec go i = if i + 2 >= String.length opts then 0 else match Char.code opts.[i] with
+      | 0 -> 0 | 1 -> go (i + 1) | 3 -> Char.code opts.[i + 2] | _ -> go (i + max 2 (Char.code opts.[i + 1])) in
+    go 0
+  in
+  (* what our stack sends, at the relay a one-way delay later *)
+  let on_out seg =
+    let flags = Cstruct.get_uint8 seg 13 and hl = (Cstruct.get_uint8 seg 12 lsr 4) * 4 in
+    if flags land Raw.syn <> 0 then begin
+      our_isn := Cstruct.BE.get_uint32 seg 4;
+      our_port := Cstruct.BE.get_uint16 seg 0;
+      scale := scale_of (Cstruct.to_string (Cstruct.sub seg 20 (hl - 20)));
+      (* SYN-ACK: MSS of a 64 KB frame, window scale 7 *)
+      deliver (frame ~seq:isn ~flags:(Raw.syn lor Raw.ack) ~opts:"\002\004\255\215\001\003\003\007" "")
+    end
+    else begin
+      let ack = Int32.to_int (Int32.sub (Cstruct.BE.get_uint32 seg 8) (Int32.succ isn)) in
+      let w = Cstruct.BE.get_uint16 seg 14 lsl !scale in
+      if not !established then (established := true; wnd := w);
+      if ack > !una then (una := ack; dup := 0; last_progress := Unix.gettimeofday ())
+      else if ack = !una && !nxt > !una && Cstruct.length seg = hl then begin
+        incr dup;
+        if !dup = 3 then begin
+          (* fast retransmit: the segment at una *)
+          incr rexmits;
+          let n = min 65495 (!nxt - !una) in
+          deliver (frame ~seq:(Int32.add (Int32.succ isn) (Int32.of_int !una)) ~flags:Raw.ack (String.make n 'r'))
+        end
+      end;
+      wnd := w;
+      if !nxt < !una then nxt := !una;
+      Lwt_condition.broadcast wake ()
+    end
+  in
+  term.lookup <- (fun _ -> Some (fun fill ->
+      let buf = Cstruct.create 2048 in
+      let n = fill buf in
+      let seg = Cstruct.sub buf 20 (n - 20) in
+      Lwt.async (fun () -> let* () = Lwt_unix.sleep d in on_out seg; Lwt.return_unit);
+      Lwt.return_unit));
+  let got = ref 0 and t_start = ref 0. and got_start = ref 0 in
+  let reader flow =
+    let rec go () =
+      let* r = Term.TT.read flow in
+      match r with
+      | Ok (`Data b) -> got := !got + String.length (Cstruct.to_string b); go ()
+      | _ -> Lwt.return_unit
+    in
+    go ()
+  in
+  let total_bytes = int_of_float (bps *. (secs +. 2.)) in
+  let loss_at = match loss with Some f -> int_of_float (f *. float_of_int total_bytes) | None -> max_int in
+  let rec pump () =
+    let now = Unix.gettimeofday () in
+    if !una >= total_bytes then Lwt.return_unit
+    else if now -. !last_progress > Float.max 0.3 (4. *. rtt) && !nxt > !una then begin
+      (* timeout: go back to una *)
+      incr rexmits; nxt := !una; last_progress := now; pump ()
+    end
+    else
+      let avail = !wnd - (!nxt - !una) in
+      if avail < 1460 || !nxt >= total_bytes then
+        let* () = Lwt.pick [ Lwt_condition.wait wake; Lwt_unix.sleep 0.05 ] in pump ()
+      else begin
+        let n = min 65495 (min avail (total_bytes - !nxt)) in
+        let seq = !nxt in
+        nxt := !nxt + n;
+        let* () = Lwt_unix.sleep (float_of_int n /. bps) in
+        if (not !lost) && seq <= loss_at && loss_at < seq + n then lost := true
+        else deliver (frame ~seq:(Int32.add (Int32.succ isn) (Int32.of_int seq)) ~flags:Raw.ack (String.make n 'd'));
+        pump ()
+      end
+  in
+  let run =
+    let* r = Term.TT.create_connection tcp (Raw.cli_ip, relay_port) in
+    match r with
+    | Error _ -> Lwt.fail_with "connect"
+    | Ok flow ->
+        Lwt.async (fun () -> reader flow);
+        Lwt.async pump;
+        let* () = Lwt_unix.sleep 1. in
+        t_start := Unix.gettimeofday ();
+        got_start := !got;
+        let* () = Lwt_unix.sleep secs in
+        Lwt.return (float_of_int (!got - !got_start) /. (Unix.gettimeofday () -. !t_start) /. 1048576.)
+  in
+  let mbs = Lwt_main.run run in
+  Printf.printf "bulk uplink: %.0f Mbit/s link, %.0f ms RTT, window %d KB offered (scale %d): %.2f MB/s (%.1f Mbit/s)%s; %d retransmissions\n%!"
+    rate (rtt *. 1000.) (window / 1024) !scale mbs (mbs *. 8.388608)
+    (match loss with Some f -> Printf.sprintf ", one frame lost at %.0f%%" (f *. 100.) | None -> "") !rexmits
+
+let bulk_term ~mb =
+  let r, _, _, c = tor_setup () in
+  let total = mb * 1048576 in
+  r.fill <- (total / 498) + 1;
+  r.fill_end <- true;
+  let t0 = Unix.gettimeofday () in
+  let got =
+    Lwt_main.run
+      (let* f = dial c 80 in
+       let* _ = Term.TT.write f (Cstruct.of_string "GET / HTTP/1.0\r\n\r\n") in
+       read_n f total 0)
+  in
+  let dt = Unix.gettimeofday () -. t0 in
+  let st = Gc.quick_stat () in
+  Printf.printf "bulk term: %d MB through Tor stream -> Term splice -> client TCP: %.2f MB/s (%.1f s; space_overhead %d; heap peak %.1f MB)\n%!"
+    (got / 1048576) (float_of_int got /. dt /. 1048576.) dt (Gc.get ()).space_overhead
+    (float_of_int (st.top_heap_words * 8) /. 1048576.)
+
+let bulk args =
+  match args with
+  | "uplink" :: rate :: rtt :: wkb :: secs :: rest ->
+      let window = match int_of_string wkb with 0 -> Memshim.uplink_window (88 lsl 20) | k -> k * 1024 in
+      let loss = match rest with [ l ] -> Some (float_of_string l) | _ -> None in
+      bulk_uplink ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~window ~secs:(float_of_string secs) ~loss
+  | [ "term"; mb ] -> bulk_term ~mb:(int_of_string mb)
+  | [ "term"; mb; "policy" ] ->
+      (* with the memory policy the unikernel runs (its GC pacing) *)
+      let poll = Memshim.policy ~arena:(88 lsl 20) ~used:(fun () -> (Gc.quick_stat ()).heap_words * 8) in
+      poll ();
+      bulk_term ~mb:(int_of_string mb)
+  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk term MB [policy]"; exit 2
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -2083,12 +2542,18 @@ let tests =
     (* sequence numbers across 2^31 and 2^32, and the second review's large-segment cases (2026-12-17) *)
     ("wrap_client", 1., wrap_client); ("wrap_uplink", 1., wrap_uplink); ("wrap_honest", 1., wrap_honest);
     ("gso_zero_window", 1., gso_zero_window); ("gso_vanish_ooo", 1., gso_vanish_ooo);
-    ("gso_many_unread", 1., gso_many_unread); ("gso_fin_overlap", 1., gso_fin_overlap) ]
+    ("gso_many_unread", 1., gso_many_unread); ("gso_fin_overlap", 1., gso_fin_overlap);
+    (* memory: what grew without a bound in bytes (2026-12-17) *)
+    ("mem_timers", 1., mem_timers); ("mem_gate_client", 1., mem_gate "mem_gate_client" ~client:true ~frames:20_000);
+    ("mem_gate_uplink", 1., mem_gate "mem_gate_uplink" ~client:false ~frames:1_000); ("mem_fragments", 1., mem_fragments);
+    ("mem_window", 1., mem_window); ("mem_ims", 1., mem_ims); ("mem_netdoc", 1., mem_netdoc); ("mem_queued", 1., mem_queued);
+    ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
   match Array.to_list Sys.argv with
   | [ _; "list" ] -> List.iter (fun (n, _, _) -> print_endline n) tests
+  | _ :: "bulk" :: args -> bulk args
   | [ _; name ] when Sys.getenv_opt "REGRESS_CHILD" = Some "1" ->
       let _, scale, f = List.find (fun (n, _, _) -> n = name) tests in
       Unix.putenv "TIME_SCALE" (string_of_float scale);

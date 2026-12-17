@@ -5,7 +5,7 @@
 let gw = Ipaddr.V4.of_string_exn "10.137.0.99"
 let cli_ip = Ipaddr.V4.of_string_exn "10.137.0.50"
 
-type out = { flags : int; seq : int32; ack : int32; win : int; data : string }
+type out = { flags : int; seq : int32; ack : int32; win : int; data : string; sport : int; opts : string }
 
 let fin = 0x01 and syn = 0x02 and rst = 0x04 and psh = 0x08 and ack = 0x10
 
@@ -18,7 +18,9 @@ type t = {
   mutable dport : int;
 }
 
-let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flows ?memory () =
+(* [stall]: while it is true, every segment the stack sends waits for ever
+   (a client that takes nothing back) *)
+let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flows ?memory ?(stall = ref false) () =
   let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
   let tcp = Lwt_main.run (Term.connect_stack term) in
   let ctx = Term.make_ctx ?max_flows ?memory ~gw ~tor ~now:Mock.now ~sleep:Mock.sleep () in
@@ -27,13 +29,15 @@ let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flo
     (fun _ ->
       Some
         (fun fill ->
+          if !stall then fst (Lwt.wait ()) else
           let buf = Cstruct.create 2048 in
           let n = fill buf in
           let s = Cstruct.shift buf 20 in
           let hl = (Cstruct.get_uint8 s 12 lsr 4) * 4 in
           let o =
             { flags = Cstruct.get_uint8 s 13; seq = Cstruct.BE.get_uint32 s 4; ack = Cstruct.BE.get_uint32 s 8;
-              win = Cstruct.BE.get_uint16 s 14; data = Cstruct.to_string (Cstruct.sub s hl (n - 20 - hl)) }
+              win = Cstruct.BE.get_uint16 s 14; data = Cstruct.to_string (Cstruct.sub s hl (n - 20 - hl));
+              sport = Cstruct.BE.get_uint16 s 0; opts = Cstruct.to_string (Cstruct.sub s 20 (hl - 20)) }
           in
           let port = Cstruct.BE.get_uint16 s 2 in
           Hashtbl.replace t.sent port (o :: Option.value ~default:[] (Hashtbl.find_opt t.sent port));
