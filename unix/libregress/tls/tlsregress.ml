@@ -9,6 +9,7 @@
      tlsregress                every check, each in a child process
      tlsregress NAME...        those checks
      tlsregress list           the checks' names
+     tlsregress bench [MB]     the record path's throughput (not a check)
 
    A check prints PASS or FAIL and a line of what it measured. Sizes are
    measured with Obj.reachable_words (state held) and Gc counters (bytes
@@ -404,14 +405,72 @@ let tls_linger () =
     "1 MB of data in the read that ends the handshake: %s (an error past 64 KB); 60 KB: the first read %d bytes"
     held honest
 
+(* CR-S2: one read of many records was split by copying the rest of the
+   read once per record, and the data of each record joined to the rest by
+   another copy (both quadratic): empty handshake records, and one-byte
+   data records. Linear: twice the records cost about twice as much, and a
+   record a few KB at most (the record layer's own; decryption included). *)
+let tls_records_fold () =
+  let empties n =
+    let c, _ = Tls.Engine.client (client_cfg ()) in
+    let input = String.concat "" (List.init n (fun _ -> record handshake_ty "")) in
+    let r, b = alloc_bytes (fun () -> feed c input) in
+    ((match r with Ok _ -> true | Error _ -> false), b)
+  in
+  let datas size =
+    let c, s = handshake () in
+    let rec recs s acc n = if n >= size then String.concat "" (List.rev acc) else
+        let s, d = Option.get (Tls.Engine.send_application_data s [ "x" ]) in recs s (d :: acc) (n + String.length d) in
+    let input = recs s [] 0 in
+    let r, b = alloc_bytes (fun () -> feed c input) in
+    ((match r with Ok (_, _, d) -> String.length d | Error _ -> -1), String.length input / 23, b)
+  in
+  let ok1, e1 = empties 13_107 and ok2, e2 = empties 26_214 in
+  let got1, n1, d1 = datas (128 * 1024) and got2, n2, d2 = datas (256 * 1024) in
+  let ok =
+    ok1 && ok2 && e2 /. e1 <= 2.5 && e2 /. 26_214. <= 4096.
+    && got1 = n1 && got2 = n2 && d2 /. d1 <= 2.5 && d2 /. float_of_int n2 <= 4096.
+  in
+  check "tls_records_fold" ok
+    "empty handshake records in one read, 13,107 and 26,214 of them: %.1f and %.1f MB allocated (x%.2f; at most 2.5), %.0f bytes a record (at most 4 KB); one-byte data records, %d and %d: %.1f and %.1f MB (x%.2f), %.0f bytes a record, data delivered whole: %b"
+    (e1 /. 1048576.) (e2 /. 1048576.) (e2 /. e1) (e2 /. 26_214.) n1 n2 (d1 /. 1048576.) (d2 /. 1048576.) (d2 /. d1)
+    (d2 /. float_of_int n2) (got1 = n1 && got2 = n2)
+
+(* ---- the record path's throughput (not a check) ---- *)
+
+(* [mb] MB from a server to a client, one cell (514 bytes) a write as the
+   uplink's channel writes them, handed to the client in reads of up to 64 KB
+   (a segment); MB/s of the client's handle_tls *)
+let bench mb =
+  let c, s = handshake () in
+  let total = mb * 1024 * 1024 in
+  let cell = String.make 514 'c' in
+  let rec chunk s acc size = if size >= 65536 - 600 then (s, String.concat "" (List.rev acc)) else
+      let s, d = Option.get (Tls.Engine.send_application_data s [ cell ]) in chunk s (d :: acc) (size + String.length d) in
+  (* one read's worth, encrypted once: the client's sequence numbers must
+     match, so encrypt as many as needed up front, in rounds *)
+  let rounds = total / (65536 - 600) + 1 in
+  let rec make s n acc = if n = 0 then List.rev acc else let s, r = chunk s [] 0 in make s (n - 1) (r :: acc) in
+  let reads = make s rounds [] in
+  Gc.compact ();
+  let t0 = Unix.gettimeofday () in
+  let got = ref 0 in
+  ignore (List.fold_left (fun c r -> let c, _, d = feed_exn c r in got := !got + String.length d; c) c reads);
+  let dt = Unix.gettimeofday () -. t0 in
+  Printf.printf "bench: %d MB of 514-byte records in %d reads: %.3f s, %.1f MB/s\n%!" (!got / 1048576) rounds dt
+    (float_of_int !got /. 1048576. /. dt)
+
 let tests =
   [ ("tls_hs_len", tls_hs_len); ("tls_hs_pieces", tls_hs_pieces); ("tls_certlist", tls_certlist);
-    ("tls_keyupdate", tls_keyupdate); ("der_depth", der_depth); ("tls_linger", tls_linger) ]
+    ("tls_keyupdate", tls_keyupdate); ("der_depth", der_depth); ("tls_linger", tls_linger);
+    ("tls_records_fold", tls_records_fold) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();
   match Array.to_list Sys.argv with
   | [ _; "list" ] -> List.iter (fun (n, _) -> print_endline n) tests
+  | [ _; "bench" ] -> bench 64
+  | [ _; "bench"; mb ] -> bench (int_of_string mb)
   | [ _; name ] when Sys.getenv_opt "TLSREGRESS_CHILD" = Some "1" ->
       let f = List.assoc name tests in
       (try f () with e -> check name false "exception %s" (Printexc.to_string e));
