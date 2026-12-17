@@ -28,12 +28,15 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
 | TCP stack | mirage-tcpip 9.0.1 with a patch (`patches/`): its waits never ended when a connection died, and some of its queues were unbounded (see [Audit](#audit-2026-12-14)) |
 | per-qube limits, Whonix's SOCKS ports (2026-12-15, branch `feat/per-qube-isolation`) | tested on unix (`unix/regress`: each new check fails without the change); an audit of the change found 2 medium and 5 lower issues, fixed in `637c1de` and checked the same way |
-| GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9, the TCP stack bounded for 64 KB segments | the stack tested on unix (`unix/regress`, `gso_*`); the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
+| GSO on the uplink (2026-12-17, branch `feat/gso`): mirage-net-xen 2.1.9 with a patch, the TCP stack bounded for 64 KB segments and ordering sequence numbers modulo 2^32 | the stack tested on unix (`unix/regress`, `gso_*`, `wrap_*`); the netfront patch's slot reading tested off-tree, its netif.ml part only compiled; the image builds and links; **never booted**: the netfront and the checksum handling need a Xen test behind fw-net and behind a Linux netvm (see [GSO](#gso-aggregated-frames-on-the-uplink)) |
 
-Test image of branch `feat/gso` (not a release): built from `ddbdb7a`
-(mirage-net-xen 2.1.9, mirage-xen 9.0.1), 15,286,440 bytes, sha256
-`41b6c5972372941eb699298a4c9bd1e9cb7b7feec0b0d21a156ac474dccf3ef8`.
-Never booted.
+Test images of branch `feat/gso` (not releases) are built from its head
+(mirage-net-xen 2.1.9 and mirage-tcpip 9.0.1, both patched, mirage-xen
+9.0.1); their hashes go with the build, not into this file. Never booted.
+Do not boot the first one, `41b6c597…` (`ddbdb7a`): its netfront lost
+receive pages for good on an error status from the netvm, and its stack
+kept old segments without limit once a connection's sequence numbers
+passed 2^31.
 
 Xen image: `unikernel/dist/qubes-tor.xen`, 15.2 MB on disk (with debug info),
 built from `637c1de` (later commits change only this README and
@@ -197,7 +200,9 @@ failed: Timeout`). The fix is ours, not the firewall's.
 **The library.** mirage-net-xen **2.1.9** (2026-10-28), the release
 tarball (`config.ml` pins it, and mirage-xen 9.0.1, which it needs for
 grant copies; the lock, `unikernel/mirage/qubes-tor-xen.opam.locked`,
-records both with the sha256/sha512 that opam-repository publishes). Its
+records both with the sha256/sha512 that opam-repository publishes), with
+`patches/mirage-net-xen-2.1.9.patch` (`scripts/patch-netxen.sh`,
+which `Makefile.user` runs before every build). Its
 netfront advertises `feature-sg` and `feature-gso-tcpv4`, posts 256 receive
 pages, reads the extra-info slot that follows the first response of an
 aggregated frame (`NETRXF_extra_info`, GSO type and size) and assembles
@@ -216,9 +221,26 @@ write:
   TSO from a device without checksum offload (`net/core/dev.c`), and
   there would be no GSO.
 
+**The patch to 2.1.9** (receive side only). 2.1.9 read a response's status
+unsigned: an error status (`NETIF_RSP_ERROR`, -1, which fw-net writes when
+its copy fails; a negative `GNTST_*`, which Linux writes when its grant
+copy into our page fails) became a size of up to 65,535 bytes. Assembling
+that frame from 4 KB pages raised, and the catch in `rx_poll` swallowed it
+with the frame's pages still out of the ring: up to 18 with GSO, for good.
+Nothing ended `listen`, so the uplink was never rebuilt (2.1.6 let the
+exception end `listen`, and the uplink came back); enough such frames and
+the ring was dry and Tor timed out. Now the status is read signed, a slot
+whose data leaves its page is an error (as in xen-netfront), and every page
+and descriptor slot of a dropped frame goes back: of an error frame, of a
+truncated one, of one that fails to assemble (the pages after the failing
+fragment), and the failing page itself. The slot reading (`rX.ml`,
+`assemble.ml`) was checked off-tree on ring slots as fw-net and Linux
+write them, errors included; the `netif.ml` part is only compiled.
+
 **What the uplink does with a frame** (`unikernel/frames.ml`, tested by
 `gso_frames`): drops one longer than an IPv4 packet (65,549 bytes: the
-library does not cap the slots of a frame), verifies the IPv4 header
+library does not cap the slots of a frame; with the patch, a frame is 1 MB
+at most, the whole ring), verifies the IPv4 header
 checksum (complete from both peers; mirage-tcpip checks none), and copies
 an IPv4 packet out of a frame padded past it, so that a queued segment
 does not pin the frame. It does **not** verify TCP checksums, and nothing
@@ -270,6 +292,19 @@ The rest holds as it was: the receive buffer is charged per byte
 the window once segments are cut at its edge, and the 8 MB budget, the
 memory policy and the flow and stream limits count streams, cells and
 connections, not segments.
+
+**Sequence numbers past 2^31.** The out-of-order set, and the walk that
+takes ready segments from it, ordered sequence numbers with a signed
+comparison (mirage-tcpip's `Sequence.compare` is `Int32.compare`), while the
+new caps asked "is it in the future" modulo 2^32. Once a connection's
+receive sequence passed 0x7FFFFFFF (the peer picks its ISN, so it can get
+there at once), an old segment counted as future data, passed no cap, and
+stayed until the connection closed: a client could pin memory with 1400-byte
+segments, a relay with 64 KB frames; and honest out-of-order data beyond
+the crossing was dropped. b3a8bd6 had the same hole in its count caps. Now
+both order modulo 2^32, and a segment wholly received before is not queued
+(`wrap_client`, `wrap_uplink`, `wrap_honest`, each across 2^31, 2^32 and
+neither; all three fail on the code before).
 
 **Memory** (computed, not measured): the netfront's 256 receive pages
 (1 MB, as in 2.1.6); each frame is assembled into one buffer of its size,
@@ -618,7 +653,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     opam install --no-depexts -y ./mirage/qubes-tor-xen.opam --deps-only
     env OPAMVAR_monorepo=opam-monorepo opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r .
     make                                        # -> dist/qubes-tor.xen (Makefile.user repacks tor/*.ml into tor.ml
-                                                #    and patches duniverse/mirage-tcpip first)
+                                                #    and patches duniverse/mirage-tcpip and duniverse/mirage-net-xen first)
 
 `config.ml` pins mirage-qubes 2.1.0 to a commit, since the pinned
 opam-repository stops at 2.0.0, and mirage-net-xen 2.1.9 and mirage-xen
@@ -630,7 +665,11 @@ configure`), and that runs `opam repo add`. `make lock` should give the
 same lock through the pins; it has not been run with them. Nor has this
 pull: the GSO build tree was the v0.2.0 one with mirage-net-xen and
 mirage-xen replaced by hand from their release tarballs (hashes checked
-against opam-repository) and the lock edited to match. 2.0.0's calls from
+against opam-repository) and the lock edited to match. A pull brings both
+patched libraries back pristine; `make` (`Makefile.user`) patches them again,
+or run `scripts/patch-tcpip.sh duniverse/mirage-tcpip` and
+`scripts/patch-netxen.sh duniverse/mirage-net-xen` from `unikernel/`
+before `dune build --profile release --root . dist`. 2.0.0's calls from
 the unikernel to dom0 were broken (the protocol-3 request carried the
 request id as the service name, and the reply raised an exception). 2.1.0
 speaks qrexec protocol 4 only: Qubes 4.3; on an older dom0 the qrexec
@@ -799,7 +838,8 @@ Nothing here has run on Xen yet.
                          timetest (offline checks of Timesync), doctest (directory documents;
                          netdoc_old.ml: the parser before round 2, for comparison), hostnet (Lwt.Unix glue)
     unix/regress/        the audit's regression checks: mock Tor network, raw TCP client, fast clocks
-    patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it)
+    patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it),
+                         mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh)
     vendor/mirage-tcpip  patched tcpip for the unix harness (scripts/vendor-tcpip.sh; not in git)
     unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, frames (uplink frame checks), clients, term, socks, command;
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
