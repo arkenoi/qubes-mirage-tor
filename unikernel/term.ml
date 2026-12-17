@@ -149,6 +149,8 @@ module Automap = struct
         else if t.now () -. e.used < ttl then false
         else (ignore (Queue.pop t.lru); remove t e; true)
 
+  (* bound: one bucket per client address attached (clients.ml's vifs,
+     each a single address); removed by forget_client when its qube goes *)
   let rate_ok t client =
     let now = t.now () in
     let tokens, last = Option.value ~default:(burst, now) (Hashtbl.find_opt t.buckets client) in
@@ -191,9 +193,12 @@ module Automap = struct
     | Some e when Ipaddr.V4.compare e.client client = 0 -> touch t e; Some e.name
     | _ -> None
 
+  (* a client that is gone (Term.drop_client): its names, and its rate
+     bucket (kept for every address ever seen before) *)
   let forget_client t client =
     Hashtbl.fold (fun _ e acc -> if Ipaddr.V4.compare e.client client = 0 then e :: acc else acc) t.by_ip []
-    |> List.iter (remove t)
+    |> List.iter (remove t);
+    Hashtbl.remove t.buckets client
 end
 
 (* ---- hosts a client may ask for ---- *)
