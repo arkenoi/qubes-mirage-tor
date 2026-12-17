@@ -118,7 +118,7 @@ diff -ruN a/lib/engine.ml b/lib/engine.ml
  
  let handle_change_cipher_spec = function
    | Client cs -> Handshake_client.handle_change_cipher_spec cs
-@@ -404,8 +442,32 @@
+@@ -404,8 +442,33 @@
       Ok (hs, items, None, false)
  
    | Packet.HANDSHAKE ->
@@ -126,7 +126,8 @@ diff -ruN a/lib/engine.ml b/lib/engine.ml
 -     let hs = { hs with hs_fragment } in
 +     (* PATCH (qubes-mirage-tor): [hs_fragment ^ buf] copied everything
 +        kept so far once per record, so a message sent a byte a record
-+        cost its length squared (60,000 bytes: 22 GB allocated). Now a
++        cost its length squared (60,000 bytes, a record a read: 1.8 GB
++        allocated). Now a
 +        record that does not complete the message waits in [hs_pieces]
 +        (add_piece: pieces of growing sizes, a record copied about log2 of
 +        the message's size times at most), and they are joined when it is
@@ -153,7 +154,7 @@ diff -ruN a/lib/engine.ml b/lib/engine.ml
       let* hs, items =
         List.fold_left (fun acc raw ->
             let* hs, items = acc in
-@@ -478,12 +540,6 @@
+@@ -478,12 +541,6 @@
    let state' = { state with handshake ; encryptor ; decryptor ; read_closed } in
    Ok (state', encs, data)
  
@@ -166,7 +167,7 @@ diff -ruN a/lib/engine.ml b/lib/engine.ml
  let assemble_records (version : tls_version) rs =
    let version = match version with `TLS_1_3 -> `TLS_1_2 | x -> x in
    String.concat "" (List.map (Writer.assemble_hdr version) rs)
-@@ -492,16 +548,27 @@
+@@ -492,16 +549,27 @@
  let handle_tls state buf =
    Tracing.cs ~tag:"wire-in" buf ;
  
@@ -199,7 +200,7 @@ diff -ruN a/lib/engine.ml b/lib/engine.ml
      let version = state'.handshake.protocol_version in
      let resp = match out_records with
        | [] -> None
-@@ -589,6 +656,9 @@
+@@ -589,6 +657,9 @@
          | _ -> None )
      | _ -> None
  
