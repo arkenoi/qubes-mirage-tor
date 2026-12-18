@@ -3283,6 +3283,7 @@ refuses it):
     qvm-prefs core-tor-u kernelopts -- '--pow-min-effort=100'
     qvm-prefs core-tor-u kernelopts -- '--guard=FP --pow-min-effort=100'   # with a pinned guard: both in one string
     qvm-shutdown --wait core-tor-u; qvm-start core-tor-u    # kernelopts take effect at the next start
+                                                            # (shut down the qubes attached to it first)
 
 Unset it:
 
@@ -3332,7 +3333,7 @@ from a C client. Every run got HTTP 200:
 | onion | option | decision line | solves |
 |---|---|---|---|
 | forum (`dds6qkxp…`) | none | `none (suggested effort 0)` | none (126,186 bytes; one rendezvous timed out, the second joined) |
-| forum | 20 | `effort 20 (test option pow-min-effort=20; suggested effort 0)` | 0.1 s (2 challenges) and 1.1 s (11): the first proof went through an introduction point that failed, the second was taken |
+| forum | 20 | `effort 20 (test option pow-min-effort=20; suggested effort 0)` | 0.1 s (2 challenges) and 1.1 s (11): the first introduction point answered INTRODUCE_ACK status 1 (a NACK), and a proof that went out is never sent again, so the next point got a new one |
 | forum | 100 | `effort 100 (…)` | 9.7 s (102 challenges) |
 | forum | 800 | `effort 800 (…)` | 28.6 s (330 challenges) |
 | securedrop.org (`sdolvtfh…`) | none | `none (suggested effort 0)` | none (351,481 bytes) |
