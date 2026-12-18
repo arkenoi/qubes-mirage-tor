@@ -111,12 +111,14 @@ let critical_at = 0.90
 let critical_until = 0.85
 
 (* The emergency reinit (Emergency below), past the critical level's
-   shedding: what malloc has handed out (the raw figure, kept pools
-   included: they are no use to a Cstruct), at [emergency_at] once the
-   shedding has had its chance (the level was critical at an earlier look,
-   and since then either two major GC cycles have ended, so what was shed
-   had a whole cycle to be collected, or [emergency_dwell] seconds have
-   passed), or at [emergency_now] at any look while critical. *)
+   shedding, by what malloc has handed out (the raw figure, OCaml's kept
+   pools included: they are no use to a Cstruct): at [emergency_at] while
+   critical, once that shedding has had its chance (the level was critical
+   at an earlier look, and since then either two major GC cycles have
+   ended, so what was shed had a whole cycle to be collected, or
+   [emergency_dwell] seconds have passed); at [emergency_now] at any look
+   (the level, which counts kept pools as free, may then read high: malloc
+   is short all the same); or an Out_of_memory caught past [critical_at]. *)
 let emergency_at = 0.92
 let emergency_now = 0.96
 let emergency_dwell = 3.
@@ -303,19 +305,20 @@ let check t =
      too large for any arena (a length from a peer) must not reset us *)
   let oom = t.oom_seen in
   t.oom_seen <- false;
-  if oom && t.level <> Critical then
-    Log.warn (fun m -> m "memory: Out_of_memory caught at %s: not an emergency (the level is %s)" (describe t u) (level_name t.level));
+  let f = float_of_int u /. float_of_int t.arena in
+  if oom && f < critical_at then
+    Log.warn (fun m -> m "memory: Out_of_memory caught at %s: not an emergency (under %.0f%% in use)" (describe t u) (100. *. critical_at));
   (* the trigger again once memory has left the critical level after a
-     reinit: one that did not bring it down would free nothing more the
-     next time (a reinit drops everything it can), so none follows in a
-     loop *)
-  if t.emergency_hold && (not t.emergency_running) && t.level <> Critical then t.emergency_hold <- false;
-  (if t.level <> Critical then t.alarm_due <- None
-   else if not t.emergency_hold then begin
-     let f = float_of_int u /. float_of_int t.arena in
+     reinit (and what malloc has handed out is under its exit mark): one
+     that did not bring it down would free nothing more the next time (a
+     reinit drops everything it can), so none follows in a loop *)
+  if t.emergency_hold && (not t.emergency_running) && t.level <> Critical && f < critical_until then t.emergency_hold <- false;
+  if t.level <> Critical then t.alarm_due <- None;
+  (if not t.emergency_hold then begin
      let why =
-       if oom then Some (Printf.sprintf "Out_of_memory caught with %.1f%% of the arena in use" (100. *. f))
-       else if f >= emergency_now then Some (Printf.sprintf "%.1f%% of the arena in use, past %.0f%%" (100. *. f) (100. *. emergency_now))
+       if f >= emergency_now then Some (Printf.sprintf "%.1f%% of the arena in use, past %.0f%%" (100. *. f) (100. *. emergency_now))
+       else if oom && f >= critical_at then Some (Printf.sprintf "Out_of_memory caught with %.1f%% of the arena in use" (100. *. f))
+       else if t.level <> Critical then None
        else if was = Critical && f >= emergency_at && t.cycles - t.critical_cycles >= 2 then
          Some (Printf.sprintf "%.1f%% of the arena in use, past %.0f%%, %d major GC cycles after the critical level's shedding"
                  (100. *. f) (100. *. emergency_at) (t.cycles - t.critical_cycles))
@@ -542,6 +545,9 @@ module Emergency = struct
     e
 
   let armed e = e.parachute <> None
+
+  (* a reinit under way, or one that ended less than [secs] ago *)
+  let recent e secs = e.running || (e.reinits > 0 && e.now () -. e.last < secs)
   let degraded e = e.now () < e.degraded_until
   let degraded_left e = Float.max 0. (e.degraded_until -. e.now ())
 

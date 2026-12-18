@@ -3101,9 +3101,20 @@ let emergency_reset t ~drop_dir =
 (* After [emergency_reset ~drop_dir:true]: the consensus and every
    microdescriptor again, through the guard (its RSA and Ed25519
    identities as before: the same guard, unless the new consensus no
-   longer lists it), backing off from 30 s to 10 minutes; the refresher
-   and the janitor wait meanwhile. *)
+   longer lists it), once memory is not short, backing off from 30 s to
+   10 minutes; the refresher and the janitor wait meanwhile. One at a
+   time (the caller's: Reinit). *)
 let rec rebootstrap ?(n = 1) t =
+  (* not while memory is short: a consensus is the largest burst of
+     allocation there is *)
+  let rec calm () =
+    if !memory_short () then
+      (* bound: one sleeper: the rebootstrap, one at a time (Reinit starts one only when none runs) *)
+      let* () = t.net.sleep 30. in
+      calm ()
+    else Lwt.return_unit
+  in
+  let* () = calm () in
   let* () =
     if t.consensus.valid_after = 0. then Lwt.map ignore (refresh_result t)
     else Lwt.catch (fun () -> update_mds t) (fun e -> Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e)); Lwt.return_unit)
@@ -3118,6 +3129,6 @@ let rec rebootstrap ?(n = 1) t =
   | _ ->
       let delay = Float.min 600. (30. *. (2. ** float_of_int (min 5 (n - 1)))) in
       Log.warn (fun m -> m "emergency reinit: fetching the directory again failed (try %d); next in %.0f s" n delay);
-      (* bound: one sleeper: the rebootstrap, one at a time (the reinit starts it once per directory dropped), 10 minutes at most *)
+      (* bound: one sleeper: the rebootstrap, one at a time (Reinit starts one only when none runs), 10 minutes at most *)
       let* () = t.net.sleep delay in
       rebootstrap ~n:(n + 1) t

@@ -53,11 +53,18 @@ let test_mem_hog =
    keeps failing) stops the VM, which fails closed. *)
 let async_failures = ref []
 
+(* the emergency reinit's bookkeeping (Tor.Membudget.Emergency), set in start *)
+let emergency = ref (Tor.Membudget.Emergency.create ~parachute:false ~now:(fun () -> 0.) ~arena:0 ())
+
 let on_async_exception e =
   Tor.Membudget.saw_exn e;
   let now = Ptime.to_float_s (Mirage_ptime.now ()) in
-  (* bound: the failures of the last 60 s; past 100 the VM stops (below) *)
-  async_failures := now :: List.filter (fun t -> now -. t < 60.) !async_failures;
+  (* Not counted during an emergency reinit and the minute after it: it
+     ends every connection and circuit at once, and must never be what
+     stops the VM *)
+  if not (Tor.Membudget.Emergency.recent !emergency 60.) then
+    (* bound: the failures of the last 60 s; past 100 the VM stops (below) *)
+    async_failures := now :: List.filter (fun t -> now -. t < 60.) !async_failures;
   Log.err (fun f -> f "uncaught exception in a background thread: %s" (Printexc.to_string e));
   if List.length !async_failures > 100 then begin
     Log.err (fun f -> f "more than 100 uncaught exceptions in a minute; stopping");
@@ -159,9 +166,6 @@ module B = Tor.Membudget
 let kb n = n / 1024
 
 (* One line a minute on the console: what holds memory. *)
-(* the emergency reinit's bookkeeping (Tor.Membudget.Emergency), set in start *)
-let emergency = ref (B.Emergency.create ~parachute:false ~now:(fun () -> 0.) ~arena:0 ())
-
 let mem_line mem holder clients tor =
   let g = Uplink.gate in
   let cheld, cdropped = Clients.inflight clients in

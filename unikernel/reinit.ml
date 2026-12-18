@@ -50,10 +50,12 @@ type t = {
   mutable notice_until : float; (* the Tor state reads disconnected until then *)
   mutable last : string; (* the last reinit's line *)
   mutable plan : E.plan option; (* the last reinit's *)
+  mutable rebooting : bool; (* a rebootstrap (the directory fetched again) runs *)
+  mutable rebootstraps : int; (* started since boot *)
 }
 
 let create ~mem ~em ~hog ~tor ~clients ~busy ~sleep ~mono =
-  { mem; em; hog; tor; clients; busy; sleep; mono; pending = None; wake = None; notice_until = 0.; last = ""; plan = None }
+  { mem; em; hog; tor; clients; busy; sleep; mono; pending = None; wake = None; notice_until = 0.; last = ""; plan = None; rebooting = false; rebootstraps = 0 }
 
 (* Membudget.check's hook: no work here (it runs inside a look at the
    budget, on the data path too): the reinit's thread is woken *)
@@ -65,8 +67,9 @@ let trigger r why =
       Lwt.wakeup_later u ()
   | None -> ()
 
-(* for dom0's notice (unikernel.ml's Tor state) *)
-let restarting r = r.em.E.running || r.mono () < r.notice_until
+(* for dom0's notice (unikernel.ml's Tor state): from the end of the
+   compaction, never during the reinit (a qrexec call allocates) *)
+let restarting r = r.mono () < r.notice_until
 
 let mb n = float_of_int n /. 1048576.
 let pct r u = 100. *. float_of_int u /. float_of_int r.mem.B.arena
@@ -121,9 +124,11 @@ let run_once r why =
         m "emergency reinit %d came %.0f s after the one before: degraded mode for %.0f s: new client connections and new streams refused, those that exist go on"
           plan.E.nth plan.E.since_last plan.E.degraded_for);
   (match tor with
-   | Some c when plan.E.drop_dir ->
-       (* bound: one per directory dropped (a reinit at a time), ending when the directory is back *)
-       Lwt.async (fun () -> Tor.Client.rebootstrap c)
+   | Some c when plan.E.drop_dir && not r.rebooting ->
+       r.rebooting <- true;
+       r.rebootstraps <- r.rebootstraps + 1;
+       (* bound: one at a time (rebooting), ending when the directory is back *)
+       Lwt.async (fun () -> Lwt.finalize (fun () -> Tor.Client.rebootstrap c) (fun () -> r.rebooting <- false; Lwt.return_unit))
    | _ -> ());
   Lwt.return_unit
 

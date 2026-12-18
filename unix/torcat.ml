@@ -15,6 +15,8 @@
      torcat time [N]                - this machine's clock against the Date: of N relays
      torcat time-of RELAY...        - the same, from relays given by nickname, IP or fingerprint
      torcat mdretry | mdretry3      - drop microdescriptors, let the janitor's step fetch them again
+     torcat reinit [--drop-dir]     - a fetch, the emergency reinit's Tor part (Client.emergency_reset; with
+                                      --drop-dir the directory too, fetched again by Client.rebootstrap), a fetch
      torcat refresh                 - one consensus refresh
      torcat boot [SECS]             - bootstrap as the unikernel does (the janitor running), wait at
                                     most SECS (300) for ready, then one fetch; prints the times
@@ -288,6 +290,38 @@ let mdretry3 () =
   Printf.printf "after ensure_mds: %d held; %s\n%!" (Hashtbl.length c.mds) (Tor.Client.status c);
   Lwt.return_unit
 
+(* The emergency reinit's Tor part, live: a fetch through a circuit, then
+   Client.emergency_reset (the guard's channel aborted, every circuit and
+   stream with it; with [drop_dir] the consensus and microdescriptors
+   too, then Client.rebootstrap), then a fetch again: the guard kept, the
+   times *)
+let reinit ~drop_dir =
+  let* c = client () in
+  let get label =
+    let t0 = Unix.gettimeofday () in
+    Lwt.catch
+      (fun () ->
+        let* s = Tor.Client.connect c ~host:"check.torproject.org" ~port:80 () in
+        let* () = Tor.Circuit.write s "GET /api/ip HTTP/1.0\r\nHost: check.torproject.org\r\nUser-Agent: torcat\r\n\r\n" in
+        let* body = read_all s in
+        let first = match String.index_opt body '\n' with Some i -> String.sub body 0 i | None -> body in
+        Printf.printf "%s: %s (%d bytes, %.1f s)\n%!" label (String.trim first) (String.length body) (Unix.gettimeofday () -. t0);
+        Lwt.return_unit)
+      (fun e -> Printf.printf "%s: failed: %s (%.1f s)\n%!" label (Printexc.to_string e) (Unix.gettimeofday () -. t0); Lwt.return_unit)
+  in
+  let guard0 = Tor.Client.guard_fingerprint c in
+  let* () = get "before" in
+  Printf.printf "before: %s; %d relays, %d microdescriptors, %d circuits\n%!" (Tor.Client.status c)
+    (Array.length c.consensus.relays) (Hashtbl.length c.mds) (Tor.Client.n_circuits c);
+  let t0 = Unix.gettimeofday () in
+  let line = Tor.Client.emergency_reset c ~drop_dir in
+  Printf.printf "emergency_reset: %s\nafter it: %s\n%!" line (Tor.Client.status c);
+  let* () = if drop_dir then Tor.Client.rebootstrap c else Lwt.return_unit in
+  Printf.printf "%s after %.1f s: %s; %d relays, %d microdescriptors; guard kept %b\n%!"
+    (if drop_dir then "directory fetched again" else "ready") (Unix.gettimeofday () -. t0) (Tor.Client.status c)
+    (Array.length c.consensus.relays) (Hashtbl.length c.mds) (Tor.Client.guard_fingerprint c = guard0);
+  get "after"
+
 (* One consensus refresh now (from a random cache over three hops when
    ready), and what came of it. *)
 let refresh () =
@@ -481,6 +515,8 @@ let () =
     | [ "mdretry" ] -> mdretry ()
     | [ "mdretry3" ] -> mdretry3 ()
     | [ "refresh" ] -> refresh ()
+    | [ "reinit" ] -> reinit ~drop_dir:false
+    | [ "reinit"; "--drop-dir" ] -> reinit ~drop_dir:true
     | [ "boot" ] -> boot 300.
     | [ "boot"; secs ] -> boot (float_of_string secs)
     | _ -> prerr_endline "usage: torcat fetch HOST PORT [PATH] | resolve HOST | socks [PORT] | time [N] | time-of RELAY..."; exit 2

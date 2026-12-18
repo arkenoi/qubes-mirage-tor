@@ -83,8 +83,9 @@ let watch_ticks = 6
 
 (* Tell every circuit, then end the connection: gracefully if the relay
    lets us within 5 s, aborted in any case. *)
-(* [abort]: the link goes now, without a TLS close (the emergency reinit:
-   what it holds must go at once) *)
+(* [abort]: the link goes now, without a TLS close, and the write under
+   way, if any, fails at once instead of waiting for the link (the
+   emergency reinit: what it holds must go now, whatever the link does) *)
 let close ?(abort = false) t reason =
   if t.closed = None then begin
     t.closed <- Some reason;
@@ -93,7 +94,14 @@ let close ?(abort = false) t reason =
     Hashtbl.reset t.circs;
     (* synthetic DESTROY, reason 8 = CHANNEL_CLOSED *)
     List.iter (fun h -> h { Cell.circ = 0l; cmd = Cell.destroy; body = "\008" }) hs;
-    if abort then t.flow.Io.abort ()
+    if abort then begin
+      (match t.writing with
+       | Some u ->
+           t.writing <- None;
+           Lwt.wakeup_later_exn u (Closed reason)
+       | None -> ());
+      t.flow.Io.abort ()
+    end
     else
       (* bound: one close per channel (t.closed is set first); ends within 5 s, then aborts *)
       Lwt.async (fun () -> Io.close_within t.net 5. t.flow)
