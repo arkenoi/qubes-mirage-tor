@@ -41,7 +41,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | a review of the release candidate (2026-12-18, branch `feat/integrated`) | a client that never acknowledges our reply and FIN no longer leaves connections in the stack that no bound counts (3,486 and 26 MB from two clients at the SYN rate, now at most the flow table, all counted); onion-service circuits idle after use make room at a cap instead of refusing new onion keys for 10 minutes; `termtest bridge` admits connections as the unikernel does (its unbounded flood was the harness's); 3 new `unix/regress` checks (`refuse_flood`, `linger_end`, `hs_room`), each failing at `71a6e4f`; every unix suite passes (`unix/regress` 153, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8, `timetest` 20, `doctest` 12); `termtest live`, 28 runs alternating with `71a6e4f`'s binary: all 18 in 19 (`71a6e4f`: 24), and with a fresh home each, 11 of 12 against 10 of 12; every failure, on both, at a TLS step to check.torproject.org:443 (in the one failure examined, the exit ended the stream with CONNRESET just after the ClientHello): no regression shown, none excluded; throughput as before; the Xen image not rebuilt; **never booted** (see [A review of the release candidate](#a-review-of-the-release-candidate-2026-12-18-branch-featintegrated)) |
 | the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 181, twice; new `unix/libregress/xen`, 19, and `unix/libregress/tls`, 9, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; then no finite-field DHE to relays, netfronts that say they closed, uplink rebuilds with a deadline and a bounded backlog for client frames; the 96 MB worst case recomputed (62.5 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
 | the release candidate with the growth audit (2026-12-18, branch `feat/integrated2`: `feat/hygiene` merged into `feat/integrated` at `e127245`) | the two sides joined where they meet: the guard's microdescriptor rounds with the byte-sized directory batches, one eviction for joined onion circuits (the 5 s grace now also when a join completes), and closing flows tracked until gone with their unacknowledged bytes counted once (at the merge they were counted twice and the stack budget was reached at half of it: `closing_bytes` failed, fixed in `9cc4316`); a `client-stack-lingering` field in the `[mem]` line; every unix suite passes (`unix/regress` 186, twice, `libregress/xen` 19, `libregress/tls` 9, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8 and live, `timetest` 20, `doctest` 12, `dune runtest`); live bootstraps ready, cold and warm; the 96 MB worst case 62.6 MB, 71% (65.9 MB with the solver, 0.1 MB under the high level); throughput as `e127245`'s; the Xen image builds and links (16.2 MB); **never booted** (see [The release candidate with the growth audit](#the-release-candidate-with-the-growth-audit-2026-12-18-branch-featintegrated2)) |
-| proof-of-work diagnostics and the test option `--pow-min-effort` (2026-12-18, branch `feat/pow-diag`, from `feat/integrated2`) | the HSDir line says whether a descriptor asks for proof of work (suggested effort, seed expiry), each onion connection says once what it solved at and why; `--pow-min-effort=N` (kernelopts, testing only) makes the unikernel solve for services with v1 parameters; `lq-mirage-tor.sh pin-guard` keeps it, and now passes its value to qvm-prefs after `--` (before, qvm-prefs refused `--guard=FP`); 3 new `unix/regress` checks and 1 `hstest` check, each failing with the change taken out; every unix suite passes; live against the Whonix forum and securedrop.org at efforts 20 to 800, all HTTP 200; **never booted** (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) |
+| proof-of-work diagnostics and the test option `--pow-min-effort` (2026-12-18, branch `feat/pow-diag`, from `feat/integrated2`) | the HSDir line says whether a descriptor asks for proof of work (suggested effort, seed expiry), each onion connection says once what it solved at and why; `--pow-min-effort=N` (kernelopts, testing only) makes the unikernel solve for services with v1 parameters, and a value that is not a number is ignored with a warning; `lq-mirage-tor.sh pin-guard` keeps it, and now passes its value to qvm-prefs after `--` (before, qvm-prefs refused `--guard=FP`); 4 new `unix/regress` checks and 1 `hstest` check, each failing with the change taken out; every unix suite passes; live against the Whonix forum and securedrop.org at efforts 20 to 800, all HTTP 200; **never booted** (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -3264,16 +3264,27 @@ limit applies as to every line):
 default 0 = off). For an onion service whose descriptor has v1
 parameters with an unexpired seed, the effort is `max(computed, N)`,
 capped at 800. A service without v1 parameters never gets a proof (a C
-service refuses an INTRODUCE2 with a proof while its own PoW is off),
-and neither does one whose seed has expired. At 0 nothing changes. At
-boot the unikernel says once, as a warning:
+service refuses an INTRODUCE2 with a proof while its own PoW is off).
+Once the seed has expired the test option no longer applies, but the
+effort the service suggested still does (as in C tor) until a newer
+descriptor is fetched. At 0 nothing changes. At boot the unikernel says
+once, as a warning:
 
     proof of work: test option pow-min-effort=N (testing only)
 
 N is decimal digits, at most 4294967295 (values above 800 act as 800).
-Anything else (a sign, hex, a blank, letters) is refused by the
-command-line parser and **the unikernel stops at boot** (exit 64, the
-parser's message on the console); set kernelopts again and restart.
+Anything else (a sign, hex, a blank, letters, an empty value) is
+ignored: the unikernel runs as without the option and says once, as a
+warning, without repeating the value:
+
+    proof of work: ignoring the test option pow-min-effort, expected a decimal number from 0 to 4294967295; proof of work as without it
+
+The option is taken as text and checked by the unikernel, as `--guard`
+is. What the command-line parser itself refuses still stops the
+unikernel at boot (exit 64, the parser's message on the console), as for
+any option: the option without a value (`--pow-min-effort` alone), the
+option twice, or a misspelled name (`--pow-min-efort=5`). Set kernelopts
+again and restart.
 
 Set it, in dom0 (the value goes after `--`: qvm-prefs takes a lone value
 that starts with `--` and has no space for an option of its own and
@@ -3299,6 +3310,8 @@ pinned anything; it now passes the value after `--`. Checked with a mock
 in this AppVM, Python 3.14; dom0's Python is 3.13): before, all five
 cases that pin failed; after, all six pass (keeping 50, keeping the last
 good of `50 junk 7 -1`, dropping `abc`, refusing to pin while not ready).
+A kept value past 4294967295 (all digits) is then ignored at boot with
+the warning above.
 
 **What to look for on Xen.** The cap of 800 assumes the speed measured on
 Linux here: 0.077-0.091 s per Equi-X challenge, so effort 800 averages
@@ -3312,16 +3325,20 @@ reached in 120.0 s" lines say the same.
 
 **Tests.** `unix/hstest` (389): the HSDir line from decoded descriptors
 whose `pow-params` lines carry hostile text (a v2 line, extra arguments,
-a seed of printable text, a year past 9999). `unix/regress` (189):
+a seed of printable text, a year past 9999). `unix/regress` (190):
 `pow_min_effort` (only with v1 parameters and an unexpired seed, raised
 failures still counted, capped at 800, 0 changes nothing, each note's
 exact text), `pow_note_once` (three introduction attempts in one join:
 one "no pow-params" line and no proof; with the option at 1, one
 decision line and one proof used for all three), `pow_min_effort_opt`
 (the parser: 0, 50, 0800, 4294967295 taken; -1, +5, 0x10, 1_000, 5e2,
-blanks, 4294967296 refused). Each fails with the change's behaviour
-taken out (the note empty, the minimum ignored, no notes, a parser that
-takes what `int_of_string` takes).
+blanks, 4294967296 refused), `pow_min_effort_arg` (the boot option as
+the unikernel takes it: unset and 0 say nothing, N > 0 gives N and the
+"testing only" warning, junk gives 0 and the "ignoring" warning, which
+never contains the value, escape codes and markup included). Each fails
+with the change's behaviour taken out (the note empty, the minimum
+ignored, no notes, a parser that takes what `int_of_string` takes, junk
+that stops the unikernel as a Cmdliner converter's error did).
 
 **Live**, 2026-12-18 from 10:18 to 10:23 UTC, `torcat onion` (unix),
 the same path as the unikernel's option (`--pow-min-effort N`). Both PoW
@@ -3345,12 +3362,13 @@ from a C client. Every run got HTTP 200:
 measured before. One decision line per run, also where two proofs were
 solved.
 
-**Image.** Built from `054a43c` (the tree above: the tracked files, every
-library patch reporting itself already applied with this tree's patches'
-stamps, `pack-tor.sh`, `dune build --profile release --root . dist`):
-16,201,208 bytes, sha256
-`efe1541daccf3dd740d47d8004cb49d82f649afeec8e2037eacf475b53ea0bb4`; the
-new log texts are in it. **Never booted.**
+**Image.** Built from `43162df` (later commits change only this README;
+the tracked files, every library patch reporting itself already applied
+with this tree's patches' stamps, `pack-tor.sh`, `dune build --profile
+release --root . dist`): 16,202,096 bytes, sha256
+`8a1fe106775fbe21dc8cdc62b2e70999bb0fb9e95fd8f5ff9cd9d6974ff71df7`; the
+new log texts are in it, the "ignoring" warning included. **Never
+booted.**
 
 ## liteqube: core-tor duties
 
@@ -3401,7 +3419,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (189; about 17 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (190; about 17 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (19; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
