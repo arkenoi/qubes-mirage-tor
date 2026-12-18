@@ -2228,19 +2228,21 @@ The 1.5% is the harness's own watch for the emergency trigger (this
 process's resident memory read every 0.1 s, test only): the same tree
 without it gives 11.37-11.41 MB/s.
 
-**Image.** See the next commit's note. (Before it:) Built from `efbf015` (later commits change only this README):
-every tracked file copied into the Xen build tree (164, each the same
+**Image.** Built from `312ef90` (later commits change only this README):
+every tracked file copied into the Xen build tree (165, each the same
 bytes as the commit's), every library patch reporting itself already
 applied with this tree's patches' stamps, `pack-tor.sh`, `dune build
---profile release --root . dist`: 16,325,640 bytes, sha256
-`95e110d21e5b862420cfedff6ece47ade725b01c199c48609142ace6a5bd2bed`
-(with `--strip-debug`: 10,035,224 bytes,
-`5cc0d5baf32004364fbac718dda55614effbc1d32f1ad746f0de59b99d5e8092`). It
-supersedes the image of `c1f2baa` (`207e17d5…`), which has the bugs the
-review found. **Never booted on Xen.** For the first live test, use a
-client qube that is not a Whonix workstation (its kernel panics if the
-network goes, which is what this must not do, but it is untested), and
-shut down the qubes attached to core-tor-u before restarting it.
+--profile release --root . dist`: 16,325,704 bytes, sha256
+`cf305bc910cef998fcf1f0e68ecfc3724995d97b106205514fa35324f34c855c`
+(with `--strip-debug`: 10,035,272 bytes,
+`85a565fb98369f21d0715dd0588f59231aff51631bddf3fe27340dc1cc41826d`). It
+supersedes the images of `c1f2baa` (`207e17d5…`, with the bugs the review
+found) and `efbf015` (`95e110d2…`, with the hold as long as the repeat
+window and the rebootstrap's tail). **Never booted on Xen.** For the
+first live test, use a client qube that is not a Whonix workstation (its
+kernel panics if the network goes, which is what this must not do, but it
+is untested), and shut down the qubes attached to core-tor-u before
+restarting it.
 
 ## The release candidate with the growth audit (2026-12-18, branch `feat/integrated2`)
 
