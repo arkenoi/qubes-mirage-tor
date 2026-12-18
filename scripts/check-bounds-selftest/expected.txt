@@ -1,8 +1,10 @@
 == a.ml
 a.ml:5: [table] Hashtbl.replace t 1 2;
 a.ml:6: [queue] Queue.push 1 q
-stderr: -- 6 growth hits: table 2 (unannotated 1), queue 1 (unannotated 1), cons 0 (unannotated 0), string 0 (unannotated 0), alloc 1 (unannotated 0), split 0 (unannotated 0), spawn 1 (unannotated 0), wait 0 (unannotated 0), timer 1 (unannotated 0)
-stderr: -- 2 unannotated, 0 tolerated by the baseline (0 lines), 0 baseline lines unused, 0 without a reason
+a.ml:17: [table] Hashtbl.replace t k k
+a.ml:21: [queue] Queue.push x q
+stderr: -- 8 growth hits: table 3 (unannotated 2), queue 2 (unannotated 2), cons 0 (unannotated 0), string 0 (unannotated 0), alloc 1 (unannotated 0), split 0 (unannotated 0), spawn 1 (unannotated 0), wait 0 (unannotated 0), timer 1 (unannotated 0)
+stderr: -- 4 unannotated, 0 tolerated by the baseline (0 lines), 0 baseline lines unused, 0 without a reason
 exit 1
 == b.ml
 b.ml:2: [queue] Queue.push 1 q;

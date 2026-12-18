@@ -11,3 +11,11 @@ let g ctx =
   let b = Bytes.create 16 in
   let c = Bytes.create n in
   (* "Hashtbl.add in a comment" *) print_string "Lwt.async in a string"
+
+(* bounds: none *)
+let h t k =
+  Hashtbl.replace t k k
+
+(* bounds: TODO *)
+let i q x =
+  Queue.push x q

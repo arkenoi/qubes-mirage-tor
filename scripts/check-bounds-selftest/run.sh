@@ -3,8 +3,9 @@
 # compared with expected.txt (dune runtest does; by hand:
 #   sh scripts/check-bounds-selftest/run.sh | diff scripts/check-bounds-selftest/expected.txt -).
 # a.ml: a "bound:" note on the line above counts; "bound: none" does not; a
-#   "bounds:" note covers its whole definition; an allocation of a literal
-#   size is exempt; comments and strings are not code.
+#   "bounds:" note covers its whole definition, but "bounds: none" and
+#   "bounds: TODO" cover nothing; an allocation of a literal size is
+#   exempt; comments and strings are not code.
 # b.ml with b.base, b2.base, b3.base, b4.base: the baseline is a multiset
 #   (one line tolerates one copy); a line tolerating nothing fails (the
 #   baseline only shrinks); a line without a reason fails.

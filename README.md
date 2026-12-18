@@ -1794,8 +1794,12 @@ does not link:
 **The notes.** Every growth site in the image's code carries a
 `(* bound: ... *)` note, on its line or within the 3 lines above. A note
 names the bound, what happens past it, and where the thing is removed. A
-`bounds:` note over a top-level definition covers all of it. `bound: none`
-and `bound: TODO` do not count. For example:
+`bounds:` note in the comments right above a top-level definition (no
+line of code between them, at most 8 lines up) covers all of it.
+`bound: none`, `bound: TODO`, `bounds: none` and `bounds: TODO` do not
+count. (Until the fix after the merge, a definition-level `bounds: none`
+or `bounds: TODO` counted, and so did a `bounds:` note of the definition
+before, within 8 lines; no such case was in the tree.) For example:
 - `(* bound: max_listeners (256): past it every port is unlistened and the table reset (above) *)`
 - `(* bound: one waiter per writer, each with its own cell: ... (Channel.sends_pending; 74 measured behind a drip-reading guard) *)`
 

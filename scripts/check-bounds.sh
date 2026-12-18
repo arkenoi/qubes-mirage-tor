@@ -28,8 +28,10 @@
 #     3 lines above it, or
 #   - the enclosing top-level definition (a line starting with "let " or
 #     "and " in column 0) has a comment containing "bounds:" on one of the
-#     8 lines above it, which then covers every hit in that definition.
-# "bound: none" and "bound: TODO" are not annotations. A note names the
+#     8 lines above it, with no line of code between them, which then
+#     covers every hit in that definition.
+# "bound: none", "bound: TODO", "bounds: none" and "bounds: TODO" are not
+# annotations. A note names the
 # bound (bytes, count, or time with a count or rate), what happens past it,
 # and where the thing is removed.
 # Allowed without annotation: an allocation whose size argument is an
@@ -170,7 +172,7 @@ BEGIN {
     base[key]++
   }
 }
-FNR == 1 { depth = 0; def_bounds = 0; for (i = 0; i < 8; i++) prev[i] = "" }
+FNR == 1 { depth = 0; def_bounds = 0; for (i = 0; i < 8; i++) { prev[i] = ""; prevcode[i] = "" } }
 {
   raw = $0
   # strip string literals (crude: no escaped quotes across lines)
@@ -188,7 +190,12 @@ FNR == 1 { depth = 0; def_bounds = 0; for (i = 0; i < 8; i++) prev[i] = "" }
   code = out
   if (raw ~ /^(let|and) /) {
     def_bounds = 0
-    for (k = 0; k < 8; k++) if (prev[k] ~ /bounds:/) def_bounds = 1
+    # the comments right above the definition: a line with code on it
+    # (another definition) ends the search
+    for (k = 0; k < 8; k++) {
+      if (prev[k] ~ /bounds:/ && prev[k] !~ /bounds: *(none|TODO)/) { def_bounds = 1; break }
+      if (prevcode[k] ~ /[^ \t]/) break
+    }
   }
   annotated = def_bounds
   if (raw ~ /bound:/ && raw !~ /bound: *(none|TODO)/) annotated = 1
@@ -219,8 +226,8 @@ FNR == 1 { depth = 0; def_bounds = 0; for (i = 0; i < 8; i++) prev[i] = "" }
       printf "%s:%d: [%s] %s\n", FILENAME, FNR, cat, substr(t, 1, 110)
     }
   }
-  for (k = 7; k > 0; k--) prev[k] = prev[k-1]
-  prev[0] = raw
+  for (k = 7; k > 0; k--) { prev[k] = prev[k-1]; prevcode[k] = prevcode[k-1] }
+  prev[0] = raw; prevcode[0] = code
 }
 END {
   unused = 0
