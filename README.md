@@ -904,7 +904,7 @@ fields):
       level=normal malloc=NKB uplink-frames-inflight=NKB (N, peak NKB, budget NKB) uplink-frames-dropped=N
       client-frames-inflight=NKB client-frames-dropped=N flows=N/N control-sessions=N circuits=N streams=N
       onion-descs=N onion-circs=N pow-solver=none pow-parked=N queued-for-clients=NKB/NKB client-stack=NKB/NKB
-      client-stack-resets=N ... emergency-reinits=N parachute=1001KB degraded=0s
+      client-stack-resets=N ... emergency-reinits=N parachute=NKB degraded=Ns
 
 (the last three since branch `feat/oom-reinit`: reinits since boot, the
 parachute held or `down`, the degraded spell left; see [The emergency
@@ -1719,10 +1719,11 @@ Cstruct cannot use them):
   earlier look, and since then two major GC cycles have ended (so what was
   shed had a whole cycle to be collected; the Gc alarm counts them) or
   3 s have passed;
-- 96% at any look (after that look's shedding, if it entered a level).
-  The level counts OCaml's kept pools as free (the credit above) and may
-  then read high; malloc is short all the same, and only the compaction
-  gives those pools back;
+- 96% at any look (after that look's shedding, if it entered a level),
+  whatever the level reads. With OCaml's kept pools counted as free (the
+  credit above) the level could read high while malloc is short; the
+  credit lapses after arena / 32 of growth, so it cannot hold that far up
+  and the level reads critical there: this part of the rule is defensive;
 - an `Out_of_memory` caught with 90% or more in use (a Cstruct malloc
   could not give: `Bigarray.create` raises it), from the async exception
   hook, the uplink's and the clients' frame handlers and a client
@@ -2037,7 +2038,9 @@ runs the same Tor client, the same budget and the same
 | 17:41:00 | the six downloads, cut at the reinit (curl: unexpected EOF), start again and run |
 | 17:41:12 | 21% in use; Tor ready (it never stopped being: the directory was kept); 6 circuits, 6 streams |
 | 17:41:13 | the canary: `IsTor:true`; every later one too but one, which timed out at 17:41:35 while circuits were being built |
-| 17:41 to 17:45 | 17-21% in use, the parachute `down` (taken again only after 10 minutes at the normal level); stopped at 17:45, alive |
+| 17:42:00, 17:42:37 | two circuit builds through the guard (`prsv`, the same as before the reinit) time out |
+| 17:42:53 | the guard closes its link (`channel closed: EOF`), every circuit on it with it; a new channel to it opens at once and circuits are built again; two downloads end and start again, four hang (below) |
+| 17:41 to 17:45 | 17-21% in use, the parachute `down` (taken again only after 10 minutes at the normal level); canaries every 15 s, all `IsTor:true` from 17:42:50; stopped at 17:45, alive |
 
 The unwind (up to 2 s) took most of the 1.14 s: in it the normal GC
 collected the hog's 58 MB, so the compaction met a 9.5 MB heap and 46.6
@@ -2045,10 +2048,19 @@ MB in use, most of it pools OCaml kept, which it gave back. A repeat of
 the run (17:45 to 17:52): the reinit at 92.2%, done in 0.22 s, 92% to 55%
 before the compaction to 13% after; the downloads at about 207 KB/s each
 before it and about 210 KB/s each after it (62 to 64 MB each in the 5
-minutes after). In the first run the downloads after it ran at about
-60 KB/s each until the end: other circuits (the repeat and the run before
-showed no slowdown). An earlier build of the branch (the parachute 2 MB,
-two downloads): at 92.2%, done in 0.36 s, 92% to 13%.
+minutes after), the guard (another, picked at boot: this target keeps no
+state) never closing its link. In the first run the downloads after the
+reinit went slowly (two builds through the guard timed out) until the
+guard closed its link 1 minute 56 s after it; the virtio target's SOCKS
+splice then waits for the client's side as well as the stream's, so the
+four whose client sent nothing more hung until the run was stopped (their
+curl averages, about 60 KB/s, are over that dead time). The Xen
+unikernel's splice (Term) resets the client connection when its stream
+fails. Why that guard closed the link is not known: nothing in our log
+before it but the two timeouts. The repeat ran on an otherwise idle host
+(the first beside builds and `termtest live`). An earlier build of the
+branch (the parachute 2 MB, two downloads): at 92.2%, done in 0.36 s,
+92% to 13%.
 
 Not exercised there, since the virtio target has none of it: `Term`
 (the transparent and DNS paths, `Term.reset_all`, the control port; it
@@ -3830,7 +3842,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (197; about 18 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (200; about 18 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (19; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
