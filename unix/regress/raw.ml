@@ -22,10 +22,10 @@ type t = {
    that takes nothing back), until [gone] resolves (the client went: its
    writes end, as Clients.send_ipv4's do); [stalled] counts the writes
    that so wait *)
-let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flows ?max_half_open ?stack_budget ?memory ?(stall = ref false) ?(stalled = ref 0) ?gone () =
+let create ?(tor = fst (Lwt.wait ())) ?(dst = gw) ?(dport = Socks.port) ?max_flows ?max_half_open ?stack_budget ?memory ?refuse ?(stall = ref false) ?(stalled = ref 0) ?gone () =
   let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
   let tcp = Lwt_main.run (Term.connect_stack term) in
-  let ctx = Term.make_ctx ?max_flows ?max_half_open ?stack_budget ?memory ~gw ~tor ~now:Mock.now ~sleep:Mock.sleep () in
+  let ctx = Term.make_ctx ?max_flows ?max_half_open ?stack_budget ?memory ?refuse ~gw ~tor ~now:Mock.now ~sleep:Mock.sleep () in
   let t = { ctx; tcp; listening = Hashtbl.create 4; sent = Hashtbl.create 64; dst; dport } in
   term.lookup <-
     (fun _ ->

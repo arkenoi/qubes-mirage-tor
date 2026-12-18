@@ -21,33 +21,13 @@ let guard =
 
 (* Testing only: the least proof-of-work effort for an onion service whose
    descriptor has v1 parameters with an unexpired seed (Tor.Client's
-   pow_decision; capped at Tor.Client.pow_max_effort). Taken as a string,
-   as --guard is, and parsed in start: a value that is not a decimal number
-   is ignored with a warning (Tor.Client.pow_min_effort_of_arg), where a
-   Cmdliner converter's error would stop the unikernel at boot. *)
-let pow_min_effort =
-  let doc =
-    Arg.info ~docv:"N"
-      ~doc:
-        "Testing only: solve proofs of work at effort N at least (capped) for onion services whose descriptor has \
-         v1 proof-of-work parameters with an unexpired seed; 0 (the default) is off. Set via qvm-prefs kernelopts."
-      [ "pow-min-effort" ]
-  in
-  Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
-
-(* Testing only: N seconds after Tor is ready, take memory until the
-   emergency reinit fires (Tor.Membudget.Hog), once. Taken as a string and
-   parsed in start, as --pow-min-effort: a value that is not a number of
-   seconds is ignored with a warning, never an error at boot. *)
-let test_mem_hog =
-  let doc =
-    Arg.info ~docv:"N"
-      ~doc:
-        "Testing only: N seconds after Tor is ready, take memory (OCaml heap and malloc) until the emergency reinit \
-         fires, which drops it; once. Set via qvm-prefs kernelopts; clear it after the test."
-      [ "test-mem-hog" ]
-  in
-  Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
+   pow_decision; capped at Tor.Client.pow_max_effort); and, N seconds after
+   Tor is ready, memory taken until the emergency reinit fires
+   (Tor.Membudget.Hog), once. Both taken as text and parsed in start, as
+   --guard is: junk, the option without a value and the option twice (the
+   last counts) never stop the unikernel at boot (Bootopts). *)
+let pow_min_effort = Mirage_runtime.register_arg Bootopts.pow_min_effort
+let test_mem_hog = Mirage_runtime.register_arg Bootopts.test_mem_hog
 
 (* A failing detached thread is logged; only a burst of them (a loop that
    keeps failing) stops the VM, which fails closed. *)
@@ -234,7 +214,8 @@ let start () =
      streams (Tor.Client), no new client connections (Memory_pressure.status) *)
   let degraded () = if B.Emergency.degraded em then Some "degraded mode after a repeated emergency reinit" else None in
   Tor.Client.refuse_new := degraded;
-  Memory_pressure.refuse_new := (fun () -> degraded () <> None);
+  Memory_pressure.refuse_new := degraded;
+  Tor.Client.memory_critical := (fun () -> mem.level = B.Critical);
   (* the end of each major GC cycle: counted, and noted past the emergency
      mark (Membudget.alarm; acted on by the next look) *)
   ignore (Gc.create_alarm (fun () -> B.alarm mem));
@@ -253,13 +234,14 @@ let start () =
   Logs.set_reporter (Term_.rate_limited ~now:mono (Logs.reporter ()));
   let pow_min_effort, pow_warning = Tor.Client.pow_min_effort_of_arg (pow_min_effort ()) in
   Option.iter (fun w -> Log.warn (fun f -> f "%s" w)) pow_warning;
-  let hog_after, hog_warning = B.Hog.of_arg (test_mem_hog ()) in
+  let (hog_after, hog_again), hog_warning = B.Hog.of_arg_full (test_mem_hog ()) in
   Option.iter (fun w -> Log.warn (fun f -> f "%s" w)) hog_warning;
-  let hog = B.Hog.create hog_after in
+  let hog = B.Hog.create ~again:hog_again hog_after in
   if hog_after > 0 then
     Log.warn (fun f ->
-        f "TEST OPTION ON: --test-mem-hog=%d: %d s after Tor is ready, memory is taken until the emergency reinit fires (once); clear kernelopts after the test"
-          hog_after hog_after);
+        f "TEST OPTION ON: --test-mem-hog=%d%s: %d s after Tor is ready, memory is taken until the emergency reinit fires (%s); clear kernelopts after the test"
+          hog_after (if hog_again > 0 then Printf.sprintf ",%d" hog_again else "") hog_after
+          (if hog_again > 0 then Printf.sprintf "and again %d s after it: a repeat, then never" hog_again else "once"));
   let* qrexec = RExec.connect ~domid:0 () in
   let agent_listener = RExec.listen qrexec ~handler:Command.handler () in
   let* qubesDB = DB.connect ~domid:0 () in
@@ -342,12 +324,19 @@ let start () =
   (* the budget looked at every second (and on the data path, every 256 KB
      of frames), and a line of figures every minute *)
   (* bound: one timer per loop at a time, re-armed after it fires; two loops for the VM's life *)
-  let rec every n k f = let* () = Mirage_sleep.ns (Duration.of_sec n) in f k; every n (k + 1) f in
+  (* a raise in [f] is logged, and the loop goes on: the budget's look
+     must never stop *)
+  let rec every n k f =
+    (* bound: one timer per loop at a time, re-armed after it fires *)
+    let* () = Mirage_sleep.ns (Duration.of_sec n) in
+    (try f k with e -> Tor.Membudget.saw_exn e; Log.err (fun m -> m "every %d s: %s" n (Printexc.to_string e)));
+    every n (k + 1) f
+  in
   (* bound: one loop for the VM's life *)
   Lwt.async (fun () ->
       every 1 0 (fun _ ->
           ignore (B.check mem);
-          B.Emergency.tick em ~level:mem.level ~fraction:(B.fraction mem);
+          B.Emergency.tick_budget em mem;
           Term_.shed_stack clients.ctx));
   Log.info (fun f -> f "%s" (mem_line mem holder clients tor));
   (* bound: one loop for the VM's life *)

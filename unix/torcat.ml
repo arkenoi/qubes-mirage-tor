@@ -15,8 +15,9 @@
      torcat time [N]                - this machine's clock against the Date: of N relays
      torcat time-of RELAY...        - the same, from relays given by nickname, IP or fingerprint
      torcat mdretry | mdretry3      - drop microdescriptors, let the janitor's step fetch them again
-     torcat reinit [--drop-dir]     - a fetch, the emergency reinit's Tor part (Client.emergency_reset; with
-                                      --drop-dir the directory too, fetched again by Client.rebootstrap), a fetch
+     torcat reinit [--drop-dir [--guard-down]] - a fetch, the emergency reinit's Tor part (Client.emergency_reset;
+                                      with --drop-dir the directory too, fetched again by Client.rebootstrap;
+                                      --guard-down: the guard's address made unroutable first), a fetch
      torcat refresh                 - one consensus refresh
      torcat boot [SECS]             - bootstrap as the unikernel does (the janitor running), wait at
                                     most SECS (300) for ready, then one fetch; prints the times
@@ -295,7 +296,7 @@ let mdretry3 () =
    stream with it; with [drop_dir] the consensus and microdescriptors
    too, then Client.rebootstrap), then a fetch again: the guard kept, the
    times *)
-let reinit ~drop_dir =
+let reinit ?(guard_down = false) ~drop_dir () =
   let* c = client () in
   let get label =
     let t0 = Unix.gettimeofday () in
@@ -316,6 +317,12 @@ let reinit ~drop_dir =
   let t0 = Unix.gettimeofday () in
   let line = Tor.Client.emergency_reset c ~drop_dir in
   Printf.printf "emergency_reset: %s\nafter it: %s\n%!" line (Tor.Client.status c);
+  (* the guard down: its address unroutable (TEST-NET-1) until a consensus
+     gives its record back *)
+  if guard_down then begin
+    c.guard <- { c.guard with ip = Ipaddr.V4.of_string_exn "192.0.2.1" };
+    Printf.printf "the guard's address now %s\n%!" (Ipaddr.V4.to_string c.guard.ip)
+  end;
   let* () = if drop_dir then Tor.Client.rebootstrap c else Lwt.return_unit in
   Printf.printf "%s after %.1f s: %s; %d relays, %d microdescriptors; guard kept %b\n%!"
     (if drop_dir then "directory fetched again" else "ready") (Unix.gettimeofday () -. t0) (Tor.Client.status c)
@@ -515,8 +522,9 @@ let () =
     | [ "mdretry" ] -> mdretry ()
     | [ "mdretry3" ] -> mdretry3 ()
     | [ "refresh" ] -> refresh ()
-    | [ "reinit" ] -> reinit ~drop_dir:false
-    | [ "reinit"; "--drop-dir" ] -> reinit ~drop_dir:true
+    | [ "reinit" ] -> reinit ~drop_dir:false ()
+    | [ "reinit"; "--drop-dir" ] -> reinit ~drop_dir:true ()
+    | [ "reinit"; "--drop-dir"; "--guard-down" ] -> reinit ~guard_down:true ~drop_dir:true ()
     | [ "boot" ] -> boot 300.
     | [ "boot"; secs ] -> boot (float_of_string secs)
     | _ -> prerr_endline "usage: torcat fetch HOST PORT [PATH] | resolve HOST | socks [PORT] | time [N] | time-of RELAY..."; exit 2

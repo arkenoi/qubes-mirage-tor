@@ -606,6 +606,7 @@ type ctx = {
   mutable stack_written : int; (* bytes handed to the stack since the last look at it *)
   mutable stack_shed : int; (* connections reset to bring the stack under its budget *)
   memory : unit -> [ `Ok | `Critical ]; (* the VM's memory (unikernel/memory_pressure.ml) *)
+  refuse : unit -> string option; (* why every new connection is reset at once now (the degraded mode after a repeated emergency reinit), or None *)
   flows : (int, flow_rec) Hashtbl.t;
   client_flows : (Ipaddr.V4.t, int) Hashtbl.t; (* flows per client *)
   mutable next_flow : int;
@@ -633,11 +634,11 @@ let stack_budget = 5632 * 1024
 let owner_name ip gen = Printf.sprintf "%s#%d" (Ipaddr.V4.to_string ip) gen
 
 let make_ctx ?(max_flows = max_flows) ?(max_half_open = max_half_open) ?(stack_budget = stack_budget) ?automap_cap
-    ?(memory = fun () -> `Ok) ?mono ~gw ~tor ~now ~sleep () =
+    ?(memory = fun () -> `Ok) ?(refuse = fun () -> None) ?mono ~gw ~tor ~now ~sleep () =
   let mono = match mono with Some m -> m | None -> now in
   let ctx =
   { gw; tor; automap = Automap.create ?cap:automap_cap ~now:mono (); now; mono; sleep; n_streams = 0; n_flows = 0; max_flows;
-    max_half_open; stack_budget; stack_written = 0; stack_shed = 0; memory;
+    max_half_open; stack_budget; stack_written = 0; stack_shed = 0; memory; refuse;
     flows = Hashtbl.create 64; client_flows = Hashtbl.create 7; next_flow = 0;
     syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = mono () }; client_syn = Hashtbl.create 7;
     client_gen = Hashtbl.create 7; next_gen = 1;
@@ -1528,6 +1529,15 @@ let control_flow ctx flow ~cli_ip =
 let on_flow ctx flow =
   let dst_ip, dst_port = TT.src flow in
   let cli_ip, _ = TT.dst flow in
+  match ctx.refuse () with
+  | Some why ->
+      (* a reset at once (the SYN was admitted for it: a SYN dropped in
+         silence leaves the client retrying while its DNS answers, for
+         minutes); the rate limits still apply (admit_syn) *)
+      note ctx (fun f -> f "%a: connection refused: %s" Ipaddr.V4.pp cli_ip why);
+      TT.abort flow;
+      Lwt.return_unit
+  | None ->
   let socks = if ip_eq dst_ip ctx.gw || ip_eq dst_ip Socks.whonix_gateway then Socks.listener dst_port else None in
   if not (make_room ctx ~cli:cli_ip) then begin
     note ctx (fun f -> f "%a: too many open connections, refusing one" Ipaddr.V4.pp cli_ip);

@@ -47,14 +47,10 @@ let init () =
         (B.max_flows b.arena) (B.max_half_open b.arena) (B.client_stack_budget b.arena / 1024) (B.automap_cap b.arena));
   b
 
-(* While true, new connections are refused too: the degraded mode after a
-   repeated emergency reinit (set by the unikernel) *)
-let refuse_new : (unit -> bool) ref = ref (fun () -> false)
+(* Why new connections are reset at once now: the degraded mode after a
+   repeated emergency reinit (set by the unikernel; Term's [refuse]) *)
+let refuse_new : (unit -> string option) ref = ref (fun () -> None)
 
 (* For Term.admit_syn: new connections are refused while memory is
-   critical, and in the degraded mode; packets of existing connections
-   always get through. *)
-let status () =
-  match B.check (get ()) with
-  | B.Critical -> `Memory_critical
-  | B.Normal | B.High -> if !refuse_new () then `Memory_critical else `Ok
+   critical; packets of existing connections always get through. *)
+let status () = match B.check (get ()) with B.Critical -> `Memory_critical | B.Normal | B.High -> `Ok

@@ -611,16 +611,29 @@ let with_dir_circ t f =
 
 (* A one-hop dir circuit to [addr:port] with these identities ([ed_id]
    None: RSA only), on a link of its own, closed after [f]. *)
+(* The links of their own open now (to fallbacks, caches, authorities, for
+   the directory), by a number: the emergency reinit aborts them with the
+   guard's (emergency_reset).
+   bound: one per directory fetch under way through a link of its own (the
+   bootstrap, the refresher, the janitor's microdescriptor rounds and guard
+   checks: one at a time each); removed when the fetch ends *)
+let side_channels : (int, Channel.t) Hashtbl.t = Hashtbl.create 4
+let next_side = ref 0
+
 let with_source_circ ?(connect = default_connect) net ~addr ~port ~rsa_id ~ed_id f =
   let* ch = connect net ~addr ~port ~rsa_id ~ed_id in
   match ch with
   | Error e -> Lwt.fail_with e
   | Ok ch ->
+      let k = !next_side in
+      incr next_side;
+      (* bound: see side_channels (removed in the finaliser below) *)
+      Hashtbl.replace side_channels k ch;
       Lwt.finalize
         (fun () ->
           let* circ = Circuit.create_fast net ch in
           Lwt.finalize (fun () -> f circ) (fun () -> Circuit.destroy circ))
-        (fun () -> Channel.close ch "done"; Lwt.return_unit)
+        (fun () -> Hashtbl.remove side_channels k; Channel.close ch "done"; Lwt.return_unit)
 
 (* A random fallback directory, none of [avoid] (ip, port) while others are left *)
 let pick_fallback ?(avoid = []) () =
@@ -706,6 +719,11 @@ let dir_bytes t =
   (* bound: one entry per distinct family held, dropped when dir_bytes returns *)
   Hashtbl.iter (fun _ (m : Netdoc.microdesc) -> if m.family <> "" then Hashtbl.replace fams m.family ()) t.mds;
   (Array.length t.consensus.relays * 210) + (Hashtbl.length t.mds * 330) + Hashtbl.fold (fun f () a -> a + String.length f + 24) fams 0
+
+(* the same from the counts alone, families left out: no walk over the
+   microdescriptors, no table (the emergency reinit's, with the arena at
+   the edge) *)
+let dir_bytes_quick t = (Array.length t.consensus.relays * 210) + (Hashtbl.length t.mds * 330)
 
 let dir_check t =
   let b = dir_bytes t in
@@ -1337,7 +1355,10 @@ let rec first_answering t = function
    leave go on. A pinned guard is never replaced: status says it is
    unreachable. *)
 let check_guard t =
-  if t.blocked <> None then Lwt.return_unit
+  (* not while the directory is dropped (the emergency reinit): with no
+     consensus every guard looks gone, and the first guard would be
+     forgotten (t.primary) *)
+  if t.blocked <> None || t.dir_dropped then Lwt.return_unit
   else begin
     let now = t.net.now () in
     let* () =
@@ -1499,13 +1520,19 @@ let refresh t = let* _ = refresh_result t in Lwt.return_unit
    first) is the largest burst of allocation there is. *)
 let memory_short = ref (fun () -> false)
 
+(* Set by the unikernel: true while memory is at the critical level (the
+   rebootstrap waits then, Client.rebootstrap) *)
+let memory_critical = ref (fun () -> false)
+
 (* Set by the unikernel: why new client streams are refused now (the
    degraded mode after a repeated emergency reinit, Membudget.Emergency),
    or None. Directory fetches are not client streams: they go on. *)
 let refuse_new : (unit -> string option) ref = ref (fun () -> None)
 
 let rec wait_for_memory t n =
-  if !memory_short () && t.net.now () < t.consensus.valid_until then begin
+  (* while the emergency reinit's rebootstrap fetches the directory, the
+     refresher waits too: the fetch is the rebootstrap's *)
+  if t.dir_dropped || (!memory_short () && t.net.now () < t.consensus.valid_until) then begin
     if n = 0 then Log.warn (fun m -> m "consensus refresh postponed: memory is short");
     (* bound: one sleeper: the refresher thread waits here alone, a minute at a time *)
     let* () = t.net.sleep 60. in
@@ -1535,6 +1562,9 @@ let rec refresher t =
       in
       (* bound: one sleeper: the refresher thread, delay at most 3 hours *)
       let* () = t.net.sleep delay in
+      (* the directory may have been dropped meanwhile: the rebootstrap's *)
+      if t.dir_dropped then refresher t
+      else
       let* () = wait_for_memory t 0 in
       let* r = refresh_result t in
       (match r with
@@ -3060,7 +3090,8 @@ let resolve t ?(isolation = "") host =
    them back as they fail. The next connect opens a channel to the guard
    again. Returns what went, for the log line. *)
 let emergency_reset t ~drop_dir =
-  let chans = (match t.guard_chan with Some c -> [ c ] | None -> []) @ List.map fst t.retired in
+  let side = Hashtbl.fold (fun _ c acc -> c :: acc) side_channels [] in
+  let chans = (match t.guard_chan with Some c -> [ c ] | None -> []) @ List.map fst t.retired @ side in
   let live = List.filter Channel.alive chans in
   let pooled = n_circuits t and joined = snd (n_onion t) and descs = Hashtbl.length t.hs_descs in
   let setups = Hashtbl.length t.hs_inflight and solver = t.pow_ctx <> None in
@@ -3098,37 +3129,51 @@ let emergency_reset t ~drop_dir =
     "%d channels and their circuits closed (%d pooled, %d onion-service), %d onion descriptors and %d onion setups dropped, the proof-of-work solver's context %s, %d KB of queued stream data dropped; %s"
     (List.length live) pooled joined descs setups (if solver then "dropped" else "not held") (queued / 1024) dir
 
-(* After [emergency_reset ~drop_dir:true]: the consensus and every
-   microdescriptor again, through the guard (its RSA and Ed25519
-   identities as before: the same guard, unless the new consensus no
-   longer lists it), once memory is not short, backing off from 30 s to
-   10 minutes; the refresher and the janitor wait meanwhile. One at a
-   time (the caller's: Reinit). *)
-let rec rebootstrap ?(n = 1) t =
-  (* not while memory is short: a consensus is the largest burst of
-     allocation there is *)
-  let rec calm () =
-    if !memory_short () then
-      (* bound: one sleeper: the rebootstrap, one at a time (Reinit starts one only when none runs) *)
+(* After [emergency_reset ~drop_dir:true]: a consensus again, through the
+   guard first (its RSA and Ed25519 identities as before), after a failed
+   try through a fallback directory as at bootstrap (the guard may be what
+   is down, and with no consensus nothing else could replace it); then,
+   once one is held, everything else goes the normal way: dir_dropped is
+   cleared, so the refresher, the janitor's microdescriptor rounds and
+   guard checks and a BLOCKED pin's fallback refreshes take over. Here one
+   round of microdescriptors, and the guard's own from other sources if it
+   did not send it (guard_md_round). It waits while memory is critical,
+   10 minutes at most in all, and backs off from 30 s to 10 minutes. One at
+   a time (the caller's: Reinit). *)
+let rebootstrap_wait_max = 600.
+
+let rec rebootstrap ?(n = 1) ?(waited = 0.) t =
+  let rec calm waited =
+    if !memory_critical () && waited < rebootstrap_wait_max then
+      (* bound: one sleeper: the rebootstrap, one at a time (Reinit starts one only when none runs), rebootstrap_wait_max in all *)
       let* () = t.net.sleep 30. in
-      calm ()
-    else Lwt.return_unit
+      calm (waited +. 30.)
+    else Lwt.return waited
   in
-  let* () = calm () in
-  let* () =
-    if t.consensus.valid_after = 0. then Lwt.map ignore (refresh_result t)
-    else Lwt.catch (fun () -> update_mds t) (fun e -> Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e)); Lwt.return_unit)
-  in
-  match () with
-  | () when t.consensus.valid_after > 0. && md_of t t.guard <> None ->
-      t.dir_dropped <- false;
-      t.refresh_failures <- 0;
-      Log.warn (fun m -> m "emergency reinit: the directory fetched again: %d relays, %d microdescriptors, %.0f%% of paths"
-        (Array.length t.consensus.relays) (Hashtbl.length t.mds) (100. *. t.paths));
-      Lwt.return_unit
-  | _ ->
-      let delay = Float.min 600. (30. *. (2. ** float_of_int (min 5 (n - 1)))) in
-      Log.warn (fun m -> m "emergency reinit: fetching the directory again failed (try %d); next in %.0f s" n delay);
-      (* bound: one sleeper: the rebootstrap, one at a time (Reinit starts one only when none runs), 10 minutes at most *)
-      let* () = t.net.sleep delay in
-      rebootstrap ~n:(n + 1) t
+  let* waited = calm waited in
+  (* after a failed try, the fallback: refresh_once takes it for a stale
+     consensus once three refreshes failed *)
+  if n >= 2 then t.refresh_failures <- max t.refresh_failures 3;
+  let* _ = refresh_result t in
+  if t.consensus.valid_after > 0. then begin
+    t.dir_dropped <- false;
+    t.refresh_failures <- 0;
+    let* () =
+      if t.blocked = None && t.paths < paths_needed t then
+        Lwt.catch (fun () -> update_mds t) (fun e -> Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e)); Lwt.return_unit)
+      else Lwt.return_unit
+    in
+    let* () = if t.blocked = None && md_of t t.guard = None then guard_md_round ~skip_guard:true t else Lwt.return_unit in
+    Log.warn (fun m ->
+        m "emergency reinit: the directory fetched again: %d relays, %d microdescriptors, %.0f%% of paths; %s"
+          (Array.length t.consensus.relays) (Hashtbl.length t.mds) (100. *. t.paths)
+          (match ready t with Ok () -> "ready" | Error e -> "not ready yet (" ^ e ^ "): the janitor goes on"));
+    Lwt.return_unit
+  end
+  else begin
+    let delay = Float.min 600. (30. *. (2. ** float_of_int (min 5 (n - 1)))) in
+    Log.warn (fun m -> m "emergency reinit: fetching the consensus again failed (try %d); next in %.0f s" n delay);
+    (* bound: one sleeper: the rebootstrap, one at a time (Reinit starts one only when none runs), 10 minutes at most *)
+    let* () = t.net.sleep delay in
+    rebootstrap ~n:(n + 1) ~waited t
+  end

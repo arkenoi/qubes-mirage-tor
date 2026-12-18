@@ -123,6 +123,9 @@ let emergency_at = 0.92
 let emergency_now = 0.96
 let emergency_dwell = 3.
 
+(* the trigger is held after it fired at most this long (see check) *)
+let hold_max = 600.
+
 type t = {
   arena : int; (* bytes the allocator can hand out *)
   used : unit -> int; (* bytes in use now (malloc, OCaml heap and bigarrays included) *)
@@ -146,7 +149,8 @@ type t = {
   mutable critical_cycles : int; (* [cycles] when the critical level was entered *)
   mutable alarm_due : string option; (* set by [alarm], acted on by the next [check] *)
   mutable oom_seen : bool; (* an Out_of_memory was caught ([saw_exn]); the next [check] looks *)
-  mutable emergency_hold : bool; (* no trigger: one fired, and memory has not left the critical level since its reinit *)
+  mutable emergency_hold : bool; (* no trigger: one fired, and memory has not left the critical level since its reinit, nor [hold_max] passed *)
+  mutable held_since : float; (* when the trigger last fired *)
   mutable emergency_running : bool; (* a reinit is under way (set by it) *)
   mutable on_emergency : string -> unit; (* the reinit, woken (set by the unikernel; must not block) *)
 }
@@ -190,7 +194,7 @@ let create ?(heap = gc_heap) ?(now = fun () -> 0.) ~arena ~used () =
   let nonheap0 = max 0 (used () - fst (heap ())) in
   { arena; used; heap; now; base; o = base; level = Normal; peak = 0; on_level = ignore; sheds = 0; bytes_seen = 0;
     credit = 0; credit_until = 0; nonheap0; quiet_ref = 0; quiet_since = now ();
-    critical_since = 0.; cycles = 0; critical_cycles = 0; alarm_due = None; oom_seen = false; emergency_hold = false; emergency_running = false; on_emergency = ignore }
+    critical_since = 0.; cycles = 0; critical_cycles = 0; alarm_due = None; oom_seen = false; emergency_hold = false; held_since = 0.; emergency_running = false; on_emergency = ignore }
 
 let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
 
@@ -309,10 +313,14 @@ let check t =
   if oom && f < critical_at then
     Log.warn (fun m -> m "memory: Out_of_memory caught at %s: not an emergency (under %.0f%% in use)" (describe t u) (100. *. critical_at));
   (* the trigger again once memory has left the critical level after a
-     reinit (and what malloc has handed out is under its exit mark): one
-     that did not bring it down would free nothing more the next time (a
-     reinit drops everything it can), so none follows in a loop *)
-  if t.emergency_hold && (not t.emergency_running) && t.level <> Critical && f < critical_until then t.emergency_hold <- false;
+     reinit (and what malloc has handed out is under its exit mark), or
+     [hold_max] after it fired: a reinit that left memory high (the
+     directory kept, live data it could not drop) must not disarm the
+     trigger for good; a repeat then drops the directory too and degrades,
+     which is the loop protection (Emergency) *)
+  if t.emergency_hold && (not t.emergency_running)
+     && ((t.level <> Critical && f < critical_until) || now -. t.held_since >= hold_max)
+  then t.emergency_hold <- false;
   if t.level <> Critical then t.alarm_due <- None;
   (if not t.emergency_hold then begin
      let why =
@@ -331,6 +339,7 @@ let check t =
      | Some why ->
          t.alarm_due <- None;
          t.emergency_hold <- true;
+         t.held_since <- now;
          t.on_emergency why
      | None -> ()
    end);
@@ -462,6 +471,13 @@ end
 
 type budget = t
 
+(* OCaml's kept pools, as [check] estimates them: free for the heap, not
+   for malloc *)
+let kept_pools t =
+  let u = t.used () in
+  let h, top = t.heap () in
+  max 0 (min (top - h) (u - h - t.nonheap0))
+
 (* ---- The emergency reinit (a last resort: normal operation never gets here) ----
 
    OCaml 5.3's "Fatal error: allocation failure during minor GC" cannot be
@@ -586,8 +602,12 @@ module Emergency = struct
 
   (* Every second: the end of a degraded spell, and the parachute again
      once memory has been normal for [rearm_after]. [fraction]: the share
-     of the arena in use now. *)
-  let tick e ~level ~fraction =
+     of the arena in use now less OCaml's kept pools (they hold what malloc
+     handed out after a burst, for good: by the raw figure the parachute
+     could stay down for good); [raw]: the share in use, kept pools
+     included, which must stay under the high mark with it. Taking it
+     never raises: malloc failing is logged and tried again later. *)
+  let tick ?(raw = 0.) e ~level ~fraction =
     let now = e.now () in
     if e.degraded_logged && now >= e.degraded_until then begin
       e.degraded_logged <- false;
@@ -599,12 +619,16 @@ module Emergency = struct
           match e.normal_since with
           | None -> e.normal_since <- Some now
           | Some t0 ->
-              let with_it = fraction +. (float_of_int e.size /. float_of_int e.arena) in
-              if now -. t0 >= rearm_after && with_it < rearm_below then begin
-                arm e;
-                e.rearms <- e.rearms + 1;
-                e.normal_since <- None;
-                Log.info (fun m -> m "emergency: parachute of %d KB taken again (normal for %.0f s)" (e.size / kib) (now -. t0))
+              let share = float_of_int e.size /. float_of_int e.arena in
+              if now -. t0 >= rearm_after && fraction +. share < rearm_below && raw +. share < high_at then begin
+                match arm e with
+                | () ->
+                    e.rearms <- e.rearms + 1;
+                    e.normal_since <- None;
+                    Log.info (fun m -> m "emergency: parachute of %d KB taken again (normal for %.0f s)" (e.size / kib) (now -. t0))
+                | exception Out_of_memory ->
+                    e.normal_since <- Some now;
+                    Log.warn (fun m -> m "emergency: the parachute could not be taken again (Out_of_memory); trying later")
               end)
       | High | Critical -> e.normal_since <- None
 
@@ -631,23 +655,46 @@ module Emergency = struct
      the churn's 17.5 MB (half as many already do; a quarter leaves a
      20 MB peak); in all they are about the heap before / 42 (2 MB for a
      heap of 85 MB), for a moment.
-     bounds: at most 128 buffers of heap/150 bytes (4 KB at least), each
-     garbage at once, freed at the GC's next sweep *)
+     The cap, [max_blocks], binds only when the heap before is more than
+     about 36 times the heap after (128 x 1.7 / 6): at 96 MB the heap
+     before is at most the 88 MB arena and the heap after was never seen
+     under 6 MB (QEMU), so it does not bind; a payback cut short leaves
+     the GC late, not stopped.
+     bounds: at most max_blocks buffers of heap/150 bytes (4 KB at least),
+     each garbage at once, freed at the GC's next sweep *)
+  let max_blocks = 128
+
   let compact () =
     let words w = w * (Sys.word_size / 8) in
     let before = words (Gc.quick_stat ()).Gc.heap_words in
     Gc.compact ();
     let after = words (Gc.quick_stat ()).Gc.heap_words in
-    let n = min 128 (int_of_float (Float.ceil (6. *. float_of_int before /. (1.7 *. float_of_int (max (64 * kib) after))))) in
+    let n = min max_blocks (int_of_float (Float.ceil (6. *. float_of_int before /. (1.7 *. float_of_int (max (64 * kib) after))))) in
     let g = Gc.get () in
-    Gc.set { g with Gc.custom_major_ratio = 1; custom_minor_max_size = 0 };
     let size = max (4 * kib) ((after / 150) + 1) in
-    for _ = 1 to n do
-      (* bound: 128 at most, of heap/150 bytes each, garbage at once (above) *)
-      ignore (Sys.opaque_identity (Bigarray.Array1.create Bigarray.char Bigarray.c_layout size))
-    done;
-    Gc.set { (Gc.get ()) with Gc.custom_major_ratio = g.Gc.custom_major_ratio; custom_minor_max_size = g.Gc.custom_minor_max_size };
-    (before, after, n, size)
+    (* the GC's settings back whatever happens; malloc failing ends the
+       payback there (what was paid stands; the rest only slows the GC's
+       next cycles down, never stops them) *)
+    let paid = ref 0 in
+    Fun.protect
+      ~finally:(fun () ->
+        Gc.set { (Gc.get ()) with Gc.custom_major_ratio = g.Gc.custom_major_ratio; custom_minor_max_size = g.Gc.custom_minor_max_size })
+      (fun () ->
+        Gc.set { g with Gc.custom_major_ratio = 1; custom_minor_max_size = 0 };
+        try
+          while !paid < n do
+            (* bound: max_blocks at most, of heap/150 bytes each, garbage at once (above) *)
+            ignore (Sys.opaque_identity (Bigarray.Array1.create Bigarray.char Bigarray.c_layout size));
+            incr paid
+          done
+        with Out_of_memory -> ());
+    (before, after, !paid, size)
+
+  (* the unikernels' tick: by the budget's own readings *)
+  let tick_budget e (mem : budget) =
+    let u = mem.used () in
+    let a = float_of_int mem.arena in
+    tick e ~level:mem.level ~fraction:(float_of_int (u - kept_pools mem) /. a) ~raw:(float_of_int u /. a)
 
   (* the [mem] line's and the status line's part *)
   let line e =
@@ -670,6 +717,8 @@ module Hog = struct
 
   type t = {
     after : int; (* seconds after Tor is ready; 0: off *)
+    again : int; (* seconds after the first reinit for a second round (a repeat); 0: none *)
+    mutable rounds : int; (* begun *)
     mutable heap : string list;
     mutable bufs : Emergency.buf list;
     mutable bytes : int;
@@ -680,20 +729,35 @@ module Hog = struct
   let step_every = 0.25
   let log_every = 8 * mib
 
-  let create after = { after; heap = []; bufs = []; bytes = 0; state = (if after > 0 then `Waiting else `Off) }
+  (* the second round comes within the loop protection's window (a repeat) *)
+  let again_max = 540
 
-  (* the option's text: a decimal number of seconds, 1 to 86400 (0: off),
-     or off with a warning that does not repeat it (the console is read in
-     dom0); never an error, which would stop the unikernel at boot *)
-  let ignoring = "test-mem-hog: ignoring the test option, expected a decimal number of seconds from 1 to 86400 (0: off); no hog"
+  let create ?(again = 0) after =
+    { after; again = (if after > 0 then again else 0); rounds = 0; heap = []; bufs = []; bytes = 0;
+      state = (if after > 0 then `Waiting else `Off) }
 
-  let of_arg = function
-    | None -> (0, None)
-    | Some s ->
-        if s <> "" && String.length s <= 6 && String.for_all (fun c -> c >= '0' && c <= '9') s then
-          let n = int_of_string s in
-          if n <= 86400 then (n, None) else (0, Some ignoring)
-        else (0, Some ignoring)
+  (* the option's text: N, a decimal number of seconds, 1 to 86400 (0:
+     off), or N,M: once more M seconds (1 to again_max) after the first
+     reinit, which is then a repeat; else off with a warning that does not
+     repeat it (the console is read in dom0); never an error, which would
+     stop the unikernel at boot *)
+  let ignoring =
+    "test-mem-hog: ignoring the test option, expected a decimal number of seconds from 1 to 86400 (0: off), or N,M with M from 1 to 540 (a second round M s after the first reinit); no hog"
+
+  let digits s = s <> "" && String.length s <= 6 && String.for_all (fun c -> c >= '0' && c <= '9') s
+
+  let of_arg_full = function
+    | None -> ((0, 0), None)
+    | Some s -> (
+        (* bound: the option's text, from dom0's kernelopts; transient *)
+        match String.split_on_char ',' s with
+        | [ n ] when digits n && int_of_string n <= 86400 -> ((int_of_string n, 0), None)
+        | [ n; m ] when digits n && digits m && int_of_string n >= 1 && int_of_string n <= 86400 && int_of_string m >= 1
+                        && int_of_string m <= again_max ->
+            ((int_of_string n, int_of_string m), None)
+        | _ -> ((0, 0), Some ignoring))
+
+  let of_arg s = let (n, _), w = of_arg_full s in (n, w)
 
   (* bounds: one step of 512 KB each time, until the trigger fires (the
      budget is looked at after every step) and the reinit drops it all *)
@@ -719,27 +783,47 @@ module Hog = struct
     if h.state <> `Off then h.state <- `Released;
     n
 
+  (* one round: taking until the trigger fires *)
+  let round h ~(mem : budget) ~sleep =
+    h.state <- `Running;
+    h.rounds <- h.rounds + 1;
+    Log.warn (fun m ->
+        m "test-mem-hog: round %d: taking memory now, %d KB every %.2f s, half OCaml heap, half malloc, until the emergency reinit (%s)"
+          h.rounds (2 * step_bytes / kib) step_every (describe mem (mem.used ())));
+    let rec go () =
+      if h.state <> `Running || mem.emergency_hold then Lwt.return_unit
+      else begin
+        step h;
+        if h.bytes mod log_every = 0 then
+          Log.warn (fun m -> m "test-mem-hog: %d MB taken; %s; level %s" (h.bytes / mib) (describe mem (mem.used ())) (level_name mem.level));
+        ignore (check mem);
+        (* bound: one sleep at a time, the hog's only *)
+        Lwt.bind (sleep step_every) go
+      end
+    in
+    go ()
+
+  (* the first round [after] s from now; with [again], a second one
+     [again] s after the first reinit has dropped the first's; then never *)
   let run h ~(mem : budget) ~sleep =
     if h.state <> `Waiting then Lwt.return_unit
     else
       Lwt.bind (sleep (float_of_int h.after)) (fun () ->
           if h.state <> `Waiting then Lwt.return_unit
-          else begin
-            h.state <- `Running;
-            Log.warn (fun m ->
-                m "test-mem-hog: taking memory now, %d KB every %.2f s, half OCaml heap, half malloc, until the emergency reinit (%s)"
-                  (2 * step_bytes / kib) step_every (describe mem (mem.used ())));
-            let rec go () =
-              if h.state <> `Running || mem.emergency_hold then Lwt.return_unit
-              else begin
-                step h;
-                if h.bytes mod log_every = 0 then
-                  Log.warn (fun m -> m "test-mem-hog: %d MB taken; %s; level %s" (h.bytes / mib) (describe mem (mem.used ())) (level_name mem.level));
-                ignore (check mem);
-                (* bound: one sleep at a time, the hog's only *)
-                Lwt.bind (sleep step_every) go
-              end
-            in
-            go ()
-          end)
+          else
+            Lwt.bind (round h ~mem ~sleep) (fun () ->
+                if h.again = 0 then Lwt.return_unit
+                else
+                  (* until the reinit has dropped the first round's, 10 minutes at most *)
+                  let rec dropped n =
+                    if h.state = `Released || n = 0 then Lwt.return_unit
+                    else
+                      (* bound: one sleep at a time, the hog's only *)
+                      Lwt.bind (sleep 1.) (fun () -> dropped (n - 1))
+                  in
+                  Lwt.bind (dropped 600) (fun () ->
+                      if h.state <> `Released then Lwt.return_unit
+                      else
+                        (* bound: one sleep at a time, the hog's only *)
+                        Lwt.bind (sleep (float_of_int h.again)) (fun () -> round h ~mem ~sleep))))
 end
