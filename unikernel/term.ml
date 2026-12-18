@@ -713,6 +713,8 @@ let untrack ctx r =
    stays tracked (its slot, the stack budget) until the connection is gone,
    and is reset once what it holds unacknowledged has not shrunk for
    [drain_timeout], as splice's watchdog does while the data is flushed.
+   (Once all is acknowledged, FIN included, TCP's timers end it within
+   12 s; a connection still there [drain_timeout] later is reset too.)
    bounds: one sleep (drain_check) at a time per closing flow, each a
    tracked flow (max_flows); a cancelled one stays queued 10 s at most *)
 let rec linger ctx flow ~unacked ~since =
@@ -722,7 +724,7 @@ let rec linger ctx flow ~unacked ~since =
     let u = TT.unacked flow and now = ctx.mono () in
     if not (Lwt.is_sleeping (TT.gone flow)) then Lwt.return_unit
     else if u < unacked then linger ctx flow ~unacked:u ~since:now
-    else if u > 0 && now -. since >= drain_timeout then (TT.abort flow; Lwt.return_unit)
+    else if now -. since >= drain_timeout then (TT.abort flow; Lwt.return_unit)
     else linger ctx flow ~unacked:u ~since
 
 (* Every flow is registered under its client until it is gone: through
