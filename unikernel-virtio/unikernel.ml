@@ -121,7 +121,7 @@ module Main (S : Tcpip.Stack.V4V6) = struct
     ignore (Gc.create_alarm (fun () -> B.alarm mem));
     B.oom_hook := (fun () -> mem.B.oom_seen <- true; ignore (B.check mem));
     Tor.Client.refuse_new := (fun () -> if B.Emergency.degraded em then Some "degraded mode after a repeated emergency reinit" else None);
-    Tor.Client.memory_critical := (fun () -> mem.B.level = B.Critical);
+    Tor.Client.memory_critical := (fun () -> mem.B.level = B.Critical || B.fraction mem >= B.critical_at);
     let full_queued = B.queued_budget mem.B.arena in
     Tor.Circuit.max_queued := full_queued;
     Tor.Client.memory_short := (fun () -> mem.B.level <> B.Normal);

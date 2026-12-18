@@ -7,10 +7,11 @@
    would stop the unikernel at boot (exit 64). And given without a value
    (vopt: the empty text, which the parsers ignore with their warning) or
    more than once (opt_all: the last one counts), as a kernelopts string
-   edited by hand may give them, the option does not stop it either. With
-   the value optional, it must be glued to the option: --test-mem-hog=60.
-   What the parser still refuses at boot: a misspelled option name, as
-   for any option. --guard is left as it was. *)
+   edited by hand may give them, the option does not stop it either. The
+   value may follow after = or a space, and a prefix of the name is the
+   option. What the parser still refuses at boot (exit 64): a word that
+   belongs to no option, a misspelled option, --guard twice (it is left as
+   it was); --help prints the options and exits. *)
 
 open Cmdliner
 

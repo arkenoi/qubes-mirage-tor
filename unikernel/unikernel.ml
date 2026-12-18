@@ -215,7 +215,7 @@ let start () =
   let degraded () = if B.Emergency.degraded em then Some "degraded mode after a repeated emergency reinit" else None in
   Tor.Client.refuse_new := degraded;
   Memory_pressure.refuse_new := degraded;
-  Tor.Client.memory_critical := (fun () -> mem.level = B.Critical);
+  Tor.Client.memory_critical := (fun () -> mem.level = B.Critical || B.fraction mem >= B.critical_at);
   (* the end of each major GC cycle: counted, and noted past the emergency
      mark (Membudget.alarm; acted on by the next look) *)
   ignore (Gc.create_alarm (fun () -> B.alarm mem));
@@ -329,7 +329,9 @@ let start () =
   let rec every n k f =
     (* bound: one timer per loop at a time, re-armed after it fires *)
     let* () = Mirage_sleep.ns (Duration.of_sec n) in
-    (try f k with e -> Tor.Membudget.saw_exn e; Log.err (fun m -> m "every %d s: %s" n (Printexc.to_string e)));
+    (* never back into the budget's look from here (it may be what
+       raised): an Out_of_memory is noted for the next look *)
+    (try f k with e -> if e == Out_of_memory then mem.oom_seen <- true; Log.err (fun m -> m "every %d s: %s" n (Printexc.to_string e)));
     every n (k + 1) f
   in
   (* bound: one loop for the VM's life *)

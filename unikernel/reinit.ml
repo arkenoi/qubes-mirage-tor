@@ -125,6 +125,8 @@ let run_once r why =
       let left = r.busy () in
       let u1 = mem.B.used () in
       let before, after, blocks, size = E.compact () in
+      (* the runtime's heap peak does not fall: the budget's own from here *)
+      B.heap_compacted mem;
       let u2 = mem.B.used () in
       ignore (B.check mem);
       let line =

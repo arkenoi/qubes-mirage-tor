@@ -125,8 +125,13 @@ let emergency_dwell = 3.
 
 (* the trigger is held after it fired at most this long (see check):
    shorter than the loop protection's window (Emergency.window, 600 s), so
-   that a reinit released by it is a repeat: the directory dropped too, a
-   degraded spell *)
+   that a reinit the release lets through within the next 120 s is a
+   repeat (the directory dropped too, a degraded spell); one later than
+   that is a first again. With memory stuck past the mark, a reinit every
+   hold_max, each a repeat: the degraded backoff reaches 900 s, longer
+   than hold_max, so the degraded mode then never ends while memory stays
+   stuck (README, loop protection). The repeat policy is the user's to
+   decide; this is how it is now. *)
 let hold_max = 480.
 
 type t = {
@@ -145,6 +150,8 @@ type t = {
   mutable credit_until : int; (* the credit lapses once [used] grows past this; 0: not anchored *)
   nonheap0 : int; (* [used] less the OCaml heap at boot: not pools *)
   mutable quiet_ref : int; (* [used] when it last grew by 1% of the arena *)
+  mutable compacted_top : int; (* the runtime's top_heap_words at the last compaction (bytes); 0: none yet *)
+  mutable peak_since : int; (* the heap's peak since that compaction, as sampled here *)
   mutable quiet_since : float; (* and when *)
   (* the emergency reinit's trigger (see emergency_at) *)
   mutable critical_since : float; (* when the critical level was entered *)
@@ -196,7 +203,7 @@ let create ?(heap = gc_heap) ?(now = fun () -> 0.) ~arena ~used () =
   Gc.set { g with Gc.space_overhead = base; custom_major_ratio = min g.Gc.custom_major_ratio custom_major_ratio };
   let nonheap0 = max 0 (used () - fst (heap ())) in
   { arena; used; heap; now; base; o = base; level = Normal; peak = 0; on_level = ignore; sheds = 0; bytes_seen = 0;
-    credit = 0; credit_until = 0; nonheap0; quiet_ref = 0; quiet_since = now ();
+    credit = 0; credit_until = 0; nonheap0; quiet_ref = 0; quiet_since = now (); compacted_top = 0; peak_since = 0;
     critical_since = 0.; cycles = 0; critical_cycles = 0; alarm_due = None; oom_seen = false; emergency_hold = false; held_since = 0.; emergency_running = false; on_emergency = ignore }
 
 let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
@@ -248,6 +255,27 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
 let quiet = 30.
 let reanchor = 600.
 
+(* The heap's high-water mark for the kept pools' estimate. OCaml's
+   top_heap_words does not fall at a compaction (the emergency reinit's):
+   after one, the heap is a fraction of it, and the estimate (top - heap,
+   at most what is in use less the heap) would count live malloc data,
+   Cstructs, as OCaml's free pools, and grant the credit for them. So
+   after a compaction ([heap_compacted]) the peak is the one sampled here
+   since, unless the runtime's top has passed what it was then (a peak
+   above the old one: the runtime's figure is right again). *)
+let heap_top t h top =
+  if t.compacted_top = 0 || top > t.compacted_top then top
+  else begin
+    if h > t.peak_since then t.peak_since <- h;
+    t.peak_since
+  end
+
+(* after Gc.compact: the heap now is the peak from here *)
+let heap_compacted t =
+  let h, top = t.heap () in
+  t.compacted_top <- max 1 top;
+  t.peak_since <- h
+
 (* Read the arena, adjust the pacing, change level (with a line, once per
    crossing). Cheap: one read of the allocator's counter; Gc.set only when
    the pacing changes. *)
@@ -258,7 +286,7 @@ let check t =
   if u > t.quiet_ref + (t.arena / 100) then (t.quiet_ref <- u; t.quiet_since <- now)
   else if u < t.quiet_ref then t.quiet_ref <- u;
   let h, top = t.heap () in
-  let kept = max 0 (min (top - h) (u - h - t.nonheap0)) in
+  let kept = max 0 (min (heap_top t h top - h) (u - h - t.nonheap0)) in
   let quiet_for = now -. t.quiet_since in
   if float_of_int u < high_until *. float_of_int t.arena then t.credit_until <- 0;
   (* no growth for [reanchor] seconds: a new mark, where use is now *)
@@ -319,8 +347,9 @@ let check t =
      reinit (and what malloc has handed out is under its exit mark), or
      [hold_max] after it fired: a reinit that left memory high (the
      directory kept, live data it could not drop) must not disarm the
-     trigger for good; a repeat then drops the directory too and degrades,
-     which is the loop protection (Emergency) *)
+     trigger for good. One that fires within 120 s of that release is a
+     repeat (the directory dropped too, degraded: Emergency); later, a
+     first (see hold_max) *)
   if t.emergency_hold && (not t.emergency_running)
      && ((t.level <> Critical && f < critical_until) || now -. t.held_since >= hold_max)
   then t.emergency_hold <- false;
@@ -479,7 +508,7 @@ type budget = t
 let kept_pools t =
   let u = t.used () in
   let h, top = t.heap () in
-  max 0 (min (top - h) (u - h - t.nonheap0))
+  max 0 (min (heap_top t h top - h) (u - h - t.nonheap0))
 
 (* ---- The emergency reinit (a last resort: normal operation never gets here) ----
 

@@ -7536,27 +7536,30 @@ let emergency_rebootstrap_wait () =
     "memory critical for good: consensus requests after 500 s %d, after 700 s %d" at_500 at_700
 
 (* The directory links of their own (fallbacks, caches, authorities) go
-   with the guard's at the reinit *)
+   with the guard's at the reinit; another client's stay *)
 let emergency_side () =
   let stall = ref true in
-  let side = ref None in
-  let connect _net ~addr:_ ~port:_ ~rsa_id ~ed_id:_ =
+  let mk side_ref _net ~addr:_ ~port:_ ~rsa_id ~ed_id:_ =
     let flow, _ = Mock.mk_link ~stall () in
     let c = Compat.mk_chan ~rsa_id flow in
-    side := Some c;
+    side_ref := Some c;
     Lwt.return (Ok c)
   in
-  let tor, _, _ = em_mock () in
-  let fetch = T.Client.with_fallback_circ ~connect tor.net (fun _ -> Lwt.return_unit) in
+  let tor, _, _ = em_mock () and other, _, _ = em_mock () in
+  let side = ref None and side2 = ref None in
+  let fetch = T.Client.with_fallback_circ ~connect:(mk side) ~side:tor.side tor.net (fun _ -> Lwt.return_unit) in
+  let fetch2 = T.Client.with_fallback_circ ~connect:(mk side2) ~side:other.side other.net (fun _ -> Lwt.return_unit) in
   Raw.settle 0.2;
-  let open_before = (Hashtbl.length T.Client.side_channels, match !side with Some c -> T.Channel.alive c | None -> false) in
+  let alive r = match !r with Some c -> T.Channel.alive c | None -> false in
+  let open_before = (Hashtbl.length tor.side, alive side) in
   let line = T.Client.emergency_reset tor ~drop_dir:false in
   Raw.settle 0.3;
-  let after = (Hashtbl.length T.Client.side_channels, match !side with Some c -> T.Channel.alive c | None -> true) in
-  check "emergency_side" (open_before = (1, true) && after = (0, false) && Lwt.state fetch <> Lwt.Sleep)
-    "a fallback's link stalled under a fetch: %d open (alive %b); after the reset %d (alive %b), the fetch %s; %s"
+  let after = (Hashtbl.length tor.side, alive side) in
+  let other_kept = Hashtbl.length other.side = 1 && alive side2 && Lwt.state fetch2 = Lwt.Sleep in
+  check "emergency_side" (open_before = (1, true) && after = (0, false) && Lwt.state fetch <> Lwt.Sleep && other_kept)
+    "a fallback's link stalled under a fetch: %d open (alive %b); after the reset %d (alive %b), the fetch %s; another client's link kept %b; %s"
     (fst open_before) (snd open_before) (fst after) (snd after) (if Lwt.state fetch = Lwt.Sleep then "still waiting" else "over")
-    (String.sub line 0 (min 60 (String.length line)))
+    other_kept (String.sub line 0 (min 60 (String.length line)))
 
 (* The boot options as the unikernel's terms parse them: the option
    without a value and the option twice never an error (exit 64 at boot) *)
@@ -7572,13 +7575,33 @@ let emergency_bootopts () =
       ([ "--test-mem-hog=5"; "--test-mem-hog=60" ], Ok (Some "60", None)); ([ "--pow-min-effort" ], Ok (None, Some ""));
       ([ "--pow-min-effort=1"; "--pow-min-effort=20"; "--test-mem-hog=junk" ], Ok (Some "junk", Some "20")) ]
   in
+  (* a space between option and value too; a prefix of the name is the option *)
+  let cases = cases @ [ ([ "--test-mem-hog"; "60" ], Ok (Some "60", None)); ([ "--test-mem"; "60" ], Ok (Some "60", None)) ] in
+  (* what Cmdliner still refuses at boot (exit 64), with --guard as the
+     unikernel registers it: a stray word, a misspelled option, --guard
+     twice; --help prints and exits *)
+  let guard = Cmdliner.Arg.(value & opt (some string) None (info [ "guard" ])) in
+  let all = Cmdliner.Term.(const (fun _ a b -> (a, b)) $ guard $ Bootopts.test_mem_hog $ Bootopts.pow_min_effort) in
+  let refused =
+    [ [ "--test-mem-hog"; "60"; "stray" ]; [ "--test-mem-hug=5" ]; [ "--guard=A"; "--guard=B" ]; [ "--help=plain" ] ]
+  in
+  let quiet = Format.make_formatter (fun _ _ _ -> ()) ignore in
+  let refused_bad =
+    List.filter (fun argv ->
+        match Cmdliner.Cmd.eval_value ~help:quiet ~err:quiet ~argv:(Array.of_list ("unikernel" :: argv)) (Cmdliner.Cmd.v (Cmdliner.Cmd.info "unikernel") all) with
+        | Ok (`Ok _) -> true
+        | _ -> false)
+      refused
+  in
   let bad = List.filter (fun (argv, want) -> parse both argv <> want) cases in
   (* and what the unikernel makes of each value: off with the warning, not an error *)
   let hog_bare = B.Hog.of_arg (Some "") and pow_bare = T.Client.pow_min_effort_of_arg (Some "") in
   let show (argv, _) = String.concat " " argv in
-  check "emergency_bootopts" (bad = [] && fst hog_bare = 0 && snd hog_bare <> None && fst pow_bare = 0 && snd pow_bare <> None)
-    "%d argument vectors parsed as expected (bare, twice: the last counts)%s; --test-mem-hog bare: %d, %s; --pow-min-effort bare: %d, %s"
+  check "emergency_bootopts" (bad = [] && refused_bad = [] && fst hog_bare = 0 && snd hog_bare <> None && fst pow_bare = 0 && snd pow_bare <> None)
+    "%d argument vectors parsed as expected (bare, twice: the last counts; a space before the value; a prefix of the name)%s; %d refused as at boot (a stray word, a misspelled option, --guard twice, --help)%s; --test-mem-hog bare: %d, %s; --pow-min-effort bare: %d, %s"
     (List.length cases - List.length bad) (if bad = [] then "" else "; wrong: " ^ String.concat " | " (List.map show bad))
+    (List.length refused - List.length refused_bad)
+    (if refused_bad = [] then "" else "; taken: " ^ String.concat " | " (List.map (String.concat " ") refused_bad))
     (fst hog_bare) (Option.value ~default:"no warning" (snd hog_bare)) (fst pow_bare) (Option.value ~default:"no warning" (snd pow_bare))
 
 (* The parachute again by what is in use less OCaml's kept pools: after
@@ -7695,6 +7718,50 @@ let emergency_rebootstrap_tail () =
     "the first in its tail (dir_dropped cleared, running) %b; a drop then, its start skipped %b; 15 minutes later rebootstraps started %d, the directory dropped %b"
     in_tail skipped r.Reinit.rebootstraps tor.dir_dropped
 
+(* After a reinit's compaction OCaml's top_heap_words stays where it was:
+   live malloc data (Cstructs) that comes after must not be read as
+   OCaml's kept pools: no credit, the level as what is in use says *)
+let emergency_top_after_compact () =
+  let keep = ref (Array.init 50_000 (fun _ -> String.make 1000 'k')) in
+  let cstr = ref 0 and clock = ref 0. in
+  let mem = B.create ~heap:B.gc_heap ~now:(fun () -> !clock) ~arena:em_arena ~used:(fun () -> fst (B.gc_heap ()) + !cstr) () in
+  let em = E.create ~parachute:false ~now:(fun () -> !clock) ~arena:em_arena () in
+  let r =
+    Reinit.create ~mem ~em ~hog:(B.Hog.create 0) ~tor:(fun () -> None) ~clients:(fun () -> keep := [||]; "")
+      ~busy:(fun () -> 0) ~sleep:Mock.sleep ~mono:Mock.now
+  in
+  mem.on_emergency <- Reinit.trigger r;
+  Lwt.async (fun () -> Reinit.loop r);
+  ignore (B.check mem);
+  let h0, top0 = B.gc_heap () in
+  (* the trigger: 97% in use *)
+  cstr := at 0.97 - h0;
+  ignore (B.check mem);
+  let until = Unix.gettimeofday () +. 10. in
+  while em.E.reinits = 0 || em.E.running do if Unix.gettimeofday () > until then failwith "no reinit"; Raw.settle 0.05 done;
+  let h1, top1 = B.gc_heap () in
+  (* after it: 80% in use, all of it but the small heap live Cstructs *)
+  cstr := at 0.80 - h1;
+  for _ = 1 to 60 do clock := !clock +. 1.; ignore (B.check mem) done;
+  let lvl = B.level_name mem.level and credit = mem.credit and kept = B.kept_pools mem in
+  let mb x = x / 1048576 in
+  check "emergency_top_after_compact" (credit = 0 && kept < (2 lsl 20) && lvl = "high")
+    "the heap %d MB (its top %d MB), a reinit (compacted: heap %d MB, the runtime's top still %d MB); then 80%% in use, live Cstructs but %d MB: for 60 s quiet, kept pools read %d MB, credit %d MB, level %s"
+    (mb h0) (mb top0) (mb h1) (mb top1) (mb h1) (mb kept) (mb credit) lvl
+
+(* Past its 10 minutes of waiting with memory still under pressure, the
+   rebootstrap fetches at one try every 10 minutes at most (a fetch could
+   push memory to the next reinit) *)
+let emergency_fetch_rate () =
+  let tor, links, _ = em_mock () in
+  T.Client.memory_critical := (fun () -> true);
+  ignore (T.Client.emergency_reset tor ~drop_dir:true);
+  Lwt.async (fun () -> T.Client.rebootstrap tor);
+  run_wait 1850.;
+  let n = consensus_requests links in
+  check "emergency_fetch_rate" (n >= 1 && n <= 3)
+    "under pressure for good: consensus requests in 1850 s %d (the first after the 600 s wait, then every 600 s at most)" n
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -7798,7 +7865,9 @@ let tests =
     ("emergency_rebootstrap_wait", 100., emergency_rebootstrap_wait); ("emergency_side", 1., emergency_side);
     ("emergency_bootopts", 1., emergency_bootopts); ("emergency_parachute_kept", 1., emergency_parachute_kept);
     ("emergency_hog_again", 1., emergency_hog_again); ("emergency_hold_repeat", 1., emergency_hold_repeat);
-    ("emergency_rebootstrap_tail", 100., emergency_rebootstrap_tail) ]
+    ("emergency_rebootstrap_tail", 100., emergency_rebootstrap_tail);
+    (* the second review (2026-12-18) *)
+    ("emergency_top_after_compact", 100., emergency_top_after_compact); ("emergency_fetch_rate", 100., emergency_fetch_rate) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

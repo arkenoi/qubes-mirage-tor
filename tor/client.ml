@@ -136,6 +136,7 @@ type t = {
   mutable pow_test_tamper : bool; (* torcat's --pow-tamper only: each proof sent with its last byte changed *)
   pow_min_effort : int; (* the boot option --pow-min-effort (torcat's too), testing only: the least effort while a descriptor's v1 seed is unexpired; 0: off *)
   mutable dir_dropped : bool; (* the emergency reinit dropped the directory: it is being fetched again (rebootstrap) *)
+  side : (int, Channel.t) Hashtbl.t; (* its directory links of their own open now (with_source_circ) *)
 }
 
 let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
@@ -611,29 +612,29 @@ let with_dir_circ t f =
 
 (* A one-hop dir circuit to [addr:port] with these identities ([ed_id]
    None: RSA only), on a link of its own, closed after [f]. *)
-(* The links of their own open now (to fallbacks, caches, authorities, for
-   the directory), by a number: the emergency reinit aborts them with the
-   guard's (emergency_reset).
+(* The links of their own a client has open now (to fallbacks, caches,
+   authorities, for the directory), by a number, in its [side] table (the
+   bootstrap's, before the client exists, in none): the emergency reinit
+   aborts them with the guard's (emergency_reset).
    bound: one per directory fetch under way through a link of its own (the
-   bootstrap, the refresher, the janitor's microdescriptor rounds and guard
-   checks: one at a time each); removed when the fetch ends *)
-let side_channels : (int, Channel.t) Hashtbl.t = Hashtbl.create 4
+   refresher, the janitor's microdescriptor rounds and guard checks: one at
+   a time each); removed when the fetch ends *)
 let next_side = ref 0
 
-let with_source_circ ?(connect = default_connect) net ~addr ~port ~rsa_id ~ed_id f =
+let with_source_circ ?(connect = default_connect) ?side net ~addr ~port ~rsa_id ~ed_id f =
   let* ch = connect net ~addr ~port ~rsa_id ~ed_id in
   match ch with
   | Error e -> Lwt.fail_with e
   | Ok ch ->
       let k = !next_side in
       incr next_side;
-      (* bound: see side_channels (removed in the finaliser below) *)
-      Hashtbl.replace side_channels k ch;
+      (* bound: see next_side above (removed in the finaliser below) *)
+      Option.iter (fun tbl -> Hashtbl.replace tbl k ch) side;
       Lwt.finalize
         (fun () ->
           let* circ = Circuit.create_fast net ch in
           Lwt.finalize (fun () -> f circ) (fun () -> Circuit.destroy circ))
-        (fun () -> Hashtbl.remove side_channels k; Channel.close ch "done"; Lwt.return_unit)
+        (fun () -> Option.iter (fun tbl -> Hashtbl.remove tbl k) side; Channel.close ch "done"; Lwt.return_unit)
 
 (* A random fallback directory, none of [avoid] (ip, port) while others are left *)
 let pick_fallback ?(avoid = []) () =
@@ -643,10 +644,10 @@ let pick_fallback ?(avoid = []) () =
 
 (* A one-hop dir circuit through a random fallback directory (RSA identity
    only: the fallback list carries no Ed25519 identities). *)
-let with_fallback_circ ?connect ?avoid net f =
+let with_fallback_circ ?connect ?avoid ?side net f =
   let ip, port, id = pick_fallback ?avoid () in
   Log.info (fun m -> m "directory: fallback %s:%d" ip port);
-  with_source_circ ?connect net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) ~ed_id:None f
+  with_source_circ ?connect ?side net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) ~ed_id:None f
 
 (* ---------- Directory ---------- *)
 
@@ -1009,7 +1010,7 @@ let guard_md_source t ~avoid src =
     (* bound: gmd_per_round entries, one round's *)
     avoid := (ip, port) :: !avoid;
     ( Printf.sprintf "fallback %s:%d" ip port,
-      fun () -> with_source_circ ~connect t.net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) ~ed_id:None (fun circ -> into circ (batch ())) )
+      fun () -> with_source_circ ~connect ~side:t.side t.net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) ~ed_id:None (fun circ -> into circ (batch ())) )
   in
   match src with
   | `Guard -> ("the guard", fun () -> with_dir_circ t (fun circ -> into circ [ d ]))
@@ -1018,13 +1019,13 @@ let guard_md_source t ~avoid src =
       match pick t.consensus `Middle ~exclude:[ not_ t.guard; (fun r -> not (cache_ok r)) ] with
       | Some r ->
           ( "directory cache " ^ r.nickname,
-            fun () -> with_source_circ ~connect t.net ~addr:r.ip ~port:r.or_port ~rsa_id:r.rsa_id ~ed_id:(relay_ed t r) (fun circ -> into circ (batch ())) )
+            fun () -> with_source_circ ~connect ~side:t.side t.net ~addr:r.ip ~port:r.or_port ~rsa_id:r.rsa_id ~ed_id:(relay_ed t r) (fun circ -> into circ (batch ())) )
       | None -> fallback ())
   | `Authority ->
       let auths = Array.of_list Dirs_data.authorities in
       let name, _, ip, port, id = auths.(Wire.random_int (Array.length auths)) in
       ( "authority " ^ name,
-        fun () -> with_source_circ ~connect t.net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) ~ed_id:None (fun circ -> into circ (batch ())) )
+        fun () -> with_source_circ ~connect ~side:t.side t.net ~addr:(Ipaddr.V4.of_string_exn ip) ~port ~rsa_id:(Wire.of_hex id) ~ed_id:None (fun circ -> into circ (batch ())) )
   | `Fallback -> fallback ()
 
 (* One round (see above). [skip_guard]: the guard was just asked. The
@@ -1115,7 +1116,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
       pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false;
-      pow_min_effort = max 0 pow_min_effort; dir_dropped = false }
+      pow_min_effort = max 0 pow_min_effort; dir_dropped = false; side = Hashtbl.create 4 }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
   (* the guard did not send its own microdescriptor, or did not answer:
@@ -1401,7 +1402,7 @@ let check_guard t =
       let* net_up =
         Lwt.catch
           (fun () ->
-            let* () = with_fallback_circ ~connect:(fun _ -> t.connect_channel) t.net (fun _ -> Lwt.return_unit) in
+            let* () = with_fallback_circ ~connect:(fun _ -> t.connect_channel) ~side:t.side t.net (fun _ -> Lwt.return_unit) in
             Lwt.return_true)
           (fun _ -> Lwt.return_false)
       in
@@ -1478,7 +1479,7 @@ let refresh_once t =
   let stale = t.net.now () > t.consensus.valid_until in
   let* got =
     if t.blocked <> None || (stale && t.refresh_failures >= 3) then
-      with_fallback_circ ~connect:(fun _ -> t.connect_channel) t.net fetch
+      with_fallback_circ ~connect:(fun _ -> t.connect_channel) ~side:t.side t.net fetch
     else if ready t = Ok () then Lwt.catch (fun () -> with_dir_circ3 t fetch) (fun _ -> with_dir_circ t fetch)
     else with_dir_circ t fetch
   in
@@ -1520,8 +1521,9 @@ let refresh t = let* _ = refresh_result t in Lwt.return_unit
    first) is the largest burst of allocation there is. *)
 let memory_short = ref (fun () -> false)
 
-(* Set by the unikernel: true while memory is at the critical level (the
-   rebootstrap waits then, Client.rebootstrap) *)
+(* Set by the unikernel: true while memory is under pressure: the
+   critical level, or what malloc has handed out past 90% whatever the
+   level reads (the rebootstrap waits then, Client.rebootstrap) *)
 let memory_critical = ref (fun () -> false)
 
 (* Set by the unikernel: why new client streams are refused now (the
@@ -3090,7 +3092,7 @@ let resolve t ?(isolation = "") host =
    them back as they fail. The next connect opens a channel to the guard
    again. Returns what went, for the log line. *)
 let emergency_reset t ~drop_dir =
-  let side = Hashtbl.fold (fun _ c acc -> c :: acc) side_channels [] in
+  let side = Hashtbl.fold (fun _ c acc -> c :: acc) t.side [] in
   let chans = (match t.guard_chan with Some c -> [ c ] | None -> []) @ List.map fst t.retired @ side in
   let live = List.filter Channel.alive chans in
   let pooled = n_circuits t and joined = snd (n_onion t) and descs = Hashtbl.length t.hs_descs in
@@ -3151,6 +3153,11 @@ let rec rebootstrap ?(n = 1) ?(waited = 0.) t =
     else Lwt.return waited
   in
   let* waited = calm waited in
+  (* past its wait, still under pressure: it fetches, but slowly (a fetch
+     can push memory to the next reinit) *)
+  let pressed = !memory_critical () in
+  if pressed then
+    Log.warn (fun m -> m "emergency reinit: fetching the directory again with memory still under pressure (after %.0f s of waiting); one try every %.0f s at most" waited rebootstrap_wait_max);
   (* after a failed try, the fallback: refresh_once takes it for a stale
      consensus once three refreshes failed *)
   if n >= 2 then t.refresh_failures <- max t.refresh_failures 3;
@@ -3172,6 +3179,7 @@ let rec rebootstrap ?(n = 1) ?(waited = 0.) t =
   end
   else begin
     let delay = Float.min 600. (30. *. (2. ** float_of_int (min 5 (n - 1)))) in
+    let delay = if pressed then Float.max delay rebootstrap_wait_max else delay in
     Log.warn (fun m -> m "emergency reinit: fetching the consensus again failed (try %d); next in %.0f s" n delay);
     (* bound: one sleeper: the rebootstrap, one at a time (Reinit starts one only when none runs), 10 minutes at most *)
     let* () = t.net.sleep delay in
