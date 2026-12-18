@@ -42,7 +42,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        | State.Closed | State.Syn_rcvd _ | State.Syn_sent _ when ctx = `Close ->
          State.on_close pcb.state;
          Lwt.return_unit
-@@ -326,14 +338,69 @@
+@@ -326,14 +338,70 @@
  
    let pcb_id = ref (-1)
  
@@ -55,11 +55,12 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +       State.tick pcb.state State.Recv_rst);
 +    State.on_close pcb.state
 +
-+  (* PATCH: the connections the application has closed whose FIN the peer
-+     has not acknowledged yet, so still holding what they sent
++  (* PATCH: the connections the application has closed whose FIN is sent
++     and not acknowledged yet, so still holding what they sent
 +     (retransmitted until it is acknowledged or the retransmissions run
-+     out: about 3 minutes for a peer that acknowledges nothing), or still
-+     flushing it before their FIN; [from]: of those peers only. The
++     out: about 3 minutes for a peer that acknowledges nothing); [from]: of
++     those peers only. One still flushing before its FIN is the
++     application's still (its close has not returned). The
 +     application no longer counts them (qubes-mirage-tor's Term caps them
 +     with this). FIN-WAIT-2 and TIME-WAIT hold nothing and end on their
 +     timers (10 s and 2 s): not counted.
@@ -70,7 +71,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +  let lingers pcb =
 +    !(pcb.closed_at) >= 0L
 +    && (match State.state pcb.state with
-+        | State.Fin_wait_1 _ | State.Closing _ | State.Last_ack _ | State.Established | State.Close_wait -> true
++        | State.Fin_wait_1 _ | State.Closing _ | State.Last_ack _ -> true
 +        | _ -> false)
 +
 +  let lingering_of t from what =
@@ -113,7 +114,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        | _ -> a
      ) mtu_mss options
      in
-@@ -344,8 +411,8 @@
+@@ -344,8 +412,8 @@
      let rx_isn = sequence in
      (* Initialise the window handler *)
      let wnd =
@@ -124,7 +125,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      in
      (* When we transmit an ACK for a received segment, rx_ack is written to *)
      let rx_ack = Lwt_mvar.create_empty () in
-@@ -361,7 +428,24 @@
+@@ -361,7 +429,24 @@
      (* The window handling thread *)
      let tx_wnd_update = Lwt_mvar.create_empty () in
      (* Set up transmit and receive queues *)
@@ -150,7 +151,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let state =
        incr pcb_id;
        State.t ~id:!pcb_id ~on_close
-@@ -385,7 +469,14 @@
+@@ -385,7 +470,14 @@
          end;
          Some (KEEPALIVE.create config (keepalive_cb t id wnd state urx)) in
      (* Construct basic PCB in Syn_received state *)
@@ -166,7 +167,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      (* Compose the overall thread from the various tx/rx threads
         and the main listener function *)
      let tx_thread = (Tx.thread t pcb ~send_ack ~rx_ack) in
-@@ -442,6 +533,11 @@
+@@ -442,6 +534,11 @@
      Hashtbl.add t.channels id (pcb, th);
      Stats.incr_channel ();
      State.tick pcb.state (State.Recv_synack ack_number);
@@ -178,7 +179,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      (* xmit ACK *)
      TXS.output pcb.txq (Cstruct.create 0) >>= fun () ->
      Lwt.return (pcb, th)
-@@ -468,6 +564,13 @@
+@@ -468,6 +565,13 @@
              Hashtbl.remove t.listens id;
              Stats.decr_listen ();
              State.tick pcb.state State.Recv_rst;
@@ -192,7 +193,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
              Lwt.cancel th;
              Lwt.return_unit
            | None ->
-@@ -484,10 +587,9 @@
+@@ -484,10 +588,9 @@
        if is_correct_ack ~tx_isn ~ack_number then (
          Hashtbl.remove t.connects id;
          Stats.decr_connect ();
@@ -206,7 +207,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
          new_client_connection t
            { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
            id ack_number keepalive
-@@ -510,9 +612,9 @@
+@@ -510,9 +613,9 @@
      match Hashtbl.find_opt t.listeners (WIRE.src_port id) with
      | Some (keepalive, process) ->
        let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -219,7 +220,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        new_server_connection t
          { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
          id process keepalive
-@@ -607,7 +709,7 @@
+@@ -607,7 +710,7 @@
    let rec writefn pcb wfn data =
      match State.state pcb.state with
      (* but it's only appropriate to send data if the connection is ready for it *)
@@ -228,7 +229,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        let len = Cstruct.length data in
        match write_available pcb with
        | 0 -> (* no room at all; we must wait *)
-@@ -621,6 +723,7 @@
+@@ -621,6 +724,7 @@
          | Ok () -> writefn pcb wfn @@ Cstruct.sub data av_len (len - av_len)
          | Error _ as e -> Lwt.return e
        end
@@ -236,7 +237,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      | _ -> Lwt.return (Error `Not_ready)
  
    let rec iter_s f = function
-@@ -639,7 +742,73 @@
+@@ -639,7 +743,73 @@
    let writev_nodelay pcb data = iter_s (write_nodelay pcb) data |> cast
  
    (* Close *)
@@ -248,7 +249,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +    Tx.shutdown `Close pcb
 +
 +  let lingering ?from pcb = pcb.lingering_in from `Count
-+  let lingering_probe pcb = let f = pcb.lingering_in None in fun () -> f `Count
++  let lingering_stack pcb = pcb.lingering_in
 +  let reset_oldest_lingering ?from ~older_than pcb = fst (pcb.lingering_in from (`Reset_older_than older_than)) > 0
 +
 +  (* PATCH: end the connection now, whatever its state: a reset to the
@@ -311,7 +312,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
  
    let shutdown pcb mode =
      let wr, rd = match mode with | `read -> false, true | `write -> true, false | `read_write -> true, true in
-@@ -703,8 +872,8 @@
+@@ -703,8 +873,8 @@
    let connect ?keepalive t ~dst ~dst_port =
      let id = getid t dst dst_port in
      let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -322,7 +323,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let options =
        Options.MSS (Ip.mtu t.ip ~dst - Tcp_wire.sizeof_tcp) :: Options.Window_size_shift rx_wnd_scaleoffer :: []
      in
-@@ -758,7 +927,8 @@
+@@ -758,7 +928,8 @@
      Log.info (fun f -> f "TCP layer connected on %a"
                   Fmt.(list ~sep:(any ", ") Ip.pp_prefix)
                   (Ip.configured_ips ip));
@@ -335,7 +336,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 --- a/src/tcp/flow.mli
 +++ b/src/tcp/flow.mli
-@@ -23,4 +23,57 @@
+@@ -23,4 +23,59 @@
    val num_open_channels : t -> int
    (**/**)
  
@@ -382,9 +383,11 @@ diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 +      has not acknowledged yet, and the bytes they hold ([from]: of those
 +      peers only). *)
 +
-+  val lingering_probe : flow -> unit -> int * int
-+  (** PATCH: [lingering_probe flow] is [fun () -> lingering flow] for the
-+      whole of [flow]'s stack, without keeping [flow]. *)
++  val lingering_stack : flow -> (ipaddr -> bool) option -> [ `Count | `Reset_older_than of int64 ] -> int * int
++  (** PATCH: [lingering] and [reset_oldest_lingering] of [flow]'s stack,
++      without keeping [flow]: [`Count] is [lingering ?from], [`Reset_older_than
++      ns] is [reset_oldest_lingering ?from ~older_than:ns] ((1, 0) if it
++      reset one, else (0, 0)). *)
 +
 +  val reset_oldest_lingering : ?from:(ipaddr -> bool) -> older_than:int64 -> flow -> bool
 +  (** PATCH: [reset_oldest_lingering ~older_than flow] resets the
