@@ -1,17 +1,47 @@
 (* Directory documents: microdescriptor consensus, authority key
    certificates, microdescriptors (dir-spec/). *)
 
+(* bound: one certificate's signed text, at most max_cert (32 KB, checked by the only caller); transient *)
 let lines s = String.split_on_char '\n' s
-let words l = List.filter (( <> ) "") (String.split_on_char ' ' l)
+
+(* The fields of a line, separated by spaces (runs of them count as one),
+   in one scan: at most [max] of them, or the document fails. Splitting
+   first and dropping the empty strings after (what this replaced) made a
+   16-byte string and a 24-byte list cell of every space: 2 MB of spaces
+   on an unauthenticated line was +77 MB (C tor's tokenizer stops at
+   MAX_ARGS, 512, too). *)
+let max_fields = 512
+
+let fields ?(max = max_fields) l =
+  let n = String.length l in
+  let rec skip i = if i < n && l.[i] = ' ' then skip (i + 1) else i in
+  let rec word j = if j < n && l.[j] <> ' ' then word (j + 1) else j in
+  (* bound: at most [max] fields a line, then the document fails *)
+  let rec go i k acc =
+    let i = skip i in
+    if i >= n then List.rev acc
+    else if k >= max then failwith "directory document: too many fields on a line"
+    else
+      let j = word i in
+      go j (k + 1) (String.sub l i (j - i) :: acc)
+  in
+  go 0 0 []
+
+let words l = fields l
 
 (* [f] on each line of [s] from [from] up to [upto], one substring at a
    time: a document is never held as a list of all its lines (an empty
-   line costs 40 bytes of heap in such a list: 2 MB of newlines was 80 MB). *)
-let iter_lines ?(from = 0) ?upto s f =
+   line costs 40 bytes of heap in such a list: 2 MB of newlines was 80 MB).
+   A line longer than [max_line] fails the document before it is copied
+   (64 KB: the longest lines served are family lines of about 15 KB). *)
+let max_line = 65536
+
+let iter_lines ?(from = 0) ?upto ?(max_line = max_line) s f =
   let upto = match upto with Some u -> u | None -> String.length s in
   let rec go i =
     if i < upto then begin
       let j = match String.index_from_opt s i '\n' with Some j when j < upto -> j | _ -> upto in
+      if j - i > max_line then failwith "directory document: line too long";
       f (String.sub s i (j - i));
       go (j + 1)
     end
@@ -22,6 +52,7 @@ let iter_lines ?(from = 0) ?upto s f =
    (one certificate, one microdescriptor) that are parsed whole *)
 let lines_of ?(from = 0) ?upto s =
   let acc = ref [] in
+  (* bound: the lines of one certificate's signature, within max_cert (32 KB, checked by the only caller); transient *)
   iter_lines ~from ?upto s (fun l -> acc := l :: !acc);
   List.rev !acc
 
@@ -35,9 +66,10 @@ let parse_time date time =
       | Some t -> Ptime.to_float_s t
       | None -> failwith "bad time")
 
-(* Find the index just after [needle] starting at [from]. *)
-let find_after s ~from needle =
-  let nl = String.length needle and sl = String.length s in
+(* Find the index just after [needle] starting at [from], in the first
+   [upto] bytes of [s] (all of it by default). *)
+let find_after ?upto s ~from needle =
+  let nl = String.length needle and sl = match upto with Some u -> u | None -> String.length s in
   let rec matches i j = j = nl || (s.[i + j] = needle.[j] && matches i (j + 1)) in
   let rec go i =
     if i + nl > sl then None
@@ -136,13 +168,19 @@ type signed = {
 
 let max_signatures = 32 (* 9 authorities, two algorithms each, and room *)
 let max_pem = 8192 (* characters in one signature object *)
-let max_relays = 50_000 (* about 10,000 today *)
+let max_sig_line = 1024 (* a line of the signature section: 64 base64 characters, or a directory-signature line of about 110 *)
+let max_relays = 20_000 (* about 10,000 today *)
 
-let split_consensus text =
-  if not (Wire.starts_with ~prefix:"network-status-version 3 microdesc" text) then
+(* [len]: the document is the first [len] bytes of [text] (a reply read
+   into a buffer larger than it, see Client.http_get_buf); nothing past it
+   is read *)
+let split_consensus ?len text =
+  let len = match len with Some l -> min l (String.length text) | None -> String.length text in
+  let prefix = "network-status-version 3 microdesc" in
+  if len < String.length prefix || not (Wire.starts_with ~prefix text) then
     failwith "not a microdesc consensus";
   let signed_end =
-    match find_after text ~from:0 "\ndirectory-signature " with
+    match find_after ~upto:len text ~from:0 "\ndirectory-signature " with
     | Some i -> i
     | None -> failwith "no signatures"
   in
@@ -153,7 +191,7 @@ let split_consensus text =
   let sigs = ref [] and n = ref 0 in
   (* state: expecting a signature line, a BEGIN line, or object lines *)
   let st = ref `Sig and pending = ref None and obj = Buffer.create 512 in
-  iter_lines ~from:body_end text (fun l ->
+  iter_lines ~from:body_end ~upto:len ~max_line:max_sig_line text (fun l ->
       match !st with
       | `Sig -> (
           match words l with
@@ -182,8 +220,10 @@ let split_consensus text =
             st := `Sig
           end
           else begin
-            Buffer.add_string obj (String.trim l);
-            if Buffer.length obj > max_pem then failwith "consensus: signature object too long"
+            let l = String.trim l in
+            (* bound: max_pem characters, checked before they are added; the document fails past it *)
+            if Buffer.length obj + String.length l > max_pem then failwith "consensus: signature object too long";
+            Buffer.add_string obj l
           end);
   (match !st with `Sig -> () | `Begin -> failwith "expected object" | `Obj -> failwith "unterminated object");
   { text; body_end; s_digest_sha256 = sha256_sub text 0 signed_end; s_digest_sha1 = sha1_sub text 0 signed_end;
@@ -204,6 +244,7 @@ let interned tbl key make =
   | None ->
       let v = make () in
       if Hashtbl.length tbl >= max_interned then Hashtbl.reset tbl;
+      (* bound: max_interned entries, then the table starts again *)
       Hashtbl.add tbl key v;
       v
 
@@ -220,6 +261,7 @@ let parse_body sg =
     | Some r ->
         incr n;
         if !n > max_relays then failwith "consensus: too many relays";
+        (* bound: max_relays (20,000), the consensus failing past it (checked above); becomes the consensus array *)
         relays := r :: !relays;
         cur := None
     | None -> ()
@@ -394,15 +436,99 @@ type microdesc = {
   ed_id : string option;
   policy : [ `Accept of portrange list | `Reject of portrange list ];
   policy6 : [ `Accept of portrange list | `Reject of portrange list ]; (* "p6"; none: no IPv6 exit *)
-  family : string list; (* "family": $FINGERPRINTs and nicknames *)
+  family : string; (* "family": the RSA ids of its $FINGERPRINTs (20 bytes each), sorted, each once; nicknames dropped *)
+  crowded : bool; (* its family line lists more than [max_family] ids: the relay is not used *)
   family_ids : string list; (* "family-ids": shared family keys, e.g. "ed25519:..." *)
 }
 
 (* shared by every batch of microdescriptors parsed: policies by their
-   line, family-ids lists by theirs, family members one by one *)
+   line, family-ids lists by theirs, families by the ids they list *)
 let policies : (string, [ `Accept of portrange list | `Reject of portrange list ]) Hashtbl.t = Hashtbl.create 512
 let id_lists : (string, string list) Hashtbl.t = Hashtbl.create 512
-let names : (string, string) Hashtbl.t = Hashtbl.create 512
+let families : (string, string) Hashtbl.t = Hashtbl.create 512
+
+(* Families are interned by their value (the key is the value: no second
+   copy). A family is up to 10 KB, so the table is bounded in bytes too:
+   past [max_families_bytes] (about June's distinct families, 2 MB) or
+   [max_interned] entries it starts again; what microdescriptors hold
+   stays theirs. *)
+let max_families_bytes = 2 lsl 20
+let families_bytes = ref 0
+
+let intern_family packed =
+  match Hashtbl.find_opt families packed with
+  | Some v -> v
+  | None ->
+      if Hashtbl.length families >= max_interned || !families_bytes + String.length packed > max_families_bytes then begin
+        Hashtbl.reset families;
+        families_bytes := 0
+      end;
+      (* bound: max_families_bytes and max_interned entries, then the table starts again *)
+      Hashtbl.add families packed packed;
+      families_bytes := !families_bytes + String.length packed;
+      packed
+
+(* A family line: only its $-fingerprints ("$" and 40 hex digits, either
+   case) are ever matched (Client.in_family), so they are kept as one
+   string of their 20-byte ids, sorted and each once, shared by every line
+   that lists the same set (as C tor's nodefamily_t). A list cell and a
+   string a member held 67 MB of June's microdescriptors. More than
+   [max_family] ids: [None], the relay is not used (its microdescriptor is
+   kept, so that it is not fetched again and again). Read in one scan, not
+   split: the line is the relay operator's to make long. *)
+let max_family = 512
+
+let hex_val c = match c with '0' .. '9' -> Char.code c - 48 | 'a' .. 'f' -> Char.code c - 87 | 'A' .. 'F' -> Char.code c - 55 | _ -> -1
+
+let parse_family l =
+  let n = String.length l in
+  let is_id i j = j - i = 41 && l.[i] = '$' && (let ok = ref true in for k = i + 1 to j - 1 do if hex_val l.[k] < 0 then ok := false done; !ok) in
+  let rec count i k =
+    if i >= n then k
+    else if l.[i] = ' ' then count (i + 1) k
+    else
+      let j = match String.index_from_opt l i ' ' with Some j -> j | None -> n in
+      count j (if is_id i j then k + 1 else k)
+  in
+  let k = count (String.length "family") 0 in
+  if k > max_family then None
+  else begin
+    (* bound: max_family ids, checked above *)
+    let ids = Array.make k "" in
+    let rec fill i m =
+      if i < n then
+        if l.[i] = ' ' then fill (i + 1) m
+        else
+          let j = match String.index_from_opt l i ' ' with Some j -> j | None -> n in
+          if is_id i j then begin
+            ids.(m) <- String.init 20 (fun b -> Char.chr ((hex_val l.[i + 1 + (2 * b)] lsl 4) lor hex_val l.[i + 2 + (2 * b)]));
+            fill j (m + 1)
+          end
+          else fill j m
+    in
+    fill (String.length "family") 0;
+    Array.sort compare ids;
+    let b = Buffer.create (20 * k) in
+    (* bound: 20 bytes an id, max_family ids *)
+    Array.iteri (fun i id -> if i = 0 || id <> ids.(i - 1) then Buffer.add_string b id) ids;
+    Some (intern_family (Buffer.contents b))
+  end
+
+(* [id] (20 bytes) is in [family] (as parse_family makes it): a binary
+   search, nothing allocated *)
+let family_has family id =
+  let cmp k =
+    (* compare id with the k-th 20 bytes of family *)
+    let rec go b =
+      if b = 20 then 0
+      else
+        let c = Char.compare id.[b] family.[(20 * k) + b] in
+        if c <> 0 then c else go (b + 1)
+    in
+    go 0
+  in
+  let rec search lo hi = lo < hi && (let mid = (lo + hi) / 2 in let c = cmp mid in c = 0 || if c < 0 then search lo mid else search (mid + 1) hi) in
+  String.length id = 20 && search 0 (String.length family / 20)
 
 let parse_ports s =
   List.map
@@ -410,6 +536,7 @@ let parse_ports s =
       match String.index_opt p '-' with
       | Some i -> (int_of_string (String.sub p 0 i), int_of_string (String.sub p (i + 1) (String.length p - i - 1)))
       | None -> let n = int_of_string p in (n, n))
+    (* bound: the ports of one p or p6 line (a line is at most 64 KB, iter_lines); interned per distinct policy *)
     (String.split_on_char ',' s)
 
 let allows policy port =
@@ -442,6 +569,9 @@ let exits_somewhere md =
    never parsed. *)
 let parse_microdescs ?(wanted = fun _ -> true) text =
   let n = String.length text in
+  (* each wanted digest parsed once: a reply that repeats one is not parsed
+     again for each copy *)
+  let seen = Hashtbl.create 64 in
   let next_start from =
     if from = 0 && Wire.starts_with ~prefix:"onion-key" text then Some 0
     else Option.map (fun i -> i - String.length "onion-key") (find_after text ~from:(max 0 (from - 1)) "\nonion-key")
@@ -450,8 +580,10 @@ let parse_microdescs ?(wanted = fun _ -> true) text =
     let t = String.sub text a (b - a) in
     try
       let ntor = ref "" and ed = ref None and pol = ref (`Reject [ (1, 65535) ]) and pol6 = ref (`Reject [ (1, 65535) ]) in
-      let fam = ref [] and fids = ref [] in
+      let fam = ref (Some "") and fids = ref [] in
       iter_lines t (fun l ->
+          if l = "family" || Wire.starts_with ~prefix:"family " l then fam := parse_family l
+          else
           match words l with
           | [ "ntor-onion-key"; k ] -> ntor := Wire.b64_decode k
           | [ "id"; "ed25519"; k ] -> ed := Some (Wire.b64_decode k)
@@ -459,18 +591,27 @@ let parse_microdescs ?(wanted = fun _ -> true) text =
           | [ "p"; "reject"; ps ] -> pol := interned policies l (fun () -> `Reject (parse_ports ps))
           | [ "p6"; "accept"; ps ] -> pol6 := interned policies l (fun () -> `Accept (parse_ports ps))
           | [ "p6"; "reject"; ps ] -> pol6 := interned policies l (fun () -> `Reject (parse_ports ps))
-          | "family" :: f -> fam := List.map (fun x -> interned names x (fun () -> x)) f
           | "family-ids" :: ids -> fids := interned id_lists l (fun () -> ids)
           | _ -> ());
       if String.length !ntor <> 32 then None
-      else Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; policy6 = !pol6; family = !fam; family_ids = !fids }
+      else
+        let family, crowded = match !fam with Some f -> (f, false) | None -> ("", true) in
+        Some { digest = Crypto.sha256 t; ntor_key = !ntor; ed_id = !ed; policy = !pol; policy6 = !pol6; family; crowded; family_ids = !fids }
     with _ -> None
   in
   let rec go from acc =
     match next_start from with
     | Some a when a >= from || (from = 0 && a = 0) -> (
         let b = match next_start (a + 1) with Some b when b > a -> b | _ -> n in
-        let acc = if wanted (sha256_sub text a (b - a)) then match parse a b with Some m -> m :: acc | None -> acc else acc in
+        let d = sha256_sub text a (b - a) in
+        let acc =
+          if wanted d && not (Hashtbl.mem seen d) then begin
+            (* bound: one entry per wanted digest (a batch asks for at most md_batch) *)
+            Hashtbl.replace seen d ();
+            match parse a b with Some m -> m :: acc | None -> acc
+          end
+          else acc
+        in
         if b >= n then List.rev acc else go b acc)
     | _ -> List.rev acc
   in

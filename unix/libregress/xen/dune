@@ -1,0 +1,43 @@
+; Checks of the patches to the Xen-side libraries (patches/), built on unix
+; from copies of the libraries: scripts/vendor-xenlibs.sh DUNIVERSE_DIR
+; makes src/ (the patched copies, data only here) and gen/ (what is
+; compiled, with its dune files); glue/ stands in for Xen. Without gen/,
+; xenregress.exe is a stub that says so (the select below), so the rest of
+; the workspace builds either way.
+(data_only_dirs src)
+
+(executable
+ (name xenregress)
+ (libraries
+  unix
+  lwt
+  lwt.unix
+  cstruct
+  logs
+  (select
+   xenregress.ml
+   from
+   (xr_ring xr_sleep xr_fakeclock xr_xen xr_gnttab xr_io_page xr_xenstore
+     vchan vchan_xen qubes mirage_net_xen xen_os macaddr mirage-net
+     -> xenregress.real.ml)
+   (-> xenregress.none.ml))
+  (select
+   api_time.ml
+   from
+   (xr_time_stats xr_sleep -> api_time.patched.ml)
+   (-> api_time.pristine.ml))
+  (select
+   api_netif.ml
+   from
+   (xr_rx_starved mirage_net_xen -> api_netif.patched.ml)
+   (-> api_netif.pristine.ml))
+  (select
+   api_held.ml
+   from
+   (xr_netif_held mirage_net_xen -> api_held.patched.ml)
+   (-> api_held.pristine.ml))
+  (select
+   api_backlog.ml
+   from
+   (xr_netif_backlog mirage_net_xen -> api_backlog.patched.ml)
+   (-> api_backlog.pristine.ml))))

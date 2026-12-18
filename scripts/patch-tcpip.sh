@@ -4,8 +4,10 @@
 # for the unix harness). Idempotent: a tree patched with this version of
 # the patch is left alone (.qubes-mirage-tor-patch in it holds the patch's
 # sha256). A tree that carries another version of the patch is refused,
-# never built half patched: start again from a pristine one (make depend
-# in the Xen tree, scripts/vendor-tcpip.sh for vendor/).
+# never built half patched: start again from a pristine one (reverse the
+# old version with patch -R -p1 and delete the stamp, or in the Xen tree
+# an opam monorepo pull from the lock, never make depend;
+# scripts/vendor-tcpip.sh for vendor/).
 #
 # Why: mirage-tcpip 9.0.1 (and 9.0.2, the latest release) never wakes a
 # read, write or close waiting on a connection that dies, has no way to
@@ -21,15 +23,23 @@
 # recovery started a retransmission that waited for ever; and a peer that
 # advertised a tiny MSS (down to 88) got segments that small, so that what
 # a connection may hold, counted in payload bytes, cost several times the
-# memory (now at least 536 bytes a segment). See the patch's
-# PATCH comments, README "Audit", README "GSO" and README "Memory".
+# memory (now at least 536 bytes a segment); and a reset that came while a
+# connection was in SYN-RECEIVED closed it without its close hook, so its
+# SYN-ACK went out again and its keep-alive (started with the pcb) held it
+# for 5 minutes of probes (now the hook runs, and keep-alive starts once a
+# connection is established); and a connection the application closed
+# was counted nowhere while it waited for the peer to acknowledge its FIN
+# (about 3 minutes for a peer that acknowledges nothing), so the patch
+# counts those and the bytes they hold (Flow.lingering) and resets the
+# oldest on request (Flow.reset_oldest_lingering), for Term to cap. See the patch's PATCH
+# comments, README "Audit", README "GSO" and README "Memory".
 set -euo pipefail
 dir=${1:?usage: patch-tcpip.sh MIRAGE_TCPIP_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-tcpip-9.0.1.patch")
 stamp=$dir/.qubes-mirage-tor-patch
 want=$(sha256sum < "$p" | cut -d' ' -f1)
 grep -q '^(version v9.0.1)' "$dir/dune-project" || { echo "patch-tcpip: $dir is not mirage-tcpip 9.0.1" >&2; exit 1; }
-pristine="start again from a pristine mirage-tcpip 9.0.1 (make depend, or scripts/vendor-tcpip.sh)"
+pristine="start again from a pristine mirage-tcpip 9.0.1 (patch -R -p1 the old version and delete the stamp; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or scripts/vendor-tcpip.sh)"
 if [ -e "$stamp" ]; then
     if [ "$(cat "$stamp")" = "$want" ]; then
         echo "patch-tcpip: $dir already patched"

@@ -169,7 +169,9 @@ let microdesc_differential () =
   let text = String.concat "" docs in
   let a = O.parse_microdescs text and b = N.parse_microdescs text in
   let same (x : O.microdesc) (y : N.microdesc) =
-    x.digest = y.digest && x.ntor_key = y.ntor_key && x.ed_id = y.ed_id && x.family = y.family && x.family_ids = y.family_ids
+    (* the new parser keeps only the $-fingerprints of a family line, as ids *)
+    x.digest = y.digest && x.ntor_key = y.ntor_key && x.ed_id = y.ed_id
+    && N.parse_family (String.concat " " ("family" :: x.family)) = Some y.family && x.family_ids = y.family_ids
     && (match x.policy, y.policy with `Accept p, `Accept q | `Reject p, `Reject q -> p = q | _ -> false)
   in
   check (Printf.sprintf "the new microdescriptor parser reads a sample as the old one (%d)" (List.length b))

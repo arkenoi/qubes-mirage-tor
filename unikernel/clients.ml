@@ -57,12 +57,18 @@ type client = {
   gone : unit Lwt.t; (* resolved when the client's vif goes *)
 }
 
-(* A write waits for the client to post receive requests; a client that
-   is gone never will (nothing signals the ring's event channel again), so
-   the write ends when the client goes. *)
+(* A write used to wait for the client to post receive requests (the
+   mirage-net-xen patch now queues the frame instead, within its bounds,
+   and drops what does not fit: the memory line's client-frames-queued and
+   client-frames-starved); a client that is gone never would, so the write
+   also ends when the client goes. *)
 let send_ipv4 client fill =
   Lwt.catch
     (fun () ->
+      (* the write no longer waits for the client (mirage-net-xen patch: a
+         frame with no receive request posted waits in the vif's backlog,
+         or is dropped once that is full) *)
+      (* bound: one wait per gated frame or DNS reply, no timer; ends with the write or the client *)
       Lwt.pick
         [ (let* r = ClientEth.write client.eth client.mac `IPv4 ~size:link_mtu fill in
            match r with
@@ -162,6 +168,7 @@ let arp_input client payload =
    it removes only this client, never a newer one with the same address. *)
 let add_client t (vif : Dao.ClientVif.t) ip cleanup =
   let gone = ref false and added = ref None and listener = ref None in
+  (* bound: one per client vif, woken by its cleanup *)
   let gone_p, gone_u = Lwt.wait () in
   Cleanup.on_cleanup cleanup (fun () ->
       gone := true;
@@ -172,6 +179,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
               flows and names *)
            if (match Ipaddr.V4.Map.find_opt ip t.clients with Some c -> c == client | None -> false) then begin
              t.clients <- Ipaddr.V4.Map.remove ip t.clients;
+             (* bound: one drop per client removed (this client only, once: removed from t.clients first) *)
              Lwt.async (fun () -> Term.drop_client t.ctx ip)
            end;
            (* its writes end (send_ipv4), and its frames' threads give
@@ -195,6 +203,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
        see [reshare]), so no client, nor all but one, can take it all. *)
     let gate = Tor.Membudget.Gate.create 0 in
     let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p } in
+    (* bound: one entry per client vif; dom0 decides the vifs (trusted); removed when the vif goes *)
     t.clients <- Ipaddr.V4.Map.add ip client t.clients;
     reshare t;
     Term.new_client t.ctx ip;
@@ -259,6 +268,7 @@ let watch t =
     (fun k ip ->
       if not (Dao.VifMap.mem k !known) then begin
         let c = Cleanup.create () in
+        (* bound: one entry per vif in xenstore (dom0's, trusted); removed above when it goes (this line and the next) *)
         known := Dao.VifMap.add k c !known;
         Lwt.async (fun () ->
             Lwt.catch (fun () -> add_client t k ip c)
@@ -281,6 +291,7 @@ let create ~gw ~dns_ips ~tor =
           ~memory:(fun () -> match Memory_pressure.status () with `Ok -> `Ok | `Memory_critical -> `Critical)
           ~mono:(fun () -> Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9)
           ~now:(fun () -> Ptime.to_float_s (Mirage_ptime.now ()))
+          (* bound: the sleep given to Term, which bounds its own timers (one watchdog per flow, max_flows) *)
           ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)) () }
   in
   term.lookup <- (fun ip -> Option.map (fun c -> send_ipv4 c) (Ipaddr.V4.Map.find_opt ip t.clients));

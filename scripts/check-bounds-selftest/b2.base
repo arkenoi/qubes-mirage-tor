@@ -1,0 +1,2 @@
+b.ml	queue	Queue.push 1 q;	# selftest: both copies tolerated
+b.ml	queue	Queue.push 1 q;	# selftest: both copies tolerated

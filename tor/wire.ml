@@ -26,13 +26,16 @@ let be32_of_int32 n =
 
 let xor a b =
   assert (String.length a = String.length b);
+  (* bound: the length of [a], equal to [b]'s (asserted): a cell body or a key; transient *)
   String.init (String.length a) (fun i ->
       Char.unsafe_chr (Char.code a.[i] lxor Char.code b.[i]))
 
 let hex s =
+  (* bound: twice the input's length; callers pass digests and keys of 20-32 bytes; transient *)
   String.concat "" (List.init (String.length s) (fun i -> Printf.sprintf "%02X" (u8 s i)))
 
 let of_hex h =
+  (* bound: half the input's length (this line and the next); callers pass fingerprints, 40 hex digits; transient *)
   let h = String.concat "" (String.split_on_char ' ' h) in
   if String.length h mod 2 <> 0 then invalid_arg "of_hex";
   String.init (String.length h / 2) (fun i ->

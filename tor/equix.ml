@@ -46,6 +46,7 @@ type ctx = {
   hx : Hashx.scratch; (* where each challenge's HashX program is made *)
 }
 
+(* bounds: one context, fixed sizes (num_coarse x coarse_items, num_fine x fine_items, max_sols x 8 words; 3.4 MB live in all), one at a time (Client.pow_ctx), dropped 5 minutes unused or at the high level *)
 let create () =
   let table () = Array.make (num_coarse * coarse_items) 0 in
   { s1cnt = Array.make num_coarse 0; s1idx = table (); s1data = table (); s2cnt = Array.make num_coarse 0; s2idx = table ();
@@ -174,6 +175,7 @@ let stage ctx n blo bhi =
 
 let full ctx = ctx.nsols >= max_sols
 
+(* bound: at most max_sols (8) solutions of 8 indices, a fresh list per challenge, garbage after *)
 let solutions ctx = List.init ctx.nsols (fun i -> Array.sub ctx.sols (i * 8) 8)
 
 (* equix_solve on a prepared HashX: the solutions in C's order *)

@@ -18,6 +18,7 @@ type net = {
 
 exception Timeout
 
+(* bound: one sleeper per call (this line and the next), cancelled when [p] ends first and then dropped by the mirage-xen patch's heap rebuild; each caller bounds its calls *)
 let with_timeout net secs p =
   Lwt.pick [ p; Lwt.bind (net.sleep secs) (fun () -> Lwt.fail Timeout) ]
 
@@ -29,16 +30,20 @@ let with_timeout net secs p =
    [stop] ends the watchdog. *)
 let idle_guard net idle =
   let reads = ref 0 and stopped = ref false in
+  (* bound: one per run of reads (a directory reply), resolved by the watchdog or dropped with the run *)
   let fail_p, fail_u = Lwt.wait () in
   let tick = idle /. 3. in
   let rec watch seen n =
+    (* bound: one sleep at a time per run ([idle] / 3), ending at the first tick after [stop] *)
     Lwt.bind (net.sleep tick) (fun () ->
         if !stopped then Lwt.return_unit
         else if !reads <> seen then watch !reads 0
         else if n + 1 >= 3 then (Lwt.wakeup_later_exn fail_u Timeout; Lwt.return_unit)
         else watch seen (n + 1))
   in
+  (* bound: one watchdog per run, ending at the first tick after [stop] or at the timeout *)
   Lwt.async (fun () -> watch 0 0);
+  (* bound: one pick per read under way, ending with the read or the watchdog; no timer of its own *)
   let guard p = Lwt.pick [ Lwt.map (fun x -> incr reads; x) p; fail_p ] in
   let stop () = stopped := true in
   (guard, stop)
@@ -46,6 +51,7 @@ let idle_guard net idle =
 (* Close gracefully if the peer lets us within [secs], and abort in any
    case: nothing is left waiting on the peer. *)
 let close_within net secs (f : flow) =
+  (* bound: one with_timeout of [secs] per close; a flow is closed once *)
   Lwt.catch (fun () -> with_timeout net secs (f.close ())) (fun _ -> Lwt.return_unit) |> fun p ->
   Lwt.map (fun () -> f.abort ()) p
 

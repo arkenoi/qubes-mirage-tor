@@ -1,0 +1,8 @@
+; A Xen_os with what mirage-net-xen's netif reads of it (about 30
+; identifiers), for the library checks: event channels the checks fire by
+; hand, grant references from a table they size, the peer's pages they
+; hand over by reference. Optional: it needs gen/ (vendor-xenlibs.sh).
+(library
+ (name xen_os)
+ (optional)
+ (libraries lwt cstruct logs xr_io_page xr_xenstore))

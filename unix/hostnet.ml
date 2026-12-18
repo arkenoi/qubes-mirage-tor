@@ -4,10 +4,8 @@
 
 open Lwt.Syntax
 
-let tls_config =
-  match Tls.Config.client ~authenticator:(fun ?ip:_ ~host:_ _ -> Ok None) () with
-  | Ok c -> c
-  | Error (`Msg m) -> failwith m
+(* the unikernel's (relay_tls.ml is a link to ../unikernel/relay_tls.ml) *)
+let tls_config = Relay_tls.config
 
 (* Like the unikernel's: within Io.connect_deadline, and the socket closed
    whenever the attempt fails or comes too late. *)

@@ -1,10 +1,20 @@
-(dirs tor unix vendor)
+(dirs tor unix vendor unikernel scripts)
+
+; unikernel/ and scripts/ are read, never built here: unikernel/ has a
+; mirage build of its own, and unix/dune's runtest rules check their files
+; (scripts/check-bounds.sh: every growth site carries a bound note).
+(data_only_dirs unikernel scripts)
 
 ; vendor/mirage-tcpip: mirage-tcpip 9.0.1 with patches/mirage-tcpip-9.0.1.patch
 ; applied (scripts/vendor-tcpip.sh); dune prefers it to the installed tcpip.
+; vendor/ocaml-tls, ocaml-x509, ocaml-asn1-combinators: tls 2.0.3 (with
+; tls-lwt and tls-mirage), x509 1.0.6 and asn1-combinators 0.3.2, tls and
+; asn1-combinators patched (scripts/vendor-tls.sh); x509, tls-lwt and
+; tls-mirage come along so that nothing links an installed copy built
+; against the unpatched ones.
 ; Nothing else under vendor/ (reference checkouts of tor, torspec, the
 ; mirage firewall) is read.
 (subdir
  vendor
- (dirs mirage-tcpip)
- (vendored_dirs mirage-tcpip))
+ (dirs mirage-tcpip ocaml-tls ocaml-x509 ocaml-asn1-combinators)
+ (vendored_dirs mirage-tcpip ocaml-tls ocaml-x509 ocaml-asn1-combinators))

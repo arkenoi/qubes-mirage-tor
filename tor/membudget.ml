@@ -85,6 +85,13 @@ let max_half_open a = clamp 32 256 (a / (344 * kib))
    at 64 MB; Term's old fixed figure (8,192) at most *)
 let automap_cap a = clamp 1024 8192 (a / 32 / 768)
 
+(* The directory held (the consensus and the microdescriptors), as
+   Client.dir_bytes estimates it: past this, an alarm (a log line and
+   Client.dir_alarms), never a refusal (a microdescriptor refused would
+   bias paths toward the relays whose came first). 8 MB at 96 MB, 5 MB at
+   64 MB; today's directory is about 5 MB *)
+let dir_budget a = clamp (4 * mib) (8 * mib) (a / 11)
+
 (* ---- Levels ---- *)
 
 type level = Normal | High | Critical

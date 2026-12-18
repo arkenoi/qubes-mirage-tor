@@ -1,0 +1,14 @@
+# Growth sites of ocaml-vchan 6.0.2 as released, tolerated in the patched tree
+# (scripts/check-bounds.sh -lib vchan): upstream code, not annotated there. The
+# growth audit read the parts the image uses (README "Bounded growth"). A site
+# the patch adds or changes carries a PATCH note with "bound:" instead.
+# Regenerate only with a new version of the library or of its patch.
+lib/in_memory.ml	table	Hashtbl.replace tbl port t;	# upstream ocaml-vchan 6.0.2 as released, not annotated there
+lib/in_memory.ml	wait	Lwt_condition.wait c >>= fun () ->	# upstream ocaml-vchan 6.0.2 as released, not annotated there
+lib/in_memory.ml	alloc	let mapping = Io_page.get npages in	# upstream ocaml-vchan 6.0.2 as released, not annotated there
+lib/in_memory.ml	table	List.iter (fun (grant, page) -> Hashtbl.replace individual_pages grant page) (List.combine grants pages);	# upstream ocaml-vchan 6.0.2 as released, not annotated there
+lib/in_memory.ml	table	Hashtbl.replace big_mapping (List.hd grants) mapping;	# upstream ocaml-vchan 6.0.2 as released, not annotated there
+lib/in_memory.ml	table	Hashtbl.replace currently_mapped grant ();	# upstream ocaml-vchan 6.0.2 as released, not annotated there
+lib/in_memory.ml	table	Hashtbl.replace currently_mapped first ();	# upstream ocaml-vchan 6.0.2 as released, not annotated there
+lib/in_memory_events.ml	wait	Lwt_condition.wait channel.c >>= fun () ->	# upstream ocaml-vchan 6.0.2 as released, not annotated there
+lib/in_memory_events.ml	table	listening := IntMap.add t.port t !listening;	# upstream ocaml-vchan 6.0.2 as released, not annotated there

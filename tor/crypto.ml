@@ -36,6 +36,7 @@ module Ctr = struct
         t.pos <- 0
       end;
       let take = min !need (String.length t.buf - t.pos) in
+      (* bound: n bytes of keystream for one cell (crypt's argument: at most a 509-byte body); transient *)
       Buffer.add_substring out t.buf t.pos take;
       t.pos <- t.pos + take;
       need := !need - take
@@ -124,6 +125,7 @@ let kdf_tor k0 n =
   let b = Buffer.create n in
   let i = ref 0 in
   while Buffer.length b < n do
+    (* bound: n bytes of key material, n a constant of the handshake; transient *)
     Buffer.add_string b (sha1 (k0 ^ Wire.be8 !i));
     incr i
   done;
@@ -135,6 +137,7 @@ let hkdf_expand ~prk ~info n =
   let prev = ref "" in
   let i = ref 1 in
   while Buffer.length b < n do
+    (* bound: n bytes of key material, n a constant of the handshake (this line and the next); transient *)
     prev := hmac_sha256 ~key:prk (!prev ^ info ^ Wire.be8 !i);
     Buffer.add_string b !prev;
     incr i
@@ -228,11 +231,13 @@ end
 
 let z_of_be s =
   let n = String.length s in
+  (* bound: the length of an RSA key field, from a certificate sized before parsing (Certs.der_check: 8 KB) or a descriptor (128 KB); transient *)
   Z.of_bits (String.init n (fun i -> s.[n - 1 - i]))
 
 let be_of_z z =
   let le = Z.to_bits z in
   let n = String.length le in
+  (* bound: the bytes of a Z.t made from such a key field; transient *)
   Der.strip_zeros (String.init n (fun i -> le.[n - 1 - i]))
 
 module Rsa = struct

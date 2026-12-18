@@ -63,6 +63,7 @@ let check frame =
       if vihl lsr 4 <> 4 || ihl < 20 || len < ihl || len > Cstruct.length ip then Drop "IPv4 header malformed"
       else if Tcpip_checksum.ones_complement (Cstruct.sub ip 0 ihl) <> 0 then Drop "IPv4 header checksum wrong"
       else if Cstruct.BE.get_uint16 ip 6 land 0x3fff <> 0 then Drop "IPv4 fragment"
+      (* bound: one IPv4 packet, len at most 65,535 (checked above against the frame); replaces the frame *)
       else if Cstruct.length ip - len > slack then Pass (Cstruct.sub_copy frame 0 (ethernet + len))
       else Pass frame
 

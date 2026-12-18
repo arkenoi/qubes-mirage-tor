@@ -4,8 +4,9 @@
 # tree patched with this version of the patch is left alone
 # (.qubes-mirage-tor-patch in it holds the patch's sha256). A tree that
 # carries another version of the patch is refused, never built half
-# patched: start again from a pristine one (make depend, or the release
-# tarball the lock names).
+# patched: start again from a pristine one (reverse the old
+# version with patch -R -p1 and delete the stamp, or an opam monorepo pull
+# from the lock, never make depend, or the release tarball the lock names).
 #
 # Why: the 2.1.9 netfront reads a receive response's status unsigned, so
 # an error status from the netvm (-1, or a failed grant copy) became a
@@ -13,15 +14,44 @@
 # pages (up to 18 with GSO) never went back to the ring, which then ran
 # dry with nothing noticing. The patch reads the status signed, rejects a
 # slot whose data leaves its page (as xen-netfront does), and gives back
-# every page and descriptor slot of a frame it drops. See the patch's
-# PATCH comments and README "GSO".
+# every page and descriptor slot of a frame it drops.
+#
+# It also closes a vif, or ends the uplink's listen, when the peer breaks
+# the ring protocol (Ring.Ring_overflow: it needs the shared-memory-ring
+# patch, scripts/patch-ring.sh).
+#
+# A backend no longer waits, holding tx_mutex, for its client to post
+# receive requests (a client that stopped posting held every later writer,
+# and their frames, for good): with too few posted, the frame's bytes wait
+# in the vif's backlog and go out, in order, as requests come, as Linux's
+# netback queues them; at most 256 frames and 128 KB a vif and 256 KB for
+# all (Netif.backlogged), past which the oldest are dropped and counted
+# (Netif.rx_starved).
+#
+# And a frontend's disconnect gives back what it holds: every receive
+# page's grant and both rings' (a grant the netvm still maps is retried in
+# the background), the transmit pool and the event channel; both rings are
+# shut down, so a writer waiting for a slot ends with Disconnected. Each
+# netvm restart kept about 258 grant references and 1 MB, and the grant
+# table has 2040. The pages behind grants the netvm still maps are counted
+# (Netif.held_after_disconnect), and connect makes no new netfront while
+# more than 256 KB are, naming the domains that keep them: a netvm that
+# kept every page pinned about 1.5 MB per uplink rebuild. A disconnected
+# netfront tells its backend through xenstore that it closed (2.1.9 never
+# did, so a backend that stayed up kept even the rings mapped), and the
+# next netfront for the vif waits until the backend has left Connected. A
+# netfront that fails to connect, or whose caller gives up waiting for the
+# backend (the uplink's rebuild has a deadline), gives back what it made.
+# A grant that cannot be had (Export.get fails with the mirage-xen patch)
+# drops a frame or fails the connect, never waits. See the patch's PATCH
+# comments and README "GSO".
 set -euo pipefail
 dir=${1:?usage: patch-netxen.sh MIRAGE_NET_XEN_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-net-xen-2.1.9.patch")
 stamp=$dir/.qubes-mirage-tor-patch
 want=$(sha256sum < "$p" | cut -d' ' -f1)
 grep -q '^(version v2.1.9)' "$dir/dune-project" || { echo "patch-netxen: $dir is not mirage-net-xen 2.1.9" >&2; exit 1; }
-pristine="start again from a pristine mirage-net-xen 2.1.9 (make depend, or the release tarball)"
+pristine="start again from a pristine mirage-net-xen 2.1.9 (patch -R -p1 the old version and delete the stamp; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or the release tarball)"
 if [ -e "$stamp" ]; then
     if [ "$(cat "$stamp")" = "$want" ]; then
         echo "patch-netxen: $dir already patched"

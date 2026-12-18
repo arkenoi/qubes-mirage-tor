@@ -1,0 +1,27 @@
+diff -ruN a/client_lwt/xs_client_lwt.ml b/client_lwt/xs_client_lwt.ml
+--- a/client_lwt/xs_client_lwt.ml
++++ b/client_lwt/xs_client_lwt.ml
+@@ -176,6 +176,13 @@
+           return ())
+       >>= fun () -> Lwt.fail e
+ 
++    (* PATCH (qubes-mirage-tor): the watch event's branch recursed into
++       [dispatcher] itself and the bind after it did too, so every event
++       left one more pending bind behind the loop, never resolved: about
++       230 bytes per event for the life of the client. A client qube can
++       flip its own frontend state, which netback watches for the life of
++       the vif. The branch now returns unit and only the bind after it
++       loops. *)
+     let rec dispatcher t =
+       Lwt.catch (fun () -> recv_one t) (handle_exn t) >>= fun pkt ->
+       match get_ty pkt with
+@@ -186,8 +193,7 @@
+               (* We may get old watches: silently drop these *)
+               if Hashtbl.mem t.watchevents token then
+                 Watcher.put (Hashtbl.find t.watchevents token) path
+-                >>= fun () -> dispatcher t
+-              else dispatcher t
++              else return ()
+           | _ -> handle_exn t Malformed_watch_event)
+           >>= fun () -> dispatcher t
+       | _ -> (

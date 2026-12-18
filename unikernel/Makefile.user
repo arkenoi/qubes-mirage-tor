@@ -1,25 +1,41 @@
-# Repack the Tor client and patch mirage-tcpip, mirage-net-xen and mirage-xen before
-# every build. This file is included before the generated rules, so these
-# double-colon "build" rules run before the generated one (dune).
+# Repack the Tor client, patch the libraries (mirage-tcpip, shared-memory-ring,
+# mirage-net-xen, mirage-xen, ocaml-xenstore, ocaml-vchan, mirage-qubes,
+# ocaml-tls and asn1-combinators) and check them before every build. This
+# file is included before the generated rules, so these double-colon "build"
+# rules run before the generated one (dune).
 #
 # A bare `make` builds: mirage's default goal "all" would first run
 # "depends", whose opam depext step runs sudo (see README "Build").
 .DEFAULT_GOAL := build
 
 # tor.ml is repacked every time (cheap): a source copied with an older
-# mtime must not be missed (RU6)
+# mtime must not be missed (RU6). pack-tor.sh refuses to write it while a
+# growth site in tor/ or unikernel/ has no bound note (README "Bounded growth").
 .PHONY: tor.ml
-build:: tor.ml tcpip-patched netxen-patched xen-patched
+build:: tor.ml libs-checked
 	@:
 
 tor.ml:
 	../scripts/pack-tor.sh tor.ml
+
+# The patched libraries' growth sites: upstream's as audited, and every one a
+# patch adds with its bound note (scripts/check-bounds.sh -libs).
+.PHONY: libs-checked
+libs-checked: tcpip-patched ring-patched netxen-patched xen-patched xenstore-patched vchan-patched qubes-patched tls-patched asn1-patched
+	sh ../scripts/check-bounds.sh -libs duniverse
 
 # `make pull` fetches mirage-tcpip unpatched; see ../patches/.
 .PHONY: tcpip-patched
 tcpip-patched:
 	@if [ -d duniverse/mirage-tcpip ]; then ../scripts/patch-tcpip.sh duniverse/mirage-tcpip; \
 	else echo "no duniverse/mirage-tcpip: run make pull first" >&2; exit 1; fi
+
+# `make pull` fetches shared-memory-ring unpatched too; see ../patches/.
+# netxen-patched needs it (Ring.Ring_overflow).
+.PHONY: ring-patched
+ring-patched:
+	@if [ -d duniverse/shared-memory-ring ]; then ../scripts/patch-ring.sh duniverse/shared-memory-ring; \
+	else echo "no duniverse/shared-memory-ring: run make pull first" >&2; exit 1; fi
 
 # `make pull` fetches mirage-net-xen unpatched too; see ../patches/.
 .PHONY: netxen-patched
@@ -32,3 +48,33 @@ netxen-patched:
 xen-patched:
 	@if [ -d duniverse/mirage-xen ]; then ../scripts/patch-xen.sh duniverse/mirage-xen; \
 	else echo "no duniverse/mirage-xen: run make pull first" >&2; exit 1; fi
+
+# `make pull` fetches ocaml-xenstore unpatched too; see ../patches/.
+.PHONY: xenstore-patched
+xenstore-patched:
+	@if [ -d duniverse/ocaml-xenstore ]; then ../scripts/patch-xenstore.sh duniverse/ocaml-xenstore; \
+	else echo "no duniverse/ocaml-xenstore: run make pull first" >&2; exit 1; fi
+
+# `make pull` fetches ocaml-vchan unpatched too; see ../patches/.
+.PHONY: vchan-patched
+vchan-patched:
+	@if [ -d duniverse/ocaml-vchan ]; then ../scripts/patch-vchan.sh duniverse/ocaml-vchan; \
+	else echo "no duniverse/ocaml-vchan: run make pull first" >&2; exit 1; fi
+
+# `make pull` fetches mirage-qubes (the 9196ab9 pin) unpatched too; see ../patches/.
+.PHONY: qubes-patched
+qubes-patched:
+	@if [ -d duniverse/mirage-qubes ]; then ../scripts/patch-qubes.sh duniverse/mirage-qubes; \
+	else echo "no duniverse/mirage-qubes: run make pull first" >&2; exit 1; fi
+
+# `make pull` fetches ocaml-tls unpatched too; see ../patches/.
+.PHONY: tls-patched
+tls-patched:
+	@if [ -d duniverse/ocaml-tls ]; then ../scripts/patch-tls.sh duniverse/ocaml-tls; \
+	else echo "no duniverse/ocaml-tls: run make pull first" >&2; exit 1; fi
+
+# `make pull` fetches ocaml-asn1-combinators unpatched too; see ../patches/.
+.PHONY: asn1-patched
+asn1-patched:
+	@if [ -d duniverse/ocaml-asn1-combinators ]; then ../scripts/patch-asn1.sh duniverse/ocaml-asn1-combinators; \
+	else echo "no duniverse/ocaml-asn1-combinators: run make pull first" >&2; exit 1; fi

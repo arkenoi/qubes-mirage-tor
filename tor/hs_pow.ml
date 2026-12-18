@@ -252,6 +252,7 @@ module Intro_state = struct
             | None -> ()
           end;
           let e = { created = now; unreachable = 0; error = false; timed_out = false } in
+          (* bound: max_entries (1024), the oldest dropped first; each expires after the failure window (expire) *)
           Hashtbl.replace t key e;
           e
     in

@@ -57,6 +57,7 @@ let sponge ~rate ~pad msg outlen =
   for i = 0 to full - 1 do
     absorb msg (i * rate)
   done;
+  (* bound: rate bytes (136 or 168), a constant of the sponge *)
   let last = Bytes.make rate '\000' in
   let r = len - (full * rate) in
   Bytes.blit_string msg (full * rate) last 0 r;
@@ -65,11 +66,13 @@ let sponge ~rate ~pad msg outlen =
   xor_at (rate - 1) 0x80;
   absorb (Bytes.unsafe_to_string last) 0;
   let out = Buffer.create (outlen + rate) in
+  (* bound: rate bytes (136 or 168), a constant of the sponge *)
   let block = Bytes.create rate in
   let rec squeeze () =
     for i = 0 to (rate / 8) - 1 do
       Bytes.set_int64_le block (8 * i) a.(i)
     done;
+    (* bound: outlen + rate bytes; every caller passes a constant outlen (at most 128); transient *)
     Buffer.add_bytes out block;
     if Buffer.length out < outlen then (keccak_f a; squeeze ())
   in

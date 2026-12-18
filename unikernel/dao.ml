@@ -55,6 +55,7 @@ let vifs client domid =
                 let* str =
                   Xen_os.Xs.read handle (Fmt.str "%s/%d/ip" path device_id)
                 in
+                (* bound: the words of one xenstore value written by dom0's toolstack (trusted); transient *)
                 let client_ip = List.hd (String.split_on_char ' ' str) in
                 (* NOTE(dinosaure): it's safe to use [List.hd] here,
                [String.split_on_char] can not return an empty list. *)
@@ -73,6 +74,7 @@ let vifs client domid =
                         (Printexc.to_string exn));
                   Lwt.return_none)
         in
+        (* bound: one read per vif listed in xenstore (dom0's, trusted); transient *)
         Lwt_list.filter_map_p ip_of_vif devices
       in
       Xen_os.Xs.immediate client vifs_of_domain
@@ -87,6 +89,7 @@ let watch_clients fn =
         (function Xs_protocol.Enoent _ -> Lwt.return [] | ex -> Lwt.fail ex)
       >>= fun items ->
       Xen_os.Xs.make () >>= fun xs ->
+      (* bound: one listing per backend domain in xenstore (dom0's, trusted); transient *)
       Lwt_list.map_p (vifs xs) items >>= fun items ->
       fn (List.concat items |> VifMap.of_list) >>= fun () ->
       (* Wait for further updates *)

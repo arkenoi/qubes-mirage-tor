@@ -216,7 +216,7 @@ let print_sample (c : Tor.Client.t) (s : Tor.Timesync.sample) =
   let r = s.relay in
   let fam =
     match Hashtbl.find_opt c.mds r.md_digest with
-    | Some md -> Printf.sprintf "family: %d listed, %d IDs" (List.length md.family) (List.length md.family_ids)
+    | Some md -> Printf.sprintf "family: %d listed, %d IDs" (String.length md.family / 20) (List.length md.family_ids)
     | None -> "no microdescriptor"
   in
   match s.result with
