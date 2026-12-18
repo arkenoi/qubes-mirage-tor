@@ -27,10 +27,11 @@ type stream = {
   data : string Queue.t;
   cond : unit Lwt_condition.t; (* data arrived / state changed / window opened *)
   mutable deliver : int;
+  mutable sendmes : int; (* stream SENDMEs spawned and not yet encoded (see [read]) *)
   mutable package : int;
   mutable state : [ `Opening | `Open | `Eof of string | `Failed of string ];
   mutable reply : string option; (* CONNECTED / RESOLVED body *)
-  mutable queued : int; (* bytes in [data] *)
+  mutable queued : int; (* bytes in [data], each cell's overhead included (cell_overhead) *)
   mutable since : float; (* when its reader last took data, or data began to wait *)
   mutable on_done : (unit -> unit) option; (* run once, when the stream is closed or read to its end *)
   owner : string; (* the client it is for, "" if none was named: see [queued_by] *)
@@ -51,6 +52,8 @@ and t = {
   streams : (int, stream) Hashtbl.t;
   mutable dead : string option;
   mutable cdeliver : int;
+  mutable csendmes : int; (* circuit SENDMEs spawned and not yet encoded (see [on_relay]) *)
+  mutable unknown_left : int; (* DATA cells to streams not open here still taken (see [on_relay]) *)
   mutable cpackage : int;
   ccond : unit Lwt_condition.t;
   sent_digests : string Queue.t;
@@ -74,6 +77,11 @@ let alive t = t.dead = None && Channel.alive t.chan
 let max_queued = ref (8 lsl 20)
 let queued_total = ref 0
 
+(* What a cell held for a reader costs beside its payload: the string's
+   header and padding (about 16 bytes) and its queue cell (32): charged
+   with it, so that 500 cells of one byte count 24 KB, not 500 bytes *)
+let cell_overhead = 48
+
 (* A named client (Client.connect's owner, a qube) holds at most a
    [client_share]th of [max_queued] before it gives first: past the total,
    the streams of a client over its share are dropped before anyone else's.
@@ -89,20 +97,23 @@ let owner_add s n =
 let backlog : (int, stream) Hashtbl.t = Hashtbl.create 64 (* streams holding data, by uid *)
 let next_uid = ref 0
 
+(* bound: the stream window (500 cells) a stream, and all of them [max_queued] bytes with each cell's overhead: shed_to drops the longest-stalled reader's stream *)
 let queue_push s d now =
   if s.queued = 0 then (s.since <- now; Hashtbl.replace backlog s.uid s);
+  let n = String.length d + cell_overhead in
   Queue.push d s.data;
-  s.queued <- s.queued + String.length d;
-  owner_add s (String.length d);
-  queued_total := !queued_total + String.length d
+  s.queued <- s.queued + n;
+  owner_add s n;
+  queued_total := !queued_total + n
 
 let queue_take s now =
   match Queue.take_opt s.data with
   | None -> None
   | Some d ->
-      s.queued <- s.queued - String.length d;
-      owner_add s (- String.length d);
-      queued_total := !queued_total - String.length d;
+      let n = String.length d + cell_overhead in
+      s.queued <- s.queued - n;
+      owner_add s (- n);
+      queued_total := !queued_total - n;
       if s.queued = 0 then Hashtbl.remove backlog s.uid else s.since <- now;
       Some d
 
@@ -141,12 +152,15 @@ let kill ?(destroy = true) t reason =
    channel's write lock); a caller cancelled before that sent nothing. *)
 let shed_hook = ref (fun () -> ())
 
-let send_relay ?(early = false) ?sent t ~hop (msg : R.msg) =
+(* [on_encode]: run as the cell is encoded (a SENDME's credit, see
+   [on_relay] and [read]) *)
+let send_relay ?(early = false) ?sent ?(on_encode = ignore) t ~hop (msg : R.msg) =
   match t.dead with
   | Some r -> Lwt.fail (Circuit_closed r)
   | None ->
       Channel.send_with t.chan (fun () ->
           Option.iter (fun r -> r := true) sent;
+          on_encode ();
           let plain = R.encode_plain msg in
           let body, digest = Crypto.seal t.layers hop plain in
           if msg.rcmd = R.data then begin
@@ -170,6 +184,11 @@ let end_stream t s reason =
   Lwt_condition.broadcast t.ccond ();
   ignore reason
 
+(* We end a stream the exit has not ended: what it may still send on it
+   (the rest of its window, and what each SENDME on its way allows) is
+   owed, and taken as DATA to a stream that is not open (see on_relay) *)
+let forget t s = t.unknown_left <- t.unknown_left + max 0 s.deliver + (stream_increment * s.sendmes)
+
 (* The END we send to an exit, whatever our reason (done, a timeout, a
    stalled reader): MISC, as C tor's client sends on every client circuit
    (connection_edge_end: "don't send the server an informative reason
@@ -191,6 +210,7 @@ let drop s why =
    | `Failed _ -> ());
   if Hashtbl.mem t.streams s.sid then begin
     Hashtbl.remove t.streams s.sid;
+    forget t s;
     (* bound: one END per stream, sent once (the stream just left t.streams); ends when the cell is written or the channel's 60 s write deadline fails it *)
     if alive t then Lwt.async (fun () -> send_end t s)
   end;
@@ -290,20 +310,33 @@ let on_relay t body =
       | Error e -> kill t e
       | Ok m ->
           if m.rcmd = R.data && hop = last t then begin
+            (* The window is credited when the SENDME is encoded, not when
+               it is spawned: an exit that sends past it (1000 cells we
+               have not acknowledged) is caught here, and a guard that
+               reads our cells slowly holds at most [owed] SENDMEs (10)
+               of a circuit, not one per 100 cells for ever. A SENDME is
+               spawned for each 100th cell (owed goes up by one), with that
+               cell's digest. *)
             t.cdeliver <- t.cdeliver - 1;
             if t.cdeliver < 0 then kill t "circuit deliver window violated"
-            else if t.cdeliver <= circ_window - circ_increment then begin
-              t.cdeliver <- t.cdeliver + circ_increment;
-              (* authenticated SENDME v1: VERSION=1, DATA_LEN=20, DIGEST *)
-              let data = "\001" ^ Wire.be16 20 ^ digest in
-              Lwt.async (fun () ->
-                  Lwt.catch (fun () -> send_relay t ~hop { R.rcmd = R.sendme; stream = 0; data })
-                    (fun _ -> Lwt.return_unit))
-            end
+            else
+              let owed = (circ_window - t.cdeliver) / circ_increment in
+              if t.csendmes < owed then begin
+                t.csendmes <- t.csendmes + 1;
+                (* authenticated SENDME v1: VERSION=1, DATA_LEN=20, DIGEST *)
+                let data = "\001" ^ Wire.be16 20 ^ digest in
+                let sent = ref false in
+                let on_encode () = t.csendmes <- t.csendmes - 1; t.cdeliver <- t.cdeliver + circ_increment in
+                (* bound: owed <= circ_window / circ_increment (10) pending a circuit; each ends when written, or with the channel (its 60 s write deadline) *)
+                Lwt.async (fun () ->
+                    Lwt.catch (fun () -> send_relay ~sent ~on_encode t ~hop { R.rcmd = R.sendme; stream = 0; data })
+                      (fun _ -> if not !sent then t.csendmes <- t.csendmes - 1; Lwt.return_unit))
+              end
           end;
           if t.dead <> None then ()
           else if m.stream = 0 then begin
-            if m.rcmd = R.sendme then circuit_sendme t ~hop m
+            if m.rcmd = R.data then kill t "DATA on stream 0"
+            else if m.rcmd = R.sendme then circuit_sendme t ~hop m
             else if m.rcmd = R.truncated then kill t "TRUNCATED"
             else if m.rcmd = R.extended2 then
               match t.extending with
@@ -320,7 +353,13 @@ let on_relay t body =
             match Hashtbl.find_opt t.streams m.stream with
             | Some s when hop = last t -> stream_msg t s m
             | Some _ -> kill t "stream message from wrong hop"
-            | None -> () (* late cells for a closed stream *))
+            | None ->
+                (* Late cells for a stream we ended are owed (forget); DATA
+                   beyond that, and beyond one stream window, is not *)
+                if m.rcmd = R.data then begin
+                  t.unknown_left <- t.unknown_left - 1;
+                  if t.unknown_left < 0 then kill t "DATA to streams that are not open"
+                end)
 
 let handle t (c : Cell.t) =
   if c.cmd = Cell.relay then on_relay t c.body
@@ -337,23 +376,31 @@ let handle t (c : Cell.t) =
 (* Any exception while handling a cell ends this circuit only. *)
 let handler t c = try handle t c with e -> kill t ("bad cell: " ^ Printexc.to_string e)
 
+(* Not registered on its channel yet: its first handshake step does that
+   (step ~first), so that whatever fails from then on kills it and nothing
+   stays registered half built *)
 let make net chan name =
   let t =
     { net; chan; id = Channel.alloc_circ_id chan; layers = [||]; handshake = None; extending = None; control = None;
-      streams = Hashtbl.create 7; dead = None; cdeliver = circ_window; cpackage = circ_window;
+      streams = Hashtbl.create 7; dead = None; cdeliver = circ_window; csendmes = 0; unknown_left = stream_window; cpackage = circ_window;
       ccond = Lwt_condition.create (); sent_digests = Queue.create (); data_sent = 0; early_left = 8;
       next_sid = 1 + Wire.random_int 0xffff; created_at = net.Io.now (); name }
   in
-  Channel.register chan t.id (handler t);
   t
 
+(* A cancel (the caller's deadline) stays a cancel: made a Circuit_closed,
+   it looked like one more failure to catch-alls that retry, and the work
+   went on with nobody waiting for it *)
 let wait_or_die t p =
   Lwt.catch
     (fun () -> Io.with_timeout t.net 60. p)
     (fun e ->
-      let r = match e with Io.Timeout -> "timeout" | Circuit_closed r -> r | e -> Printexc.to_string e in
-      kill t r;
-      Lwt.fail (Circuit_closed r))
+      match e with
+      | Lwt.Canceled -> kill t "cancelled"; Lwt.fail e
+      | e ->
+          let r = match e with Io.Timeout -> "timeout" | Circuit_closed r -> r | e -> Printexc.to_string e in
+          kill t r;
+          Lwt.fail (Circuit_closed r))
 
 let await_handshake t =
   let p, u = Lwt.wait () in
@@ -368,9 +415,15 @@ let finish t f =
   | Error e -> kill t e; Lwt.fail (Circuit_closed e)
 
 (* A handshake step that fails in any way, cancellation included, takes
-   the circuit with it: nothing stays registered half built. *)
-let step t f =
-  Lwt.catch f (fun e ->
+   the circuit with it: nothing stays registered half built. The first
+   step registers the circuit on its channel (a key that makes the
+   handshake raise used to leave it registered, outside any step). *)
+let step ?(first = false) t f =
+  Lwt.catch
+    (fun () ->
+      if first && t.dead = None then Channel.register t.chan t.id (handler t);
+      f ())
+    (fun e ->
       kill t (match e with Circuit_closed r -> r | Lwt.Canceled -> "cancelled" | e -> Printexc.to_string e);
       Lwt.fail e)
 
@@ -379,7 +432,7 @@ let create_fast net chan =
   let t = make net chan (chan.Channel.name ^ "/fast") in
   let x = Crypto.Fast.client () in
   let reply = await_handshake t in
-  step t (fun () ->
+  step ~first:true t (fun () ->
       let* () = Channel.send chan { Cell.circ = t.id; cmd = Cell.create_fast; body = x } in
       let* c = wait_or_die t reply in
       if c.cmd <> Cell.created_fast then (kill t "expected CREATED_FAST"; Lwt.fail (Circuit_closed "handshake"))
@@ -389,10 +442,10 @@ let ntor_hdata ~rsa_id ~ntor_key = Crypto.Ntor.client ~id:rsa_id ~b:ntor_key
 
 let create net chan ~rsa_id ~ntor_key =
   let t = make net chan chan.Channel.name in
-  let st, hdata = ntor_hdata ~rsa_id ~ntor_key in
-  let body = Wire.be16 2 ^ Wire.be16 (String.length hdata) ^ hdata in
   let reply = await_handshake t in
-  step t (fun () ->
+  step ~first:true t (fun () ->
+      let st, hdata = ntor_hdata ~rsa_id ~ntor_key in
+      let body = Wire.be16 2 ^ Wire.be16 (String.length hdata) ^ hdata in
       let* () = Channel.send chan { Cell.circ = t.id; cmd = Cell.create2; body } in
       let* c = wait_or_die t reply in
       if c.cmd <> Cell.created2 then (kill t "expected CREATED2"; Lwt.fail (Circuit_closed "handshake"))
@@ -470,7 +523,7 @@ let new_stream ?(owner = "") t kind =
   incr next_uid;
   let s =
     { sid; uid = !next_uid; circ = t; kind; data = Queue.create (); cond = Lwt_condition.create (); deliver = stream_window;
-      package = stream_window; state = `Opening; reply = None; queued = 0; since = 0.; on_done = None; owner }
+      sendmes = 0; package = stream_window; state = `Opening; reply = None; queued = 0; since = 0.; on_done = None; owner }
   in
   Hashtbl.replace t.streams sid s;
   s
@@ -488,6 +541,7 @@ let close s =
   match s.state with
   | `Open | `Opening ->
       s.state <- `Eof "closed by us";
+      if Hashtbl.mem t.streams s.sid then forget t s;
       end_stream t s "closed by us";
       Lwt_condition.broadcast s.cond () (* wake a reader/writer blocked on this stream *);
       send_end t s
@@ -506,6 +560,7 @@ let open_with ?owner ?(timeout = 60.) t kind rcmd data =
   Lwt.catch
     (fun () ->
       let* () = send_relay t ~hop:(last t) { R.rcmd; stream = s.sid; data } in
+      (* bound: one timer per stream opened (at most [timeout], 60 s); streams bounded by Client.max_streams and the reserves *)
       let* () = Io.with_timeout t.net timeout (wait_state s) in
       Lwt.return s)
     (fun e ->
@@ -534,12 +589,12 @@ let onion_name h =
   let h = if String.ends_with ~suffix:"." h then String.sub h 0 (String.length h - 1) else h in
   h = "onion" || String.ends_with ~suffix:".onion" h
 
-let connect ?(flags = 0) ?owner t ~host ~port =
+let connect ?(flags = 0) ?owner ?timeout t ~host ~port =
   if onion_name host then Lwt.fail (Stream_error "onion names are never sent to an exit")
   else if not (host_ok host) || port < 1 || port > 65535 then Lwt.fail (Stream_error "invalid host or port")
   else
     let addrport = Printf.sprintf "%s:%d\000" (String.lowercase_ascii host) port in
-    open_with ?owner t `Connect R.begin_ (if flags = 0 then addrport else addrport ^ Wire.be32 flags)
+    open_with ?owner ?timeout t `Connect R.begin_ (if flags = 0 then addrport else addrport ^ Wire.be32 flags)
 
 (* A stream to [port] on the onion service at the end of a joined
    rendezvous circuit: BEGIN with an empty address (":port"), as C tor *)
@@ -564,6 +619,7 @@ let dns_name_ok name =
     if n = 0 then final
     else n <= 63 && alnum l.[0] && alnum l.[n - 1] && String.for_all (fun c -> alnum c || c = '-') l
   in
+  (* bound: a name of at most 255 bytes (the caller's host_ok), so at most 128 labels *)
   let labels = String.split_on_char '.' name in
   let k = List.length labels in
   let encoded = String.length name + if String.ends_with ~suffix:"." name then 1 else 2 in
@@ -608,18 +664,27 @@ let resolve_cell ?owner ?timeout t name =
     | Some r -> Lwt.return r
     | None -> Lwt.fail (Stream_error "malformed RESOLVED")
 
-(* Read: None at EOF. Sends stream-level SENDMEs as the consumer drains.
+(* Read: None at EOF. Sends stream-level SENDMEs as the consumer drains
+   (while fewer than 10 cells wait for it), one for each 50 cells taken
+   that no SENDME has answered yet; as for the circuit's, the window is
+   credited when the SENDME is encoded, so at most 10 are pending.
    Once it returns None or fails with nothing left, the stream is released. *)
 let rec read s =
   match queue_take s (s.circ.net.Io.now ()) with
   | Some d ->
       let t = s.circ in
-      while s.deliver <= stream_window - stream_increment && Queue.length s.data < 10 && alive t do
-        s.deliver <- s.deliver + stream_increment;
+      (* owed is read again each time: a SENDME may be encoded (and
+         credited) at once, when the channel's lock is free *)
+      let owed () = (stream_window - s.deliver) / stream_increment in
+      while s.sendmes < owed () && Queue.length s.data < 10 && alive t do
+        s.sendmes <- s.sendmes + 1;
+        let sent = ref false in
+        let on_encode () = s.sendmes <- s.sendmes - 1; s.deliver <- s.deliver + stream_increment in
+        (* bound: owed () <= stream_window / stream_increment (10) pending a stream; each ends when written, or with the channel *)
         Lwt.async (fun () ->
             Lwt.catch
-              (fun () -> send_relay t ~hop:(last t) { R.rcmd = R.sendme; stream = s.sid; data = "" })
-              (fun _ -> Lwt.return_unit))
+              (fun () -> send_relay ~sent ~on_encode t ~hop:(last t) { R.rcmd = R.sendme; stream = s.sid; data = "" })
+              (fun _ -> if not !sent then s.sendmes <- s.sendmes - 1; Lwt.return_unit))
       done;
       Lwt.return (Some d)
   | None -> (

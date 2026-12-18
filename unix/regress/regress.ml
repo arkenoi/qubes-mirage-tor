@@ -5425,6 +5425,699 @@ let stream_reserve () =
     "three clients attached; two ask for %d RESOLVEs each that the exit never answers: %d and %d held (a share: %d; the third's reserve: %d), %d streams in all; the third then: RESOLVE %s, CONNECT %s; two ask for 40 new circuits each: %s; %s; the third: %s; two hold silent RESOLVEs on keys of their own (a circuit each): %d and %d; the third's CONNECT: %s"
     (T.Client.max_streams_per_client + 2) na nb T.Client.max_streams_per_client reserve streams c cc (tally wa) (tally wb) wc ka kb kc
 
+(* ---------- the tor/ side of the growth audit (2026-12-18) ---------- *)
+
+(* F2: the signature section of a consensus is read before anything in it
+   is authenticated. A "directory-signature " line followed by 2 MB of
+   spaces was split into 2 million empty strings (+77 MB on 96c8196); one
+   object line of 8 MiB was copied whole and then appended to the
+   signature buffer before its size was checked *)
+let dir_sig_spaces () =
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let doc = "network-status-version 3 microdesc\nvalid-after 2026-12-18 10:00:00\ndirectory-signature " ^ String.make (2 lsl 20) ' ' ^ "\n" in
+  r.serve <- (fun ~hop:_ _ -> Some doc);
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  let res = ref "" in
+  let grown, _ =
+    heap_growth (fun () ->
+        res :=
+          Lwt_main.run
+            (Lwt.catch (fun () -> let* _ = T.Client.get_consensus_from c ~certs:[] in Lwt.return "accepted")
+               (fun e -> Lwt.return (Printexc.to_string e))))
+  in
+  let res = !res in
+  check "dir_sig_spaces" (grown < 8. && contains res "too long")
+    "\"directory-signature \" and 2 MB of spaces served as the consensus: heap +%.1f MB (%s)" grown res
+
+let dir_sig_longobj () =
+  let text =
+    "network-status-version 3 microdesc\nvalid-after 2026-12-18 10:00:00\ndirectory-signature sha256 " ^ String.make 40 'A' ^ " "
+    ^ String.make 40 'B' ^ "\n-----BEGIN SIGNATURE-----\n" ^ String.make (8 lsl 20) 'Q' ^ "\n-----END SIGNATURE-----\n"
+  in
+  (* the text is made before: what splitting it allocates *)
+  Gc.full_major ();
+  let a0 = Gc.allocated_bytes () in
+  let res = try ignore (T.Netdoc.split_consensus text); "accepted" with Failure m -> m | e -> Printexc.to_string e in
+  let alloc = (Gc.allocated_bytes () -. a0) /. 1048576. in
+  check "dir_sig_longobj" (alloc < 12. && res <> "accepted")
+    "a signature object of one 8 MiB line: %.1f MB allocated while it was split (%s)" alloc res
+
+(* F2: a VERSIONS cell's body (up to 65,535 bytes, before the relay is
+   authenticated) was made into a list of every version it offers (24
+   bytes of list a version: 786 KB) before the best one was picked *)
+let versions_big () =
+  let body = String.make 65534 '\000' in
+  let cell = T.Cell.encode ~circid_len:2 { T.Cell.circ = 0l; cmd = T.Cell.versions; body } in
+  let given = ref false in
+  let flow =
+    { T.Io.read = (fun () -> if !given then fst (Lwt.wait ()) else (given := true; Lwt.return (Some cell)));
+      write = (fun _ -> Lwt.return_unit); close = (fun () -> Lwt.return_unit); abort = ignore; peer_cert_der = Some "x" }
+  in
+  let net = { Mock.net with T.Io.connect_tls = (fun _ _ -> Lwt.return (Ok flow)) } in
+  Gc.full_major ();
+  let a0 = Gc.allocated_bytes () in
+  let r = Lwt_main.run (T.Channel.connect net ~addr:Ipaddr.V4.localhost ~port:9001 ~rsa_id:(String.make 20 'i') ()) in
+  let alloc = Gc.allocated_bytes () -. a0 in
+  let res = match r with Ok _ -> "a channel" | Error e -> e in
+  (* reading the cell itself copies its 64 KB about four times (the read
+     buffer, its contents, the body) *)
+  check "versions_big" (alloc < 384. *. 1024. && contains res "no common link protocol")
+    "a VERSIONS cell of 65,534 bytes offering no version we speak: %.0f KB allocated for the exchange (%s)" (alloc /. 1024.) res
+
+(* F11: SENDMEs are sent for what was delivered, and owed only once
+   written. The window used to be credited back as each SENDME was
+   spawned (one Lwt.async each), so neither window could ever run out: an
+   exit (or a last hop) flooding DATA, while a guard in league with it
+   read our cells at a drip, piled up SENDMEs without end (one per 100
+   cells for the circuit, per 50 for a stream). Now a SENDME is credited
+   when it is encoded, at most the window's worth (10) are pending, the
+   windows are enforced, and DATA on stream 0, or more DATA to streams
+   that are not ours than they could still be owed, kills the circuit.
+   What the client sent shows how many were pending: each one is written
+   in the end, at one cell a second (at most 10 pending, and those written
+   before the circuit is killed). *)
+let sendme_unknown_flood () =
+  let drip () = Mock.sleep 1. in
+  (* the circuit: 20,000 DATA cells to a stream that was never opened *)
+  let flow, r = Mock.mk_link ~gate:drip () in
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+  Mock.flood r ~circ:c.id ~stream:77 20_000;
+  run_wait 400.;
+  let why1 = Option.value ~default:"alive" c.dead in
+  (* a stream that is read as fast as cells come, and an exit that sends
+     past the stream's window *)
+  let flow2, r2 = Mock.mk_link ~gate:drip () in
+  let c2 = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow2)) in
+  let s = Lwt_main.run (T.Circuit.begin_dir c2) in
+  let rec drain n = Lwt.catch (fun () -> let* d = T.Circuit.read s in match d with Some _ -> drain (n + 1) | None -> Lwt.return n) (fun _ -> Lwt.return n) in
+  let reader = drain 0 in
+  Mock.flood r2 ~circ:c2.id ~stream:s.sid 20_000;
+  run_wait 800.;
+  let why2 = Option.value ~default:"alive" c2.dead in
+  let read = match Lwt.state reader with Lwt.Return n -> n | _ -> -1 in
+  check "sendme_unknown_flood"
+    (r.circ_sendmes <= 20 && why1 <> "alive" && r2.circ_sendmes <= 20 && r2.stream_sendmes <= 20 && why2 <> "alive")
+    "20,000 DATA cells to an unknown stream, our cells read one a second: %d circuit SENDMEs sent, circuit %s; 20,000 to an open stream read at once (%d cells read): %d circuit and %d stream SENDMEs sent, circuit %s"
+    r.circ_sendmes why1 read r2.circ_sendmes r2.stream_sendmes why2
+
+(* The honest side of F11: an exit that keeps to its windows, a download
+   of 8 MB on three streams of one circuit (so the circuit window, 1000
+   cells, is the one that runs out) through a 5 s stall of our writes. The
+   SENDMEs owed pile up during the stall and go once it ends: killing a
+   circuit past 10 pending (the first proposed rule) would have ended
+   this one. Every circuit SENDME must carry the digest of its 100th
+   cell. Then three streams closed unread, each with its 500 cells on the
+   way: the circuit takes them, as they were owed. *)
+let sendme_honest () =
+  let stall_until = ref 0. in
+  let gate () = let d = !stall_until -. Mock.now () in if d > 0. then Mock.sleep d else Lwt.return_unit in
+  let flow, r = Mock.mk_link ~gate () in
+  r.windowed <- true;
+  let per = (8 lsl 20) / 3 in
+  r.fill <- (per / 498) + 1;
+  r.fill_end <- true;
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  (* the stall: 5 s from the first MB received *)
+  let total = ref 0 and stalled = ref false in
+  let rec drain s n =
+    let* d = T.Circuit.read s in
+    match d with
+    | Some d ->
+        total := !total + String.length d;
+        if !total > 1 lsl 20 && not !stalled then (stalled := true; stall_until := Mock.now () +. 5.);
+        drain s (n + String.length d)
+    | None -> Lwt.return n
+  in
+  let open_one () = T.Client.connect t ~isolation:"h/1" ~host:"example.com" ~port:80 () in
+  let t0 = Mock.now () in
+  let got =
+    Lwt_main.run
+      (Lwt.pick
+         [ Lwt_list.map_p (fun () -> Lwt.catch (fun () -> let* s = open_one () in drain s 0) (fun e -> prerr_endline (Printexc.to_string e); Lwt.return (-1))) [ (); (); () ];
+           (let* () = Mock.sleep 120. in Lwt.return []) ])
+  in
+  let took = Mock.now () -. t0 in
+  let circs = Hashtbl.fold (fun _ ps acc -> ps @ acc) t.pool [] in
+  let circ = match circs with p :: _ -> Some p.T.Client.circ | [] -> None in
+  let alive () = match circ with Some c -> T.Circuit.alive c | None -> false in
+  let alive1 = alive () in
+  (* streams closed with their 500 cells on the way *)
+  r.windowed <- false;
+  r.fill <- 500;
+  r.fill_end <- false;
+  let closed = Lwt_main.run (Lwt_list.map_s (fun () -> outcome (let* s = open_one () in T.Circuit.close s)) [ (); (); () ]) in
+  run_wait 2.;
+  let alive2 = alive () in
+  r.fill <- 100;
+  r.fill_end <- true;
+  let after = Lwt_main.run (Lwt.pick [ outcome (let* s = open_one () in drain s 0); (let* () = Mock.sleep 60. in Lwt.return "no end") ]) in
+  check "sendme_honest"
+    (List.length got = 3 && List.for_all (fun n -> n = ((per / 498) + 1) * 498) got && List.length circs = 1 && alive1
+    && r.sendme_bad = 0 && r.circ_sendmes >= 3 * ((per / 498) + 1) / 100 - 3 && alive2 && after = "ok")
+    "8 MB on three streams of one circuit (%d circuits), a 5 s stall of our writes: %s bytes in %.0f s, circuit alive %b; %d circuit SENDMEs (%d with a wrong digest), %d stream SENDMEs; three streams closed with 500 cells each on the way (%s): circuit alive %b; another stream then: %s"
+    (List.length circs) (String.concat "/" (List.map string_of_int got)) took alive1 r.circ_sendmes r.sendme_bad r.stream_sendmes
+    (tally closed) alive2 after
+
+(* TR07, measured once SENDMEs are counted (F11): what waits on a channel
+   whose guard takes one cell a second, for 300 s, with four downloads on
+   two circuits, four uploads of 1 MB, and an exit flooding a third
+   circuit. Every writer waits for its own cell and SENDMEs are pending
+   only while owed, so the waiters stay at a few per stream and circuit,
+   far under the 1,024 a cap on the channel would have allowed: no cap *)
+let drip_guard () =
+  let flow, r = Mock.mk_link ~gate:(fun () -> Mock.sleep 1.) () in
+  r.windowed <- true;
+  r.fill <- 4000;
+  r.fill_end <- true;
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let rec drain s = let* d = T.Circuit.read s in match d with Some _ -> drain s | None -> Lwt.return_unit in
+  let peak = ref 0 in
+  let rec sample () = peak := max !peak !T.Channel.sends_pending; let* () = Mock.sleep 0.5 in sample () in
+  Lwt.async sample;
+  let job iso i =
+    Lwt.catch
+      (fun () ->
+        let* s = T.Client.connect t ~isolation:iso ~host:"example.com" ~port:(80 + i) () in
+        if i mod 2 = 0 then drain s else T.Circuit.write s (String.make (1 lsl 20) 'u'))
+      (fun _ -> Lwt.return_unit)
+  in
+  List.iter (fun i -> Lwt.async (fun () -> job (if i < 4 then "d/1" else "d/2") i)) (List.init 8 Fun.id);
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net (match t.guard_chan with Some c -> c | None -> assert false)) in
+  Mock.flood r ~circ:c.id ~stream:9 5000;
+  run_wait 300.;
+  check "drip_guard" (!peak <= 200)
+    "a guard that takes one cell a second for 300 s; four downloads, four uploads and a flooding exit: at most %d cells waited for the channel (%d circuit and %d stream SENDMEs written; the flooded circuit %s)"
+    !peak r.circ_sendmes r.stream_sendmes (Option.value ~default:"alive" c.dead)
+
+(* F14: work goes on after its waiter's deadline. An exit build is waited
+   for 180 s (build_deadline); its retries caught everything, the
+   waiter's cancel included (wait_or_die made it a Circuit_closed), so a
+   retry started after the waiter had left, and the circuit it built went
+   to nobody and stayed registered on the guard's channel. As the policy
+   shapes it: each step answers just under its own deadline (wait_or_die's
+   60 s), only the build's 180 s runs out. The first attempt's CREATE2 is
+   answered at 25 s and its EXTEND2 by a DESTROY; the retry's three steps
+   take 55 s each, so it would end at 190 s *)
+let late_build () =
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let t = Compat.mk_client ~chan () in
+  r.answer <-
+    (fun ~create ~n ~hop:_ -> if create && n = 1 then `After 25. else if (not create) && n = 1 then `Destroy_after 0. else `After 55.);
+  let circs0 = Hashtbl.length chan.circs in
+  let p = outcome (T.Client.circuit_for t ~isolation:"late/1" ~port:443) in
+  run_wait 179.;
+  let c179 = r.creates in
+  run_wait 6.;
+  let at185 = (state p, t.building) in
+  run_wait 215.;
+  let c400 = r.creates and circs400 = Hashtbl.length chan.circs in
+  check "late_build"
+    (contains (fst at185) "Timeout" && c400 = c179 && snd at185 = 1 && circs400 = circs0 && t.building = 0 && t.waiting = 0)
+    "a build whose retry ends at 190 s, waited for 180 s: at 185 s the waiter has %s and %d build slot is held; CREATE2s by 179 s: %d, by 400 s: %d; circuits on the guard's channel at 400 s: %d (before: %d); slots %d, waiting %d"
+    (fst at185) (snd at185) c179 c400 circs400 circs0 t.building t.waiting
+
+(* The same for an onion-service join (180 s, more while it solves a
+   proof of work): the next HSDir, the next introduction point or a fresh
+   descriptor came after the deadline, from catch-alls that took the
+   cancel as one more failure. Eight HSDirs that answer at 50 s (their
+   reads fail at 30-40 s, the idle guard), and, with a cached descriptor,
+   introduction points whose EXTEND2 is answered by a DESTROY at 25 s
+   (black-holed, under wait_or_die's 60 s) *)
+let late_onion () =
+  let pubkey = Result.get_ok (T.Hs.parse_address "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion") in
+  (* HSDirs *)
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let gf = [ "Guard"; "Stable"; "V2Dir" ] in
+  let relays =
+    Array.of_list
+      ((Mock.relay_rec 1 gf :: List.init 8 (fun i -> Mock.relay_rec (2 + i) [ "V2Dir"; "HSDir" ]))
+      @ List.init 5 (fun i -> Mock.relay_rec (1000 + i) [ "Exit"; "V2Dir" ]))
+  in
+  let t = Compat.mk_client ~chan ~relays () in
+  (* every one of the eight HSDirs asked, one after the other *)
+  t.consensus <- { t.consensus with params = [ ("hsdir_n_replicas", 4) ] };
+  r.dir_delay <- 50.;
+  let t0 = Mock.now () in
+  let p = outcome (T.Client.hs_circuit_for ~owner:"o" t ~isolation:"i" ~pubkey) in
+  run_wait 600.;
+  let dirs_late = count (fun at -> at > t0 +. 181.) r.dir_at and dirs = List.length r.dir_at in
+  let res1 = state p and circs1 = Hashtbl.length chan.circs in
+  (* introduction points *)
+  let flow2, r2 = Mock.mk_link () in
+  let chan2 = Compat.mk_chan flow2 in
+  let t2 = Compat.mk_client ~chan:chan2 () in
+  r2.answer <- (fun ~create ~n:_ ~hop -> if (not create) && hop = 2 then `Destroy_after 25. else `Now);
+  let ip n =
+    { T.Hs.lspecs = ""; ip = Ipaddr.V4.of_string_exn (Printf.sprintf "10.99.%d.1" n); port = 9001;
+      rsa_id = Printf.sprintf "%020d" (9000 + n); ed_id = None; onion_key = Mock.b_pub; auth_key = String.make 32 (Char.chr (65 + n));
+      enc_key = Mock.b_pub }
+  in
+  let desc = { T.Hs.intro_points = List.init 10 ip; single_onion = false; revision = 1L; pow = None } in
+  Hashtbl.replace t2.hs_descs ("o\000" ^ pubkey)
+    { T.Client.hd_tp = T.Hs.current_period t2.consensus; hd_desc = desc; hd_blinded = String.make 32 'b'; hd_at = Mock.now ();
+      hd_failed = false; hd_pow_retry = 0. };
+  let t0 = Mock.now () in
+  let p2 = outcome (T.Client.hs_circuit_for ~owner:"o" t2 ~isolation:"i" ~pubkey) in
+  run_wait 600.;
+  let intros = List.filter (fun (_, create, hop) -> (not create) && hop = 2) r2.handshakes_at in
+  let intros_late = count (fun (at, _, _) -> at > t0 +. 181.) intros in
+  let res2 = state p2 and circs2 = Hashtbl.length chan2.circs in
+  check "late_onion"
+    (dirs_late = 0 && intros_late = 0 && circs1 = 0 && circs2 = 0 && t.building = 0 && t2.building = 0)
+    "HSDirs answering at 50 s: %d fetches, %d of them begun after the 180 s deadline (%s; circuits left %d); introduction points failing at 25 s: %d tried, %d begun after it (%s; circuits left %d)"
+    dirs dirs_late res1 circs1 (List.length intros) intros_late res2 circs2
+
+(* TC18: a connection through an exit had no deadline of its own (three
+   tries of 60 s each, after builds of up to 180 s), and went on when its
+   client had gone (Term passes [gone]; only onion connections used it).
+   Now 120 s in all (C tor's SocksTimeout), and the client going ends it
+   at once: its stream slot is free, and nothing more is sent for it *)
+let connect_deadline () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.on_begin <- (fun ~circ:_ ~n:_ -> `Silent);
+  let p = outcome (T.Client.connect t ~owner:"q" ~isolation:"c/1" ~host:"example.com" ~port:443 ()) in
+  run_wait 121.;
+  let at121 = state p and b121 = r.begins and streams121 = T.Client.n_streams t in
+  run_wait 200.;
+  let b_after = r.begins - b121 in
+  (* the client goes *)
+  let flow2, r2 = Mock.mk_link () in
+  let t2 = Compat.mk_client ~chan:(Compat.mk_chan flow2) () in
+  r2.on_begin <- (fun ~circ:_ ~n:_ -> `Silent);
+  let gone, go = Lwt.wait () in
+  let p2 = outcome (T.Client.connect t2 ~owner:"q" ~isolation:"c/2" ~host:"example.com" ~port:443 ~gone ()) in
+  run_wait 5.;
+  Lwt.wakeup go ();
+  run_wait 1.;
+  let at6 = state p2 and streams6 = T.Client.n_streams t2 and b6 = r2.begins in
+  run_wait 300.;
+  let b2_after = r2.begins - b6 in
+  check "connect_deadline"
+    (at121 <> "STILL PENDING" && streams121 = 0 && b_after = 0 && at6 <> "STILL PENDING" && streams6 = 0 && b2_after = 0)
+    "an exit that never answers BEGIN: at 121 s the connect has %s (%d BEGINs, %d stream slots held), %d BEGINs after; the client gone at 5 s: at 6 s %s, %d slots held, %d BEGINs after"
+    at121 b121 streams121 b_after at6 streams6 b2_after
+
+(* TR10: what streams hold for their readers is charged by the payload's
+   length alone, so 500 cells of one byte counted 500 bytes, when each
+   holds about 48 more (the string's header and padding, its queue cell):
+   now len + 48 a cell *)
+let queue_tiny_cells () =
+  let flow, r = Mock.mk_link () in
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+  let s = Lwt_main.run (T.Circuit.begin_dir c) in
+  let q0 = !T.Circuit.queued_total in
+  Mock.flood ~data:"x" r ~circ:c.id ~stream:s.sid 500;
+  run_wait 1.;
+  let counted = !T.Circuit.queued_total - q0 in
+  check "queue_tiny_cells" (Queue.length s.data = 500 && counted >= 24_000 && s.queued = counted)
+    "500 DATA cells of one byte nobody reads: %d cells held, counted %d bytes (the stream: %d)" (Queue.length s.data) counted s.queued
+
+(* TR15: a circuit was registered on its channel when it was made, before
+   its first handshake step: a key that made the handshake's first step
+   raise left it registered for ever (only steps kill their circuit) *)
+let make_raises () =
+  let flow, _ = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let n0 = Hashtbl.length chan.circs in
+  let try_ f = Lwt_main.run (Lwt.catch (fun () -> Lwt.map (fun _ -> "ok") (f ())) (fun e -> Lwt.return (Printexc.to_string e))) in
+  let r1 = try_ (fun () -> T.Circuit.create Mock.net chan ~rsa_id:(String.make 20 'i') ~ntor_key:"short") in
+  let r2 = try_ (fun () -> T.Circuit.create Mock.net chan ~rsa_id:"short" ~ntor_key:(String.make 32 'k')) in
+  let n = Hashtbl.length chan.circs in
+  check "make_raises" (r1 <> "ok" && r2 <> "ok" && n = n0)
+    "two circuits whose ntor keys are malformed: %s; %s; circuits registered on the channel: %d (before: %d)" r1 r2 n n0
+
+(* TC06: the ports an exit refused, kept with its circuit so the retry
+   gets another one, were prepended with no dedup and no cap; a circuit
+   kept fresh took one more for each port its exit refused. Now each once,
+   at most 8, and at 8 the circuit takes no new stream *)
+let refused_cap () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  (* the first circuit is built; every build after it fails at once *)
+  r.answer <- (fun ~create ~n ~hop:_ -> if create && n > 1 then `Destroy_after 0. else `Now);
+  r.on_begin <- (fun ~circ:_ ~n:_ -> `End 4 (* EXITPOLICY *));
+  let conn port = outcome (T.Client.connect t ~isolation:"r/1" ~host:"example.com" ~port ()) in
+  ignore (Lwt_main.run (conn 999));
+  (* two at once to one port: both on the same circuit *)
+  let rs2 = Lwt_main.run (Lwt.all [ conn 2000; conn 2000 ]) in
+  let rs = Lwt_main.run (Lwt_list.map_s conn (List.init 20 (fun i -> 1000 + i))) in
+  let p = match Hashtbl.find_opt t.pool "r/1" with Some (p :: _) -> Some p | _ -> None in
+  let refused = match p with Some p -> p.refused | None -> [] in
+  let dup = List.length refused <> List.length (List.sort_uniq compare refused) in
+  let fresh = match p with Some p -> T.Client.fresh t p | None -> true in
+  check "refused_cap" (p <> None && List.length refused <= 8 && (not dup) && not fresh)
+    "an exit that refuses every port, 20 ports one after the other and one twice at once (%s; %s): %d ports kept with its circuit (duplicates: %b), circuit still taking streams: %b"
+    (tally rs) (tally rs2) (List.length refused) dup fresh
+
+(* TC07: channels to a guard we left while it worked were kept until no
+   circuit was left on them, with no cap and no age limit: at most 2 now,
+   and none past 2 hours *)
+let retired_cap () =
+  let relays = Mock.relays ~guards:4 () in
+  let chan_with_circ () =
+    let flow, _ = Mock.mk_link () in
+    let c = Compat.mk_chan flow in
+    T.Channel.register c 1l (fun _ -> ());
+    c
+  in
+  let t = Compat.mk_client ~chan:(chan_with_circ ()) ~relays () in
+  let chans = List.init 5 (fun _ -> chan_with_circ ()) in
+  List.iteri
+    (fun i c -> Lwt_main.run (T.Client.switch_guard ~retire:true t relays.(1 + (i mod 4)) ~chan:(Some c)))
+    chans;
+  let n5 = List.length t.retired in
+  let first = match t.guard_chan with Some _ -> true | None -> false in
+  run_wait 7300.;
+  T.Client.sweep t;
+  let n2h = List.length t.retired in
+  check "retired_cap" (n5 <= 2 && n2h = 0 && first)
+    "five guards left while they worked, each channel with a circuit on it: %d channels kept; 2 hours later: %d" n5 n2h
+
+(* TC12/TR14: an onion-service descriptor fetch kept up to the consensus's
+   HSV3MaxDescriptorSize (clamped only to 2^31 - 1) or 16 MB of the body:
+   now at most 128 KB, whatever the consensus says *)
+let hsdesc_param_clamp () =
+  let pubkey = Result.get_ok (T.Hs.parse_address "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion") in
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let gf = [ "Guard"; "Stable"; "V2Dir" ] in
+  let relays =
+    Array.of_list
+      ((Mock.relay_rec 1 gf :: List.init 4 (fun i -> Mock.relay_rec (2 + i) [ "V2Dir"; "HSDir" ]))
+      @ List.init 5 (fun i -> Mock.relay_rec (1000 + i) [ "Exit"; "V2Dir" ]))
+  in
+  let t = Compat.mk_client ~chan ~relays () in
+  t.consensus <- { t.consensus with params = [ ("HSV3MaxDescriptorSize", 0x7fff_ffff); ("hsdir_n_replicas", 1); ("hsdir_spread_fetch", 1) ] };
+  let max_d = T.Hs.max_descriptor t.consensus in
+  r.serve <- (fun ~hop:_ _ -> Some (String.make (1 lsl 20) 'd'));
+  let longest = ref 0 in
+  let res =
+    Lwt_main.run (outcome (T.Client.fetch_hs_descriptor ~on_body:(fun _ b -> longest := max !longest (String.length b)) t ~pubkey))
+  in
+  check "hsdesc_param_clamp" (max_d <= 128 * 1024 && !longest <= 128 * 1024)
+    "HSV3MaxDescriptorSize 2^31 - 1 in the consensus: descriptors up to %d bytes; an HSDir serving 1 MB without a NUL: %d bytes kept (%s)"
+    max_d !longest res
+
+(* TC08: admission to the joined circuits counts those held, not the
+   setups under way, and a joined circuit was added with no second look:
+   one client's setups that all ended together held more than its share.
+   Now hs_hold checks again: past a cap the oldest idle one goes, and if
+   none is idle the new one is not kept *)
+let hs_circs_insert () =
+  let flow, _ = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let t = Compat.mk_client ~chan () in
+  let circ () = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  let held o = Hashtbl.fold (fun _ l acc -> acc + List.length (List.filter (fun (_, _, o') -> o' = o) l)) t.hs_circs 0 in
+  let cap = T.Client.max_hs_circuits_per_client in
+  (* the client's share, each in use (a stream on it) *)
+  let busy = List.init cap (fun i -> let c = circ () in ignore (T.Client.hs_hold t ~key:(Printf.sprintf "k%d" i) ~owner:"o" c); ignore (Lwt_main.run (T.Circuit.begin_dir c)); c) in
+  (* four more setups of the same client end *)
+  let extra = List.init 4 (fun i -> let c = circ () in (c, T.Client.hs_hold t ~key:(Printf.sprintf "x%d" i) ~owner:"o" c)) in
+  let kept_busy = held "o" and extra_kept = count snd extra in
+  (* its circuits idle again: one more replaces the oldest *)
+  List.iter (fun c -> Hashtbl.iter (fun _ s -> T.Circuit.queue_clear s) c.T.Circuit.streams; Hashtbl.reset c.T.Circuit.streams) busy;
+  let one = T.Client.hs_hold t ~key:"y" ~owner:"o" (circ ()) in
+  run_wait 0.5;
+  let first_alive = T.Circuit.alive (List.hd busy) in
+  check "hs_circs_insert" (kept_busy <= cap && extra_kept = 0 && one && held "o" <= cap && not first_alive)
+    "a client's %d joined circuits in use, four more setups end: %d held (%d of the four kept); all idle, one more: kept %b, %d held, the oldest closed %b"
+    cap kept_busy extra_kept one (held "o") (not first_alive)
+
+(* TC10: the authority certificates a fetch brought (up to 16 a reply)
+   were all kept, a repeated one as often as it came, before those held:
+   now each signing key once, and at most two for each authority *)
+let certs_dedupe () =
+  let key () = T.Crypto.Rsa.of_pub (Mirage_crypto_pk.Rsa.pub_of_priv (Mirage_crypto_pk.Rsa.generate ~bits:512 ())) in
+  let ident = key () in
+  let cert fp expires = { T.Netdoc.fingerprint = fp; identity_key = ident; signing_key = key (); expires; text = "" } in
+  let a1 = cert "AAAA" 100. and a2 = cert "AAAA" 200. and a3 = cert "AAAA" 300. and b1 = cert "BBBB" 100. in
+  (* held: two of the first authority, one expiring later than any
+     fetched: what was fetched (for a signature naming it) is kept first *)
+  let a4 = cert "AAAA" 999. in
+  let fresh = List.init 16 (fun _ -> a3) @ [ a2 ] and old = [ a1; a4; b1 ] in
+  let kept = T.Client.merge_certs ~fresh old in
+  let per fp = count (fun (c : T.Netdoc.authority_cert) -> c.fingerprint = fp) kept in
+  let digests = List.map (fun (c : T.Netdoc.authority_cert) -> T.Client.signing_digest c) kept in
+  let dup = List.length digests <> List.length (List.sort_uniq compare digests) in
+  check "certs_dedupe" (per "AAAA" <= 2 && per "BBBB" = 1 && (not dup) && List.exists (fun c -> c == a3) kept && List.exists (fun c -> c == a2) kept)
+    "a fetch brought one certificate 16 times and another of the same authority, which had two held (one expiring later), and another authority one: %d kept (%d of the first authority, both fetched: %b; repeats: %b)"
+    (List.length kept) (per "AAAA") (List.exists (fun c -> c == a3) kept && List.exists (fun c -> c == a2) kept) dup
+
+(* F12: microdescriptors' family lines. A family member was a list cell
+   (24 bytes) and an interned string a token, nicknames kept though only
+   $-fingerprints are ever matched: 500 microdescriptors of one operator,
+   each listing the family's 370 relays (as the largest June families
+   did; the network serves one line to all of them, in any order), held
+   about 4.4 MB. Now the family is one string of sorted 20-byte ids
+   shared by every line that lists the same set *)
+let md_family_heavy () =
+  let b64 s = Base64.encode_string ~pad:false s in
+  let ids = Array.init 370 (fun i -> "$" ^ T.Wire.hex (T.Crypto.sha1 ("fam" ^ string_of_int i))) in
+  let md i =
+    (* each line in its own order, with two nicknames *)
+    let l = Array.copy ids in
+    let n = Array.length l in
+    for k = n - 1 downto 1 do let j = (i * 7919 + k * 104729) mod (k + 1) in let x = l.(k) in l.(k) <- l.(j); l.(j) <- x done;
+    Printf.sprintf "onion-key\nntor-onion-key %s\nid ed25519 %s\np accept 80,443\nfamily nick%d %s othernick\n"
+      (b64 (T.Crypto.sha256 ("n" ^ string_of_int i))) (b64 (T.Crypto.sha256 ("e" ^ string_of_int i))) i (String.concat " " (Array.to_list l))
+  in
+  let text = String.concat "" (List.init 500 md) in
+  let mds = T.Netdoc.parse_microdescs text in
+  let bytes = Obj.reachable_words (Obj.repr mds) * 8 in
+  (* the relays the family names are related by it, both ways *)
+  let relay i = { (Mock.relay_rec 1 []) with T.Netdoc.rsa_id = T.Crypto.sha1 ("fam" ^ string_of_int i) } in
+  let m0 = List.nth mds 0 and m1 = List.nth mds 1 in
+  let related = T.Client.related m0 (relay 1) m1 (relay 2) && not (T.Client.related m0 (relay 1) m1 (Mock.relay_rec 3 [])) in
+  check "md_family_heavy" (List.length mds = 500 && bytes < 2 lsl 20 && related)
+    "500 microdescriptors each listing the same 370-relay family (in its own order, with nicknames): %d parsed, %d KB held; related as listed: %b"
+    (List.length mds) (bytes / 1024) related
+
+(* TR09: a reply that repeats one microdescriptor we asked for: each copy
+   was parsed (and kept until the table took one) *)
+let md_repeat () =
+  let text = String.concat "" (List.init 100 (fun _ -> Mock.md_text 7)) in
+  let d = T.Crypto.sha256 (Mock.md_text 7) in
+  Gc.full_major ();
+  let a0 = Gc.allocated_bytes () in
+  let one = T.Netdoc.parse_microdescs ~wanted:(fun x -> x = d) (Mock.md_text 7) in
+  let a1 = Gc.allocated_bytes () in
+  let many = T.Netdoc.parse_microdescs ~wanted:(fun x -> x = d) text in
+  let a2 = Gc.allocated_bytes () in
+  let per1 = a1 -. a0 and per100 = a2 -. a1 in
+  check "md_repeat" (List.length one = 1 && List.length many = 1 && per100 < 20. *. per1)
+    "one wanted microdescriptor 100 times in a reply: %d parsed (one copy: %d); %.0f KB allocated, %.0f KB for one copy"
+    (List.length many) (List.length one) (per100 /. 1024.) (per1 /. 1024.)
+
+(* F12: batches of microdescriptors were 500 whatever their size; a batch
+   whose reply passed max_md_batch (2 MiB) failed, and the same batch was
+   asked for again, and failed again, every round. 500 of 4.7 KB each:
+   now batches are sized by the bytes expected, and one too large is
+   split *)
+let md_batch_bytes () =
+  let b64 s = Base64.encode_string ~pad:false s in
+  let fam = String.concat " " (List.init 110 (fun i -> "$" ^ T.Wire.hex (T.Crypto.sha1 ("big" ^ string_of_int i)))) in
+  let big i (r : T.Netdoc.relay) =
+    let text =
+      Printf.sprintf "onion-key\nntor-onion-key %s\nid ed25519 %s\np accept 1-65535\nfamily %s\n" (b64 Mock.b_pub)
+        (b64 (T.Crypto.sha256 ("big" ^ string_of_int i))) fam
+    in
+    let digest = T.Crypto.sha256 text in
+    Hashtbl.replace Mock.md_texts digest text;
+    { r with T.Netdoc.md_digest = digest }
+  in
+  let relays = Mock.relays ~middles:499 () in
+  let relays = Array.mapi (fun i r -> if i = 0 then r else big i r) relays in
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) ~relays ~have:(fun x -> x == relays.(0)) () in
+  r.serve <- (fun ~hop:_ p -> Mock.serve_mds p);
+  Lwt_main.run (T.Client.update_mds t);
+  let held = Hashtbl.length t.mds and want = Array.length relays in
+  check "md_batch_bytes" (held = want)
+    "%d microdescriptors of about 4.7 KB to fetch (%d KB in all, max_md_batch %d KB): %d held after one round (%d requests)"
+    (want - 1) ((want - 1) * 4700 / 1024) (T.Client.max_md_batch / 1024) held (List.length r.dir_requests)
+
+(* Verdict #1: over the directory's budget, microdescriptors are still
+   all taken (refusing new ones would bias paths toward the relays whose
+   came first): an alarm, a log line and a count for the memory line *)
+let dir_alarm () =
+  let flow, r = Mock.mk_link () in
+  let relays = Mock.relays ~middles:200 () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) ~relays ~have:(fun x -> x == relays.(0)) () in
+  r.serve <- (fun ~hop:_ p -> Mock.serve_mds p);
+  T.Client.dir_budget := 20_000;
+  let a0 = !T.Client.dir_alarms in
+  Lwt_main.run (T.Client.update_mds t);
+  let held = Hashtbl.length t.mds and est = T.Client.dir_bytes t in
+  check "dir_alarm" (held = Array.length relays && !T.Client.dir_alarms > a0)
+    "a directory budget of 20 KB, %d relays: %d microdescriptors held, about %d KB estimated, %d alarms"
+    (Array.length relays) held (est / 1024) (!T.Client.dir_alarms - a0)
+
+(* F11's two other kills: DATA on stream 0 (it was dropped), and an exit
+   past the circuit's window: three open streams that 400 cells each take
+   (each stream's window allows them) while none of our SENDMEs is
+   written. The circuit was credited as each SENDME was spawned, so the
+   1,001st cell went through *)
+let sendme_window () =
+  let flow, r = Mock.mk_link () in
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+  Mock.flood r ~circ:c.id ~stream:0 1;
+  run_wait 0.5;
+  let why0 = Option.value ~default:"alive" c.dead in
+  let stall = ref false in
+  let flow2, r2 = Mock.mk_link ~stall () in
+  let c2 = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow2)) in
+  let ss = List.init 3 (fun _ -> Lwt_main.run (T.Circuit.begin_dir c2)) in
+  stall := true;
+  List.iter (fun (s : T.Circuit.stream) -> Mock.flood r2 ~circ:c2.id ~stream:s.sid 400) ss;
+  run_wait 1.;
+  let why = Option.value ~default:"alive" c2.dead in
+  check "sendme_window" (contains why0 "stream 0" && contains why "circuit deliver window")
+    "one DATA cell on stream 0: circuit %s; 1,200 cells on three streams with our SENDMEs held back: circuit %s" why0 why
+
+(* A family of more than 512 ids makes its relay unusable; its
+   microdescriptor is kept (not fetched again), and paths skip it *)
+let md_crowded () =
+  let b64 s = Base64.encode_string ~pad:false s in
+  let md n =
+    Printf.sprintf "onion-key\nntor-onion-key %s\nid ed25519 %s\np accept 80\nfamily %s\n" (b64 Mock.b_pub)
+      (b64 (T.Crypto.sha256 (string_of_int n)))
+      (String.concat " " (List.init n (fun i -> "$" ^ T.Wire.hex (T.Crypto.sha1 ("c" ^ string_of_int i)))))
+  in
+  let one n = match T.Netdoc.parse_microdescs (md n) with [ m ] -> Some m | _ -> None in
+  let m512 = one 512 and m513 = one 513 in
+  let t = Compat.mk_client () in
+  let r = t.consensus.relays.(3) in
+  (match m513 with Some m -> Hashtbl.replace t.mds r.md_digest m | None -> ());
+  let skipped = T.Client.no_md t r in
+  let show = function Some (m : T.Netdoc.microdesc) -> Printf.sprintf "kept, %d ids, crowded %b" (String.length m.family / 20) m.crowded | None -> "not kept" in
+  check "md_crowded"
+    ((match m512 with Some m -> (not m.crowded) && String.length m.family = 512 * 20 | None -> false)
+    && (match m513 with Some m -> m.crowded | None -> false) && skipped)
+    "a family of 512 ids: %s; of 513: %s, its relay skipped by paths: %b" (show m512) (show m513) skipped
+
+(* The table that shares families keeps what it took until it starts
+   again: families of up to 10 KB, where the members it shared before
+   were short strings. 300 distinct families of 512 ids (3 MB) leave at
+   most 2 MB in it (what microdescriptors hold stays theirs) *)
+let md_families_table () =
+  let b64 s = Base64.encode_string ~pad:false s in
+  let md k =
+    Printf.sprintf "onion-key\nntor-onion-key %s\nid ed25519 %s\np accept 80\nfamily %s\n" (b64 Mock.b_pub)
+      (b64 (T.Crypto.sha256 ("t" ^ string_of_int k)))
+      (String.concat " " (List.init 512 (fun i -> "$" ^ T.Wire.hex (T.Crypto.sha1 (Printf.sprintf "f%d/%d" k i)))))
+  in
+  let mds = List.concat_map (fun k -> T.Netdoc.parse_microdescs (md k)) (List.init 300 Fun.id) in
+  let table = Hashtbl.fold (fun k _ a -> a + String.length k) T.Netdoc.families 0 in
+  check "md_families_table" (List.length mds = 300 && table <= (2 lsl 20) + (20 * 512))
+    "300 microdescriptors, each its own family of 512 ids: %d parsed; the families' table holds %d KB" (List.length mds) (table / 1024)
+
+(* the process's resident set, and its high-water mark since [vm_reset]
+   (Linux: clear_refs 5 starts the mark again from now) *)
+let vm_status key =
+  let ic = open_in "/proc/self/status" in
+  let rec go () =
+    match input_line ic with
+    | l when String.starts_with ~prefix:key l ->
+        close_in ic;
+        Scanf.sscanf (String.sub l (String.length key) (String.length l - String.length key)) " %d" (fun kb -> float_of_int kb /. 1024.)
+    | _ -> go ()
+    | exception End_of_file -> close_in ic; 0.
+  in
+  go ()
+
+let vm_reset () = try Out_channel.with_open_bin "/proc/self/clear_refs" (fun oc -> output_string oc "5") with _ -> ()
+
+(* A consensus of [n] relays as the network has them (as mem_netdoc's),
+   made in a file and read whole into a string of its exact size, so that
+   making it leaves no peak behind *)
+let consensus_text n =
+  let b64 s = Base64.encode_string ~pad:false s in
+  let flagsets = Array.init 40 (fun i ->
+      String.concat " " (List.filteri (fun j _ -> (i lsr (j mod 7)) land 1 = 1 || j < 3)
+        [ "Fast"; "Running"; "Valid"; "Guard"; "HSDir"; "Stable"; "V2Dir"; "Exit"; "StaleDesc" ])) in
+  let file = Filename.temp_file "consensus" ".txt" in
+  Out_channel.with_open_bin file (fun oc ->
+      output_string oc "network-status-version 3 microdesc\nvalid-after 2026-12-17 10:00:00\nfresh-until 2026-12-17 11:00:00\nvalid-until 2026-12-17 13:00:00\n";
+      for i = 0 to n - 1 do
+        Printf.fprintf oc "r relay%d %s 2026-12-17 09:00:00 %d.%d.%d.%d 9001 0\nm %s\ns %s\nv Tor 0.4.8.21\npr Conflux=1 Cons=1-2 Desc=1-2 DirCache=2 FlowCtrl=1-2 HSDir=2 HSIntro=4-5 HSRend=1-2 Link=1-5 LinkAuth=1,3 Microdesc=1-2 Padding=2 Relay=1-4\nw Bandwidth=%d\n"
+          i (b64 (T.Crypto.sha1 (string_of_int i))) (1 + i mod 200) (i / 200 mod 256) (i mod 256) (1 + i mod 250)
+          (b64 (T.Crypto.sha256 (string_of_int i))) flagsets.(i mod 40) (i * 7)
+      done;
+      output_string oc
+        ("directory-footer\ndirectory-signature sha256 " ^ String.make 40 'A' ^ " " ^ String.make 40 'B'
+       ^ "\n-----BEGIN SIGNATURE-----\n" ^ Base64.encode_string (String.make 256 's') ^ "\n-----END SIGNATURE-----\n"));
+  let text = In_channel.with_open_bin file (fun ic -> really_input_string ic (Int64.to_int (In_channel.length ic))) in
+  Sys.remove file;
+  text
+
+(* F13: the consensus refresh is the largest burst of allocation: the
+   reply was kept as a list of cell-sized pieces and then joined (two
+   copies of the text at once), then parsed beside the consensus held.
+   What a refresh takes beyond what was held before it, by the process's
+   high-water mark: the reply fetched (as get_consensus_from does, the
+   last consensus as large) from an exit that keeps to the stream window,
+   then split and parsed, with the old consensus held (the signatures
+   are not checked: no authority signs a mock), under the unikernel's GC
+   pacing (Membudget at 96 MB: space_overhead 40). Moving 6,600 cells
+   through the mock network (its encryption, the cells, the decryption)
+   costs about as much again in garbage whatever is done with them: that
+   floor is measured in a process of its own, the same reply read and
+   dropped, and what the refresh takes above it is compared with the
+   text: its buffer (an eighth more than the last one, for the next to
+   fit) and the new parse, 1.4 times the text measured; the pieces and
+   their join made it 2.1 (3.5 times in all, against 2.8) *)
+let refresh_floor = "REFRESH_FLOOR"
+
+let refresh_peak () =
+  let poll = Memshim.policy ~arena:(88 lsl 20) ~used:(fun () -> (Gc.quick_stat ()).heap_words * 8) in
+  poll ();
+  let floor_run = Sys.getenv_opt refresh_floor = Some "1" in
+  let text = consensus_text 10_000 in
+  let len = String.length text in
+  let flow, r = Mock.mk_link () in
+  r.windowed <- true;
+  r.serve <- (fun ~hop:_ _ -> Some text);
+  let old = T.Netdoc.parse_consensus text in
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+  T.Client.consensus_len := len;
+  Gc.compact ();
+  vm_reset ();
+  let base = vm_status "VmRSS:" in
+  let got =
+    Lwt_main.run
+      (if floor_run then begin
+         (* the same reply, read and dropped *)
+         let* s = T.Circuit.begin_dir c in
+         let* () = T.Circuit.write s "GET /tor/status-vote/current/consensus-microdesc HTTP/1.0\r\n\r\n" in
+         let rec drain n = let* d = T.Circuit.read s in match d with Some d -> drain (n + String.length d) | None -> Lwt.return n in
+         let* n = drain 0 in
+         Lwt.return (n, 0)
+       end
+       else
+         let* sg, (_, n) = T.Client.fetch_consensus c in
+         let cons = T.Netdoc.parse_body sg in
+         Lwt.return (n, Array.length cons.relays))
+  in
+  let peak = vm_status "VmHWM:" -. base in
+  ignore (Sys.opaque_identity old);
+  if floor_run then Printf.printf "floor %f %d\n%!" peak (fst got)
+  else begin
+    let mb = float_of_int len /. 1048576. in
+    let cmd = Printf.sprintf "%s=1 REGRESS_CHILD=1 %s refresh_peak" refresh_floor (Filename.quote Sys.executable_name) in
+    let ic = Unix.open_process_in cmd in
+    let floor = try Scanf.sscanf (input_line ic) "floor %f %d" (fun f _ -> f) with _ -> nan in
+    ignore (Unix.close_process_in ic);
+    let above = (peak -. floor) /. mb in
+    check "refresh_peak" (fst got = len && snd got = 10_000 && above <= 1.75)
+      "a consensus of %d relays (%.1f MB of text) fetched and parsed beside the one held: %.1f MB above what was held (%.2f times the text); moving its cells alone %.1f MB: the refresh %.2f times the text above that"
+      (snd got) mb peak (peak /. mb) floor above
+  end
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5468,6 +6161,15 @@ let tests =
     ("mem_gate_uplink", 1., mem_gate "mem_gate_uplink" ~client:false ~frames:1_000); ("mem_fragments", 1., mem_fragments);
     ("mem_window", 1., mem_window); ("mem_ims", 1., mem_ims); ("mem_netdoc", 1., mem_netdoc); ("mem_queued", 1., mem_queued);
     ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak);
+    ("dir_sig_spaces", 1., dir_sig_spaces); ("dir_sig_longobj", 1., dir_sig_longobj); ("versions_big", 1., versions_big);
+    ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., drip_guard);
+    ("late_build", 100., late_build); ("late_onion", 100., late_onion); ("connect_deadline", 100., connect_deadline);
+    ("queue_tiny_cells", 1., queue_tiny_cells); ("make_raises", 1., make_raises); ("refused_cap", 100., refused_cap);
+    ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
+    ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
+    ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
+    ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
+    ("md_families_table", 1., md_families_table);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
@@ -5479,7 +6181,7 @@ let tests =
     (* the review of the proof of work (2026-12-17) *)
     ("pow_intro_state", 100., pow_intro_state); ("pow_ctx", 100., pow_ctx);
     ("gone_after_data", 1., gone_after_data); ("gone_transparent", 1., fun () -> gone_transparent ());
-    ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 100., connect_data_kept);
+    ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 10., connect_data_kept);
     ("pow_parked_share", 100., pow_parked_share); ("rendezvous_retry", 1., rendezvous_retry);
     (* the control port for Whonix workstations (2026-12-17) *)
     ("control_listen", 1., control_listen); ("control_uplink", 1., control_uplink); ("control_caps", 1., control_caps);

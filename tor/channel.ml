@@ -47,6 +47,19 @@ let rec read_cell flow st ~circid_len =
       st := (Buffer.contents b, 0);
       read_cell flow st ~circid_len
 
+(* The link protocol to speak: the highest of 4 and 5 that a VERSIONS
+   body (two bytes a version, up to 65,535 bytes from a relay not yet
+   authenticated) offers, 0 if neither; read in place, not made into a
+   list first (786 KB for the largest body) *)
+let link_version body =
+  let rec go i best =
+    if i + 2 > String.length body then best
+    else
+      let x = Wire.u16 body i in
+      go (i + 2) (if (x = 4 || x = 5) && x > best then x else best)
+  in
+  go 0 0
+
 let netinfo_body peer =
   (* TIME = 0 (clients), OTHERADDR = peer IPv4, no addresses of our own *)
   String.concat ""
@@ -87,6 +100,7 @@ let close t reason =
 let watch t =
   let tick = write_deadline /. float_of_int watch_ticks in
   let rec go seen n =
+    (* bound: one sleep at a time per channel (write_deadline / watch_ticks), ending when the channel closes *)
     let* () = t.net.Io.sleep tick in
     if t.closed <> None then Lwt.return_unit
     else
@@ -102,12 +116,21 @@ let watch t =
   in
   go (-1) 0
 
+(* Cells handed to a channel and not written yet (waiting for its lock,
+   or being written), over every channel: for the memory line and
+   regress. Each writer waits for its own cell, a SENDME is pending only
+   while its window owes it (Circuit: at most 10 a circuit and 10 a
+   stream), so this is bounded by the circuits and streams there are
+   (regress drip_guard: a guard that takes one cell a second). *)
+let sends_pending = ref 0
+
 let send_with t mk =
   match t.closed with
   | Some r -> Lwt.fail (Closed r)
   | None ->
       if not t.watched then begin
         t.watched <- true;
+        (* bound: one watchdog per channel, from its first write until it closes *)
         Lwt.async (fun () -> watch t)
       end;
       (* A writer cancelled (its client's connection went, a deadline, a
@@ -128,11 +151,13 @@ let send_with t mk =
              | Some r -> Lwt.fail (Closed r) (* closed while we waited for the lock *)
              | None ->
                  let c = mk () in
+                 (* bound: one per write under way (one at a time: the write lock), resolved by the watchdog or dropped with the write *)
                  let stalled, u = Lwt.wait () in
                  t.writes <- t.writes + 1;
                  t.writing <- Some u;
                  Lwt.catch
                    (fun () ->
+                     (* bound: one pick per write under way (one at a time), ending with the write or the watchdog at 60-70 s *)
                      let* () = Lwt.pick [ t.flow.write (Cell.encode ~circid_len:4 c); stalled ] in
                      t.writing <- None;
                      Lwt.return_unit)
@@ -145,6 +170,8 @@ let send_with t mk =
                          close t why;
                          Lwt.fail (Closed why))))
       in
+      incr sends_pending;
+      Lwt.on_termination inner (fun () -> decr sends_pending);
       (* bound: one promise per cell written, resolved when its write ends *)
       let w, u = Lwt.task () in
       Lwt.on_cancel w (fun () -> if not !started then Lwt.cancel inner);
@@ -236,8 +263,7 @@ let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
                 let* v = read_cell flow st ~circid_len:2 in
                 if v.cmd <> Cell.versions then Lwt.return (Error "expected VERSIONS")
                 else
-                  let theirs = List.init (String.length v.body / 2) (fun i -> Wire.u16 v.body (2 * i)) in
-                  let version = List.fold_left (fun a x -> if (x = 4 || x = 5) && x > a then x else a) 0 theirs in
+                  let version = link_version v.body in
                   if version < 4 then Lwt.return (Error "no common link protocol")
                   else
                     let rec handshake ident ~auth ~pads =

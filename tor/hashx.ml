@@ -158,6 +158,7 @@ type scratch = {
   sregs : Bytes.t;
 }
 
+(* bounds: one scratch per solver context, fixed sizes (requirement_size = 512 instructions, port_map_size x 3, 8 registers) *)
 let scratch () =
   let a () = Array.make requirement_size 0 in
   { ports = Array.make (port_map_size * 3) 0; reg_latency = Array.make 8 0; reg_last_op = Array.make 8 0;
@@ -337,6 +338,7 @@ let generate_into ?on_block sc (gen_key : Siphash.key) =
 (* The program generated in [sc], as records (for the tests) *)
 let program_of sc (m : summary) =
   { code =
+      (* bound: s_size <= requirement_size (512) instructions; for the tests (generate) *)
       Array.init m.s_size (fun i ->
           { opcode = sc.opcode.(i); src = sc.src.(i); dst = sc.dst.(i); imm32 = sc.imm32.(i); op_par = sc.op_par.(i) });
     accepted = m.s_accepted; size = m.s_size; mul_count = m.s_mul_count; latency = m.s_latency; rng_blocks = m.s_rng_blocks }

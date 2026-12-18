@@ -266,7 +266,12 @@ let max_descriptor_default = 50000
 (* The consensus parameters the decoder reads, as C tor reads them
    (hs_cache_get_max_descriptor_size, congestion_control_common.c,
    onion.c should_include_ed25519_id_extend_cells) *)
-let max_descriptor c = param c "HSV3MaxDescriptorSize" ~default:max_descriptor_default ~min:1 ~max:0x7fff_ffff
+(* Unlike C tor, which takes the consensus's value up to 2^31 - 1, at most
+   128 KB here: a descriptor fetch keeps up to this much of the body, and
+   descriptors are 50,000 bytes at most today (the default) *)
+let max_descriptor_local = 128 * 1024
+
+let max_descriptor c = min max_descriptor_local (param c "HSV3MaxDescriptorSize" ~default:max_descriptor_default ~min:1 ~max:0x7fff_ffff)
 let sendme_inc c = param c "cc_sendme_inc" ~default:31 ~min:1 ~max:254
 let extend_by_ed25519 c = param c "ExtendByEd25519ID" ~default:0 ~min:0 ~max:1 = 1
 
