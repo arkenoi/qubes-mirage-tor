@@ -24,7 +24,7 @@ let guard =
    pow_decision; capped at Tor.Client.pow_max_effort). A value that is not
    a decimal number stops the unikernel at boot (exit 64). *)
 let pow_min_effort =
-  let conv = Arg.conv' ~docv:"N" (Tor.Client.pow_min_effort_of_string, Format.pp_print_int) in
+  let effort = Arg.conv' ~docv:"N" (Tor.Client.pow_min_effort_of_string, Format.pp_print_int) in
   let doc =
     Arg.info
       ~doc:
@@ -32,7 +32,7 @@ let pow_min_effort =
          v1 proof-of-work parameters with an unexpired seed; 0 (the default) is off. Set via qvm-prefs kernelopts."
       [ "pow-min-effort" ]
   in
-  Mirage_runtime.register_arg Arg.(value & opt conv 0 doc)
+  Mirage_runtime.register_arg Arg.(value & opt effort 0 doc)
 
 (* A failing detached thread is logged; only a burst of them (a loop that
    keeps failing) stops the VM, which fails closed. *)
