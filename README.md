@@ -2078,8 +2078,21 @@ The 1.5% is the harness's own watch for the emergency trigger (this
 process's resident memory read every 0.1 s, test only): the same tree
 without it gives 11.37-11.41 MB/s.
 
-**Image.** See the next commit's note: built from this branch's head, its
-hash and size given there.
+**Image.** Built from `c1f2baa` (later commits change only this README):
+every tracked file copied into the Xen build tree (162, each the same
+bytes as the commit's), every library patch reporting itself already
+applied with this tree's patches' stamps, `pack-tor.sh`, `dune build
+--profile release --root . dist`: 16,298,768 bytes, sha256
+`207e17d57f92fc2c307ae28b3818805a0153696023f447d10ce39596ab9e5592`
+(with `--strip-debug`: 10,011,120 bytes,
+`b5e56b542ec70a15936613dc852f2598295fd2f0e208d9b54b42feee8877380f`). The
+new texts are in it (`EMERGENCY REINIT`, `TEST OPTION ON:
+--test-mem-hog`, `emergency-reinits=`, the "ignoring" warning, the
+degraded and dropped-directory reasons). **Never booted on Xen.** For the
+first live test, use a client qube that is not a Whonix workstation (its
+kernel panics if the network goes, which is what this must not do, but it
+is untested), and shut down the qubes attached to core-tor-u before
+restarting it.
 
 ## The release candidate with the growth audit (2026-12-18, branch `feat/integrated2`)
 
