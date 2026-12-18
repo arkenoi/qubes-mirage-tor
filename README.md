@@ -1841,6 +1841,18 @@ doubled at each repeat, 15 minutes at most; after an hour without a
 reinit the next is a first again. The unikernel never stops itself on
 purpose.
 
+What that does with memory stuck past the mark (a leak the reinit cannot
+drop): the hold lets a trigger through 8 minutes after the last, so a
+reinit every 8 minutes, each a repeat (each within the 10-minute
+window); the degraded spell doubles to its 15 minutes, longer than the 8,
+so from the fourth repeat on it never ends while memory stays stuck: no
+new client connection is admitted for good, those made before the spell
+go on until the next reset. A trigger that comes later than 2 minutes
+after the hold's release (memory stuck just under the mark, then past it)
+is more than 10 minutes after the last reinit and counts as a first: the
+directory kept, no spell. Whether a repeat should reset at all, or only
+degrade, is still to be decided; this is the policy as built.
+
 **The parachute.** Nothing in the image frees memory at once: there is
 no explicit free for a Bigarray (stdlib, io-page, cstruct), and OCaml's
 kept pools go back to malloc only through compaction. So:
@@ -1924,10 +1936,14 @@ N is decimal digits, 1 to 86400 (0: off). Anything else is ignored with a
 warning that does not repeat the value (`test-mem-hog: ignoring the test
 option, ...; no hog`), and so is the option without a value
 (`--test-mem-hog` alone); given twice, the last counts (`Bootopts`: the
-same for `--pow-min-effort`). A misspelled option name still stops the
-unikernel at boot (exit 64), as for any option, and the value must be
-glued to the option (`--test-mem-hog=60`, not `--test-mem-hog 60`). Set
-it, in dom0 (the value goes after `--`):
+same for `--pow-min-effort`). The value may follow after `=` or a space
+(`--test-mem-hog=60`, `--test-mem-hog 60`), and a prefix of the name is
+the option (`--test-mem 60`). What still stops the unikernel at boot
+(Cmdliner, exit 64), as for any option: a word that belongs to no option
+(`--test-mem-hog 60 junk`), a misspelled option (`--test-mem-hug=60`),
+`--guard` given twice; `--help` prints the options and exits (checked
+with the unikernel's own terms: `regress emergency_bootopts`). Set it, in
+dom0 (the value goes after `--`):
 
     qvm-prefs core-tor-u kernelopts -- '--test-mem-hog=60'
     qvm-prefs core-tor-u kernelopts -- '--test-mem-hog=60,120'            # and a repeat 120 s after the first reinit
@@ -1943,8 +1959,8 @@ Unset it after the test:
 boot): clear kernelopts of `--test-mem-hog` before rolling back to an
 image from before this branch.
 
-**Tests.** `unix/regress` (213, 23 new; the last 13 from an independent
-review of the branch and a last one after it, below):
+**Tests.** `unix/regress` (215, 25 new; the last 15 from two independent
+reviews of the branch, below):
 - `emergency_trigger` (on readings the check sets): never at 89% or 91%,
   however long, alarms or not; at 93% not at the look that enters
   critical, not 2 s later, at 3 s; two major cycles (the alarm's note,
@@ -2054,6 +2070,38 @@ janitor replaces an unpinned one after 10 minutes, as at any time; the
 live run below got its address back from the consensus).
 `emergency_hog_again` checks the hog's new second round.
 
+**The second review** (of `b9c446c`; every first-round fix confirmed by
+its mutations). Found and fixed:
+- OCaml's `top_heap_words` does not fall at a compaction (measured: the
+  heap 1 MB after it, the top still 51 MB), so after any reinit the kept
+  pools' estimate (top less the heap, at most what is in use less the
+  heap) read live Cstructs as OCaml's free pools: at 80% in use, all of
+  it but 1 MB live Cstructs, 50 MB of credit and the level normal
+  (`emergency_top_after_compact`, which fails so with the fix taken out).
+  After a compaction the budget now uses the heap's peak it samples
+  itself, until the runtime's top passes its value then; for the level's
+  credit and the parachute's re-arm alike. (The lines' "its peak" is
+  still the runtime's figure.)
+- The refetch's wait went by the level only, and after its 10 minutes it
+  fetched at any rate while memory was critical, so a fetch could push
+  memory to the next reinit: it now waits while critical or with 90% in
+  use whatever the level reads, and past the 10 minutes fetches with a
+  line, one try every 10 minutes at most (`emergency_fetch_rate`: 3
+  tries in 1,850 s, 6 with the fix taken out).
+- The 1 s loop's handler called back into the budget's look, the call
+  that may just have raised: an `Out_of_memory` is now only noted for the
+  next look (Xen code: no check).
+- The directory links of their own were in one table for every client:
+  one client's reset aborted another's (unix only, several clients); the
+  table is now each client's (`emergency_side` checks the other's stays).
+- The README said the option's value must be glued: a space works too,
+  and a prefix of the name is the option; what still exits 64 is now
+  listed and checked (`emergency_bootopts`; parsing unchanged).
+- Documented, not changed (the repeat policy is the user's to decide):
+  with memory stuck past the mark the degraded mode never ends, and a
+  trigger more than 2 minutes after the hold's release is a first (see
+  loop protection).
+
 None of this exists at `c1fb1a3`. Each check was run with its piece of
 the change taken out, on a copy of the tree, and failed: the dwell (the
 trigger fired 2 s after the critical look), the cycle rule, the hold's
@@ -2070,13 +2118,14 @@ earlier look" (the dwell and the cycle count imply it) and the 96% mark
 read whatever the level (the kept-pools credit lapses after arena / 32 of
 growth, so it cannot hold that far up: the level reads critical there).
 
-Both full runs of `unix/regress` on the final code (`0f4fb40`): 0 of 213
-failed, twice (on `99a60d2`, 0 of 211 twice; before the review, on
-`008778f`, 0 of 200 twice). Every other unix suite passes on it: `libregress/xen` 19, `libregress/tls` 9, `hstest`
+Both full runs of `unix/regress` on the final code (`09b4611`): 0 of 215
+failed, twice (on `0f4fb40`, 0 of 213 twice; on `99a60d2`, 0 of 211
+twice; before the reviews, on `008778f`, 0 of 200 twice). Every other unix
+suite passes on it: `libregress/xen` 19, `libregress/tls` 9, `hstest`
 389, `powtest` 265, `controltest` 114, `timetest` 20, `doctest` 12,
 `termtest` offline 8 and live 18, `torcat fetch` and `torcat reinit` (with
 and without `--drop-dir`, and with `--guard-down`), `dune runtest`. The
-highest resident memory of a watched check was 45.9 MB, 52%.
+highest resident memory of a watched check was 46.2 MB, 53%.
 
 The heavy-load and hostile checks (`ack_flood`, `refuse_flood`,
 `linger_end`, `half_open_three`, `client_bounds`, `flow_table_full`,
@@ -2178,6 +2227,14 @@ branch (the parachute 2 MB, two downloads): at 92.2%, done in 0.36 s,
 | 20:28:12 | `emergency: degraded mode over`; the downloads start again at 20:28:13 and run at 185-213 KB/s each to the end (78 to 90 MB each); canaries `IsTor:true` from 20:28:27 but one, which timed out (60 s) at 20:29:11 |
 | to 20:35:14 | 17-23% in use, `emergency-reinits=2`, 10 circuits, 6 streams; stopped, alive |
 
+Again after the second review (`09b4611`, 21:44 to 21:55): reinit 1 at
+93% (13% after), reinit 2 a repeat 121 s later (8% after), the directory
+back in 10 s, the degraded spell over at 21:48:40, canaries `IsTor:true`
+from 21:48:41 to the end; between and after the reinits the level
+followed what was in use (75% and 90% crossed again at 76% and 90% in the
+second round) and the periodic lines showed `kept-pools-credit=0KB`
+throughout.
+
 Two canaries before the first reinit (20:24:41, 20:25:00) ended with a
 TLS EOF from their exits. An earlier run of the same (on `99a60d2`):
 the second reinit 121 s after the first, the directory back in 11 s, the
@@ -2228,21 +2285,7 @@ The 1.5% is the harness's own watch for the emergency trigger (this
 process's resident memory read every 0.1 s, test only): the same tree
 without it gives 11.37-11.41 MB/s.
 
-**Image.** Built from `312ef90` (later commits change only this README):
-every tracked file copied into the Xen build tree (165, each the same
-bytes as the commit's), every library patch reporting itself already
-applied with this tree's patches' stamps, `pack-tor.sh`, `dune build
---profile release --root . dist`: 16,325,704 bytes, sha256
-`cf305bc910cef998fcf1f0e68ecfc3724995d97b106205514fa35324f34c855c`
-(with `--strip-debug`: 10,035,272 bytes,
-`85a565fb98369f21d0715dd0588f59231aff51631bddf3fe27340dc1cc41826d`). It
-supersedes the images of `c1f2baa` (`207e17d5…`, with the bugs the review
-found) and `efbf015` (`95e110d2…`, with the hold as long as the repeat
-window and the rebootstrap's tail). **Never booted on Xen.** For the
-first live test, use a client qube that is not a Whonix workstation (its
-kernel panics if the network goes, which is what this must not do, but it
-is untested), and shut down the qubes attached to core-tor-u before
-restarting it.
+**Image.** See the next commit's note.
 
 ## The release candidate with the growth audit (2026-12-18, branch `feat/integrated2`)
 
@@ -3981,7 +4024,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (213; about 20 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (215; about 20 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (19; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
