@@ -1733,7 +1733,13 @@ does not link:
   - *Certificate lists.* A list is walked by offset and refused before
     parsing past 4 entries, an entry over 8 KB, or 64 KB in all.
   - *KeyUpdate.* It replaces the head of the session list, and the client
-    stays a client. More than 10 in a minute fails the connection.
+    stays a client. More than 10 in a minute fails the connection. The
+    pristine library takes two KeyUpdates (176 bytes of state each) and
+    fails the third with a MAC mismatch: its client moved onto the
+    server's state machine and updated the wrong key. So `tls_keyupdate`
+    reports each part on its own: on the pristine library, 2 of 1,000
+    taken (5,752 to 6,104 bytes), and the flood and the honest peer both
+    end on a bad record MAC, not on the cap.
   - *DER.* Nesting deeper than 16 is refused.
   - *Tor's CERTS cell.* `tor/certs.ml` checks the size and depth of the
     RSA identity certificate before decoding it.

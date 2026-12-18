@@ -54,6 +54,11 @@ let handshake_ty = 22
 
 let failure_s f = Fmt.str "%a" Tls.Engine.pp_failure f
 
+let contains s sub =
+  let n = String.length s and m = String.length sub in
+  let rec at i = i + m <= n && (String.sub s i m = sub || at (i + 1)) in
+  at 0
+
 (* ---- certificates and configurations ---- *)
 
 let now () = Ptime_clock.now ()
@@ -243,22 +248,31 @@ let tls_certlist () =
    client, and Tls_mirage closes a connection whose peer sends more than 10
    KeyUpdates a minute (Mirage_mtime's clock; mirage-mtime.mock's here). *)
 let tls_keyupdate () =
-  (* the engine: 1,000 KeyUpdates *)
+  (* the engine: 1,000 KeyUpdates. Each part reports what it measured or
+     the error it ended with, so that the pristine library shows what it
+     does: it takes two KeyUpdates, 176 bytes of state each, and fails the
+     third with a MAC mismatch (the client, now on the server's state
+     machine, updated the wrong key), so 1,000 are never reached there *)
   let c, s = handshake () in
   let w0 = words c in
   let rec go c s i =
-    if i = 0 then (c, s)
+    if i = 1000 then (c, s, i, None)
     else
-      let s, r = ok_exn (Tls.Engine.key_update ~request:false s) in
-      let c, _, _ = feed_exn c r in
-      go c s (i - 1)
+      match
+        let s', r = ok_exn (Tls.Engine.key_update ~request:false s) in
+        let c', _, _ = feed_exn c r in
+        (c', s')
+      with
+      | c', s' -> go c' s' (i + 1)
+      | exception e -> (c, s, i, Some (Printexc.to_string e))
   in
-  let c, s = go c s 1000 in
+  let c, s, taken, ku_err = go c s 0 in
   let w1 = words c in
   let data_ok =
     match Tls.Engine.send_application_data s [ "hello" ] with
     | None -> "no data"
     | Some (_, d) -> ( match feed c d with Ok (_, _, "hello") -> "ok" | Ok _ -> "wrong data" | Error f -> failure_s f)
+    | exception e -> Printexc.to_string e
   in
   (* Tls_mirage: KeyUpdates in one read, as many as [n], at minute [m] *)
   let mirage_run batches =
@@ -285,11 +299,15 @@ let tls_keyupdate () =
       batches;
     !result
   in
+  let mirage_run b = try mirage_run b with e -> "exception " ^ Printexc.to_string e in
   let flood = mirage_run [ (0, 5); (10, 5); (20, 5) ] in
   let honest = mirage_run [ (0, 9); (61, 9); (122, 9) ] in
-  check "tls_keyupdate" (w1 <= w0 + 256 && data_ok = "ok" && flood <> "ok" && honest = "ok")
-    "1,000 KeyUpdates: the client's state %d -> %d bytes (at most +256), data after them: %s; through Tls_mirage, 15 KeyUpdates within 20 s: %s (closed after 10 a minute); 9 a minute for 3 minutes: %s"
-    w0 w1 data_ok flood honest
+  (* the flood must be refused by the cap, not by an error of the engine *)
+  let flood_capped = contains flood "KeyUpdate" in
+  check "tls_keyupdate"
+    (taken = 1000 && ku_err = None && w1 <= w0 + 256 && data_ok = "ok" && flood_capped && honest = "ok")
+    "1,000 KeyUpdates: %d taken%s, the client's state %d -> %d bytes (at most +256 for all), data after them: %s; through Tls_mirage, 15 KeyUpdates within 20 s: %s (closed after 10 a minute); 9 a minute for 3 minutes: %s"
+    taken (match ku_err with None -> "" | Some e -> " (then " ^ e ^ ")") w0 w1 data_ok flood honest
 
 (* CR-M2: DER nested deeper and deeper (an AlgorithmIdentifier whose
    parameters hold another, x509's recursive grammar): 23,829 bytes of it
