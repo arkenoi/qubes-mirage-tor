@@ -42,7 +42,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 181, twice; new `unix/libregress/xen`, 19, and `unix/libregress/tls`, 9, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; then no finite-field DHE to relays, netfronts that say they closed, uplink rebuilds with a deadline and a bounded backlog for client frames; the 96 MB worst case recomputed (62.5 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
 | the release candidate with the growth audit (2026-12-18, branch `feat/integrated2`: `feat/hygiene` merged into `feat/integrated` at `e127245`) | the two sides joined where they meet: the guard's microdescriptor rounds with the byte-sized directory batches, one eviction for joined onion circuits (the 5 s grace now also when a join completes), and closing flows tracked until gone with their unacknowledged bytes counted once (at the merge they were counted twice and the stack budget was reached at half of it: `closing_bytes` failed, fixed in `9cc4316`); a `client-stack-lingering` field in the `[mem]` line; every unix suite passes (`unix/regress` 186, twice, `libregress/xen` 19, `libregress/tls` 9, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8 and live, `timetest` 20, `doctest` 12, `dune runtest`); live bootstraps ready, cold and warm; the 96 MB worst case 62.6 MB, 71% (65.9 MB with the solver, 0.1 MB under the high level); throughput as `e127245`'s; the Xen image builds and links (16.2 MB); **never booted** (see [The release candidate with the growth audit](#the-release-candidate-with-the-growth-audit-2026-12-18-branch-featintegrated2)) |
 | proof-of-work diagnostics and the test option `--pow-min-effort` (2026-12-18, branch `feat/pow-diag`, from `feat/integrated2`) | the HSDir line says whether a descriptor asks for proof of work (suggested effort, seed expiry), each onion connection says once what it solved at and why; `--pow-min-effort=N` (kernelopts, testing only) makes the unikernel solve for services with v1 parameters, and a value that is not a number is ignored with a warning; `lq-mirage-tor.sh pin-guard` keeps it, and now passes its value to qvm-prefs after `--` (before, qvm-prefs refused `--guard=FP`); 4 new `unix/regress` checks and 1 `hstest` check, each failing with the change taken out; every unix suite passes; live against the Whonix forum and securedrop.org at efforts 20 to 800, all HTTP 200; **never booted** (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) |
-| the emergency reinit (2026-12-18, branch `feat/oom-reinit`, from `feat/pow-diag`) | a last resort normal operation never reaches: past the critical level's shedding (92% of the arena in use after two major GC cycles or 3 s, 96% at once, or an `Out_of_memory` caught while critical) every client connection is reset and every circuit closed in place, the domain, uplink, vifs and guard kept, then a compaction with its pacing credit paid back (the cause of "never call `Gc.compact`", measured on unix and under QEMU); an ERROR line, dom0's notice, `emergency-reinits=N` in the status and `[mem]` lines; a repeat within 10 minutes drops the directory and degrades (no new connections or streams, 1 to 15 minutes); a 1 MB parachute taken from the uplink frames' budget; `--test-mem-hog=N` (testing only); 10 new `unix/regress` checks, each failing with its piece taken out (two pieces shown redundant or defensive), and the trigger asserted never due in 20 heavy-load and hostile checks and the throughput harnesses; under QEMU (virtio, 96 MB, live Tor) the hog fired it at 92.5%: done in 1.14 s, the arena from 93% to 13%, six downloads reset and started again, Tor ready throughout; the directory dropped and fetched again live (`torcat reinit --drop-dir`) in 6 to 18 s; every unix suite passes; **never booted on Xen** (see [The emergency reinit](#the-emergency-reinit-2026-12-18-branch-featoom-reinit)) |
+| the emergency reinit (2026-12-18, branch `feat/oom-reinit`, from `feat/pow-diag`) | a last resort normal operation never reaches: past the critical level's shedding (92% of the arena in use after two major GC cycles or 3 s, 96% at once, or an `Out_of_memory` caught while critical) every client connection is reset and every circuit closed in place, the domain, uplink, vifs and guard kept, then a compaction with its pacing credit paid back (the cause of "never call `Gc.compact`", measured on unix and under QEMU); an ERROR line, dom0's notice, `emergency-reinits=N` in the status and `[mem]` lines; a repeat within 10 minutes drops the directory and degrades (no new connections or streams, 1 to 15 minutes); a 1 MB parachute taken from the uplink frames' budget; `--test-mem-hog=N` (testing only); 10 new `unix/regress` checks, each failing with its piece taken out (two pieces shown redundant or defensive), and the trigger asserted never due in 20 heavy-load and hostile checks and the throughput harnesses; under QEMU (virtio, 96 MB, live Tor) the hog fired it at 92.5%: done in 1.14 s, the arena from 93% to 13%, six downloads reset and started again, Tor ready throughout; the directory dropped and fetched again live (`torcat reinit --drop-dir`) in 6 to 18 s; every unix suite passes; then an independent review's findings fixed (the reinit not exception-safe after the drops, the refetch never finishing with the guard down, the trigger disarmed for good, silent degraded SYNs, boot options that stopped the unikernel, and smaller ones), 11 more checks each failing with its fix taken out (211 in all), a repeat run under QEMU (two reinits 121 s apart: the directory fetched again in 11 s, the degraded spell, then service) and the guard-down refetch live; **never booted on Xen** (see [The emergency reinit](#the-emergency-reinit-2026-12-18-branch-featoom-reinit)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -1737,9 +1737,13 @@ new connection, and the Gc alarm (`Gc.create_alarm`: the end of each
 major cycle) notes the condition for the next look; the alarm itself
 only counts and notes, since it runs wherever an allocation happens to
 be. A trigger fires once: it is held until memory has left the critical
-level after the reinit, and what malloc has handed out is under 85%, so a
-reinit that freed nothing is not repeated in a loop (another would free
-nothing more; it says so in a line). A burst of failing background
+level after the reinit and what malloc has handed out is under 85%, or
+until 10 minutes after it fired (a reinit that left memory critical, the
+directory kept, must not disarm the trigger for good: the next is then a
+repeat, which drops the directory too and degrades; it says so in a
+line). So reinits never come closer than 10 minutes while memory stays
+critical, and the loop protection below is what spaces them further. A
+burst of failing background
 threads (past 100 a minute) still stops the unikernel, as before, but
 not during a reinit and the minute after it, which ends every connection
 and circuit at once.
@@ -1768,7 +1772,12 @@ and circuit at once.
    at the budget: the level, the GC's pacing and the budgets back where
    memory now is;
 6. one ERROR line with the figures; dom0's notice; on a repeat, the
-   degraded mode and the directory fetched again.
+   degraded mode and the directory fetched again. These come from a
+   finaliser: whatever raises after the drops (an `Out_of_memory` in the
+   compaction's payback, which then stops paying and puts the GC's
+   settings back), the reinit ends, its spell, notice and refetch
+   included. The directory links of their own (to fallbacks, caches,
+   authorities) are aborted with the guard's in step 3.
 
 What stays: the domain, the uplink's netfront, every client's vif and
 netback, their addresses and QubesDB configuration, the listeners, each
@@ -1811,15 +1820,25 @@ under QEMU).
 
 **Loop protection.** A reinit within 10 minutes of the one before is a
 repeat. It still resets everything (memory is at the edge again), and
-also drops the directory, fetched again in place through the same guard
-once memory is not short, one fetch at a time, backing off from 30 s to
-10 minutes (meanwhile the status says `NOT READY (the directory was
-dropped (emergency reinit): fetching it again)` and dom0 is told Tor is
-disconnected). Then a degraded spell refuses new client connections (at
-SYN admission: a SOCKS connection or a control-port session is one) and
-new streams, while what was made before it goes on: 1 minute, doubled at
-each repeat, 15 minutes at most; after an hour without a reinit the next
-is a first again. The unikernel never stops itself on purpose.
+also drops the directory. A consensus is fetched again in place, one
+fetch at a time: through the guard first; after a failed try through a
+fallback directory, as at bootstrap (the guard may be what is down, and
+with no consensus nothing could replace it); it waits while memory is
+critical, 10 minutes at most in all, and backs off from 30 s to 10
+minutes. Meanwhile the status says `NOT READY (the directory was dropped
+(emergency reinit): fetching it again)`, dom0 is told Tor is
+disconnected, and the refresher and the janitor's guard checks wait (with
+no consensus every guard looks gone). Once a consensus is held, the
+normal paths take over: one round of microdescriptors, the guard's own
+from other sources if it did not send it, then the janitor's rounds, the
+refresher, a BLOCKED pin's refreshes. Then a degraded spell: every new
+client connection is reset at once (its handshake admitted, then a RST,
+so an application fails at once instead of retrying a SYN while its DNS
+answers; a SOCKS connection or a control-port session is one), and new
+streams are refused, while what was made before it goes on: 1 minute,
+doubled at each repeat, 15 minutes at most; after an hour without a
+reinit the next is a first again. The unikernel never stops itself on
+purpose.
 
 **The parachute.** Nothing in the image frees memory at once: there is
 no explicit free for a Bigarray (stdlib, io-page, cstruct), and OCaml's
@@ -1842,9 +1861,15 @@ kept pools go back to malloc only through compaction. So:
 So the parachute is a malloc reserve, arena / 88 (1.0 MB at 96 MB, 0.6 MB
 at 64 MB): taken at boot, dropped when a reinit begins (back in malloc at
 the next sweep, or at the compaction at the latest), a margin for a late
-trigger (an `Out_of_memory` caught, the 96% mark). It is taken again only
-after 10 minutes at the normal level, and only while the arena with it
-stays under 55%: taking it must not be what fills the arena. It is in the
+trigger (an `Out_of_memory` caught, the 96% mark). It cannot be freed
+any sooner: the drops before the compaction allocate while it is still
+held (a review measured it on unix, a 45 MB heap at the critical pacing:
+back after 2 major cycles, 63 ms). It is taken again only after 10 minutes at the
+normal level, and only while what is in use, less OCaml's kept pools
+(after a burst they hold the raw figure up for good), stays under 55%
+with it and the raw figure under the high mark (75%): taking it must not
+be what fills the arena. Taking it never raises (malloc failing is
+logged, and it is tried later). It is in the
 worst case's table: it came out of the uplink frames-in-flight budget
 (arena / 16, 5.5 MB, now arena / 20, 4.4 MB), the budget that matters
 least while the stack keeps up (it bites only when the stack stalls; a
@@ -1879,23 +1904,32 @@ and the heap stayed at 10 MB. They come to about the heap before / 42 of
 malloc for a moment (6 blocks of 43 KB in the run below, its heap 9.5 MB
 before the compaction; 26 in an earlier run whose heap was 45.4 MB).
 
-**The test option `--test-mem-hog=N`** (kernelopts; testing only, default
-off). N seconds after Tor is ready, memory is taken and kept, 512 KB
-every quarter second (half OCaml heap, in blocks its pools hold, half
-malloc, as a Cstruct is), with a line every 8 MB and a look at the budget
-after each step, until the reinit fires; the reinit drops it, and it never
-starts again (until the next boot, if the option is still set). It stops
-taking the moment the trigger fires. At boot, as a warning:
+**The test option `--test-mem-hog=N` or `N,M`** (kernelopts; testing
+only, default off). N seconds after Tor is ready, memory is taken and
+kept, 512 KB every quarter second (half OCaml heap, in blocks its pools
+hold, half malloc, as a Cstruct is), with a line every 8 MB and a look at
+the budget after each step, until the reinit fires; the reinit drops it.
+It stops taking the moment the trigger fires. With `N,M` a second round
+begins M seconds after the first reinit has dropped the first (M from 1
+to 540: the second reinit is then a repeat, so the directory is dropped
+and fetched again and the degraded spell runs); after the last round it
+never starts again (until the next boot, if the option is still set). At
+boot, as a warning:
 
     TEST OPTION ON: --test-mem-hog=N: N s after Tor is ready, memory is taken until the emergency reinit fires (once); clear kernelopts after the test
+    TEST OPTION ON: --test-mem-hog=N,M: N s after Tor is ready, memory is taken until the emergency reinit fires (and again M s after it: a repeat, then never); ...
 
 N is decimal digits, 1 to 86400 (0: off). Anything else is ignored with a
 warning that does not repeat the value (`test-mem-hog: ignoring the test
-option, ...; no hog`). As for `--pow-min-effort`, what the command-line
-parser itself refuses (the option without a value, twice, misspelled)
-stops the unikernel at boot. Set it, in dom0 (the value goes after `--`):
+option, ...; no hog`), and so is the option without a value
+(`--test-mem-hog` alone); given twice, the last counts (`Bootopts`: the
+same for `--pow-min-effort`). A misspelled option name still stops the
+unikernel at boot (exit 64), as for any option, and the value must be
+glued to the option (`--test-mem-hog=60`, not `--test-mem-hog 60`). Set
+it, in dom0 (the value goes after `--`):
 
     qvm-prefs core-tor-u kernelopts -- '--test-mem-hog=60'
+    qvm-prefs core-tor-u kernelopts -- '--test-mem-hog=60,120'            # and a repeat 120 s after the first reinit
     qvm-prefs core-tor-u kernelopts -- '--guard=FP --test-mem-hog=60'    # with a pinned guard
     qvm-shutdown --wait core-tor-u; qvm-start core-tor-u     # (shut down the qubes attached to it first)
 
@@ -1908,7 +1942,8 @@ Unset it after the test:
 boot): clear kernelopts of `--test-mem-hog` before rolling back to an
 image from before this branch.
 
-**Tests.** `unix/regress` (200, 10 new):
+**Tests.** `unix/regress` (211, 21 new; the last 11 from an independent
+review of the branch, below):
 - `emergency_trigger` (on readings the check sets): never at 89% or 91%,
   however long, alarms or not; at 93% not at the look that enters
   critical, not 2 s later, at 3 s; two major cycles (the alarm's note,
@@ -1957,6 +1992,52 @@ image from before this branch.
 - `emergency_watch_fires`: the watch below, against a 20 MB arena with
   24 MB kept, does fire.
 
+**The review** (an independent one, of `d5d7c50`; its probes were made
+checks here). Found and fixed, each check failing with its fix taken out
+(on a copy of the tree), and passing with it:
+- the reinit was not exception-safe after the drops: an `Out_of_memory`
+  in the payback left the GC's custom settings at 1 and 0 (the review
+  measured 650 times more major cycles for 64 KB frames) and skipped the
+  degraded spell, dom0's notice and the directory's refetch, so a dropped
+  directory was never fetched again (`emergency_raise`; and
+  `emergency_compact_oom`, which runs the compaction in a child whose
+  malloc is exhausted under `ulimit -v`: before, it raised and left 1/0);
+- the refetch could never finish with the guard down: it only ever asked
+  the guard (`emergency_guard_down`: an hour, 10 dials to the guard, no
+  consensus asked of anyone else; now a fallback after the first failed
+  try); nor, by design, if the guard did not send its own
+  microdescriptor (only the janitor asks other sources, and it waited
+  while the directory was dropped), nor with a pin that turned BLOCKED
+  (the refresher parked): both now go the normal way once a consensus is
+  held (no check of their own: the mock cannot sign a consensus); and it
+  waited for good while the level was not normal
+  (`emergency_rebootstrap_wait`: now only while critical, 10 minutes at
+  most);
+- the refresher, asleep at the drop, fetched a consensus beside the
+  rebootstrap, memory short or not (`emergency_refresher`);
+- the janitor's guard check, with no consensus, forgot the first guard
+  (`emergency_primary`);
+- the hold disarmed the trigger for good after a reinit that left memory
+  critical: 99% for an hour, nothing (`emergency_hold`; now released 10
+  minutes after it fired);
+- degraded-mode SYNs were dropped in silence (`emergency_loop`: now a
+  reset at once, with the line `connection refused: degraded ...`);
+- `--test-mem-hog` (and `--pow-min-effort`) without a value or twice
+  stopped the unikernel at boot (`emergency_bootopts`, the unikernel's own
+  terms: `unikernel/bootopts.ml`);
+- the parachute, re-armed by the raw figure, could stay down for good with
+  kept pools above 55% (`emergency_parachute_kept`);
+- the directory links of their own escaped the reinit (`emergency_side`);
+- the 1 s and 60 s loops had no catch (a raise in them stops the budget's
+  look for good); the reinit's directory estimate walked every
+  microdescriptor at the edge (now from the counts); the payback cap
+  (128 blocks) is documented (it binds only past a heap 36 times the one
+  after the compaction); the virtio target's growth sites are annotated
+  (checked by hand with `check-bounds.sh`: it is not in the image's gate).
+Rejected: freeing the parachute before the drops (there is no explicit
+free in the image; it goes back at the first sweep). And
+`emergency_hog_again` checks the hog's new second round.
+
 None of this exists at `c1fb1a3`. Each check was run with its piece of
 the change taken out, on a copy of the tree, and failed: the dwell (the
 trigger fired 2 s after the critical look), the cycle rule, the hold's
@@ -1973,11 +2054,12 @@ earlier look" (the dwell and the cycle count imply it) and the 96% mark
 read whatever the level (the kept-pools credit lapses after arena / 32 of
 growth, so it cannot hold that far up: the level reads critical there).
 
-Both full runs of `unix/regress` on the final code (`008778f`): 0 of 200
-failed, twice (a run before the last changes, 0 of 197). Every other unix
-suite passes on it: `libregress/xen` 19, `libregress/tls` 9, `hstest`
+Both full runs of `unix/regress` on the code after the review's fixes
+(`99a60d2`): 0 of 211 failed, twice (before them, on `008778f`: 0 of 200,
+twice). Every other unix suite passes on it: `libregress/xen` 19, `libregress/tls` 9, `hstest`
 389, `powtest` 265, `controltest` 114, `timetest` 20, `doctest` 12,
-`termtest` offline 8 and live 18, `torcat fetch`, `dune runtest`.
+`termtest` offline 8 and live 18, `torcat fetch` and `torcat reinit` (with
+and without `--drop-dir`), `dune runtest`.
 
 The heavy-load and hostile checks (`ack_flood`, `refuse_flood`,
 `linger_end`, `half_open_three`, `client_bounds`, `flow_table_full`,
@@ -2062,13 +2144,39 @@ before it but the two timeouts. The repeat ran on an otherwise idle host
 branch (the parachute 2 MB, two downloads): at 92.2%, done in 0.36 s,
 92% to 13%.
 
+**A repeat under QEMU** (the review's fixes, `--test-mem-hog=60,90`, the
+same load; times UTC):
+
+| time | what |
+|---|---|
+| 19:34:56 | boot; a fresh bootstrap through a fallback |
+| 19:36:39 | `EMERGENCY REINIT 1: 92.2% ...`; done in 0.44 s: 92% to 59% before the compaction to 13%; the directory kept |
+| 19:38:09 | the hog's second round (90 s after the first was dropped) |
+| 19:38:40 | `EMERGENCY REINIT 2: 92.7% ...`; done in 0.33 s: 93% to 59% to 8% (the directory dropped too); `emergency reinit 2 came 121 s after the one before: degraded mode for 60 s` |
+| 19:38:44 | the consensus again, through the same guard (9,957 relays, 9 authority signatures) |
+| 19:38:51 | `emergency reinit: the directory fetched again: 9957 relays, 9477 microdescriptors, 100% of paths; ready` |
+| 19:38:43 to 19:39:40 | every new SOCKS connection refused at once (177 in all; curl's loops try again every 2 s); canaries refused too |
+| 19:39:41 | `emergency: degraded mode over`; the downloads start again; canaries `IsTor:true` from 19:39:46 |
+| to 19:46:42 | 17-23% in use, `emergency-reinits=2`; stopped, alive |
+
+(The virtio target refuses a SOCKS connection while degraded, where the
+Xen unikernel's Term now resets every new connection after its
+handshake.)
+
 Not exercised there, since the virtio target has none of it: `Term`
 (the transparent and DNS paths, `Term.reset_all`, the control port; it
 closes its SOCKS connections where Term resets), the clients' vifs and
 netbacks, the uplink's netfront, QubesDB, dom0's notice and the status
-line, the repeat (the hog fires once): the degraded mode and the
-directory fetched again, and the tls and asn1 patches (this target's
+line, and the tls and asn1 patches (this target's
 duniverse has them unpatched, as before).
+
+**Live, the guard down** (`torcat reinit --drop-dir --guard-down`: after
+the drop the guard's address is made unroutable, 192.0.2.1): the first
+try through the guard failed, the second went to a fallback directory
+(204.8.96.111:445), the consensus verified (9 authority signatures)
+gave the guard's record back, its microdescriptors followed, and the
+client was ready 72.2 s after the drop, with the same guard; the fetch
+after it answered in 0.4 s.
 
 **Live, `torcat reinit`** (unix, the live network: the reinit's Tor part,
 `Client.emergency_reset`, between two fetches through Tor). Keeping the
@@ -2090,21 +2198,7 @@ The 1.5% is the harness's own watch for the emergency trigger (this
 process's resident memory read every 0.1 s, test only): the same tree
 without it gives 11.37-11.41 MB/s.
 
-**Image.** Built from `c1f2baa` (later commits change only this README):
-every tracked file copied into the Xen build tree (162, each the same
-bytes as the commit's), every library patch reporting itself already
-applied with this tree's patches' stamps, `pack-tor.sh`, `dune build
---profile release --root . dist`: 16,298,768 bytes, sha256
-`207e17d57f92fc2c307ae28b3818805a0153696023f447d10ce39596ab9e5592`
-(with `--strip-debug`: 10,011,120 bytes,
-`b5e56b542ec70a15936613dc852f2598295fd2f0e208d9b54b42feee8877380f`). The
-new texts are in it (`EMERGENCY REINIT`, `TEST OPTION ON:
---test-mem-hog`, `emergency-reinits=`, the "ignoring" warning, the
-degraded and dropped-directory reasons). **Never booted on Xen.** For the
-first live test, use a client qube that is not a Whonix workstation (its
-kernel panics if the network goes, which is what this must not do, but it
-is untested), and shut down the qubes attached to core-tor-u before
-restarting it.
+**Image.** See the next commit's note.
 
 ## The release candidate with the growth audit (2026-12-18, branch `feat/integrated2`)
 
@@ -3705,9 +3799,10 @@ warning, without repeating the value:
 The option is taken as text and checked by the unikernel, as `--guard`
 is. What the command-line parser itself refuses still stops the
 unikernel at boot (exit 64, the parser's message on the console), as for
-any option: the option without a value (`--pow-min-effort` alone), the
-option twice, or a misspelled name (`--pow-min-efort=5`). Set kernelopts
-again and restart.
+any option: a misspelled name (`--pow-min-efort=5`). Set kernelopts
+again and restart. (Since branch `feat/oom-reinit` the option without a
+value is ignored with the warning above, and given twice the last
+counts; before, both stopped the unikernel at boot.)
 
 Set it, in dom0 (the value goes after `--`: qvm-prefs takes a lone value
 that starts with `--` and has no space for an option of its own and
@@ -3842,7 +3937,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (200; about 18 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (211; about 20 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (19; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
