@@ -204,6 +204,15 @@ module Automap = struct
     Hashtbl.fold (fun _ e acc -> if Ipaddr.V4.compare e.client client = 0 then e :: acc else acc) t.by_ip []
     |> List.iter (remove t);
     Hashtbl.remove t.buckets client
+
+  (* the emergency reinit (Term.reset_all): every name goes, each address
+     to quarantine as one forgotten (an answer a client still holds must
+     not reach another name); the rate buckets stay. Returns how many. *)
+  let forget_all t =
+    let all = Hashtbl.fold (fun _ e acc -> e :: acc) t.by_ip [] in
+    List.iter (remove t) all;
+    Queue.clear t.lru;
+    List.length all
 end
 
 (* ---- hosts a client may ask for ---- *)
@@ -769,7 +778,7 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
   count_flow ctx cli_ip 1;
   Lwt.finalize
     (fun () ->
-      let* () = Lwt.catch body (fun _ -> TT.abort flow; Lwt.return_unit) in
+      let* () = Lwt.catch body (fun e -> Tor.Membudget.saw_exn e; TT.abort flow; Lwt.return_unit) in
       r.closing <- true;
       r.socks_pending <- false;
       linger ctx flow ~unacked:(TT.unacked flow) ~since:(ctx.mono ()))
@@ -949,6 +958,32 @@ let drop_client ctx ip =
   Hashtbl.fold (fun _ r acc -> if ip_eq r.cli ip then r :: acc else acc) ctx.flows []
   |> List.iter (fun r -> r.abort ());
   Lwt.return_unit
+
+(* The emergency reinit (reinit.ml): every connection is reset (a stream's
+   splice ends, and with it its Tor stream), every control session ends,
+   the NEWNYM epochs and their deferred timers go, every mapped name goes
+   (to quarantine: Automap.forget_all), and the connections closed but not
+   let go yet are reset too. What each attached client is (client_gen, its
+   attachment), its SYN bucket, the listeners and the stack stay: a
+   client's next SYN is a new connection, as after a Tor restart. The
+   flows leave the table as their threads end (tracked). Returns what
+   went, for the log line. *)
+let reset_all ctx =
+  let flows = Hashtbl.fold (fun _ r acc -> r :: acc) ctx.flows [] in
+  let sessions = Hashtbl.fold (fun _ s acc -> s :: acc) ctx.control.sessions [] in
+  Hashtbl.reset ctx.control.sessions;
+  let epochs = Hashtbl.length ctx.control.epochs in
+  Hashtbl.iter (fun _ e -> Option.iter Lwt.cancel e.timer) ctx.control.epochs;
+  Hashtbl.reset ctx.control.epochs;
+  List.iter (fun s -> s.kill ()) sessions;
+  List.iter (fun r -> r.abort ()) flows;
+  (* one reset a call, the oldest; they are max_lingering at most once
+     their grace is over, a burst's more within it *)
+  let rec reset_lingering n = if fst (ctx.lingering None (`Reset_older_than (-1L))) > 0 then reset_lingering (n + 1) else n in
+  let lingering = reset_lingering 0 in
+  let names = Automap.forget_all ctx.automap in
+  Printf.sprintf "%d client connections reset (%d control sessions) and %d closing ones, %d NEWNYM epochs and %d mapped names dropped"
+    (List.length flows) (List.length sessions) lingering epochs names
 
 let close_with_room ctx flow =
   if ctx.lingering == no_lingering then ctx.lingering <- TT.lingering_stack flow;

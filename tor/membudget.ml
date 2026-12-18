@@ -26,7 +26,10 @@
    no automatic major slice runs for tens of MB: under QEMU the heap went
    from 19 to 66 MB in 3 s and the VM died with "allocation failure during
    minor GC", the message of the crash on Xen. Only Gc.quick_stat is read
-   here, and Gc.set changes the pacing without such a credit. *)
+   here, and Gc.set changes the pacing without such a credit.
+   One exception, the emergency reinit (Emergency below), which normal
+   operation never reaches: it compacts once, and pays that credit back at
+   once (Emergency.compact). *)
 
 let src = Logs.Src.create "memory" ~doc:"Memory budget"
 
@@ -42,10 +45,13 @@ let clamp lo hi x = max lo (min hi x)
    (Circuit.max_queued): 7.3 MB at 96 MB, 4.7 MB at 64 MB *)
 let queued_budget a = clamp (2 * mib) (8 * mib) (a / 12)
 
-(* uplink frames whose thread has not finished (Gate): 5.5 MB at 96 MB.
+(* uplink frames whose thread has not finished (Gate): 4.4 MB at 96 MB.
    A ring batch is at most 1 MB (256 pages), so it bites only when the
-   stack stalls (output blocked, a connection's batches parked) *)
-let inflight_budget a = clamp mib (8 * mib) (a / 16)
+   stack stalls (output blocked, a connection's batches parked). It was
+   arena / 16 (5.5 MB); the emergency reinit's parachute (1 MB,
+   Emergency.parachute_bytes) came out of it, the budget that matters
+   least while the stack keeps up *)
+let inflight_budget a = clamp mib (8 * mib) (a / 20)
 
 (* the same for all client vifs together (2.75 MB at 96 MB), each client
    at most half of it (Gate.run's [within]), as the other limits share:
@@ -104,6 +110,17 @@ let high_until = 0.65
 let critical_at = 0.90
 let critical_until = 0.85
 
+(* The emergency reinit (Emergency below), past the critical level's
+   shedding: what malloc has handed out (the raw figure, kept pools
+   included: they are no use to a Cstruct), at [emergency_at] once the
+   shedding has had its chance (the level was critical at an earlier look,
+   and since then either two major GC cycles have ended, so what was shed
+   had a whole cycle to be collected, or [emergency_dwell] seconds have
+   passed), or at [emergency_now] at any look while critical. *)
+let emergency_at = 0.92
+let emergency_now = 0.96
+let emergency_dwell = 3.
+
 type t = {
   arena : int; (* bytes the allocator can hand out *)
   used : unit -> int; (* bytes in use now (malloc, OCaml heap and bigarrays included) *)
@@ -121,6 +138,15 @@ type t = {
   nonheap0 : int; (* [used] less the OCaml heap at boot: not pools *)
   mutable quiet_ref : int; (* [used] when it last grew by 1% of the arena *)
   mutable quiet_since : float; (* and when *)
+  (* the emergency reinit's trigger (see emergency_at) *)
+  mutable critical_since : float; (* when the critical level was entered *)
+  mutable cycles : int; (* major GC cycles ended (the Gc alarm: [alarm]) *)
+  mutable critical_cycles : int; (* [cycles] when the critical level was entered *)
+  mutable alarm_due : string option; (* set by [alarm], acted on by the next [check] *)
+  mutable oom_seen : bool; (* an Out_of_memory was caught ([saw_exn]); the next [check] looks *)
+  mutable emergency_hold : bool; (* no trigger: one fired, and memory has not left the critical level since its reinit *)
+  mutable emergency_running : bool; (* a reinit is under way (set by it) *)
+  mutable on_emergency : string -> unit; (* the reinit, woken (set by the unikernel; must not block) *)
 }
 
 (* space_overhead for a share [f] of the arena in use: the base while less
@@ -161,7 +187,8 @@ let create ?(heap = gc_heap) ?(now = fun () -> 0.) ~arena ~used () =
   Gc.set { g with Gc.space_overhead = base; custom_major_ratio = min g.Gc.custom_major_ratio custom_major_ratio };
   let nonheap0 = max 0 (used () - fst (heap ())) in
   { arena; used; heap; now; base; o = base; level = Normal; peak = 0; on_level = ignore; sheds = 0; bytes_seen = 0;
-    credit = 0; credit_until = 0; nonheap0; quiet_ref = 0; quiet_since = now () }
+    credit = 0; credit_until = 0; nonheap0; quiet_ref = 0; quiet_since = now ();
+    critical_since = 0.; cycles = 0; critical_cycles = 0; alarm_due = None; oom_seen = false; emergency_hold = false; emergency_running = false; on_emergency = ignore }
 
 let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
 
@@ -254,9 +281,11 @@ let check t =
   in
   (* the credit is free for OCaml, not for malloc (above) *)
   let next = if next = Normal && t.credit > 0 && u + (t.arena / 8) > t.arena then High else next in
+  let was = t.level in
   if next <> t.level then begin
     let up = (match next, t.level with Critical, _ | High, Normal -> true | _ -> false) in
     t.level <- next;
+    if next = Critical then (t.critical_since <- now; t.critical_cycles <- t.cycles);
     if up then begin
       t.sheds <- t.sheds + 1;
       Log.warn (fun m ->
@@ -269,7 +298,63 @@ let check t =
     else Log.info (fun m -> m "memory: level %s again: %s; GC space_overhead %d" (level_name next) (describe t u) t.o);
     t.on_level next
   end;
+  (* the emergency reinit (emergency_at): once, until it has run. An
+     Out_of_memory caught (saw_exn) counts only while critical: a request
+     too large for any arena (a length from a peer) must not reset us *)
+  let oom = t.oom_seen in
+  t.oom_seen <- false;
+  if oom && t.level <> Critical then
+    Log.warn (fun m -> m "memory: Out_of_memory caught at %s: not an emergency (the level is %s)" (describe t u) (level_name t.level));
+  (* the trigger again once memory has left the critical level after a
+     reinit: one that did not bring it down would free nothing more the
+     next time (a reinit drops everything it can), so none follows in a
+     loop *)
+  if t.emergency_hold && (not t.emergency_running) && t.level <> Critical then t.emergency_hold <- false;
+  (if t.level <> Critical then t.alarm_due <- None
+   else if not t.emergency_hold then begin
+     let f = float_of_int u /. float_of_int t.arena in
+     let why =
+       if oom then Some (Printf.sprintf "Out_of_memory caught with %.1f%% of the arena in use" (100. *. f))
+       else if f >= emergency_now then Some (Printf.sprintf "%.1f%% of the arena in use, past %.0f%%" (100. *. f) (100. *. emergency_now))
+       else if was = Critical && f >= emergency_at && t.cycles - t.critical_cycles >= 2 then
+         Some (Printf.sprintf "%.1f%% of the arena in use, past %.0f%%, %d major GC cycles after the critical level's shedding"
+                 (100. *. f) (100. *. emergency_at) (t.cycles - t.critical_cycles))
+       else if was = Critical && f >= emergency_at && now -. t.critical_since >= emergency_dwell then
+         Some (Printf.sprintf "%.1f%% of the arena in use, past %.0f%%, %.0f s after the critical level's shedding"
+                 (100. *. f) (100. *. emergency_at) (now -. t.critical_since))
+       else t.alarm_due
+     in
+     match why with
+     | Some why ->
+         t.alarm_due <- None;
+         t.emergency_hold <- true;
+         t.on_emergency why
+     | None -> ()
+   end);
   t.level
+
+(* The Gc alarm (Gc.create_alarm: the end of each major cycle). It runs
+   where an allocation happens to be, so it only counts and notes: the next
+   [check] (every second, every 256 KB of frames) acts on the note. *)
+let alarm t =
+  t.cycles <- t.cycles + 1;
+  if t.level = Critical && (not t.emergency_hold) && t.alarm_due = None && t.cycles - t.critical_cycles >= 2 then begin
+    let u = t.used () in
+    if float_of_int u >= emergency_at *. float_of_int t.arena then
+      t.alarm_due <-
+        Some (Printf.sprintf "%.1f%% of the arena in use at the end of a major GC cycle, %d after the critical level's shedding"
+                (100. *. float_of_int u /. float_of_int t.arena) (t.cycles - t.critical_cycles))
+  end
+
+(* Out_of_memory caught somewhere (a Cstruct that malloc could not give:
+   Bigarray.create raises it; the OCaml heap failing is fatal and cannot be
+   caught): noted for the next [check], which the unikernel runs at once
+   ([oom_hook]: set to note it in its budget and look). Called from the
+   catch-alls that could see it (the async exception hook, the frame
+   handlers, a flow's body); the libraries' own (the netfront's) are not
+   routed. *)
+let oom_hook : (unit -> unit) ref = ref ignore
+let saw_exn e = if e == Out_of_memory then !oom_hook ()
 
 (* Called on the data path with the bytes just handled: a check every
    256 KB, so the pacing follows a burst even when timers are late (a busy
@@ -370,4 +455,285 @@ module Gate = struct
       g.dead <- true;
       Option.iter (fun w -> w.held <- w.held - g.held; w.frames <- w.frames - g.frames) within
     end
+end
+
+type budget = t
+
+(* ---- The emergency reinit (a last resort: normal operation never gets here) ----
+
+   OCaml 5.3's "Fatal error: allocation failure during minor GC" cannot be
+   caught: when the heap needs a pool and malloc has none, the domain dies,
+   and with it every client's network (a Whonix workstation's kernel panics
+   on the netfront's warning). So past the critical level's shedding
+   (emergency_at) the unikernel resets itself in place, before the
+   allocator fails: every client connection is reset, every circuit and
+   channel closed, everything per client or per circuit dropped; the
+   domain, the uplink and the clients' vifs stay (unikernel/reinit.ml).
+   This part is the bookkeeping: loop protection, the parachute, the
+   compaction, and a test-only hog.
+
+   Loop protection. A reinit within [window] of the one before is a
+   repeat: the directory goes too (it is fetched again), and for a
+   backoff (1 minute, doubled at each repeat, 15 minutes at most; back to
+   1 minute after [calm] without a reinit) new client connections and new
+   streams are refused while those that exist go on. Nothing here ever
+   stops the unikernel.
+
+   The parachute. Nothing in the image frees memory at once: there is no
+   explicit free for a Bigarray (stdlib, io-page, cstruct), and OCaml's
+   kept pools go back to malloc only through compaction. So the parachute
+   is malloc's: a buffer taken at boot (the arena it holds counts as used,
+   and in the worst case's table, regress client_bounds), dropped when a
+   reinit begins; the next sweep gives it back (measured under QEMU: a
+   dropped 8 MB buffer was back in malloc within 500 ms, the major GC
+   running several cycles a second at that heap), before the compaction
+   at the latest. It is taken again only after [rearm_after] seconds at
+   the normal level, and only while the arena with it stays under
+   [rearm_below]: taking it must not be what fills the arena. *)
+module Emergency = struct
+  let src = Logs.Src.create "emergency" ~doc:"Emergency reinit"
+
+  module Log = (val Logs.src_log src : Logs.LOG)
+
+  type buf = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
+
+  let window = 600.
+  let backoff_first = 60.
+  let backoff_max = 900.
+  let calm = 3600.
+  let rearm_after = 600.
+  let rearm_below = 0.55
+
+  (* 1 MB at 96 MB (88 MB arena), 0.6 MB at 64 MB: what the reinit was
+     measured to need before its compaction (regress emergency_full: 2 MB
+     allocated on the OCaml heap for a client's 64 connections, nearly all
+     of it short-lived; under QEMU the arena in use fell between the
+     trigger and the compaction), as a margin for a late trigger *)
+  let parachute_bytes a = clamp (512 * kib) (2 * mib) (a / 88)
+
+  type t = {
+    now : unit -> float; (* monotonic, seconds *)
+    arena : int;
+    size : int; (* the parachute's *)
+    mutable parachute : buf option;
+    mutable reinits : int;
+    mutable last : float; (* when the last reinit began *)
+    mutable backoff : float; (* the next repeat's degraded spell *)
+    mutable degraded_until : float;
+    mutable degraded_logged : bool; (* its end not logged yet *)
+    mutable running : bool;
+    mutable normal_since : float option; (* the normal level since, while the parachute is down *)
+    mutable rearms : int;
+  }
+
+  let arm e =
+    (* bound: one parachute (parachute_bytes, 2 MB at most), held in [e]; taken at boot and again only when none is held *)
+    let b = Bigarray.Array1.create Bigarray.char Bigarray.c_layout e.size in
+    Bigarray.Array1.fill b '\000';
+    e.parachute <- Some b
+
+  let create ?(parachute = true) ~now ~arena () =
+    let e =
+      { now; arena; size = (if parachute then parachute_bytes arena else 0); parachute = None; reinits = 0; last = 0.;
+        backoff = backoff_first; degraded_until = 0.; degraded_logged = false; running = false; normal_since = None;
+        rearms = 0 }
+    in
+    if parachute then arm e;
+    e
+
+  let armed e = e.parachute <> None
+  let degraded e = e.now () < e.degraded_until
+  let degraded_left e = Float.max 0. (e.degraded_until -. e.now ())
+
+  type plan = { nth : int; repeat : bool; drop_dir : bool; degraded_for : float; since_last : float }
+
+  (* A reinit begins: the parachute drops, and the plan. [dir_over]: the
+     directory is over its budget (Client.dir_bytes), so it may be what
+     grew: it goes on a first reinit too. *)
+  let begin_reinit e ~dir_over =
+    let now = e.now () in
+    let since_last = if e.reinits = 0 then Float.infinity else now -. e.last in
+    if since_last >= calm then e.backoff <- backoff_first;
+    let repeat = since_last < window in
+    let degraded_for =
+      if repeat then begin
+        let d = e.backoff in
+        e.backoff <- Float.min backoff_max (2. *. d);
+        d
+      end
+      else 0.
+    in
+    e.reinits <- e.reinits + 1;
+    e.last <- now;
+    e.running <- true;
+    e.parachute <- None;
+    e.normal_since <- None;
+    { nth = e.reinits; repeat; drop_dir = repeat || dir_over; degraded_for; since_last }
+
+  (* ... and has ended: the degraded spell starts now *)
+  let end_reinit e plan =
+    e.running <- false;
+    if plan.degraded_for > 0. then begin
+      e.degraded_until <- e.now () +. plan.degraded_for;
+      e.degraded_logged <- true
+    end
+
+  (* Every second: the end of a degraded spell, and the parachute again
+     once memory has been normal for [rearm_after]. [fraction]: the share
+     of the arena in use now. *)
+  let tick e ~level ~fraction =
+    let now = e.now () in
+    if e.degraded_logged && now >= e.degraded_until then begin
+      e.degraded_logged <- false;
+      Log.warn (fun m -> m "emergency: degraded mode over: new client connections and streams admitted again")
+    end;
+    if e.size > 0 && e.parachute = None && not e.running then
+      match level with
+      | Normal -> (
+          match e.normal_since with
+          | None -> e.normal_since <- Some now
+          | Some t0 ->
+              let with_it = fraction +. (float_of_int e.size /. float_of_int e.arena) in
+              if now -. t0 >= rearm_after && with_it < rearm_below then begin
+                arm e;
+                e.rearms <- e.rearms + 1;
+                e.normal_since <- None;
+                Log.info (fun m -> m "emergency: parachute of %d KB taken again (normal for %.0f s)" (e.size / kib) (now -. t0))
+              end)
+      | High | Critical -> e.normal_since <- None
+
+  (* Gc.compact, and the credit it leaves paid back at once.
+
+     The compaction (OCaml 5.3: three forced major cycles, then the pools
+     left empty given back to malloc) is the only way the kept pools go
+     back. But it counts its work as the GC's, ahead of the allocation
+     (runtime/major_gc.c: work_counter), and no automatic major slice runs
+     until the allocation has caught up: measured on unix, a heap that had
+     held 60 MB of live data, compacted with 10 MB live, then went to
+     39.7 MB under a steady churn whose heap is 17.5 MB otherwise (on
+     solo5 such an overshoot killed a VM: memory_pressure.ml).
+     The credit is paid back by counting allocation that is not there:
+     a custom block declaring as much memory as the major GC's custom
+     budget (custom_major_ratio, 1 for the moment, of the heap; a
+     Bigarray of that size, freed at the next sweep) counts as a whole
+     cycle of work (runtime/custom.c, memory.c: caml_adjust_gc_speed). The
+     credit is at most three cycles of the heap before the compaction, a
+     cycle afterwards is about 1.7 times the heap after: so
+     6 x before / (1.7 x after) such blocks, 128 at most, overpay it
+     (overpaying costs GC time, never memory: the GC then catches up in
+     its next slices). Measured on unix: with them the heap after stays at
+     the churn's 17.5 MB (half as many already do; a quarter leaves a
+     20 MB peak); in all they are about the heap before / 42 (2 MB for a
+     heap of 85 MB), for a moment.
+     bounds: at most 128 buffers of heap/150 bytes (4 KB at least), each
+     garbage at once, freed at the GC's next sweep *)
+  let compact () =
+    let words w = w * (Sys.word_size / 8) in
+    let before = words (Gc.quick_stat ()).Gc.heap_words in
+    Gc.compact ();
+    let after = words (Gc.quick_stat ()).Gc.heap_words in
+    let n = min 128 (int_of_float (Float.ceil (6. *. float_of_int before /. (1.7 *. float_of_int (max (64 * kib) after))))) in
+    let g = Gc.get () in
+    Gc.set { g with Gc.custom_major_ratio = 1; custom_minor_max_size = 0 };
+    let size = max (4 * kib) ((after / 150) + 1) in
+    for _ = 1 to n do
+      (* bound: 128 at most, of heap/150 bytes each, garbage at once (above) *)
+      ignore (Sys.opaque_identity (Bigarray.Array1.create Bigarray.char Bigarray.c_layout size))
+    done;
+    Gc.set { (Gc.get ()) with Gc.custom_major_ratio = g.Gc.custom_major_ratio; custom_minor_max_size = g.Gc.custom_minor_max_size };
+    (before, after, n, size)
+
+  (* the [mem] line's and the status line's part *)
+  let line e =
+    Printf.sprintf "emergency-reinits=%d parachute=%s degraded=%.0fs" e.reinits
+      (if armed e then Printf.sprintf "%dKB" (e.size / kib) else if e.size = 0 then "none" else "down")
+      (degraded_left e)
+end
+
+(* ---- Testing only: the boot option --test-mem-hog=N ----
+
+   N seconds after Tor is ready, memory is taken and kept, in steps (half
+   on the OCaml heap, in blocks its pools hold, half from malloc, as a
+   Cstruct is), until the emergency reinit fires; the reinit drops it, and
+   it never starts again. A step is 512 KB every quarter second, and the
+   budget is looked at after each one ([check]): from the critical level
+   (90%) the trigger fires within a few steps, well before the arena is
+   full. It stops as soon as the trigger has fired. *)
+module Hog = struct
+  module Log = Emergency.Log
+
+  type t = {
+    after : int; (* seconds after Tor is ready; 0: off *)
+    mutable heap : string list;
+    mutable bufs : Emergency.buf list;
+    mutable bytes : int;
+    mutable state : [ `Off | `Waiting | `Running | `Released ];
+  }
+
+  let step_bytes = 256 * kib (* each half *)
+  let step_every = 0.25
+  let log_every = 8 * mib
+
+  let create after = { after; heap = []; bufs = []; bytes = 0; state = (if after > 0 then `Waiting else `Off) }
+
+  (* the option's text: a decimal number of seconds, 1 to 86400 (0: off),
+     or off with a warning that does not repeat it (the console is read in
+     dom0); never an error, which would stop the unikernel at boot *)
+  let ignoring = "test-mem-hog: ignoring the test option, expected a decimal number of seconds from 1 to 86400 (0: off); no hog"
+
+  let of_arg = function
+    | None -> (0, None)
+    | Some s ->
+        if s <> "" && String.length s <= 6 && String.for_all (fun c -> c >= '0' && c <= '9') s then
+          let n = int_of_string s in
+          if n <= 86400 then (n, None) else (0, Some ignoring)
+        else (0, Some ignoring)
+
+  (* bounds: one step of 512 KB each time, until the trigger fires (the
+     budget is looked at after every step) and the reinit drops it all *)
+  let step h =
+    let piece = 1000 in
+    (* blocks of 125 words: in OCaml's pools, not malloc'd one by one *)
+    (* bound: one step (512 KB) a call, until the trigger fires and the reinit drops it all (release); testing only *)
+    let strings = List.init (step_bytes / piece) (fun i -> String.make piece (Char.chr (65 + (i mod 26)))) in
+    (* bound: the same step's malloc half *)
+    let b = Bigarray.Array1.create Bigarray.char Bigarray.c_layout step_bytes in
+    Bigarray.Array1.fill b 'h';
+    h.heap <- List.rev_append strings h.heap;
+    (* bound: the same step's, dropped by release *)
+    h.bufs <- b :: h.bufs;
+    h.bytes <- h.bytes + (2 * step_bytes)
+
+  (* what the reinit drops *)
+  let release h =
+    let n = h.bytes in
+    h.heap <- [];
+    h.bufs <- [];
+    h.bytes <- 0;
+    if h.state <> `Off then h.state <- `Released;
+    n
+
+  let run h ~(mem : budget) ~sleep =
+    if h.state <> `Waiting then Lwt.return_unit
+    else
+      Lwt.bind (sleep (float_of_int h.after)) (fun () ->
+          if h.state <> `Waiting then Lwt.return_unit
+          else begin
+            h.state <- `Running;
+            Log.warn (fun m ->
+                m "test-mem-hog: taking memory now, %d KB every %.2f s, half OCaml heap, half malloc, until the emergency reinit (%s)"
+                  (2 * step_bytes / kib) step_every (describe mem (mem.used ())));
+            let rec go () =
+              if h.state <> `Running || mem.emergency_hold then Lwt.return_unit
+              else begin
+                step h;
+                if h.bytes mod log_every = 0 then
+                  Log.warn (fun m -> m "test-mem-hog: %d MB taken; %s; level %s" (h.bytes / mib) (describe mem (mem.used ())) (level_name mem.level));
+                ignore (check mem);
+                (* bound: one sleep at a time, the hog's only *)
+                Lwt.bind (sleep step_every) go
+              end
+            in
+            go ()
+          end)
 end

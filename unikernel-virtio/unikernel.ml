@@ -60,13 +60,27 @@ module Main (S : Tcpip.Stack.V4V6) = struct
          ())
 
   (* No Gc.compact anywhere: on OCaml 5.3/solo5 one call made the heap grow
-     with every byte forwarded until the VM ran out of memory (measured). *)
+     with every byte forwarded until the VM ran out of memory (measured).
+     Except the emergency reinit's (reinit.ml, a link to
+     ../unikernel/reinit.ml), which pays back the credit a compaction
+     leaves (Membudget's Emergency.compact). *)
   let mem_line label =
     let st = Gc.quick_stat () in
     let mb w = float_of_int (w * 8) /. 1048576. in
     let arena = mb (Solo5_os.Memory.quick_stat ()).heap_words in
     Log.info (fun m -> m "[mem] %s: heap=%.1fMB top_heap=%.1fMB arena=%.1fMB free=%.0f%%" label (mb st.heap_words)
                  (mb st.top_heap_words) arena (free_pct ()))
+
+  (* testing only, as the Xen unikernel's: N seconds after Tor is ready,
+     take memory until the emergency reinit fires (Tor.Membudget.Hog) *)
+  let test_mem_hog =
+    let doc = Cmdliner.Arg.info ~docv:"N" ~doc:"Testing only: take memory N seconds after Tor is ready until the emergency reinit fires." [ "test-mem-hog" ] in
+    Mirage_runtime.register_arg Cmdliner.Arg.(value & opt (some string) None doc)
+
+  (* the SOCKS connections open (the reinit closes them: this target's
+     stack has no abort) *)
+  let flows : (int, T.flow) Hashtbl.t = Hashtbl.create 16
+  let next_flow = ref 0
 
   let splice mem flow s =
     let up =
@@ -95,6 +109,16 @@ module Main (S : Tcpip.Stack.V4V6) = struct
 
   let start stack =
     let mem = Lazy.force budget in
+    let mono () = Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9 in
+    let em = B.Emergency.create ~now:mono ~arena:mem.B.arena () in
+    let hog_after, hog_warning = B.Hog.of_arg (test_mem_hog ()) in
+    Option.iter (fun w -> Log.warn (fun m -> m "%s" w)) hog_warning;
+    let hog = B.Hog.create hog_after in
+    if hog_after > 0 then Log.warn (fun m -> m "TEST OPTION ON: --test-mem-hog=%d" hog_after);
+    Lwt.async_exception_hook := (fun e -> B.saw_exn e; Log.err (fun m -> m "uncaught exception in a background thread: %s" (Printexc.to_string e)));
+    ignore (Gc.create_alarm (fun () -> B.alarm mem));
+    B.oom_hook := (fun () -> mem.B.oom_seen <- true; ignore (B.check mem));
+    Tor.Client.refuse_new := (fun () -> if B.Emergency.degraded em then Some "degraded mode after a repeated emergency reinit" else None);
     let full_queued = B.queued_budget mem.B.arena in
     Tor.Circuit.max_queued := full_queued;
     Tor.Client.memory_short := (fun () -> mem.B.level <> B.Normal);
@@ -107,7 +131,28 @@ module Main (S : Tcpip.Stack.V4V6) = struct
         match lvl, !client_ref with
         | (B.High | B.Critical), Some c -> ignore (Tor.Client.shed_idle c)
         | _ -> ());
-    Lwt.async (fun () -> let rec go () = let* () = Mirage_sleep.ns (Duration.of_sec 1) in ignore (B.check mem); go () in go ());
+    let client_ref' = client_ref in
+    let reinit =
+      Reinit.create ~mem ~em ~hog ~tor:(fun () -> !client_ref')
+        ~clients:(fun () ->
+          let n = Hashtbl.length flows in
+          let all = Hashtbl.fold (fun _ f acc -> f :: acc) flows [] in
+          Hashtbl.reset flows;
+          List.iter (fun f -> Lwt.async (fun () -> T.close f)) all;
+          Printf.sprintf "%d SOCKS connections closed" n)
+        ~busy:(fun () -> match !client_ref' with Some c -> Tor.Client.n_streams c | None -> 0)
+        ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)) ~mono
+    in
+    mem.B.on_emergency <- Reinit.trigger reinit;
+    Lwt.async (fun () -> Reinit.loop reinit);
+    Lwt.async (fun () ->
+        let rec go () =
+          let* () = Mirage_sleep.ns (Duration.of_sec 1) in
+          ignore (B.check mem);
+          B.Emergency.tick em ~level:mem.B.level ~fraction:(B.fraction mem);
+          go ()
+        in
+        go ());
     Log.info (fun m -> m "memory: arena %d KB, GC space_overhead %d" (mem.B.arena / 1024) mem.B.base);
     let tcp = S.tcp stack in
     let net =
@@ -119,6 +164,7 @@ module Main (S : Tcpip.Stack.V4V6) = struct
     let* client = Tor.Client.create net in
     client_ref := Some client;
     mem_line "bootstrapped";
+    Lwt.async (fun () -> B.Hog.run hog ~mem ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)));
     (* test hook: force a consensus refresh 25 s in, to measure its peak *)
     Lwt.async (fun () ->
         let* () = Mirage_sleep.ns (Duration.of_sec 25) in
@@ -127,14 +173,28 @@ module Main (S : Tcpip.Stack.V4V6) = struct
         mem_line "refreshed";
         Lwt.return_unit);
     Lwt.async (fun () ->
-        let rec tick () = let* () = Mirage_sleep.ns (Duration.of_sec 15) in mem_line "tick"; Log.info (fun m -> m "%s" (B.line mem)); tick () in tick ());
+        let rec tick () =
+          let* () = Mirage_sleep.ns (Duration.of_sec 15) in
+          mem_line "tick";
+          Log.info (fun m ->
+              m "%s %s circuits=%d streams=%d tor=%s" (B.line mem) (B.Emergency.line em) (Tor.Client.n_circuits client)
+                (Tor.Client.n_streams client) (match Tor.Client.ready client with Ok () -> "ready" | Error e -> e));
+          tick ()
+        in
+        tick ());
     T.listen tcp ~port:Socks.port (fun flow ->
+        let fid = !next_flow in
+        incr next_flow;
+        Hashtbl.replace flows fid flow;
+        Lwt.finalize (fun () ->
         let read () = let* r = T.read flow in match r with Ok (`Data b) -> Lwt.return_some b | _ -> Lwt.return_none in
         let write s = let* _ = T.write flow (Cstruct.of_string s) in Lwt.return_unit in
         Lwt.catch
           (fun () ->
             (* new connections refused while memory is critical, as Term.admit_syn does *)
-            let* () = if B.check mem = B.Critical then Lwt.fail_with "memory is short" else Lwt.return_unit in
+            let* () =
+              if B.check mem = B.Critical || B.Emergency.degraded em then Lwt.fail_with "memory is short" else Lwt.return_unit
+            in
             let* auth, host, port, leftover = Socks.handshake ~read ~write in
             let* s = Tor.Client.connect client ~isolation:auth ~host ~port () in
             let* () = write Socks.reply_ok in
@@ -142,9 +202,10 @@ module Main (S : Tcpip.Stack.V4V6) = struct
             let* () = splice mem flow s in
             mem_line "stream-done"; Lwt.return_unit)
           (fun e ->
+            B.saw_exn e;
             Log.warn (fun m -> m "socks: %s" (Printexc.to_string e));
             let* () = write Socks.reply_fail in
-            T.close flow));
+            T.close flow)) (fun () -> Hashtbl.remove flows fid; Lwt.return_unit));
     Log.info (fun m -> m "SOCKS5 listening on :%d" Socks.port);
     fst (Lwt.wait ())
 end

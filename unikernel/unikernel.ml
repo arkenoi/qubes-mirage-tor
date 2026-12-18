@@ -35,11 +35,26 @@ let pow_min_effort =
   in
   Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
 
+(* Testing only: N seconds after Tor is ready, take memory until the
+   emergency reinit fires (Tor.Membudget.Hog), once. Taken as a string and
+   parsed in start, as --pow-min-effort: a value that is not a number of
+   seconds is ignored with a warning, never an error at boot. *)
+let test_mem_hog =
+  let doc =
+    Arg.info ~docv:"N"
+      ~doc:
+        "Testing only: N seconds after Tor is ready, take memory (OCaml heap and malloc) until the emergency reinit \
+         fires, which drops it; once. Set via qvm-prefs kernelopts; clear it after the test."
+      [ "test-mem-hog" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
+
 (* A failing detached thread is logged; only a burst of them (a loop that
    keeps failing) stops the VM, which fails closed. *)
 let async_failures = ref []
 
 let on_async_exception e =
+  Tor.Membudget.saw_exn e;
   let now = Ptime.to_float_s (Mirage_ptime.now ()) in
   (* bound: the failures of the last 60 s; past 100 the VM stops (below) *)
   async_failures := now :: List.filter (fun t -> now -. t < 60.) !async_failures;
@@ -144,6 +159,9 @@ module B = Tor.Membudget
 let kb n = n / 1024
 
 (* One line a minute on the console: what holds memory. *)
+(* the emergency reinit's bookkeeping (Tor.Membudget.Emergency), set in start *)
+let emergency = ref (B.Emergency.create ~parachute:false ~now:(fun () -> 0.) ~arena:0 ())
+
 let mem_line mem holder clients tor =
   let g = Uplink.gate in
   let cheld, cdropped = Clients.inflight clients in
@@ -179,6 +197,7 @@ let mem_line mem holder clients tor =
     cdropped (Netif.rx_starved ()) (kb (Netif.backlogged ())) (Uplink.n_flows holder) (Clients.n_flows clients) (Clients.control_sessions clients) tor_part
     (kb !Tor.Circuit.queued_total) (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) lnum (kb lheld) sshed !Tor.Channel.sends_pending timers cancelled
     (Xen_os.Xen.Export.num_free_grants ()) (kb (Netif.held_after_disconnect ()))
+  ^ " " ^ B.Emergency.line !emergency
 
 (* Under this many free grant references, the memory line is a warning:
    the uplink (386 when it is rebuilt), a client vif or a qrexec call may
@@ -188,13 +207,18 @@ let grants_alarm = 512
 (* For liteqube.TorStatus, after everything else on the line *)
 let mem_status mem clients =
   let _, cdropped = Clients.inflight clients in
-  Printf.sprintf "%s frames-dropped=%d" (B.status mem) (Uplink.gate.dropped + cdropped)
+  let e = !emergency in
+  Printf.sprintf "%s frames-dropped=%d emergency-reinits=%d%s" (B.status mem) (Uplink.gate.dropped + cdropped) e.B.Emergency.reinits
+    (if B.Emergency.degraded e then Printf.sprintf " degraded=%.0fs" (B.Emergency.degraded_left e) else "")
 
 let start () =
   Lwt.async_exception_hook := on_async_exception;
   (* first, before anything allocates much: the budget, the GC's pacing and
      the bounds that follow from the arena *)
   let mem = Memory_pressure.init () in
+  (* the emergency reinit's parachute, taken now (Reinit) *)
+  let em = B.Emergency.create ~now:mono ~arena:mem.arena () in
+  emergency := em;
   let full_queued = B.queued_budget mem.arena and full_gate = B.inflight_budget mem.arena in
   Tor.Circuit.max_queued := full_queued;
   Tor.Client.dir_budget := B.dir_budget mem.arena;
@@ -202,6 +226,16 @@ let start () =
   Uplink.gate.limit <- full_gate;
   Uplink.on_bytes := B.tick mem;
   Tor.Client.memory_short := (fun () -> mem.level <> B.Normal);
+  (* the degraded mode after a repeated emergency reinit: no new client
+     streams (Tor.Client), no new client connections (Memory_pressure.status) *)
+  let degraded () = if B.Emergency.degraded em then Some "degraded mode after a repeated emergency reinit" else None in
+  Tor.Client.refuse_new := degraded;
+  Memory_pressure.refuse_new := (fun () -> degraded () <> None);
+  (* the end of each major GC cycle: counted, and noted past the emergency
+     mark (Membudget.alarm; acted on by the next look) *)
+  ignore (Gc.create_alarm (fun () -> B.alarm mem));
+  (* an Out_of_memory caught: a look at once *)
+  B.oom_hook := (fun () -> mem.oom_seen <- true; ignore (B.check mem));
   (* the console is read in dom0 and a console write blocks the VM: every
      source is rate limited, and the libraries' per-packet chatter is off
      (dns warns once per truncated query, tcpip notes every timed-out
@@ -215,6 +249,13 @@ let start () =
   Logs.set_reporter (Term_.rate_limited ~now:mono (Logs.reporter ()));
   let pow_min_effort, pow_warning = Tor.Client.pow_min_effort_of_arg (pow_min_effort ()) in
   Option.iter (fun w -> Log.warn (fun f -> f "%s" w)) pow_warning;
+  let hog_after, hog_warning = B.Hog.of_arg (test_mem_hog ()) in
+  Option.iter (fun w -> Log.warn (fun f -> f "%s" w)) hog_warning;
+  let hog = B.Hog.create hog_after in
+  if hog_after > 0 then
+    Log.warn (fun f ->
+        f "TEST OPTION ON: --test-mem-hog=%d: %d s after Tor is ready, memory is taken until the emergency reinit fires (once); clear kernelopts after the test"
+          hog_after hog_after);
   let* qrexec = RExec.connect ~domid:0 () in
   let agent_listener = RExec.listen qrexec ~handler:Command.handler () in
   let* qubesDB = DB.connect ~domid:0 () in
@@ -262,7 +303,10 @@ let start () =
                 (B.level_name lvl) n (kb q) (kb st))
       | _ -> ());
   let uplink_listener = Uplink.serve holder qubesDB ~on_change:on_uplink_change (config, uplink) in
+  let reinit_ref = ref None in
   let current_tor () =
+    if (match !reinit_ref with Some r -> Reinit.restarting r | None -> false) then Torsignal.Disconnected
+    else
     match Lwt.state tor with
     | Lwt.Return client -> ( match Tor.Client.ready client with Ok () -> Torsignal.Connected | Error _ -> Torsignal.Disconnected)
     | Lwt.Sleep | Lwt.Fail _ -> Torsignal.Bootstrapping 0
@@ -276,6 +320,18 @@ let start () =
     (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Torsignal.send signals n | None -> ());
   let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~tor in
   clients_ref := Some clients;
+  let tor_now () = match Lwt.state tor with Lwt.Return c -> Some c | _ -> None in
+  let reinit =
+    Reinit.create ~mem ~em ~hog ~tor:tor_now
+      ~clients:(fun () -> Term_.reset_all clients.ctx)
+      ~busy:(fun () -> Clients.n_flows clients + match tor_now () with Some c -> Tor.Client.n_streams c | None -> 0)
+      (* bound: the sleep given to the reinit, one at a time (Reinit's unwind) *)
+      ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)) ~mono
+  in
+  reinit_ref := Some reinit;
+  mem.on_emergency <- Reinit.trigger reinit;
+  (* bound: one loop for the VM's life, one reinit at a time *)
+  Lwt.async (fun () -> Reinit.loop reinit);
   let* () = Dao.set_iptables_error qubesDB "" in
   (* bound: one closure, replaced (never appended) *)
   Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients ^ " " ^ mem_status mem clients);
@@ -284,7 +340,11 @@ let start () =
   (* bound: one timer per loop at a time, re-armed after it fires; two loops for the VM's life *)
   let rec every n k f = let* () = Mirage_sleep.ns (Duration.of_sec n) in f k; every n (k + 1) f in
   (* bound: one loop for the VM's life *)
-  Lwt.async (fun () -> every 1 0 (fun _ -> ignore (B.check mem); Term_.shed_stack clients.ctx));
+  Lwt.async (fun () ->
+      every 1 0 (fun _ ->
+          ignore (B.check mem);
+          B.Emergency.tick em ~level:mem.level ~fraction:(B.fraction mem);
+          Term_.shed_stack clients.ctx));
   Log.info (fun f -> f "%s" (mem_line mem holder clients tor));
   (* bound: one loop for the VM's life *)
   Lwt.async (fun () ->
@@ -316,6 +376,9 @@ let start () =
       (* bound: one closure, replaced (never appended) *)
       Command.status := (fun () -> Tor.Client.status client ^ " " ^ Clients.status clients ^ " " ^ mem_status mem clients);
       Lwt.wakeup tor_ready client;
+      (* testing only (--test-mem-hog): once, N seconds from now *)
+      (* bound: one hog for the VM's life, which stops at the reinit *)
+      Lwt.async (fun () -> B.Hog.run hog ~mem ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)));
       Lwt.async (fun () -> Tor.Client.janitor client);
       Tor.Client.refresher client);
   (* bound: once: the main thread's four listeners (this line and the next, the last second at shutdown) *)

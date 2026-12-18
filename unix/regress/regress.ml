@@ -5418,6 +5418,9 @@ let client_bounds () =
            (libregress/xen netback_backlog_bound) *)
         ("frames queued for client qubes", 256 lsl 10);
         ("uplink frames in flight", Memshim.inflight_budget arena);
+        (* the emergency reinit's parachute, held from boot (it came out of the
+           uplink frames' budget: arena / 16 before, arena / 20 now) *)
+        ("the emergency reinit's parachute", T.Membudget.Emergency.parachute_bytes arena);
         ("uplink out-of-order data", Memshim.uplink_window arena * 5 / 4);
         (* one TLS record a cell, so a segment of about 543 bytes each:
            its bookkeeping taken as the client side's (not measured here) *)
@@ -6679,6 +6682,499 @@ let refresh_peak () =
       (snd got) mb peak (peak /. mb) floor above
   end
 
+(* ---------- the emergency reinit (2026-12-18) ----------
+
+   The trigger, on readings the check sets (Membudget.check and alarm);
+   the reinit itself (unikernel/reinit.ml, linked here) on the terminating
+   stack and a Tor client on the mock network; loop protection and the
+   degraded mode, the parachute, the compaction's credit, the test hog. *)
+
+module B = T.Membudget
+module E = B.Emergency
+
+let em_arena = 88 lsl 20
+let at f = int_of_float (f *. float_of_int em_arena)
+let emergency_count lines = List.length (List.filter (fun s -> String.starts_with ~prefix:"EMERGENCY" s) lines)
+
+(* the lines the emergency and memory sources log, newest first *)
+let em_lines = ref []
+
+let capture_emergency () =
+  em_lines := [];
+  Logs.set_level (Some Logs.Info);
+  Logs.set_reporter
+    { Logs.report =
+        (fun src _ ~over k msgf ->
+          msgf (fun ?header:_ ?tags:_ fmt ->
+              Format.kasprintf
+                (fun m ->
+                  if Logs.Src.name src = "emergency" || Logs.Src.name src = "memory" then em_lines := m :: !em_lines;
+                  over ();
+                  k ())
+                fmt)) }
+
+(* Membudget's trigger alone: never below 92%; at 92% only after the
+   critical level's shedding has had its chance (3 s, or two major cycles
+   ended: the Gc alarm); at 96% at once, after that shedding; an
+   Out_of_memory caught only while critical; once, until memory has left
+   the critical level after the reinit *)
+let emergency_trigger () =
+  let used = ref (at 0.5) and now = ref 0. and fired = ref [] in
+  let mk () =
+    fired := [];
+    now := 0.;
+    used := at 0.5;
+    let b = B.create ~heap:(fun () -> (10 lsl 20, 10 lsl 20)) ~now:(fun () -> !now) ~arena:em_arena ~used:(fun () -> !used) () in
+    b.on_level <- (fun l -> fired := ("shed " ^ B.level_name l) :: !fired);
+    b.on_emergency <- (fun why -> fired := ("EMERGENCY " ^ why) :: !fired);
+    ignore (B.check b);
+    b
+  in
+  let look b = ignore (B.check b) in
+  let step b secs = now := !now +. secs; look b in
+  let n () = emergency_count !fired in
+  (* up to 91%: never, however long, alarms or not *)
+  let b = mk () in
+  used := at 0.89;
+  for _ = 1 to 120 do step b 1. done;
+  used := at 0.91;
+  for _ = 1 to 600 do step b 1. done;
+  B.alarm b; B.alarm b; B.alarm b; look b;
+  let below = n () in
+  (* 93%: not at the look that enters critical (its shedding runs there),
+     not 2 s later; 3 s later; then never again while it stays there *)
+  let b = mk () in
+  used := at 0.93;
+  look b;
+  let entry = n () in
+  step b 2.;
+  let s2 = n () in
+  step b 1.;
+  let s3 = n () in
+  let order = List.rev_map (fun s -> String.sub s 0 (min 15 (String.length s))) !fired in
+  for _ = 1 to 120 do step b 1. done;
+  let once = n () in
+  (* two major cycles after the shedding (the Gc alarm notes it; the next look acts) *)
+  let b = mk () in
+  used := at 0.93;
+  look b;
+  B.alarm b; look b;
+  let c1 = n () in
+  B.alarm b;
+  let alarm_alone = n () in
+  look b;
+  let c2 = n () in
+  (* 97% at once: at the look that enters critical, after its shedding *)
+  let b = mk () in
+  used := at 0.97;
+  look b;
+  let hard = n () and hard_order = List.rev_map (fun s -> String.sub s 0 (min 15 (String.length s))) !fired in
+  (* an Out_of_memory caught: at 80% none (a request too large: logged), at 90.5% (critical) at once *)
+  let b = mk () in
+  used := at 0.80; look b;
+  b.oom_seen <- true; look b;
+  let oom80 = n () in
+  used := at 0.905; look b;
+  b.oom_seen <- true; look b;
+  let oom90 = n () in
+  (* held while the reinit runs, and after it while still critical; again once below critical *)
+  let b = mk () in
+  used := at 0.97; look b;
+  b.emergency_running <- true;
+  used := at 0.5; look b;
+  used := at 0.97; look b;
+  let running = n () in
+  b.emergency_running <- false;
+  for _ = 1 to 30 do step b 1. done;
+  let still = n () in
+  used := at 0.80; look b;
+  used := at 0.97; look b;
+  let again = n () in
+  let ok =
+    below = 0 && entry = 0 && s2 = 0 && s3 = 1 && order = [ "shed critical"; "EMERGENCY 93.0%" ] && once = 1 && c1 = 0 && alarm_alone = 0
+    && c2 = 1 && hard = 1 && hard_order = [ "shed critical"; "EMERGENCY 97.0%" ] && oom80 = 0 && oom90 = 1 && running = 1 && still = 1
+    && again = 2
+  in
+  check "emergency_trigger" ok
+    "89%% then 91%% for 12 minutes: %d; 93%%: at the critical look %d, 2 s later %d, 3 s later %d (%s), 2 minutes more %d; 93%% and one major cycle %d, two (alarm alone %d, next look %d); 97%%: %d (%s); Out_of_memory caught at 80%% %d, at 90.5%% %d; held while running %d, while still critical after %d, below critical then 97%% %d"
+    below entry s2 s3 (String.concat ", " order) once c1 alarm_alone c2 hard (String.concat ", " hard_order) oom80 oom90 running still again
+
+(* a Tor client on the mock network whose guard can be dialled again:
+   each dial is a new link (its relay in [links], newest first) *)
+let em_mock () =
+  let relays = Mock.relays () in
+  let g = relays.(0) in
+  let ed = (Mock.md_of_relay g).ed_id in
+  let links = ref [] in
+  let link () =
+    let flow, r = Mock.mk_link () in
+    r.fill <- 500;
+    links := r :: !links;
+    Compat.mk_chan ~rsa_id:g.rsa_id ?ed_id:ed flow
+  in
+  let connect ~addr:_ ~port:_ ~rsa_id:_ ~ed_id:_ = Lwt.return (Ok (link ())) in
+  let chan0 = link () in
+  let tor = Compat.mk_client ~relays ~chan:chan0 ~connect () in
+  (tor, links, chan0)
+
+type em_rig = {
+  used : int ref;
+  clock : float ref; (* the budget's and the bookkeeping's clock *)
+  mem : B.t;
+  em : E.t;
+  tor : T.Client.t;
+  links : Mock.relay list ref;
+  chan0 : T.Channel.t;
+  rt : Raw.t;
+  hog : B.Hog.t;
+  reinit : Reinit.t;
+}
+
+let em_rig () =
+  let used = ref (at 0.4) and clock = ref 0. in
+  let mem = B.create ~heap:(fun () -> (10 lsl 20, 10 lsl 20)) ~now:(fun () -> !clock) ~arena:em_arena ~used:(fun () -> !used) () in
+  let em = E.create ~now:(fun () -> !clock) ~arena:em_arena () in
+  let tor, links, chan0 = em_mock () in
+  (* as Memory_pressure.status: refused while critical, and degraded *)
+  let memory () = if mem.level = B.Critical || E.degraded em then `Critical else `Ok in
+  let rt = Raw.create ~tor:(Lwt.return tor) ~memory ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  Term.new_client rt.ctx Raw.cli_ip;
+  T.Client.refuse_new := (fun () -> if E.degraded em then Some "degraded mode after a repeated emergency reinit" else None);
+  let hog = B.Hog.create 1 in
+  let reinit =
+    Reinit.create ~mem ~em ~hog ~tor:(fun () -> Some tor)
+      (* what was dropped is memory back: the reading falls to 40% *)
+      ~clients:(fun () -> let s = Term.reset_all rt.ctx in used := at 0.4; s)
+      ~busy:(fun () -> rt.ctx.n_flows + T.Client.n_streams tor)
+      ~sleep:Mock.sleep ~mono:Mock.now
+  in
+  mem.on_emergency <- Reinit.trigger reinit;
+  Lwt.async (fun () -> Reinit.loop reinit);
+  ignore (B.check mem);
+  { used; clock; mem; em; tor; links; chan0; rt; hog; reinit }
+
+(* memory past the hard mark: the reinit; then (real time, 10 s at most)
+   until it has ended; then memory back at 40% and a look *)
+let em_fire r =
+  let n = r.em.E.reinits in
+  r.used := at 0.97;
+  ignore (B.check r.mem);
+  let until = Unix.gettimeofday () +. 10. in
+  let rec wait () = if (r.em.E.reinits = n || r.em.E.running) && Unix.gettimeofday () < until then (Raw.settle 0.05; wait ()) in
+  wait ();
+  r.used := at 0.4;
+  ignore (B.check r.mem);
+  r.em.E.reinits > n && not r.em.E.running
+
+(* a transparent connection to the mock exit: SYN, the request, and
+   [win] (0: then the client stops reading, and the exit's 500 cells
+   wait in the Tor stream); true if the handshake completed *)
+let em_get ?(win = 65535) (rt : Raw.t) ~sport =
+  Raw.seg rt ~sport ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~win:(if win = 0 then 1000 else win) ~opts:"\002\004\005\180" "";
+  Raw.settle 0.05;
+  match List.find_opt (fun (o : Raw.out) -> o.flags land Raw.syn <> 0) (Raw.outs rt sport) with
+  | None -> false
+  | Some o ->
+      let req = "GET / HTTP/1.0\r\n\r\n" in
+      Raw.seg rt ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ o.seq) ~flags:(Raw.ack lor Raw.psh) ~win:(if win = 0 then 1000 else win) req;
+      Raw.settle 0.5;
+      if win = 0 then begin
+        let top =
+          List.fold_left
+            (fun a (x : Raw.out) -> let e = Int32.add x.seq (Int32.of_int (String.length x.data)) in if Int32.compare e a > 0 then e else a)
+            (Int32.succ o.seq) (Raw.outs rt sport)
+        in
+        Raw.seg rt ~sport ~seq:(Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length req))) ~ack:top ~flags:Raw.ack ~win:0 "";
+        Raw.settle 0.3
+      end;
+      true
+
+let em_data (rt : Raw.t) sport = List.fold_left (fun a (o : Raw.out) -> a + String.length o.data) 0 (Raw.outs rt sport)
+let em_reset (rt : Raw.t) sport = Raw.any rt sport (fun o -> o.flags land Raw.rst <> 0)
+
+(* The reinit on everything a client and Tor hold: what it drops, what
+   it keeps, the line it logs, and the service after it. *)
+let emergency_reinit () =
+  capture_emergency ();
+  let asyncs = ref 0 in
+  Lwt.async_exception_hook := (fun _ -> incr asyncs);
+  let r = em_rig () in
+  let rt = r.rt in
+  (* a download its client does not read (data queued in its Tor stream),
+     a control session with a NEWNYM epoch, a mapped name, the solver's
+     context, an introduction failure noted, the hog's memory *)
+  let dl = em_get ~win:0 rt ~sport:41001 in
+  let dl2 = em_get rt ~sport:41002 in
+  rt.dst <- Raw.gw;
+  let nym = newnym_via rt ~sport:41003 in
+  rt.dport <- Control.port;
+  let c = conn rt ~sport:41004 in
+  send rt c "AUTHENTICATE\r\n";
+  ignore (wait_for rt c 8);
+  rt.dport <- 80;
+  rt.dst <- Ipaddr.V4.of_string_exn "93.184.216.34";
+  let vip = Option.get (Term.Automap.map rt.ctx.automap ~client:Raw.cli_ip "m.example") in
+  r.tor.pow_ctx <- Some (T.Equix.create ());
+  T.Hs_pow.Intro_state.note r.tor.hs_intro ~now:(Mock.now ()) "a key" T.Hs_pow.Intro_state.Generic;
+  B.Hog.step r.hog; B.Hog.step r.hog;
+  let before =
+    Printf.sprintf "flows %d, streams %d, queued %d KB, control sessions %d, epochs %d, names %d, pooled circuits %d, solver %b, intro failures %d, hog %d KB, parachute %b"
+      rt.ctx.n_flows (T.Client.n_streams r.tor) (!T.Circuit.queued_total / 1024) (Hashtbl.length rt.ctx.control.sessions)
+      (Hashtbl.length rt.ctx.control.epochs) (Term.Automap.length rt.ctx.automap) (T.Client.n_circuits r.tor) (r.tor.pow_ctx <> None)
+      (Hashtbl.length r.tor.hs_intro) (r.hog.B.Hog.bytes / 1024) (E.armed r.em)
+  in
+  let held_before =
+    rt.ctx.n_flows >= 3 && !T.Circuit.queued_total > 0 && Hashtbl.length rt.ctx.control.sessions = 1
+    && Hashtbl.length rt.ctx.control.epochs = 1 && Term.Automap.length rt.ctx.automap = 1 && T.Client.n_circuits r.tor > 0
+  in
+  let asyncs0 = !asyncs in
+  let ran = em_fire r in
+  Raw.settle 0.5;
+  let after =
+    Printf.sprintf "flows %d, streams %d, queued %d KB, control sessions %d, epochs %d, names %d (address quarantined %b), pooled circuits %d, solver %b, intro failures %d, hog %d KB (%s), parachute %b, first channel alive %b, attachment kept %b"
+      rt.ctx.n_flows (T.Client.n_streams r.tor) (!T.Circuit.queued_total / 1024) (Hashtbl.length rt.ctx.control.sessions)
+      (Hashtbl.length rt.ctx.control.epochs) (Term.Automap.length rt.ctx.automap) (Term.Automap.quarantined rt.ctx.automap vip)
+      (T.Client.n_circuits r.tor) (r.tor.pow_ctx <> None) (Hashtbl.length r.tor.hs_intro) (r.hog.B.Hog.bytes / 1024)
+      (match r.hog.B.Hog.state with `Released -> "released" | _ -> "NOT released") (E.armed r.em) (T.Channel.alive r.chan0)
+      (Hashtbl.mem rt.ctx.client_gen Raw.cli_ip)
+  in
+  let dropped =
+    ran && rt.ctx.n_flows = 0 && T.Client.n_streams r.tor = 0 && !T.Circuit.queued_total = 0 && Hashtbl.length rt.ctx.control.sessions = 0
+    && Hashtbl.length rt.ctx.control.epochs = 0 && Term.Automap.length rt.ctx.automap = 0 && Term.Automap.quarantined rt.ctx.automap vip
+    && T.Client.n_circuits r.tor = 0 && r.tor.pow_ctx = None && Hashtbl.length r.tor.hs_intro = 0 && r.hog.B.Hog.bytes = 0
+    && r.hog.B.Hog.state = `Released && (not (E.armed r.em)) && (not (T.Channel.alive r.chan0))
+    && Hashtbl.mem rt.ctx.client_gen Raw.cli_ip
+  in
+  let resets = List.for_all (em_reset rt) [ 41001; 41002; 41004 ] in
+  let lines = List.rev !em_lines in
+  let done_line = List.find_opt (fun l -> contains l "EMERGENCY REINIT 1 done") lines in
+  let line_ok =
+    match done_line with
+    | Some l -> List.for_all (contains l) [ "arena in use"; "OCaml heap"; "level critical, now normal"; "client connections reset"; "channels and their circuits closed"; "the directory"; "test hog's 1024 KB"; "credit paid back" ]
+    | None -> false
+  in
+  (* the service after it: the same client connects again, through a new
+     channel to the same guard, and data flows; the counter and the
+     status's figures *)
+  let links0 = List.length !(r.links) in
+  let again = em_get rt ~sport:41010 in
+  Raw.settle 1.;
+  let data = em_data rt 41010 in
+  let new_link = List.length !(r.links) > links0 in
+  let resumed = again && data > 0 && new_link && T.Crypto.ct_equal r.tor.guard.rsa_id (Mock.relays ()).(0).rsa_id in
+  let counted = r.em.E.reinits = 1 && contains (E.line r.em) "emergency-reinits=1" in
+  check "emergency_reinit"
+    (dl && dl2 && nym && held_before && dropped && resets && line_ok && resumed && counted && !asyncs - asyncs0 = 0)
+    "before: %s; the reinit ran %b; after: %s; resets seen by the client %b; async exceptions %d; the line: %s; afterwards a new connection: %b, %d bytes, through a new link %b to the same guard; %s"
+    before ran after resets (!asyncs - asyncs0)
+    (match done_line with Some l -> String.sub l 0 (min 900 (String.length l)) | None -> "MISSING")
+    again data new_link (E.line r.em)
+
+(* A full flow table (as many connections as the client's share admits,
+   every one a stream on the mock exit) reset at once: no async exception
+   (the unikernel stops past 100 a minute), every slot and counter back *)
+let emergency_full () =
+  let asyncs = ref 0 in
+  Lwt.async_exception_hook := (fun _ -> incr asyncs);
+  let r = em_rig () in
+  let rt = r.rt in
+  let want = min (Term.max_flows_per_client rt.ctx) (T.Client.max_streams_per_client) in
+  let opened = ref 0 in
+  for i = 0 to want - 1 do
+    if em_get ~win:0 rt ~sport:(42000 + i) then incr opened;
+    (* the client's share of the SYN rate *)
+    if i mod 20 = 19 then run_wait 1.5
+  done;
+  Raw.settle 1.;
+  let flows = rt.ctx.n_flows and streams = T.Client.n_streams r.tor in
+  let a0 = !asyncs in
+  (* what the reinit allocates on the OCaml heap (the resets, the closes,
+     its lines; the mock network's work too): the room it needs *)
+  let w0 = (Gc.quick_stat ()).Gc.minor_words in
+  let ran = em_fire r in
+  let alloc_kb = int_of_float (((Gc.quick_stat ()).Gc.minor_words -. w0) *. 8. /. 1024.) in
+  Raw.settle 1.;
+  let after =
+    (rt.ctx.n_flows, T.Client.n_streams r.tor, r.tor.waiting, r.tor.building, Hashtbl.length r.tor.client_streams, !T.Circuit.queued_total)
+  in
+  let back = after = (0, 0, 0, 0, 0, 0) in
+  let af, ast, aw, ab, acs, aq = after in
+  (* the whole share is usable again *)
+  run_wait 6.;
+  let reopened = ref 0 in
+  for i = 0 to 19 do if em_get rt ~sport:(43000 + i) then incr reopened done;
+  Raw.settle 1.;
+  check "emergency_full" (ran && flows >= 40 && back && !asyncs - a0 = 0 && !reopened = 20 && T.Client.n_streams r.tor >= 15)
+    "%d connections opened (%d flows, %d Tor streams) of the client's share %d; the reinit ran %b, allocating %d KB on the OCaml heap; after: flows %d, streams %d, circuits waiting %d, building %d, per-client stream counts %d, queued %d B; async exceptions %d; 20 new connections: %d admitted, %d streams"
+    !opened flows streams want ran alloc_kb af ast aw ab acs aq (!asyncs - a0) !reopened (T.Client.n_streams r.tor)
+
+(* Loop protection: a reinit within 10 minutes of the one before drops
+   the directory too and starts a degraded spell (new connections and new
+   streams refused) of 1 minute, doubled at each repeat up to 15; after an
+   hour without one, a first again. *)
+let emergency_loop () =
+  capture_emergency ();
+  let r = em_rig () in
+  let rt = r.rt in
+  let sp = ref 44000 in
+  let syn_ok () = incr sp; let ok = em_get rt ~sport:!sp in Raw.settle 0.2; ok in
+  let stream_refused () =
+    match Lwt_main.run (outcome (T.Client.connect r.tor ~host:"example.com" ~port:443 ())) with
+    | "ok" -> "ok"
+    | e -> e
+  in
+  let fire_at t =
+    r.clock := t;
+    ignore (em_fire r);
+    (r.em.E.reinits, E.degraded_left r.em, match r.reinit.Reinit.plan with Some p -> p.E.drop_dir | None -> false)
+  in
+  let first = fire_at 0. in
+  let after_first = syn_ok () in
+  let second = fire_at 120. in
+  let refused_syn = not (syn_ok ()) in
+  let refused_stream = stream_refused () in
+  r.clock := 120. +. 61.;
+  E.tick r.em ~level:B.Normal ~fraction:0.4;
+  run_wait 6.;
+  let admitted_again = syn_ok () in
+  let spells = List.map (fun t -> let _, d, _ = fire_at t in d) [ 300.; 500.; 700.; 900.; 1100.; 1300. ] in
+  (* an hour later: a first reinit again, no degraded spell; then the next repeat 1 minute again *)
+  let calm = fire_at (1300. +. 3600.) in
+  let after_calm = fire_at (1300. +. 3600. +. 100.) in
+  let lines = List.rev !em_lines in
+  let degraded_lines = List.length (List.filter (fun l -> contains l "degraded mode for") lines) in
+  let over_lines = List.length (List.filter (fun l -> contains l "degraded mode over") lines) in
+  let show (n, d, dir) = Printf.sprintf "#%d degraded %.0f s, directory dropped %b" n d dir in
+  check "emergency_loop"
+    ((let n, d, dir = first in n = 1 && d = 0. && not dir) && after_first
+     && (let n, d, dir = second in n = 2 && d = 60. && dir)
+     && refused_syn && contains refused_stream "degraded" && admitted_again
+     && spells = [ 120.; 240.; 480.; 900.; 900.; 900. ]
+     && (let _, d, dir = calm in d = 0. && not dir) && (let _, d, dir = after_calm in d = 60. && dir)
+     && degraded_lines = 8 && over_lines >= 1)
+    "%s, a new connection after it %b; 2 minutes later %s: a new connection refused %b, a new stream: %s; 61 s later admitted %b; the next six, 200 s apart: %s s; an hour later %s; 100 s after that %s; %d degraded lines, %d ended"
+    (show first) after_first (show second) refused_syn refused_stream admitted_again
+    (String.concat ", " (List.map (Printf.sprintf "%.0f") spells)) (show calm) (show after_calm) degraded_lines over_lines
+
+(* The parachute: taken at boot, dropped by a reinit, taken again only
+   after 10 minutes at the normal level and only while the arena with it
+   stays under 55%; the high level starts the 10 minutes again *)
+let emergency_parachute () =
+  let clock = ref 0. in
+  let e = E.create ~now:(fun () -> !clock) ~arena:em_arena () in
+  let boot = E.armed e in
+  let plan = E.begin_reinit e ~dir_over:false in
+  E.end_reinit e plan;
+  let dropped = not (E.armed e) in
+  let tick lvl f = E.tick e ~level:lvl ~fraction:f in
+  let run lvl f secs = for _ = 1 to secs do clock := !clock +. 1.; tick lvl f done in
+  run B.Normal 0.3 599;
+  let at_599 = E.armed e in
+  run B.High 0.7 1;
+  run B.Normal 0.3 599;
+  let after_high = E.armed e in
+  run B.Normal 0.3 2;
+  let at_600 = E.armed e in
+  let e2 = E.create ~now:(fun () -> !clock) ~arena:em_arena () in
+  E.end_reinit e2 (E.begin_reinit e2 ~dir_over:false);
+  for _ = 1 to 1200 do clock := !clock +. 1.; E.tick e2 ~level:B.Normal ~fraction:0.54 done;
+  let near = E.armed e2 in
+  check "emergency_parachute"
+    (boot && dropped && (not at_599) && (not after_high) && at_600 && (not near) && e.E.rearms = 1 && e.E.size = E.parachute_bytes em_arena)
+    "%d KB at boot %b; dropped by a reinit %b; normal for 599 s: taken %b; a second at high, then 599 s normal: %b; 601 s: %b; at 54%% of the arena for 20 minutes (55%% with it): %b"
+    (e.E.size / 1024) boot dropped at_599 after_high at_600 near
+
+(* The compaction's credit: Gc.compact counts its work as done ahead of
+   the allocation, and the heap then grows with no major slice; paid back
+   (Emergency.compact), the heap stays where a steady churn keeps it *)
+let emergency_compact () =
+  let keep = ref [||] in
+  let live = Array.make 10_000 "" in
+  let churn n =
+    let peak = ref 0 in
+    for k = 1 to n do
+      live.(k mod 10_000) <- String.make 1000 (Char.chr (k land 127));
+      ignore (Sys.opaque_identity (Bytes.create 200));
+      if k mod 5000 = 0 then peak := max !peak (Gc.quick_stat ()).Gc.heap_words
+    done;
+    float_of_int (!peak * 8) /. 1048576.
+  in
+  let g = Gc.get () in
+  Gc.set { g with Gc.space_overhead = 40 };
+  (* the steady churn's heap with its 10 MB live, before anything else *)
+  Array.iteri (fun i _ -> live.(i) <- String.make 1000 'x') live;
+  let base = churn 1_000_000 in
+  let round compact =
+    Array.iteri (fun i _ -> live.(i) <- String.make 1000 'x') live;
+    keep := Array.init 50_000 (fun _ -> String.make 1000 'y');
+    let steady = churn 200_000 in
+    keep := [||];
+    compact ();
+    let after = churn 1_000_000 in
+    (steady, after)
+  in
+  let s0, plain = round (fun () -> Gc.compact ()) in
+  let s1, paid = round (fun () -> ignore (E.compact ())) in
+  Gc.set g;
+  check "emergency_compact" (plain > base *. 1.6 && paid < base *. 1.3)
+    "60 MB live (heap %.1f MB), 50 MB of it dropped, then compacted, then a churn with 10 MB live (%.1f MB of heap at most otherwise): Gc.compact alone %.1f MB, with the credit paid back %.1f MB (heap before %.1f MB)"
+    s0 base plain paid s1
+
+(* --test-mem-hog: a number of seconds or off with one warning that does
+   not repeat the value; the hog takes memory in steps, stops when the
+   trigger fires, gives it all back to the reinit and never starts again *)
+let emergency_hog () =
+  let o = B.Hog.of_arg in
+  let good = [ (None, 0); (Some "0", 0); (Some "000", 0); (Some "60", 60); (Some "0060", 60); (Some "86400", 86400) ] in
+  let junk = [ ""; "-1"; "+5"; " 5"; "5 "; "0x10"; "1e3"; "86401"; "9999999"; "abc"; "60s"; "1\027[31mX" ] in
+  let good_bad = List.filter (fun (s, n) -> o s <> (n, None)) good in
+  let junk_bad = List.filter (fun s -> o (Some s) <> (0, Some B.Hog.ignoring)) junk in
+  let used = ref (at 0.4) and now = ref 0. in
+  let mem = B.create ~heap:(fun () -> (10 lsl 20, 10 lsl 20)) ~now:(fun () -> !now) ~arena:em_arena ~used:(fun () -> !used) () in
+  let fired = ref 0 in
+  mem.on_emergency <- (fun _ -> incr fired);
+  let h = B.Hog.create 1 in
+  (* each step takes 512 KB more of the arena *)
+  let base = !used in
+  let sleep s = let* () = Lwt_unix.sleep 0.001 in now := !now +. s; used := base + h.B.Hog.bytes; Lwt.return_unit in
+  Lwt_main.run (B.Hog.run h ~mem ~sleep);
+  let taken = h.B.Hog.bytes in
+  let stopped_at = float_of_int (base + taken) /. float_of_int em_arena in
+  let released = B.Hog.release h in
+  let again_before = h.B.Hog.bytes in
+  Lwt_main.run (B.Hog.run h ~mem ~sleep);
+  let never_again = h.B.Hog.bytes = again_before && h.B.Hog.state = `Released in
+  check "emergency_hog"
+    (good_bad = [] && junk_bad = [] && !fired = 1 && stopped_at > B.emergency_at && stopped_at < 0.98 && released = taken && never_again)
+    "values: %d right, wrong %s; junk: %d off with the warning, wrong %s; the hog took %d MB in steps from 40%%, the trigger fired %d times, it stopped at %.1f%% of the arena; released %d MB to the reinit; started again: took nothing %b"
+    (List.length good - List.length good_bad) (String.concat "," (List.map (fun (s, _) -> Option.value ~default:"unset" s) good_bad))
+    (List.length junk - List.length junk_bad) (String.concat "," (List.map String.escaped junk_bad))
+    (taken / 1048576) !fired (100. *. stopped_at) (released / 1048576) never_again
+
+(* For the heavy-load and hostile checks: a budget on this process's real
+   resident memory (VmRSS, OCaml's pools included, as the unikernel's
+   arena counts them), against the 96 MB VM's 88 MB arena, looked at every
+   0.1 s and at the end of each major cycle; the emergency reinit must
+   never be due. The harness itself (the mock network, the client qube's
+   stack, the bookkeeping) is in that reading too: it errs towards firing. *)
+let emergency_watched name f () =
+  let rss () = int_of_float (vm_status "VmRSS:" *. 1048576.) in
+  let mem = B.create ~heap:B.gc_heap ~now:Unix.gettimeofday ~arena:em_arena ~used:rss () in
+  let fired = ref [] in
+  mem.on_emergency <- (fun why -> fired := why :: !fired);
+  let alarm = Gc.create_alarm (fun () -> B.alarm mem) in
+  let stop = ref false in
+  let rec watch () = if !stop then Lwt.return_unit else (ignore (B.check mem); let* () = Lwt_unix.sleep 0.1 in watch ()) in
+  Lwt.async watch;
+  f ();
+  stop := true;
+  Gc.delete_alarm alarm;
+  ignore (B.check mem);
+  check (name ^ "_emergency") (!fired = [])
+    "the emergency reinit due %d times (%s); this process's resident memory at most %.1f MB, %.0f%% of a 96 MB VM's arena; highest level %s"
+    (List.length !fired) (String.concat "; " !fired) (vm_status "VmHWM:") (100. *. vm_status "VmHWM:" *. 1048576. /. float_of_int em_arena)
+    (if mem.sheds = 0 then "normal" else Printf.sprintf "above normal %d times" mem.sheds)
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -6688,7 +7184,7 @@ let tests =
     ("room_before_build", 1., room_before_build); ("cancelled_writer", 1., cancelled_writer); ("end_reasons", 1., end_reasons);
     ("dir_newlines", 1., dir_newlines); ("dir_md_newlines", 1., dir_md_newlines); ("dir_certs_time", 1., dir_certs_time);
     ("dir_error_text", 1., dir_error_text); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
-    ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., flow_table_full);
+    ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., emergency_watched "flow_table_full" flow_table_full);
     ("memory_policy", 1., memory_policy); ("client_share_flows", 1., client_share_flows); ("syn_share", 1., syn_share);
     ("stream_share", 1., stream_share); ("circuit_share", 1., circuit_share); ("build_share", 1., build_share);
     ("keepalive", 100., keepalive); ("begin_flags", 1., begin_flags); ("socks_ports", 1., socks_ports);
@@ -6701,31 +7197,31 @@ let tests =
     ("guard_replaced", 100., fun () -> guard_replaced ~pinned:false ());
     ("pinned_guard_kept", 100., fun () -> guard_replaced ~pinned:true ());
     ("network_down", 100., fun () -> guard_replaced ~network:false ~pinned:false ());
-    ("automap_flood", 1., automap_flood); ("log_flood", 1., log_flood); ("clock_step", 1., clock_step);
+    ("automap_flood", 1., emergency_watched "automap_flood" automap_flood); ("log_flood", 1., log_flood); ("clock_step", 1., clock_step);
     ("torsignal", 1., torsignal);
     ("signal_single_flight", 1., fun () -> let ok, m = Checks_a.signal_single_flight () in check "signal_single_flight" ok "%s" m); ("uplink_backoff", 1., fun () -> let ok, m = Checks_a.uplink_backoff () in check "uplink_backoff" ok "%s" m); ("uplink_flows_raise", 1., fun () -> let ok, m = Checks_a.uplink_flows_raise () in check "uplink_flows_raise" ok "%s" m);
     ("uplink_rebuild_deadline", 1., fun () -> let ok, m = Checks_a.uplink_rebuild_deadline () in check "uplink_rebuild_deadline" ok "%s" m);
     (* the independent review's demonstrations (2026-12-14) *)
     ("review_http_leak", 1., review_http_leak); ("review_padded", 1., review_padded);
-    ("review_automap_hog", 1., review_automap_hog); ("review_padded_ooo", 1., review_padded_ooo);
+    ("review_automap_hog", 1., emergency_watched "review_automap_hog" review_automap_hog); ("review_padded_ooo", 1., review_padded_ooo);
     ("review_primary_return", 100., review_primary_return); ("review_guard_budget", 100., review_guard_budget);
     ("stale_abort", 1., stale_abort); ("ooo_scaled", 1., ooo_scaled); ("socks_leftover", 20., socks_leftover);
     (* large segments, now that the uplink takes aggregated frames (2026-12-17) *)
     ("gso_gate", 1., gso_gate); ("gso_inorder", 1., gso_inorder); ("gso_ooo", 1., gso_ooo);
     ("gso_past_window", 1., gso_past_window); ("gso_overlap", 1., gso_overlap); ("gso_unread", 1., gso_unread); ("gso_ooo_total", 1., gso_ooo_total);
     ("gso_frames", 1., gso_frames);
-    ("certs_der", 1., fun () -> let ok, m = Checks_c.certs_der () in check "certs_der" ok "%s" m); ("synrcvd_rst", 50., fun () -> let ok, m = Checks_c.synrcvd_rst () in check "synrcvd_rst" ok "%s" m); ("closing_cap", 5., fun () -> let ok, m = Checks_c.closing_cap () in check "closing_cap" ok "%s" m); ("closing_bytes", 1., fun () -> let ok, m = Checks_c.closing_bytes () in check "closing_bytes" ok "%s" m); ("buckets_forget", 1., fun () -> let ok, m = Checks_c.buckets_forget () in check "buckets_forget" ok "%s" m);
+    ("certs_der", 1., fun () -> let ok, m = Checks_c.certs_der () in check "certs_der" ok "%s" m); ("synrcvd_rst", 50., fun () -> let ok, m = Checks_c.synrcvd_rst () in check "synrcvd_rst" ok "%s" m); ("closing_cap", 5., emergency_watched "closing_cap" (fun () -> let ok, m = Checks_c.closing_cap () in check "closing_cap" ok "%s" m)); ("closing_bytes", 1., fun () -> let ok, m = Checks_c.closing_bytes () in check "closing_bytes" ok "%s" m); ("buckets_forget", 1., fun () -> let ok, m = Checks_c.buckets_forget () in check "buckets_forget" ok "%s" m);
     (* sequence numbers across 2^31 and 2^32, and the second review's large-segment cases (2026-12-17) *)
     ("wrap_client", 1., wrap_client); ("wrap_uplink", 1., wrap_uplink); ("wrap_honest", 1., wrap_honest);
     ("gso_zero_window", 1., gso_zero_window); ("gso_vanish_ooo", 1., gso_vanish_ooo);
-    ("gso_many_unread", 1., gso_many_unread); ("gso_fin_overlap", 1., gso_fin_overlap);
+    ("gso_many_unread", 1., emergency_watched "gso_many_unread" gso_many_unread); ("gso_fin_overlap", 1., gso_fin_overlap);
     (* memory: what grew without a bound in bytes (2026-12-17) *)
-    ("mem_timers", 1., mem_timers); ("mem_gate_client", 1., mem_gate "mem_gate_client" ~client:true ~frames:20_000);
-    ("mem_gate_uplink", 1., mem_gate "mem_gate_uplink" ~client:false ~frames:1_000); ("mem_fragments", 1., mem_fragments);
-    ("mem_window", 1., mem_window); ("mem_ims", 1., mem_ims); ("mem_netdoc", 1., mem_netdoc); ("mem_queued", 1., mem_queued);
+    ("mem_timers", 1., mem_timers); ("mem_gate_client", 1., emergency_watched "mem_gate_client" (mem_gate "mem_gate_client" ~client:true ~frames:20_000));
+    ("mem_gate_uplink", 1., emergency_watched "mem_gate_uplink" (mem_gate "mem_gate_uplink" ~client:false ~frames:1_000)); ("mem_fragments", 1., mem_fragments);
+    ("mem_window", 1., mem_window); ("mem_ims", 1., mem_ims); ("mem_netdoc", 1., mem_netdoc); ("mem_queued", 1., emergency_watched "mem_queued" mem_queued);
     ("mem_gc", 1., mem_gc); ("mem_gc_peak", 1., mem_gc_peak);
     ("dir_sig_spaces", 1., dir_sig_spaces); ("dir_sig_longobj", 1., dir_sig_longobj); ("versions_big", 1., versions_big);
-    ("sendme_unknown_flood", 100., sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., drip_guard);
+    ("sendme_unknown_flood", 100., emergency_watched "sendme_unknown_flood" sendme_unknown_flood); ("sendme_honest", 1., sendme_honest); ("drip_guard", 100., emergency_watched "drip_guard" drip_guard);
     ("late_build", 100., late_build); ("late_onion", 100., late_onion); ("connect_deadline", 100., connect_deadline);
     ("queue_tiny_cells", 1., queue_tiny_cells); ("make_raises", 1., make_raises); ("refused_cap", 100., refused_cap);
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
@@ -6735,7 +7231,7 @@ let tests =
     ("md_families_table", 1., md_families_table);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
-    ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
+    ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., emergency_watched "client_bounds" client_bounds);
     (* proof of work for onion services (2026-12-17) *)
     ("pow_effort", 100., pow_effort); ("pow_budget", 1., pow_budget); ("pow_abandoned", 1., pow_abandoned);
     ("pow_turns", 1., pow_turns); ("pow_wait", 1., pow_wait); ("pow_off_slot", 100., pow_off_slot);
@@ -6748,28 +7244,32 @@ let tests =
     ("pow_parked_share", 100., pow_parked_share); ("rendezvous_retry", 1., rendezvous_retry);
     (* the control port for Whonix workstations (2026-12-17) *)
     ("control_listen", 1., control_listen); ("control_uplink", 1., control_uplink); ("control_caps", 1., control_caps);
-    ("control_drop", 1., control_drop); ("control_slowloris", 10., control_slowloris);
-    ("control_write_deadline", 10., control_write_deadline); ("control_reaper", 1., control_reaper); ("control_memory", 1., control_memory);
+    ("control_drop", 1., control_drop); ("control_slowloris", 10., emergency_watched "control_slowloris" control_slowloris);
+    ("control_write_deadline", 10., control_write_deadline); ("control_reaper", 1., control_reaper); ("control_memory", 1., emergency_watched "control_memory" control_memory);
     ("newnym_keys", 5., newnym_keys); ("newnym_rate", 5., newnym_rate); ("newnym_drop", 5., newnym_drop);
-    ("newnym_other", 1., newnym_other); ("newnym_spam", 20., newnym_spam);
+    ("newnym_other", 1., newnym_other); ("newnym_spam", 20., emergency_watched "newnym_spam" newnym_spam);
     (* the control port's review (2026-12-17) *)
     ("control_inflight", 5., control_inflight); ("control_shared", 1., control_shared); ("newnym_drop_race", 5., newnym_drop_race);
     (* the merged branches together (2026-12-17) *)
     ("watch_kept", 1., watch_kept); ("resolve_gone", 20., resolve_gone); ("pow_memory", 1., pow_memory);
     (* the open issues of the memory budget's review, on the merged branches (2026-12-17) *)
     ("gate_latch", 1., gate_latch); ("retire_inflight", 1., retire_inflight);
-    ("half_open_three", 1., half_open_three); ("ack_flood", 1., ack_flood); ("tcp_keepalive", 50., tcp_keepalive);
+    ("half_open_three", 1., emergency_watched "half_open_three" half_open_three); ("ack_flood", 1., emergency_watched "ack_flood" ack_flood); ("tcp_keepalive", 50., tcp_keepalive);
     ("cwnd_rule", 1., cwnd_rule); ("stall_note", 10., stall_note);
     (* the review of the open issues' fixes (2026-12-17) *)
-    ("small_mss", 1., small_mss); ("stream_reserve", 1., stream_reserve);
+    ("small_mss", 1., small_mss); ("stream_reserve", 1., emergency_watched "stream_reserve" stream_reserve);
     (* the guard's own microdescriptor at bootstrap (2026-12-17) *)
     ("guard_md_sources", 100., guard_md_sources); ("guard_dir_link", 1., guard_dir_link);
     (* the release candidate's review (2026-12-18) *)
-    ("hs_room", 100., hs_room); ("refuse_flood", 10., refuse_flood);
-    ("linger_end", 10., linger_end);
+    ("hs_room", 100., emergency_watched "hs_room" hs_room); ("refuse_flood", 10., emergency_watched "refuse_flood" refuse_flood);
+    ("linger_end", 10., emergency_watched "linger_end" linger_end);
     (* proof-of-work diagnostics and the test option pow-min-effort (2026-12-18) *)
     ("pow_min_effort", 1., pow_min_effort); ("pow_note_once", 1., pow_note_once); ("pow_min_effort_opt", 1., pow_min_effort_opt);
-    ("pow_min_effort_arg", 1., pow_min_effort_arg) ]
+    ("pow_min_effort_arg", 1., pow_min_effort_arg);
+    (* the emergency reinit (2026-12-18) *)
+    ("emergency_trigger", 1., emergency_trigger); ("emergency_reinit", 1., emergency_reinit); ("emergency_full", 1., emergency_full);
+    ("emergency_loop", 1., emergency_loop); ("emergency_parachute", 1., emergency_parachute); ("emergency_compact", 1., emergency_compact);
+    ("emergency_hog", 1., emergency_hog) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

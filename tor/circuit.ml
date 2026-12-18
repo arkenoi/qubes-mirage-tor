@@ -244,6 +244,18 @@ let shed_to target =
 
 let () = shed_hook := fun () -> shed_to (!max_queued * 9 / 10)
 
+(* The emergency reinit (Client.emergency_reset): every stream's queued
+   data goes at once, without a line per stream; their circuits are being
+   closed, which fails the streams. Returns the bytes dropped. *)
+let clear_queued () =
+  let n = !queued_total in
+  let all = Hashtbl.fold (fun _ s acc -> s :: acc) backlog [] in
+  List.iter queue_clear all;
+  Hashtbl.reset backlog;
+  Hashtbl.reset queued_by;
+  queued_total := 0;
+  n
+
 (* Incoming relay message for stream [s] *)
 let stream_msg t s (m : R.msg) =
   if m.rcmd = R.data && s.kind = `Resolve then

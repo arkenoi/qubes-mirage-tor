@@ -14,7 +14,9 @@
 
    Never call Gc.compact either: on OCaml 5.3/solo5 one call made the heap
    grow with every byte forwarded until the VM ran out of memory
-   (measured). *)
+   (measured). The one exception is the emergency reinit (reinit.ml),
+   which pays back the credit a compaction leaves (Membudget's
+   Emergency.compact). *)
 
 let src = Logs.Src.create "memory_pressure" ~doc:"Memory pressure monitor"
 
@@ -45,6 +47,14 @@ let init () =
         (B.max_flows b.arena) (B.max_half_open b.arena) (B.client_stack_budget b.arena / 1024) (B.automap_cap b.arena));
   b
 
+(* While true, new connections are refused too: the degraded mode after a
+   repeated emergency reinit (set by the unikernel) *)
+let refuse_new : (unit -> bool) ref = ref (fun () -> false)
+
 (* For Term.admit_syn: new connections are refused while memory is
-   critical; packets of existing connections always get through. *)
-let status () = match B.check (get ()) with B.Critical -> `Memory_critical | B.Normal | B.High -> `Ok
+   critical, and in the degraded mode; packets of existing connections
+   always get through. *)
+let status () =
+  match B.check (get ()) with
+  | B.Critical -> `Memory_critical
+  | B.Normal | B.High -> if !refuse_new () then `Memory_critical else `Ok

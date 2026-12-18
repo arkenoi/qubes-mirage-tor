@@ -135,6 +135,7 @@ type t = {
   mutable pow_test_effort : int option; (* torcat's --pow-effort only: this effort whenever a descriptor has v1 parameters *)
   mutable pow_test_tamper : bool; (* torcat's --pow-tamper only: each proof sent with its last byte changed *)
   pow_min_effort : int; (* the boot option --pow-min-effort (torcat's too), testing only: the least effort while a descriptor's v1 seed is unexpired; 0: off *)
+  mutable dir_dropped : bool; (* the emergency reinit dropped the directory: it is being fetched again (rebootstrap) *)
 }
 
 let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
@@ -1096,7 +1097,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
       pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false;
-      pow_min_effort = max 0 pow_min_effort }
+      pow_min_effort = max 0 pow_min_effort; dir_dropped = false }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
   (* the guard did not send its own microdescriptor, or did not answer:
@@ -1138,7 +1139,8 @@ let ready t =
   match t.blocked with
   | Some why -> Error why
   | None ->
-      if t.net.now () > t.consensus.valid_until +. live_grace then Error "the consensus is too old"
+      if t.dir_dropped then Error "the directory was dropped (emergency reinit): fetching it again"
+      else if t.net.now () > t.consensus.valid_until +. live_grace then Error "the consensus is too old"
       else if t.offline then Error "network down (no relay answers, not even a fallback directory)"
       else if t.guard_failures >= guard_down_after then
         Error (Printf.sprintf "guard unreachable (%d connections in a row failed)" t.guard_failures)
@@ -1251,7 +1253,7 @@ let fetch_missing_elsewhere t missing =
    missing, fetch them every minute while that brings new ones, else after
    1, 2, 4 ... up to 30 minutes. *)
 let ensure_mds t =
-  if t.blocked <> None then Lwt.return_unit
+  if t.blocked <> None || t.dir_dropped then Lwt.return_unit
   else
     let* () = if md_of t t.guard = None && t.net.now () >= t.gmd_next then guard_md_round t else Lwt.return_unit in
     if md_of t t.guard = None || t.net.now () < t.md_retry_at then Lwt.return_unit
@@ -1497,6 +1499,11 @@ let refresh t = let* _ = refresh_result t in Lwt.return_unit
    first) is the largest burst of allocation there is. *)
 let memory_short = ref (fun () -> false)
 
+(* Set by the unikernel: why new client streams are refused now (the
+   degraded mode after a repeated emergency reinit, Membudget.Emergency),
+   or None. Directory fetches are not client streams: they go on. *)
+let refuse_new : (unit -> string option) ref = ref (fun () -> None)
+
 let rec wait_for_memory t n =
   if !memory_short () && t.net.now () < t.consensus.valid_until then begin
     if n = 0 then Log.warn (fun m -> m "consensus refresh postponed: memory is short");
@@ -1515,6 +1522,8 @@ let rec refresher t =
   match t.pin, t.blocked with
   (* bound: one sleeper: the refresher thread, a day at a time *)
   | Some (Error _), _ -> t.net.sleep 86400. |> fun p -> Lwt.bind p (fun () -> refresher t)
+  (* bound: one sleeper: the refresher thread, a minute at a time while the reinit's rebootstrap fetches the directory *)
+  | _ when t.dir_dropped -> Lwt.bind (t.net.sleep 60.) (fun () -> refresher t)
   | _ ->
       let now = t.net.now () in
       let c = t.consensus in
@@ -2868,6 +2877,9 @@ let onion_stream ?gone t ~owner ~isolation ~pubkey ~port =
 let connect_deadline = 120.
 
 let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") ?gone ~host ~port () =
+  match !refuse_new () with
+  | Some why -> Lwt.fail_with why
+  | None ->
   if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
   else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
     Lwt.fail_with "too many open streams for this client"
@@ -2972,6 +2984,7 @@ let max_resolve_tries = 12
 
 let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") ?(deadline = 120.) name =
   if Hs.is_onion name then Lwt.fail (Circuit.Stream_error "onion names are not resolved")
+  else if !refuse_new () <> None then Lwt.fail_with (Option.value ~default:"" (!refuse_new ()))
   else if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
   else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
     Lwt.fail_with "too many open streams for this client"
@@ -3028,3 +3041,83 @@ let resolve t ?(isolation = "") host =
       (List.filter_map
          (function Circuit.Ipv4 a, _ -> Some (Ipaddr.V4 a) | Circuit.Ipv6 a, _ -> Some (Ipaddr.V6 a) | Circuit.Hostname _, _ -> None)
          answers)
+
+(* ---------- The emergency reinit (unikernel/reinit.ml) ----------
+
+   Everything per client and per circuit goes; the guard (and the guards
+   used since boot), the authority certificates and, unless [drop_dir],
+   the consensus and the microdescriptors stay. The guard's channel and
+   any retired one are aborted (no TLS close: what they hold goes now),
+   which fails every circuit on them and every stream of those circuits
+   (a synthetic DESTROY each); the pool, the onion-service descriptors,
+   joined circuits and introduction failure counts, the proof-of-work
+   solver's context and all queued stream data are dropped. Onion setups
+   under way are abandoned (their solves stop at the next yield); builds
+   under way are not cancelled (cancelling inside the client did harm:
+   regress retire_inflight): they fail with the channel, or build on the
+   next one and their circuit joins the pool. The counters of streams,
+   waits and slots are left to the threads that hold them, which give
+   them back as they fail. The next connect opens a channel to the guard
+   again. Returns what went, for the log line. *)
+let emergency_reset t ~drop_dir =
+  let chans = (match t.guard_chan with Some c -> [ c ] | None -> []) @ List.map fst t.retired in
+  let live = List.filter Channel.alive chans in
+  let pooled = n_circuits t and joined = snd (n_onion t) and descs = Hashtbl.length t.hs_descs in
+  let setups = Hashtbl.length t.hs_inflight and solver = t.pow_ctx <> None in
+  List.iter (fun c -> Channel.close ~abort:true c "emergency reinit") live;
+  t.guard_chan <- None;
+  t.retired <- [];
+  Hashtbl.reset t.pool;
+  Hashtbl.iter (fun _ cs -> List.iter (fun (c, _, _) -> Circuit.kill ~destroy:false c "emergency reinit") cs) t.hs_circs;
+  Hashtbl.reset t.hs_circs;
+  Hashtbl.reset t.hs_descs;
+  Hashtbl.iter
+    (fun _ (_, job) ->
+      job.waiters <- 0;
+      if Lwt.is_sleeping job.abandoned then Lwt.wakeup_later job.abandon ())
+    t.hs_inflight;
+  Hashtbl.reset t.hs_intro;
+  t.pow_ctx <- None;
+  let queued = Circuit.clear_queued () in
+  (* failures meanwhile are ours, not the guard's (as uplink_changed) *)
+  t.guard_failures <- 0;
+  t.guard_down_since <- 0.;
+  t.offline <- false;
+  let dir =
+    if drop_dir then begin
+      let kb = dir_bytes t / 1024 in
+      t.dir_dropped <- true;
+      t.consensus <- { t.consensus with Netdoc.relays = [||]; weights = []; signatures = []; valid_after = 0.; fresh_until = 0.; valid_until = 0. };
+      Hashtbl.reset t.mds;
+      t.paths <- 0.;
+      Printf.sprintf "the directory (about %d KB) dropped" kb
+    end
+    else Printf.sprintf "the directory (about %d KB) kept" (dir_bytes t / 1024)
+  in
+  Printf.sprintf
+    "%d channels and their circuits closed (%d pooled, %d onion-service), %d onion descriptors and %d onion setups dropped, the proof-of-work solver's context %s, %d KB of queued stream data dropped; %s"
+    (List.length live) pooled joined descs setups (if solver then "dropped" else "not held") (queued / 1024) dir
+
+(* After [emergency_reset ~drop_dir:true]: the consensus and every
+   microdescriptor again, through the guard (its RSA and Ed25519
+   identities as before: the same guard, unless the new consensus no
+   longer lists it), backing off from 30 s to 10 minutes; the refresher
+   and the janitor wait meanwhile. *)
+let rec rebootstrap ?(n = 1) t =
+  let* () =
+    if t.consensus.valid_after = 0. then Lwt.map ignore (refresh_result t)
+    else Lwt.catch (fun () -> update_mds t) (fun e -> Log.warn (fun m -> m "microdescriptor fetch failed: %s" (Printexc.to_string e)); Lwt.return_unit)
+  in
+  match () with
+  | () when t.consensus.valid_after > 0. && md_of t t.guard <> None ->
+      t.dir_dropped <- false;
+      t.refresh_failures <- 0;
+      Log.warn (fun m -> m "emergency reinit: the directory fetched again: %d relays, %d microdescriptors, %.0f%% of paths"
+        (Array.length t.consensus.relays) (Hashtbl.length t.mds) (100. *. t.paths));
+      Lwt.return_unit
+  | _ ->
+      let delay = Float.min 600. (30. *. (2. ** float_of_int (min 5 (n - 1)))) in
+      Log.warn (fun m -> m "emergency reinit: fetching the directory again failed (try %d); next in %.0f s" n delay);
+      (* bound: one sleeper: the rebootstrap, one at a time (the reinit starts it once per directory dropped), 10 minutes at most *)
+      let* () = t.net.sleep delay in
+      rebootstrap ~n:(n + 1) t

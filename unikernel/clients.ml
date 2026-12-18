@@ -241,7 +241,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
               | `IPv6 -> Lwt.return_unit))
         (function
           | Lwt.Canceled -> Lwt.return_unit
-          | e -> Log.warn (fun f -> f "%s: frame: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
+          | e -> Tor.Membudget.saw_exn e; Log.warn (fun f -> f "%s: frame: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
     in
     listener :=
       Some
