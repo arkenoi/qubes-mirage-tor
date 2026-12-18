@@ -107,18 +107,28 @@ let backend_gone t =
 (* Resolves once the vif names a backend other than [from] (a new netvm's
    vif): an attempt still waiting on the old one is given up then. While
    the vif has no backend, or had none at first (Netif.connect waits for
-   one), it waits. *)
+   one), it waits. A watch that fails waits too, with a line: the attempt's
+   timer still bounds it (a failure here must not end every attempt at
+   once, Relink.within taking a failed deadline as come). *)
 let backend_moved ~from =
   (* bound: one per attempt (its deadline), cancelled when it ends *)
   if from = "" then fst (Lwt.task ())
   else
-    let* xs = Xen_os.Xs.make () in
-    Xen_os.Xs.wait xs (fun h ->
-        Lwt.catch
-          (fun () ->
-            let* be = Xen_os.Xs.read h (vif ^ "/backend") in
-            if be <> from then Lwt.return_unit else Lwt.fail Xs_protocol.Eagain)
-          (function Xs_protocol.Enoent _ -> Lwt.fail Xs_protocol.Eagain | e -> Lwt.fail e))
+    Lwt.catch
+      (fun () ->
+        let* xs = Xen_os.Xs.make () in
+        Xen_os.Xs.wait xs (fun h ->
+            Lwt.catch
+              (fun () ->
+                let* be = Xen_os.Xs.read h (vif ^ "/backend") in
+                if be <> from then Lwt.return_unit else Lwt.fail Xs_protocol.Eagain)
+              (function Xs_protocol.Enoent _ -> Lwt.fail Xs_protocol.Eagain | e -> Lwt.fail e)))
+      (function
+        | Lwt.Canceled as e -> Lwt.fail e
+        | e ->
+            Log.warn (fun f -> f "uplink: watching the vif's backend: %s; the attempt keeps its timer" (Printexc.to_string e));
+            (* bound: one per attempt (its deadline), cancelled when it ends *)
+            fst (Lwt.task ()))
 
 (* Resolves when QubesDB gives us another netvm (gateway) or our own
    address changes, or they are removed (netvm set to none): as
