@@ -21,18 +21,19 @@ let guard =
 
 (* Testing only: the least proof-of-work effort for an onion service whose
    descriptor has v1 parameters with an unexpired seed (Tor.Client's
-   pow_decision; capped at Tor.Client.pow_max_effort). A value that is not
-   a decimal number stops the unikernel at boot (exit 64). *)
+   pow_decision; capped at Tor.Client.pow_max_effort). Taken as a string,
+   as --guard is, and parsed in start: a value that is not a decimal number
+   is ignored with a warning (Tor.Client.pow_min_effort_of_arg), where a
+   Cmdliner converter's error would stop the unikernel at boot. *)
 let pow_min_effort =
-  let effort = Arg.conv' ~docv:"N" (Tor.Client.pow_min_effort_of_string, Format.pp_print_int) in
   let doc =
-    Arg.info
+    Arg.info ~docv:"N"
       ~doc:
         "Testing only: solve proofs of work at effort N at least (capped) for onion services whose descriptor has \
          v1 proof-of-work parameters with an unexpired seed; 0 (the default) is off. Set via qvm-prefs kernelopts."
       [ "pow-min-effort" ]
   in
-  Mirage_runtime.register_arg Arg.(value & opt effort 0 doc)
+  Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
 
 (* A failing detached thread is logged; only a burst of them (a loop that
    keeps failing) stops the VM, which fails closed. *)
@@ -212,8 +213,8 @@ let start () =
       else if String.starts_with ~prefix:"tcp" n then Logs.Src.set_level src (Some Logs.Warning))
     (Logs.Src.list ());
   Logs.set_reporter (Term_.rate_limited ~now:mono (Logs.reporter ()));
-  let pow_min_effort = pow_min_effort () in
-  if pow_min_effort > 0 then Log.warn (fun f -> f "proof of work: test option pow-min-effort=%d (testing only)" pow_min_effort);
+  let pow_min_effort, pow_warning = Tor.Client.pow_min_effort_of_arg (pow_min_effort ()) in
+  Option.iter (fun w -> Log.warn (fun f -> f "%s" w)) pow_warning;
   let* qrexec = RExec.connect ~domid:0 () in
   let agent_listener = RExec.listen qrexec ~handler:Command.handler () in
   let* qubesDB = DB.connect ~domid:0 () in

@@ -2797,8 +2797,8 @@ let pow_note_once () =
     (String.concat "/" (List.map string_of_int efforts)) (String.concat " | " pow_lines)
 
 (* The boot option's value: decimal digits only, to 2^32 - 1; a sign, a
-   blank, hex, an underscore, nothing, or more is refused (Cmdliner stops
-   the unikernel at boot with the message) *)
+   blank, hex, an underscore, nothing, or more is refused (and the
+   unikernel ignores it: pow_min_effort_arg) *)
 let pow_min_effort_opt () =
   let p = T.Client.pow_min_effort_of_string in
   let good = [ ("0", 0); ("1", 1); ("50", 50); ("0800", 800); ("10000", 10000); ("4294967295", 4294967295) ] in
@@ -2808,6 +2808,38 @@ let pow_min_effort_opt () =
     "junk accepted: %s; good values refused: %s"
     (String.concat ", " (List.map (fun s -> Printf.sprintf "%S" s) bad_ok))
     (String.concat ", " (List.map (fun (s, _) -> Printf.sprintf "%S" s) good_ok))
+
+(* The unikernel takes --pow-min-effort as a string, as --guard: junk is
+   ignored (0, off) with one warning that never repeats it, and does not
+   stop the unikernel at boot; unset and 0 say nothing; N > 0 says the
+   test option is on *)
+let pow_min_effort_arg () =
+  let a o = try Ok (T.Client.pow_min_effort_of_arg o) with e -> Error (Printexc.to_string e) in
+  let has s sub =
+    let n = String.length sub in
+    let rec go i = i + n <= String.length s && (String.sub s i n = sub || go (i + 1)) in
+    n > 0 && go 0
+  in
+  let ignoring = "proof of work: ignoring the test option pow-min-effort, expected a decimal number from 0 to 4294967295; proof of work as without it" in
+  let good =
+    [ (None, (0, None)); (Some "0", (0, None)); (Some "000", (0, None));
+      (Some "100", (100, Some "proof of work: test option pow-min-effort=100 (testing only)"));
+      (Some "5000", (5000, Some "proof of work: test option pow-min-effort=5000 (testing only)")) ]
+  in
+  let junk = [ ""; "-1"; "+5"; " 5"; "0x10"; "1_000"; "abc"; "50abc"; "4294967296"; "99999999999"; "1\027[31mX"; "<b>pwn</b>" ] in
+  let good_bad = List.filter (fun (o, want) -> a o <> Ok want) good in
+  let junk_bad =
+    List.filter
+      (fun s -> match a (Some s) with Ok (0, Some w) -> w <> ignoring || (String.length s >= 2 && has w s) | _ -> true)
+      junk
+  in
+  let show o = match o with None -> "unset" | Some s -> Printf.sprintf "%S" s in
+  let got o = match a o with Ok (n, w) -> Printf.sprintf "%d, %s" n (Option.value w ~default:"no warning") | Error e -> "raised " ^ e in
+  check "pow_min_effort_arg" (good_bad = [] && junk_bad = [])
+    "%d values and unset, %d junk values (each: 0 and the same warning); %s; wrong: %s"
+    (List.length good - 1) (List.length junk)
+    (show (Some "abc") ^ " -> " ^ got (Some "abc"))
+    (String.concat "; " (List.map (fun o -> show o ^ " -> " ^ got o) (List.map fst good_bad @ List.map Option.some junk_bad)))
 
 (* A join's solving time is bounded: past it, no proof (the request goes
    without), and nothing left for the next *)
@@ -6736,7 +6768,8 @@ let tests =
     ("hs_room", 100., hs_room); ("refuse_flood", 10., refuse_flood);
     ("linger_end", 10., linger_end);
     (* proof-of-work diagnostics and the test option pow-min-effort (2026-12-18) *)
-    ("pow_min_effort", 1., pow_min_effort); ("pow_note_once", 1., pow_note_once); ("pow_min_effort_opt", 1., pow_min_effort_opt) ]
+    ("pow_min_effort", 1., pow_min_effort); ("pow_note_once", 1., pow_note_once); ("pow_min_effort_opt", 1., pow_min_effort_opt);
+    ("pow_min_effort_arg", 1., pow_min_effort_arg) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

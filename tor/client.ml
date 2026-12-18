@@ -2062,6 +2062,19 @@ let pow_min_effort_of_string s =
     let v = int_of_string s in
     if v > 0xFFFF_FFFF then Error "expected a decimal number from 0 to 4294967295" else Ok v
 
+(* The unikernel's boot option, taken as a string as --guard is: the
+   effort and the one warning to log at boot. A value that does not parse
+   is ignored (0, off) with a warning that never repeats it (kernelopts
+   text reaches the console dom0 reads); a parse error in Cmdliner would
+   stop the unikernel at boot instead. *)
+let pow_min_effort_of_arg = function
+  | None -> (0, None)
+  | Some s -> (
+      match pow_min_effort_of_string s with
+      | Ok 0 -> (0, None)
+      | Ok n -> (n, Some (Printf.sprintf "proof of work: test option pow-min-effort=%d (testing only)" n))
+      | Error e -> (0, Some ("proof of work: ignoring the test option pow-min-effort, " ^ e ^ "; proof of work as without it")))
+
 (* The effort for a request through [ip] and why, as a note: none without
    v1 parameters; else C's (or torcat's forced one), raised to the test
    option pow_min_effort while the seed is unexpired, within our cap; 0
