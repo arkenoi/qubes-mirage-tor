@@ -41,6 +41,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | a review of the release candidate (2026-12-18, branch `feat/integrated`) | a client that never acknowledges our reply and FIN no longer leaves connections in the stack that no bound counts (3,486 and 26 MB from two clients at the SYN rate, now at most the flow table, all counted); onion-service circuits idle after use make room at a cap instead of refusing new onion keys for 10 minutes; `termtest bridge` admits connections as the unikernel does (its unbounded flood was the harness's); 3 new `unix/regress` checks (`refuse_flood`, `linger_end`, `hs_room`), each failing at `71a6e4f`; every unix suite passes (`unix/regress` 153, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8, `timetest` 20, `doctest` 12); `termtest live`, 28 runs alternating with `71a6e4f`'s binary: all 18 in 19 (`71a6e4f`: 24), and with a fresh home each, 11 of 12 against 10 of 12; every failure, on both, at a TLS step to check.torproject.org:443 (in the one failure examined, the exit ended the stream with CONNRESET just after the ClientHello): no regression shown, none excluded; throughput as before; the Xen image not rebuilt; **never booted** (see [A review of the release candidate](#a-review-of-the-release-candidate-2026-12-18-branch-featintegrated)) |
 | the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 181, twice; new `unix/libregress/xen`, 19, and `unix/libregress/tls`, 9, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; then no finite-field DHE to relays, netfronts that say they closed, uplink rebuilds with a deadline and a bounded backlog for client frames; the 96 MB worst case recomputed (62.5 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
 | the release candidate with the growth audit (2026-12-18, branch `feat/integrated2`: `feat/hygiene` merged into `feat/integrated` at `e127245`) | the two sides joined where they meet: the guard's microdescriptor rounds with the byte-sized directory batches, one eviction for joined onion circuits (the 5 s grace now also when a join completes), and closing flows tracked until gone with their unacknowledged bytes counted once (at the merge they were counted twice and the stack budget was reached at half of it: `closing_bytes` failed, fixed in `9cc4316`); a `client-stack-lingering` field in the `[mem]` line; every unix suite passes (`unix/regress` 186, twice, `libregress/xen` 19, `libregress/tls` 9, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8 and live, `timetest` 20, `doctest` 12, `dune runtest`); live bootstraps ready, cold and warm; the 96 MB worst case 62.6 MB, 71% (65.9 MB with the solver, 0.1 MB under the high level); throughput as `e127245`'s; the Xen image builds and links (16.2 MB); **never booted** (see [The release candidate with the growth audit](#the-release-candidate-with-the-growth-audit-2026-12-18-branch-featintegrated2)) |
+| proof-of-work diagnostics and the test option `--pow-min-effort` (2026-12-18, branch `feat/pow-diag`, from `feat/integrated2`) | the HSDir line says whether a descriptor asks for proof of work (suggested effort, seed expiry), each onion connection says once what it solved at and why; `--pow-min-effort=N` (kernelopts, testing only) makes the unikernel solve for services with v1 parameters; `lq-mirage-tor.sh pin-guard` keeps it, and now passes its value to qvm-prefs after `--` (before, qvm-prefs refused `--guard=FP`); 3 new `unix/regress` checks and 1 `hstest` check, each failing with the change taken out; every unix suite passes; live against the Whonix forum and securedrop.org at efforts 20 to 800, all HTTP 200; **never booted** (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -762,6 +763,7 @@ Not exercised anywhere yet:
 - qrexec
 - the Xen clock
 - the `--guard` kernel option
+- the `--pow-min-effort` kernel option (testing only)
 - multiple client qubes
 - the liteqube install
 
@@ -2654,7 +2656,7 @@ the old version, delete the stamp, and run the script again.
   - Before replacing a guard it asks a fallback directory: if that does not answer either, the network is down, not the guard; the guard is kept, the status says `NOT READY (network down ...)`, and the question is asked again 10 minutes later. A machine offline for an hour does not walk through guards. A pinned guard is never probed this way.
   - No circuit goes through the guard without its Ed25519 identity from its microdescriptor. At boot the fallback directory is asked for that microdescriptor inside a batch of 500, so it cannot tell which relay is the guard. Without it (a fallback that leaves it out or does not answer, a cached consensus), the guard link opens by RSA identity for directory requests only, as C tor uses a directory guard; a circuit uses that link only if the Ed25519 identity its CERTS cell proved is the microdescriptor's. Other sources are asked in turn while it is missing (see [The guard's microdescriptor at bootstrap](#the-guards-microdescriptor-at-bootstrap-2026-12-17-branch-featintegrated)).
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
-  - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise). A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
+  - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise); it keeps the test option `--pow-min-effort=N` if that is set (see [Proof of work](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)). A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - No prop-271 sampled or filtered guard sets, and no vanguards.
 - **Missing features.** No onion service hosting (the client side works, proof of work included), no client authorization for onion services, no bridges or pluggable transports, no C tor control port (only onion-grater's Whonix profile, see [Control port](#control-port-whonix-workstations)), no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
 - **Uplink changes.** A restarted or changed netvm is picked up without a
@@ -3095,7 +3097,9 @@ proof a request comes last.
     after any failed attempt.
 - Each solve logs one Info line: effort, time, Equi-X challenges, the
   longest stretch without yielding, and the OCaml heap's size (no service
-  or client named).
+  or client named). The HSDir line says whether the descriptor asks for
+  proof of work, and each connection says once what it decided and why
+  (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)).
 - Speed, `unix/powtest bench` on this AppVM (Intel Core Ultra 9 185H, 4
   vCPUs, one used), native code, the same in the release and dev profiles
   (no flambda), from run to run: HashX 0.66-0.97 million hashes/s
@@ -3222,6 +3226,124 @@ proof a request comes last.
   microdescriptor" (the harness's known start-up race). Solver stretches
   without yielding: 3-8 ms; the OCaml heap at a solve's end: 33-39 MB.
 
+### Diagnostics and the test option pow-min-effort (2026-12-18, branch `feat/pow-diag`)
+
+On the first Xen run no proof of work was attempted, and the log could
+not say why. Now it says, and a test option makes the unikernel solve.
+
+**The log lines** (Info, from `tor.client`; the console reporter's rate
+limit applies as to every line):
+
+    onion descriptor from HSDir NICK: 12 introduction points; pow-params v1: suggested effort 0, seed expires 2026-12-18 11:27:42 UTC
+    onion descriptor from HSDir NICK: 3 introduction points; no pow-params
+    proof of work: none (the descriptor has no pow-params)
+    proof of work: none (suggested effort 0)
+    proof of work: effort 64 (suggested effort 64)
+    proof of work: effort 32 (suggested effort 0, raised by 3 failures of this introduction point)
+    proof of work: effort 800 (suggested effort 5000, capped at 800)
+    proof of work: effort 100 (test option pow-min-effort=100; suggested effort 0)
+    proof of work: none (suggested effort 0; the seed has expired: the test option pow-min-effort does not apply)
+    proof of work: effort 100 solved in 4.2 s (51 Equi-X challenges; longest stretch without yielding 4 ms; OCaml heap 35.1 MB)
+
+- The HSDir line gives only our own words and numbers: whether there is
+  a v1 `pow-params` line, its suggested effort, and its seed's expiry in
+  UTC (a year past 9999 is "after 9999-12-31 23:59:59 UTC"). Nothing of
+  the descriptor's text (the service chose it; the console is read in
+  dom0). A descriptor from the cache prints no HSDir line, so the
+  decision line repeats the suggested effort and says when the seed has
+  expired.
+- Each connection to an onion service (a join) notes its decision once:
+  the effort and why. A different decision later in the same join (the
+  effort raised after its introduction point failed) is noted once too;
+  "no solving time left for this connection" moved from Debug to the
+  same once-per-join note. The solve's own line (above) is as before,
+  and so are the lines for a solve that runs out of budget, memory or
+  turns.
+
+**The test option `--pow-min-effort=N`** (kernelopts; testing only,
+default 0 = off). For an onion service whose descriptor has v1
+parameters with an unexpired seed, the effort is `max(computed, N)`,
+capped at 800. A service without v1 parameters never gets a proof (a C
+service refuses an INTRODUCE2 with a proof while its own PoW is off),
+and neither does one whose seed has expired. At 0 nothing changes. At
+boot the unikernel says once, as a warning:
+
+    proof of work: test option pow-min-effort=N (testing only)
+
+N is decimal digits, at most 4294967295 (values above 800 act as 800).
+Anything else (a sign, hex, a blank, letters) is refused by the
+command-line parser and **the unikernel stops at boot** (exit 64, the
+parser's message on the console); set kernelopts again and restart.
+
+Set it, in dom0 (the value goes after `--`: qvm-prefs takes a lone value
+that starts with `--` and has no space for an option of its own and
+refuses it):
+
+    qvm-prefs core-tor-u kernelopts                         # what is set now
+    qvm-prefs core-tor-u kernelopts -- '--pow-min-effort=100'
+    qvm-prefs core-tor-u kernelopts -- '--guard=FP --pow-min-effort=100'   # with a pinned guard: both in one string
+    qvm-shutdown --wait core-tor-u; qvm-start core-tor-u    # kernelopts take effect at the next start
+
+Unset it:
+
+    qvm-prefs core-tor-u kernelopts ''                       # nothing pinned
+    qvm-prefs core-tor-u kernelopts -- '--guard=FP'          # keep the pinned guard
+
+`lq-mirage-tor.sh pin-guard` keeps a `--pow-min-effort=N` already set (the
+last one, after the guard: `--guard=FP --pow-min-effort=N`) and drops
+any other option. It used to pass `--guard=FP` to qvm-prefs as a lone
+value, which qvm-prefs refuses ("unrecognized arguments"), so it never
+pinned anything; it now passes the value after `--`. Checked with a mock
+`qvm-prefs` that runs qubesadmin's own argument parser (4.3.35, the one
+in this AppVM, Python 3.14; dom0's Python is 3.13): before, all five
+cases that pin failed; after, all six pass (keeping 50, keeping the last
+good of `50 junk 7 -1`, dropping `abc`, refusing to pin while not ready).
+
+**What to look for on Xen.** The cap of 800 assumes the speed measured on
+Linux here: 0.077-0.091 s per Equi-X challenge, so effort 800 averages
+36 s and ends within the 120 s budget 95% of the time. The solve line
+gives the time and the challenges: time / challenges is the number to
+compare (one solve's time alone is noise, close to exponential). Try 20
+(a fraction of a second), 100 (a few seconds) and 800. At 0.18 s per
+challenge or more, 800 overruns the budget about one time in five, and
+the cap should come down (400 at twice Linux's time); "effort N not
+reached in 120.0 s" lines say the same.
+
+**Tests.** `unix/hstest` (389): the HSDir line from decoded descriptors
+whose `pow-params` lines carry hostile text (a v2 line, extra arguments,
+a seed of printable text, a year past 9999). `unix/regress` (189):
+`pow_min_effort` (only with v1 parameters and an unexpired seed, raised
+failures still counted, capped at 800, 0 changes nothing, each note's
+exact text), `pow_note_once` (three introduction attempts in one join:
+one "no pow-params" line and no proof; with the option at 1, one
+decision line and one proof used for all three), `pow_min_effort_opt`
+(the parser: 0, 50, 0800, 4294967295 taken; -1, +5, 0x10, 1_000, 5e2,
+blanks, 4294967296 refused). Each fails with the change's behaviour
+taken out (the note empty, the minimum ignored, no notes, a parser that
+takes what `int_of_string` takes).
+
+**Live**, 2026-12-18 from 10:18 to 10:23 UTC, `torcat onion` (unix),
+the same path as the unikernel's option (`--pow-min-effort N`). Both PoW
+onions had v1 parameters with suggested effort 0 and an unexpired seed
+(`torcat hsdesc` just before: the Whonix forum's seed until 11:27 UTC,
+securedrop.org's until 11:50), so without the option no proof went, as
+from a C client. Every run got HTTP 200:
+
+| onion | option | decision line | solves |
+|---|---|---|---|
+| forum (`dds6qkxp…`) | none | `none (suggested effort 0)` | none (126,186 bytes; one rendezvous timed out, the second joined) |
+| forum | 20 | `effort 20 (test option pow-min-effort=20; suggested effort 0)` | 0.1 s (2 challenges) and 1.1 s (11): the first proof went through an introduction point that failed, the second was taken |
+| forum | 100 | `effort 100 (…)` | 9.7 s (102 challenges) |
+| forum | 800 | `effort 800 (…)` | 28.6 s (330 challenges) |
+| securedrop.org (`sdolvtfh…`) | none | `none (suggested effort 0)` | none (351,481 bytes) |
+| securedrop.org | 100 | `effort 100 (…)` | 2.0 s (24 challenges) |
+| securedrop.org | 800 | `effort 800 (…)` | 27.2 s (319 challenges) |
+| torproject.org (`2gzyxa5i…`) | 100 | `none (the descriptor has no pow-params)` | none: no proof to a service that did not ask (26,395 bytes) |
+
+0.083-0.095 s per challenge (the regression suite ran beside them), as
+measured before. One decision line per run, also where two proofs were
+solved.
+
 ## liteqube: core-tor duties
 
 | core-tor duty today | used by | unikernel |
@@ -3266,12 +3388,12 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
                                                 # also the control port, same client and stack; 0: no limit
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
-    ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (388)
+    ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (389)
     ./_build/default/unix/powtest.exe           # proof of work: C tor's and Arti's vectors and more (265; under a minute)
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (186; about 17 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (189; about 17 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (19; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
@@ -3361,6 +3483,7 @@ image with the tls and asn1 patches has not been built).
     bash lq-mirage-tor.sh status      # "ready guard=<FP> circuits=N consensus-valid-until=... paths=NN% clients=1 ..."
     # in a torified AppVM: curl https://check.torproject.org/api/ip  -> "IsTor":true
     bash lq-mirage-tor.sh pin-guard   # keep the guard across restarts (only while status says ready)
+    qvm-prefs core-tor-u kernelopts   # what is set: "--guard=FP", and "--pow-min-effort=N" while testing proof of work
     bash lq-mirage-tor.sh rollback    # fw-tor back on core-tor
 
 The script tries the unikernel behind `fw-tor`; without `fw-tor`, `switch`
