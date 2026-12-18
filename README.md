@@ -1960,7 +1960,7 @@ the solver. There, as before, the levels are part of the bound.
 
 ### Tests, throughput and the Xen link
 
-These were run at `572a16b`, the last commit that changes code, one at a
+These were run at `8abf53c`, the last commit that changes code, one at a
 time; the commits after it change only this file. (The merge's own run,
 before the fixes below, was at `f6b577e`.)
 
@@ -1968,7 +1968,8 @@ before the fixes below, was at `f6b577e`.)
 - the ring patch did not refuse a request producer moved back behind the
   requests consumed (F1, above: `ring_index`, `netback_rx_rewind`);
 - a netvm could keep the pages of every netfront it was given (above:
-  `netfront_held`, and a row in the worst case);
+  `netfront_held`, and a row in the worst case); the first version of
+  that fix missed a receive page the netvm answered but kept mapped;
 - `check-bounds.sh` took a definition-level `bounds: none` or
   `bounds: TODO`, and the note of the definition before, as
   annotations (its self-test now has both);
@@ -1989,9 +1990,9 @@ before the fixes below, was at `f6b577e`.)
 - `hstest` (388), `powtest` (265), `controltest` (114), `timetest`,
   `doctest`, and `termtest` offline and live (`IsTor:true`, through the
   transparent path and through SOCKS RESOLVE then CONNECT).
-- A live `torcat fetch example.com 80 /` from a cold start, at the merge:
-  9,423 microdescriptors held, fetched in batches sized by bytes, over
-  the patched TLS; HTTP 200. Nothing it runs has changed since.
+- A live `torcat fetch example.com 80 /` from a cold start (an empty
+  HOME): 9,410 microdescriptors held, fetched in batches sized by bytes,
+  over the patched TLS; HTTP 200.
 - `dune runtest`: the growth-site check and its self-test.
 
 **Throughput,** interleaved against `416bf59` with the order
@@ -2000,22 +2001,22 @@ alternating (the micro-benches also against the patches as merged,
 
 | run | `416bf59` | as merged | `feat/hygiene` |
 |---|---|---|---|
-| `regress bulk term 16 policy`, 6 each | 22.3-29.5 MB/s (mean 25.2), 0.033-0.043 CPU s/MB | | 22.1-27.7 MB/s (mean 24.8), 0.036-0.044 CPU s/MB |
-| `regress bulk uplink 100 100 0 5`, 5 each | 11.36-11.43 MB/s | | 11.36-11.43 MB/s |
-| `regress bulk upload 100 100 8`, 8 each | 85.6-89.7 Mbit/s (mean 87.5) | | 85.9-91.5 Mbit/s (mean 88.8) |
-| `regress bulk upload 100 20 5`, 4 each | 97.2 Mbit/s; 7.95-8.92 MB acknowledged at 1 s | | 97.2 Mbit/s; 8.30-8.34 MB at 1 s |
-| `xenregress bench ring 200000000`, pinned, 9 each | 87.0-106.0 M slots/s (mean 95.4) | 78.8-95.0 (mean 86.2) | 80.0-91.1 (mean 85.7) |
-| `xenregress bench netback 2000000`, pinned, 9 each | 1.66-2.04 M frames/s (mean 1.85) | 1.68-1.96 (mean 1.86) | 1.75-2.09 (mean 1.90) |
-| `tlsregress bench 64`, pinned, 5 each, pristine tls against patched | 32.0-38.2 MB/s | | 454-560 MB/s |
+| `regress bulk term 16 policy`, 6 each | 26.1-29.7 MB/s (mean 28.3), 0.033-0.038 CPU s/MB | | 27.0-29.1 MB/s (mean 28.1), 0.034-0.036 CPU s/MB |
+| `regress bulk uplink 100 100 0 5`, 5 each | 11.37-11.38 MB/s | | 11.34-11.41 MB/s |
+| `regress bulk upload 100 100 8`, 8 each | 85.2-90.0 Mbit/s (mean 87.9) | | 83.3-93.0 Mbit/s (mean 88.2) |
+| `regress bulk upload 100 20 5`, 4 each | 97.2 Mbit/s; 8.13-8.47 MB acknowledged at 1 s | | 97.2 Mbit/s; 7.98-8.48 MB at 1 s |
+| `xenregress bench ring 200000000`, pinned, 9 each | 93.2-103.9 M slots/s (mean 99.6) | 83.2-98.4 (mean 91.1) | 82.1-96.9 (mean 89.9) |
+| `xenregress bench netback 2000000`, pinned, 9 each | 1.61-1.94 M frames/s (mean 1.81) | 1.72-1.98 (mean 1.85) | 1.74-2.01 (mean 1.87) |
+| `tlsregress bench 64`, pinned, 5 each, pristine tls against patched | 30.8-35.6 MB/s | | 388-568 MB/s |
 
 The `regress` runs do not reach the code changed after the merge (the
 uplink's netfront and the rings are Xen's), and they show no regression
-beyond the runs' spread; the bulk term runs were slower on both sides
-than at the merge. The ring itself, with both ends of one ring in one
-process: about 10% slower than `416bf59` in this run (5% in the merge's),
-which is the masked indices and the overflow checks, about 1 ns a slot;
-the check added after the merge costs nothing measurable (85.7 against
-86.2). Netback, which does real work per frame, is not slower.
+beyond the runs' spread. The ring itself, with both ends of one ring in
+one process: about 10% slower than `416bf59` here (5% in the merge's
+run), which is the masked indices and the overflow checks, about 1 ns a
+slot; the check added after the merge costs about 1% (89.9 against
+91.1, within the spread; an earlier round gave 85.7 against 86.2).
+Netback, which does real work per frame, is not slower.
 
 **The Xen link.** This ran in a copy of the `feat/mem-bound` build tree,
 `~/devel/qubes-mirage-tor-xenbuild-hyg`.
@@ -2027,16 +2028,17 @@ the check added after the merge costs nothing measurable (85.7 against
 
   For the fixes, the ring and net-xen patches as merged were reversed,
   their stamps deleted, and both libraries compared equal to the
-  release again.
-- *Then,* at `572a16b`:
+  release again (and once more the net-xen patch's intermediate version,
+  `9e1f7098`).
+- *Then,* at `8abf53c`:
   - the tree's files were copied in;
-  - the nine patch scripts were run (ring and net-xen patched, the
-    others already); a second run says "already patched" for each;
+  - the nine patch scripts were run (net-xen patched, the others
+    already); a second run says "already patched" for each;
   - `check-bounds.sh -libs duniverse` found no unannotated site;
   - `scripts/pack-tor.sh` passed its gate;
   - `dune build --profile release --root . dist` built.
-- *The image.* `dist/qubes-tor.xen` is 16,106,344 bytes, sha256
-  `79093488215f985fec5f6a6012ed4ba18fed8ba030e387704d0ebdf2a153c4f0`.
+- *The image.* `dist/qubes-tor.xen` is 16,106,088 bytes, sha256
+  `9b804cfc77769bac2f469f29ab80f84d5d3c226fa3d7463f4e7ef5db1c653eda`.
   The build is deterministic, but the image holds its build directory's
   path and the source positions of the code, so the hash holds only for
   this code built in that directory: another path gives another size and
@@ -2051,7 +2053,7 @@ the check added after the merge costs nothing measurable (85.7 against
 |---|---|
 | tcpip | `a2c58f5c` (was `f7420f10` at `416bf59`) |
 | shared-memory-ring | `d6b3fef8` (`b0573f50` as merged) |
-| mirage-net-xen | `9e1f7098` (`80df37f5` as merged, `9b5ac554` at `416bf59`) |
+| mirage-net-xen | `0c6f0ae9` (`80df37f5` as merged, `9b5ac554` at `416bf59`) |
 | mirage-xen | `39f66cbb` (was `7340aed7`) |
 | xenstore | `41ee92b4` |
 | vchan | `0514026c` |
