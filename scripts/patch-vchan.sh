@@ -4,7 +4,9 @@
 # with this version of the patch is left alone (.qubes-mirage-tor-patch in
 # it holds the patch's sha256). A tree that carries another version of the
 # patch is refused, never built half patched: start again from a pristine
-# one (make depend, or the release tarball the lock names).
+# one (reverse the old version with patch -R -p1 and delete the stamp, or
+# an opam monorepo pull from the lock, never make depend, or the release
+# tarball the lock names).
 #
 # Why: a vchan client read the server's ring orders from the shared page
 # and allocated one array entry per page of ring (2^(order-12)) before
@@ -19,7 +21,7 @@ p=$(realpath "$(dirname "$0")/../patches/vchan-6.0.2.patch")
 stamp=$dir/.qubes-mirage-tor-patch
 want=$(sha256sum < "$p" | cut -d' ' -f1)
 grep -q '^(version v6.0.2)' "$dir/dune-project" || { echo "patch-vchan: $dir is not vchan 6.0.2" >&2; exit 1; }
-pristine="start again from a pristine vchan 6.0.2 (make depend, or the release tarball)"
+pristine="start again from a pristine vchan 6.0.2 (patch -R -p1 the old version and delete the stamp; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or the release tarball)"
 if [ -e "$stamp" ]; then
     if [ "$(cat "$stamp")" = "$want" ]; then
         echo "patch-vchan: $dir already patched"

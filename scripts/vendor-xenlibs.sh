@@ -5,8 +5,10 @@
 #
 #   scripts/vendor-xenlibs.sh DUNIVERSE_DIR
 #
-# DUNIVERSE_DIR is a duniverse made by `make depend` for unikernel/ (or a
-# copy of one), whose shared-memory-ring, mirage-xen, mirage-net-xen,
+# DUNIVERSE_DIR is a duniverse pulled for unikernel/ from its lock
+# (`opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r .`, as the
+# README's build steps do; never `make depend`, which runs sudo), or a
+# copy of one, whose shared-memory-ring, mirage-xen, mirage-net-xen,
 # mirage-qubes, ocaml-xenstore, ocaml-vchan, bheap, io-page and
 # mirage-sleep are read, never written. Each is copied to
 # unix/libregress/xen/src/<name> and patched there by its script, so a

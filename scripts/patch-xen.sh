@@ -4,8 +4,9 @@
 # patched with this version of the patch is left alone
 # (.qubes-mirage-tor-patch in it holds the patch's sha256). A tree that
 # carries another version of the patch is refused, never built half
-# patched: start again from a pristine one (make depend, or the release
-# tarball the lock names).
+# patched: start again from a pristine one (reverse the old
+# version with patch -R -p1 and delete the stamp, or an opam monorepo pull
+# from the lock, never make depend, or the release tarball the lock names).
 #
 # Why: mirage-xen 9.0.1's main loop moves the sleeps started since its last
 # iteration into the timer heap only when it is about to block (no paused
@@ -30,7 +31,7 @@ p=$(realpath "$(dirname "$0")/../patches/mirage-xen-9.0.1.patch")
 stamp=$dir/.qubes-mirage-tor-patch
 want=$(sha256sum < "$p" | cut -d' ' -f1)
 grep -q '^(version v9.0.1)' "$dir/dune-project" || { echo "patch-xen: $dir is not mirage-xen 9.0.1" >&2; exit 1; }
-pristine="start again from a pristine mirage-xen 9.0.1 (make depend, or the release tarball)"
+pristine="start again from a pristine mirage-xen 9.0.1 (patch -R -p1 the old version and delete the stamp; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or the release tarball)"
 if [ -e "$stamp" ]; then
     if [ "$(cat "$stamp")" = "$want" ]; then
         echo "patch-xen: $dir already patched"

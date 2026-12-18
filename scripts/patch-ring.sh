@@ -4,8 +4,9 @@
 # Idempotent: a tree patched with this version of the patch is left alone
 # (.qubes-mirage-tor-patch in it holds the patch's sha256). A tree that
 # carries another version of the patch is refused, never built half
-# patched: start again from a pristine one (make depend, or the release
-# tarball the lock names).
+# patched: start again from a pristine one (reverse the old
+# version with patch -R -p1 and delete the stamp, or an opam monorepo pull
+# from the lock, never make depend, or the release tarball the lock names).
 #
 # Why: the ring's producer indices are 32-bit counters its peer writes (a
 # client qube's netfront for our netback, the netvm's netback for our
@@ -28,7 +29,7 @@ p=$(realpath "$(dirname "$0")/../patches/shared-memory-ring-3.2.1.patch")
 stamp=$dir/.qubes-mirage-tor-patch
 want=$(sha256sum < "$p" | cut -d' ' -f1)
 grep -q '^(version v3.2.1)' "$dir/dune-project" || { echo "patch-ring: $dir is not shared-memory-ring 3.2.1" >&2; exit 1; }
-pristine="start again from a pristine shared-memory-ring 3.2.1 (make depend, or the release tarball)"
+pristine="start again from a pristine shared-memory-ring 3.2.1 (patch -R -p1 the old version and delete the stamp; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or the release tarball)"
 if [ -e "$stamp" ]; then
     if [ "$(cat "$stamp")" = "$want" ]; then
         echo "patch-ring: $dir already patched"

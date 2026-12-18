@@ -4,8 +4,10 @@
 # for the unix harness). Idempotent: a tree patched with this version of
 # the patch is left alone (.qubes-mirage-tor-patch in it holds the patch's
 # sha256). A tree that carries another version of the patch is refused,
-# never built half patched: start again from a pristine one (make depend
-# in the Xen tree, scripts/vendor-tcpip.sh for vendor/).
+# never built half patched: start again from a pristine one (reverse the
+# old version with patch -R -p1 and delete the stamp, or in the Xen tree
+# an opam monorepo pull from the lock, never make depend;
+# scripts/vendor-tcpip.sh for vendor/).
 #
 # Why: mirage-tcpip 9.0.1 (and 9.0.2, the latest release) never wakes a
 # read, write or close waiting on a connection that dies, has no way to
@@ -37,7 +39,7 @@ p=$(realpath "$(dirname "$0")/../patches/mirage-tcpip-9.0.1.patch")
 stamp=$dir/.qubes-mirage-tor-patch
 want=$(sha256sum < "$p" | cut -d' ' -f1)
 grep -q '^(version v9.0.1)' "$dir/dune-project" || { echo "patch-tcpip: $dir is not mirage-tcpip 9.0.1" >&2; exit 1; }
-pristine="start again from a pristine mirage-tcpip 9.0.1 (make depend, or scripts/vendor-tcpip.sh)"
+pristine="start again from a pristine mirage-tcpip 9.0.1 (patch -R -p1 the old version and delete the stamp; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or scripts/vendor-tcpip.sh)"
 if [ -e "$stamp" ]; then
     if [ "$(cat "$stamp")" = "$want" ]; then
         echo "patch-tcpip: $dir already patched"

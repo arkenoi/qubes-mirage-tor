@@ -4,7 +4,9 @@
 # Idempotent: a tree patched with this version of the patch is left alone
 # (.qubes-mirage-tor-patch in it holds the patch's sha256). A tree that
 # carries another version of the patch is refused, never built half
-# patched: start again from a pristine one (make depend).
+# patched: start again from a pristine one (reverse the old version with
+# patch -R -p1 and delete the stamp, or an opam monorepo pull from the
+# lock, never make depend).
 #
 # A git pin has no (version) line in its dune-project, so the pristine tree
 # is known by the sha256 of its lib/rExec.ml, which is checked after the
@@ -27,7 +29,7 @@ stamp=$dir/.qubes-mirage-tor-patch
 want=$(sha256sum < "$p" | cut -d' ' -f1)
 pinned=909372db52542ef933c7f0677251ffd60d9a96bf5060c2a7dd88d77e3fc9f56e
 grep -q '^(name mirage-qubes)' "$dir/dune-project" && [ -f "$dir/lib/rExec.ml" ] || { echo "patch-qubes: $dir is not mirage-qubes" >&2; exit 1; }
-pristine="start again from a pristine mirage-qubes 9196ab9 (make depend)"
+pristine="start again from a pristine mirage-qubes 9196ab9 (patch -R -p1 the old version and delete the stamp; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/)"
 if [ -e "$stamp" ]; then
     if [ "$(cat "$stamp")" = "$want" ]; then
         echo "patch-qubes: $dir already patched"

@@ -4,8 +4,10 @@
 # harness). Idempotent: a tree patched with this version of the patch is
 # left alone (.qubes-mirage-tor-patch in it holds the patch's sha256). A
 # tree that carries another version of the patch is refused, never built
-# half patched: start again from a pristine one (make depend in the Xen
-# tree, scripts/vendor-tls.sh for vendor/).
+# half patched: start again from a pristine one (reverse the old version
+# with patch -R -p1 and delete the stamp, or in the Xen tree an opam
+# monorepo pull from the lock, never make depend; scripts/vendor-tls.sh
+# for vendor/).
 #
 # Why: the uplink's TLS connections are to relays, any of which may be
 # hostile, and through the netvm. ocaml-tls 2.0.3 kept a handshake message
@@ -32,7 +34,7 @@ p=$(realpath "$(dirname "$0")/../patches/tls-2.0.3.patch")
 stamp=$dir/.qubes-mirage-tor-patch
 want=$(sha256sum < "$p" | cut -d' ' -f1)
 grep -q '^(version v2.0.3)' "$dir/dune-project" || { echo "patch-tls: $dir is not ocaml-tls 2.0.3" >&2; exit 1; }
-pristine="start again from a pristine ocaml-tls 2.0.3 (make depend, or scripts/vendor-tls.sh)"
+pristine="start again from a pristine ocaml-tls 2.0.3 (patch -R -p1 the old version and delete the stamp; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or scripts/vendor-tls.sh)"
 if [ -e "$stamp" ]; then
     if [ "$(cat "$stamp")" = "$want" ]; then
         echo "patch-tls: $dir already patched"
