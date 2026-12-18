@@ -1700,7 +1700,8 @@ design, so 28 fail before:
   waited for a backend that never became `Connected` (right after a
   netvm went, the vif may still name its backend) waited for good, the
   uplink down with nothing in the log. Each attempt now has 60 s, and
-  ends sooner once the vif names another backend; it is cancelled (the
+  ends sooner once the vif names another backend (a watch that fails
+  counts as the deadline come); it is cancelled (the
   netfront gives back what it made), a line says why, and the next
   attempt reads the vif again after 5 s, 10 s, ... up to 60 s. One that
   could not be cancelled and makes an uplink late is taken down. Check:
@@ -2042,8 +2043,10 @@ the solver. There, as before, the levels are part of the bound.
 
 ### Tests, throughput and the Xen link
 
-These were run at `f7e317b`, the last commit that changes code, one at a
-time; the commits after it change only this file. (The run before the
+These were run at `de30b7a`, the last commit that changes code, one at a
+time; the commits after it change only this file (the throughput's
+`regress bulk` runs also at `f7e317b`, whose code on their path is the
+same). (The run before the
 last fixes was at `8abf53c`, the merge's own at `f6b577e`.)
 
 **Fixes after the run at `8abf53c`** (each above, with its check):
@@ -2056,7 +2059,9 @@ last fixes was at `8abf53c`, the merge's own at `f6b577e`.)
   rebuild waiting for good, and its grants and event channel
   (`uplink_rebuild_deadline`, `netfront_cancel`);
 - netback dropped any burst longer than a client's posted ring
-  (`netback_burst`, `netback_norx`, `netback_backlog_bound`).
+  (`netback_burst`, `netback_norx`, `netback_backlog_bound`);
+- the uplink's deadline is a pick of a timer and a xenstore watch, and a
+  watch that failed took the timer with it (`uplink_rebuild_deadline`).
 
 Kept as it was: the netvm-pages gate counts every backend's pages
 together, so a netvm that keeps pages also holds the uplink down after a
@@ -2080,8 +2085,9 @@ needs about 1.3 MB the worst case does not have.
 - `unix/regress`: 181 of 181, twice (148 at `416bf59`; 3 new from
   `feat/hyg-a`, 24 from `feat/hyg-b` and 5 from `feat/hyg-c`; of the 32,
   28 fail before their fix, see above; and `uplink_rebuild_deadline`,
-  which fails with its deadline taken out). The worst case: 62.5 MB, 71%,
-  and 65.8 MB with the solver, in both runs.
+  which fails with its deadline taken out, and with `f7e317b`'s
+  `relink.ml`). The worst case: 62.5 MB, 71%, and 65.8 MB with the
+  solver, in both runs.
 - `unix/libregress/xen`: 19 of 19. Against the libraries as `416bf59`
   patches them, 19 of 19 fail; as `0059294` patches them, the 5 new ones
   fail (`netback_norx`, `netback_burst`, `netback_backlog_bound`,
@@ -2093,25 +2099,32 @@ needs about 1.3 MB the worst case does not have.
   patch and configuration (2.6 s for the modulus, and DHE offered).
 - `hstest` (388), `powtest` (265), `controltest` (114), `timetest`,
   `doctest`, and `termtest` offline and live (`IsTor:true`, through the
-  transparent path and through SOCKS RESOLVE then CONNECT).
+  transparent path and through SOCKS RESOLVE then CONNECT). In the run
+  at `de30b7a`, one live run failed its HTTPS step through an exit (the
+  flow closed during the handshake); the two runs after it, and the one
+  at `f7e317b`, passed all 18.
 - A live `torcat fetch example.com 80 /` from a cold start (an empty
   HOME), over the patched TLS with no DHE offered: HTTP 200.
 - `dune runtest`: the growth-site check and its self-test.
 
 **Throughput,** interleaved against `0059294` (the run before these
-fixes) with the order alternating:
+fixes) with the order alternating; the `regress bulk` rows over the runs
+at `f7e317b` and `de30b7a`, the micro-benches at `de30b7a`:
 
-| run | `0059294` | `f7e317b` |
+| run | `0059294` | this branch |
 |---|---|---|
-| `regress bulk term 16 policy`, 6 and then 10 more each | 25.1-33.5 MB/s (mean of the 10: 29.1) | 25.8-31.7 MB/s (mean of the 10: 29.6) |
-| `regress bulk uplink 100 100 0 5`, 5 each | 11.37-11.39 MB/s | 11.36-11.39 MB/s |
-| `regress bulk upload 100 100 8`, 8 each | 85.1-89.3 Mbit/s (mean 87.6) | 84.4-90.2 Mbit/s (mean 87.6) |
-| `regress bulk upload 100 20 5`, 4 each | 97.2 Mbit/s; 8.06-8.97 MB acknowledged at 1 s | 97.2 Mbit/s; 7.99-8.76 MB at 1 s |
-| `xenregress bench ring 200000000`, pinned, 8 each | 68.8-89.1 M slots/s (mean 80.0) | 78.6-92.0 (mean 86.5) |
-| `xenregress bench netback 2000000`, pinned, 8 each | 1.69-2.14 M frames/s (mean 1.87) | 1.73-1.90 (mean 1.85) |
-| `tlsregress bench 64`, pinned, 5 each (pristine tls: 34.0-39.4 MB/s) | 415-621 MB/s | 502-639 MB/s |
+| `regress bulk term 16 policy`, 22 each | 23.6-33.5 MB/s (mean 29.1) | 23.8-31.7 MB/s (mean 28.8) |
+| `regress bulk uplink 100 100 0 5`, 10 each | 11.36-11.42 MB/s | 11.36-11.40 MB/s |
+| `regress bulk upload 100 100 8`, 16 each | 83.4-89.4 Mbit/s (mean 87.4) | 84.4-90.7 Mbit/s (mean 88.0) |
+| `regress bulk upload 100 20 5`, 8 each | 97.2 Mbit/s; 8.06-8.97 MB acknowledged at 1 s | 97.2 Mbit/s; 7.99-8.76 MB at 1 s |
+| `xenregress bench ring 200000000`, pinned, 8 each | 76.4-102.7 M slots/s (mean 92.1) | 89.9-99.8 (mean 94.2) |
+| `xenregress bench netback 2000000`, pinned, 8 each | 1.73-2.11 M frames/s (mean 1.93) | 1.76-2.06 (mean 1.92) |
+| `tlsregress bench 64`, pinned, 5 each (pristine tls: 30.5-36.9 MB/s) | 391-543 MB/s | 385-605 MB/s |
 
-No regression beyond the runs' spread. The ring is unchanged since
+No regression beyond the runs' spread. Nothing on the `bulk term` path
+changed (`tor/`, `term.ml` and the TCP stack are as at `0059294`): its
+first 6 pairs at `f7e317b` went 5 to 1 the other way (28.3 against 31.0
+MB/s), the 16 after them 28.9 against 28.4. The ring is unchanged since
 `0059294`; netback's write to a client that has posted its requests
 looks at the empty backlog once more, which does not show.
 
@@ -2135,15 +2148,15 @@ netback not slower; tls 388-568 MB/s against 30.8-35.6.)
   were reversed (and the net-xen patch's intermediate version,
   `fb571cf8`), the libraries compared equal to the release and the
   stamps deleted.
-- *Then,* at `f7e317b`:
+- *Then,* at `de30b7a` (and at `f7e317b` before it):
   - the tree's files were copied in;
   - the nine patch scripts were run (net-xen patched, the others
     already); a second run says "already patched" for each;
   - `check-bounds.sh -libs duniverse` found no unannotated site;
   - `scripts/pack-tor.sh` passed its gate;
   - `dune build --profile release --root . dist` built.
-- *The image.* `dist/qubes-tor.xen` is 16,147,720 bytes, sha256
-  `951ef10c0ce30474d57a4ec58b5da2feebb4d9818141d1089a78957d739338c7`.
+- *The image.* `dist/qubes-tor.xen` is 16,147,920 bytes, sha256
+  `959ec5a84617a79cae11c41cca5433bdc86c87ef0a28197dd6761b2bdede2f2c`.
   The build is deterministic, but the image holds its build directory's
   path and the source positions of the code, so the hash holds only for
   this code built in that directory: another path gives another size and
@@ -3150,8 +3163,10 @@ Nothing here has run on Xen yet.
                          Vchan_xen, the grant-table and clock externals); src/ and gen/ are made by
                          scripts/vendor-xenlibs.sh (not in git)
     unix/libregress/tls  checks of the tls and asn1 patches, and the TLS record path's bench
-    unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, relink (the uplink's rebuild backoff and relay
-                         connections; no Xen, linked into unix/regress), torsignal (notices to dom0, one at a time),
+    unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, relink (the uplink's rebuild backoff, its
+                         attempts' deadline and relay connections; no Xen, linked into unix/regress), relay_tls (the
+                         TLS client configuration for relays, no DHE; linked by unikernel-virtio, unix and
+                         unix/libregress/tls), torsignal (notices to dom0, one at a time),
                          frames (uplink frame checks), clients, term, socks,
                          control (the control port's lines, caps and NEWNYM rate limit; pure), command;
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
