@@ -583,6 +583,8 @@ let fetch_mds_into ?deadline tbl circ digests =
     List.iter (fun d -> Hashtbl.replace asked d ()) digests;
     (* a piece is parsed only if its digest is one we asked for *)
     let got = Netdoc.parse_microdescs ~wanted:(Hashtbl.mem asked) body in
+    (* bound: only digests asked for (one batch, a reply of at most
+       max_md_batch), each listed by the verified consensus *)
     List.iter (fun (md : Netdoc.microdesc) -> Hashtbl.replace tbl md.digest md) got;
     Log.debug (fun m ->
         m "microdescriptors from %s: %d asked, %d received (%d bytes)" circ.Circuit.name (List.length digests)
