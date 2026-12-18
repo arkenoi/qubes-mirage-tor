@@ -36,11 +36,13 @@ let rec read_cell flow st ~circid_len =
       let have = String.length buf - off in
       let want = match Cell.wanted ~circid_len buf off with Some w -> w | None -> have + 1 in
       let b = Buffer.create (max want 64) in
+      (* bound: one cell (this line and the fill below): want is at most a variable cell's 65,535 + 7 bytes (Cell.wanted); transient, one cell at a time per channel *)
       Buffer.add_substring b buf off have;
       let rec fill () =
         if Buffer.length b >= want then Lwt.return_unit
         else
           let* d = flow.Io.read () in
+          (* bound: reads only while the cell is short of want (at most 64 KB + 7); transient *)
           match d with None -> Lwt.fail (Closed "EOF") | Some d -> Buffer.add_string b d; fill ()
       in
       let* () = fill () in
@@ -89,6 +91,7 @@ let close t reason =
     Hashtbl.reset t.circs;
     (* synthetic DESTROY, reason 8 = CHANNEL_CLOSED *)
     List.iter (fun h -> h { Cell.circ = 0l; cmd = Cell.destroy; body = "\008" }) hs;
+    (* bound: one close per channel (t.closed is set first); ends within 5 s, then aborts *)
     Lwt.async (fun () -> Io.close_within t.net 5. t.flow)
   end
 
@@ -144,6 +147,7 @@ let send_with t mk =
          stream slot and sending more cells (regress retire_inflight). *)
       let started = ref false in
       let inner =
+      (* bound: one waiter per writer, each with its own cell: at most 10 pending SENDMEs a circuit and a stream, one END a stream, one DESTROY a circuit (Channel.sends_pending; 74 measured behind a drip-reading guard); a waiter leaves on cancel, close fails them all *)
       Lwt_mutex.with_lock t.wlock (fun () ->
           started := true;
           Lwt.no_cancel
@@ -189,6 +193,7 @@ let write_state t =
     (if Lwt_mutex.is_locked t.wlock && not (Lwt_mutex.is_empty t.wlock) then ", writers waiting" else "")
     (match t.closed with None -> "" | Some r -> ", closed: " ^ r)
 
+(* bound: one entry per circuit on this channel, the circuits capped by Client (pool, onion-service and build caps); removed by unregister (Circuit.kill) and reset on close *)
 let register t id h = Hashtbl.replace t.circs id h
 let unregister t id = Hashtbl.remove t.circs id
 
@@ -208,6 +213,7 @@ let rec reader t st =
              with e ->
                Log.warn (fun m -> m "%s: circuit %08lx: %s" t.name c.circ (Printexc.to_string e));
                unregister t c.circ;
+               (* bound: one DESTROY per failing circuit (unregistered just above, so once); the write is bounded by the channel's write deadline *)
                Lwt.async (fun () ->
                    Lwt.catch (fun () -> send t { Cell.circ = c.circ; cmd = Cell.destroy; body = "\000" })
                      (fun _ -> Lwt.return_unit)))
@@ -234,6 +240,7 @@ let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
   (* connect_tls keeps its own deadline and cleans up after itself; this
      one only guards against a platform that does not *)
   let* r =
+    (* bound: one per channel connect (connect_deadline + 10 s); connects are capped by Client's build slots *)
     Lwt.catch (fun () -> Io.with_timeout net (Io.connect_deadline +. 10.) (net.connect_tls addr port))
       (fun e -> Lwt.return (Error (Printexc.to_string e)))
   in
@@ -288,6 +295,7 @@ let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
                     in
                     handshake None ~auth:false ~pads:0
               in
+              (* bound: one 30 s timer per link handshake *)
               let* h = Io.with_timeout net 30. (negotiate ()) in
               match h with
               | Error e -> fail e
@@ -297,6 +305,7 @@ let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
                       then fail "Ed25519 identity mismatch"
                       else
                         let* () =
+                          (* bound: one write_deadline timer for the NETINFO cell, once per channel *)
                           Io.with_timeout net write_deadline
                             (flow.write
                                (Cell.encode ~circid_len:4
@@ -307,6 +316,7 @@ let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
                             circs = Hashtbl.create 7; closed = None; writes = 0; writing = None; watched = false }
                         in
                         Log.info (fun m -> m "%s: channel open (link v%d)" name version);
+                        (* bound: one reader thread per open channel; it ends when the channel closes *)
                         Lwt.async (fun () -> reader t st);
                         Lwt.return (Ok t))
             (fun e -> fail (Printexc.to_string e)))

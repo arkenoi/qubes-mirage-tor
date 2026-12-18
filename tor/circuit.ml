@@ -92,12 +92,13 @@ let queued_by : (string, int) Hashtbl.t = Hashtbl.create 7 (* bytes queued per n
 let owner_add s n =
   if s.owner <> "" then begin
     let v = n + Option.value ~default:0 (Hashtbl.find_opt queued_by s.owner) in
+    (* bound: one entry per owner (a client) with data queued, removed at 0; the bytes are max_queued in all *)
     if v <= 0 then Hashtbl.remove queued_by s.owner else Hashtbl.replace queued_by s.owner v
   end
 let backlog : (int, stream) Hashtbl.t = Hashtbl.create 64 (* streams holding data, by uid *)
 let next_uid = ref 0
 
-(* bound: the stream window (500 cells) a stream, and all of them [max_queued] bytes with each cell's overhead: shed_to drops the longest-stalled reader's stream *)
+(* bounds: the stream window (500 cells) a stream, and all of them [max_queued] bytes with each cell's overhead: shed_to drops the longest-stalled reader's stream *)
 let queue_push s d now =
   if s.queued = 0 then (s.since <- now; Hashtbl.replace backlog s.uid s);
   let n = String.length d + cell_overhead in
@@ -143,6 +144,7 @@ let kill ?(destroy = true) t reason =
     (match t.extending with Some (_, u) -> t.extending <- None; Lwt.wakeup_later_exn u (Circuit_closed reason) | None -> ());
     (match t.control with Some (_, _, u) -> t.control <- None; Lwt.wakeup_later_exn u (Circuit_closed reason) | None -> ());
     if destroy && Channel.alive t.chan then
+      (* bound: one DESTROY per circuit: kill runs once (t.dead is set first) *)
       Lwt.async (fun () ->
           Lwt.catch (fun () -> Channel.send t.chan { Cell.circ = t.id; cmd = Cell.destroy; body = "\000" })
             (fun _ -> Lwt.return_unit))
@@ -167,6 +169,7 @@ let send_relay ?(early = false) ?sent ?(on_encode = ignore) t ~hop (msg : R.msg)
             (* the exit answers every 100th DATA cell with a SENDME carrying
                that cell's digest; cells leave in this order *)
             t.data_sent <- t.data_sent + 1;
+            (* bound: one digest per 100 DATA cells sent; the package window (1,000 cells) keeps at most 10 waiting, and each SENDME takes one *)
             if t.data_sent mod circ_increment = 0 then Queue.push digest t.sent_digests
           end;
           let cmd = if early && t.early_left > 0 then (t.early_left <- t.early_left - 1; Cell.relay_early) else Cell.relay in
@@ -273,6 +276,7 @@ let stream_msg t s (m : R.msg) =
   else if m.rcmd = R.end_ then begin
     let reason = if String.length m.data > 0 then R.end_reason_to_string (Wire.u8 m.data 0) else "MISC" in
     (match s.state with
+     (* bound: a short string: a fixed END reason name *)
      | `Opening -> s.state <- `Failed ("END " ^ reason)
      | _ -> s.state <- `Eof reason);
     end_stream t s reason
@@ -393,6 +397,7 @@ let make net chan name =
    went on with nobody waiting for it *)
 let wait_or_die t p =
   Lwt.catch
+    (* bound: one 60 s timer per handshake step of this circuit *)
     (fun () -> Io.with_timeout t.net 60. p)
     (fun e ->
       match e with
@@ -403,6 +408,7 @@ let wait_or_die t p =
           Lwt.fail (Circuit_closed r))
 
 let await_handshake t =
+  (* bound: one handshake at a time per circuit (t.handshake, one slot); woken or failed by kill *)
   let p, u = Lwt.wait () in
   t.handshake <- Some u;
   p
@@ -411,6 +417,7 @@ let await_handshake t =
    kill (and a DESTROY) instead of leaving it half built. *)
 let finish t f =
   match (try f () with e -> Error ("bad reply: " ^ Printexc.to_string e)) with
+  (* bound: one layer per hop: a path of 3 hops, plus the service's on an onion circuit *)
   | Ok layer -> t.layers <- Array.append t.layers [| layer |]; Lwt.return t
   | Error e -> kill t e; Lwt.fail (Circuit_closed e)
 
@@ -461,6 +468,7 @@ let extend t ~ip ~port ~rsa_id ?ed_id ~ntor_key () =
     String.concat ""
       ([ Wire.be8 (List.length specs) ] @ specs @ [ Wire.be16 2; Wire.be16 (String.length hdata); hdata ])
   in
+  (* bound: one extend at a time per circuit (t.extending, one slot); woken or failed by kill *)
   let reply, u = Lwt.wait () in
   t.extending <- Some (last t, u);
   step t (fun () ->
@@ -474,6 +482,7 @@ let extend t ~ip ~port ~rsa_id ?ed_id ~ntor_key () =
 let extend_lspecs t ~lspecs ~rsa_id ~ntor_key =
   let st, hdata = ntor_hdata ~rsa_id ~ntor_key in
   let data = String.concat "" [ lspecs; Wire.be16 2; Wire.be16 (String.length hdata); hdata ] in
+  (* bound: one extend at a time per circuit (t.extending, one slot); woken or failed by kill *)
   let reply, u = Lwt.wait () in
   t.extending <- Some (last t, u);
   step t (fun () ->
@@ -487,6 +496,7 @@ let extend_lspecs t ~lspecs ~rsa_id ~ntor_key =
    on stream 0 kills the circuit (on_relay). Registered before the request
    that causes it is sent. *)
 let await_control t ~hop ~expect =
+  (* bound: one control exchange at a time per circuit (t.control, one slot); woken or failed by kill *)
   let p, u = Lwt.wait () in
   t.control <- Some (expect, hop, u);
   p
@@ -498,6 +508,7 @@ let control_exchange t ~hop ~rcmd ~data ~expect ~deadline =
   step t (fun () ->
       let* () = send_relay t ~hop { R.rcmd; stream = 0; data } in
       Lwt.catch
+        (* bound: one timer per control exchange (deadline seconds), one exchange at a time per circuit *)
         (fun () -> Io.with_timeout t.net deadline reply)
         (function
           | Io.Timeout -> kill t "no onion-service reply in time"; Lwt.fail (Circuit_closed "timeout")
@@ -505,6 +516,7 @@ let control_exchange t ~hop ~rcmd ~data ~expect ~deadline =
 
 (* The hop to the service, after RENDEZVOUS2: last, beyond the rendezvous
    point, which only relays its cells. *)
+(* bound: one hop added once, after RENDEZVOUS2: 4 layers at most *)
 let add_hop t layer = t.layers <- Array.append t.layers [| layer |]
 
 (* ---- Streams ---- *)
@@ -525,11 +537,13 @@ let new_stream ?(owner = "") t kind =
     { sid; uid = !next_uid; circ = t; kind; data = Queue.create (); cond = Lwt_condition.create (); deliver = stream_window;
       sendmes = 0; package = stream_window; state = `Opening; reply = None; queued = 0; since = 0.; on_done = None; owner }
   in
+  (* bound: one entry per stream; the client's stream slots (max_streams, 128) bound them; removed when the stream ends (end_stream, kill) *)
   Hashtbl.replace t.streams sid s;
   s
 
 let rec wait_state s =
   match s.state with
+  (* bound: one waiter per opener of a stream, woken by every state change (broadcast) and by kill *)
   | `Opening -> let* () = Lwt_condition.wait s.cond in wait_state s
   | `Open | `Eof _ -> Lwt.return_unit
   | `Failed r -> Lwt.fail (Stream_error r)
@@ -691,6 +705,7 @@ let rec read s =
       match s.state with
       | `Eof _ -> release s; Lwt.return None
       | `Failed r -> release s; Lwt.fail (Stream_error r)
+      (* bound: one reader per stream, woken by data, the end of the stream and kill *)
       | `Opening | `Open -> let* () = Lwt_condition.wait s.cond in read s)
 
 let write s str =
@@ -703,6 +718,7 @@ let write s str =
         | `Failed r -> Lwt.fail (Stream_error r)
         | `Eof r -> Lwt.fail (Stream_error ("closed: " ^ r))
         | _ when not (alive t) -> Lwt.fail (Circuit_closed "dead")
+        (* bound: one writer per stream (this line and the next): woken by a SENDME, the end of the stream and kill *)
         | _ when s.package <= 0 -> let* () = Lwt_condition.wait s.cond in wait ()
         | _ when t.cpackage <= 0 -> let* () = Lwt_condition.wait t.ccond in wait ()
         | _ -> Lwt.return_unit

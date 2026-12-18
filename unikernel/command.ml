@@ -26,6 +26,7 @@ let handler ~user:_ cmd flow =
      "QUBESRPC liteqube.TorStatus+ dom0" (an empty argument), so match the
      name before any '+' *)
   let service s = match String.index_opt s '+' with Some i -> String.sub s 0 i | None -> s in
+  (* bound: the words of one qrexec command line from dom0 (trusted); transient *)
   match String.split_on_char ' ' cmd with
   | [ "QUBESRPC"; svc; _ ] when service svc = "qubes.WaitForSession" -> Lwt.return 0
   | [ "QUBESRPC"; svc; _ ] when service svc = "qubes.SetDateTime" -> Lwt.return 0

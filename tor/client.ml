@@ -186,6 +186,7 @@ let http_get_buf ?(max = 1 lsl 20) ?(deadline = 120.) ?ims ?size_hint circ path 
   let guard, stop = Io.idle_guard net 30. in
   Lwt.finalize
     (fun () ->
+      (* bound: one deadline timer per directory request (deadline, 120 s by default); requests are one at a time per directory circuit *)
       Io.with_timeout net deadline
         (let ims = match ims with Some t -> "If-Modified-Since: " ^ http_date t ^ "\r\n" | None -> "" in
          let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n%s\r\n" path ims) in
@@ -244,6 +245,7 @@ let http_get_buf ?(max = 1 lsl 20) ?(deadline = 120.) ?ims ?size_hint circ path 
          else
            let h = Buffer.contents head in
            let code =
+             (* bound: the first 16 bytes of the head; transient *)
              match String.split_on_char ' ' (String.sub h 0 (min 16 (String.length h))) with
              | ("HTTP/1.0" | "HTTP/1.1") :: c :: _ when String.length c = 3 && String.for_all (fun ch -> ch >= '0' && ch <= '9') c -> c
              | _ -> "unreadable"
@@ -338,9 +340,11 @@ module Desc_reply = struct
       let take = min len (t.keep - Buffer.length t.kept) in
       match String.index_from_opt d off '\000' with
       | Some j when j < off + take ->
+          (* bound: keep bytes in all (checked above: take is at most keep less what is kept); dropped with the reply *)
           Buffer.add_substring t.kept d off (j - off);
           t.nul <- true
       | _ ->
+          (* bound: keep bytes in all (take, computed above); dropped with the reply *)
           Buffer.add_substring t.kept d off take;
           (* no NUL in [keep] bytes, and no Content-Length to cut it
              shorter: over the cap whatever follows *)
@@ -381,6 +385,7 @@ module Desc_reply = struct
     match t.header with
     | Some _ -> add_body t d 0 (String.length d)
     | None -> (
+        (* bound: max_headers_size (50,000) plus one read: past it the reply fails (below); reset once the head is complete *)
         Buffer.add_string t.head d;
         match find_crlf2 t with
         | Some o when o + 4 < max_headers_size ->
@@ -432,6 +437,7 @@ let http_get_hsdesc ~keep ?(deadline = 60.) circ path =
   let guard, stop = Io.idle_guard net 30. in
   Lwt.finalize
     (fun () ->
+      (* bound: one deadline timer (60 s by default) per descriptor fetch; fetches are capped by the onion-service join slots *)
       Io.with_timeout net deadline
         (let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n\r\n" path) in
          let st = Desc_reply.create ~keep in
@@ -549,6 +555,7 @@ let default_connect net ~addr ~port ~rsa_id ~ed_id = Channel.connect net ~addr ~
    source first, see ensure_mds). Failures are counted: three in a row
    make the guard unreachable (ready, check_guard). *)
 let guard_channel t =
+  (* bound: one waiter per caller wanting the guard's channel: builds (max_waiting, 32) and directory fetches; each holds it for one connect at most (connect_deadline) *)
   Lwt_mutex.with_lock t.chan_lock (fun () ->
       let g = t.guard in
       match guard_ed t with
@@ -617,6 +624,7 @@ let fetch_mds_into tbl circ digests =
           | e -> Lwt.fail e)
     in
     let asked = Hashtbl.create (List.length digests) in
+    (* bound: the digests of one batch (at most max_md_batch's worth, 2 MiB of replies); dropped with the batch *)
     List.iter (fun d -> Hashtbl.replace asked d ()) digests;
     (* a piece is parsed only if its digest is one we asked for *)
     let mds = Netdoc.parse_microdescs ~wanted:(Hashtbl.mem asked) body in
@@ -679,6 +687,7 @@ let dir_check t =
    learns nothing about our paths and cannot veto one path at a time. *)
 let wanted_mds t =
   let wanted = Hashtbl.create 16384 in
+  (* bound: one entry per usable relay of the consensus (max_relays, 20,000); transient, one round *)
   Array.iter (fun (r : Netdoc.relay) -> if usable r then Hashtbl.replace wanted r.md_digest ()) t.consensus.relays;
   wanted
 
@@ -1139,6 +1148,7 @@ let max_retired = 2
 let retired_for = 7200.
 
 let switch_guard ?(retire = false) t (g : Netdoc.relay) ~chan =
+  (* bound: one waiter per guard switch: switches come from the guard checks, one at a time *)
   Lwt_mutex.with_lock t.chan_lock (fun () ->
       (match t.guard_chan with
        | Some c when Channel.alive c ->
@@ -1155,6 +1165,7 @@ let switch_guard ?(retire = false) t (g : Netdoc.relay) ~chan =
       t.guard_ed <- relay_ed t g;
       t.guard_failures <- 0;
       t.guard_down_since <- 0.;
+      (* bound: added only when absent, and a new guard is picked only while fewer than max_guards (3) were tried *)
       if not (List.mem g.rsa_id t.tried_guards) then t.tried_guards <- g.rsa_id :: t.tried_guards;
       Lwt.return_unit)
 
@@ -1347,6 +1358,7 @@ let memory_short = ref (fun () -> false)
 let rec wait_for_memory t n =
   if !memory_short () && t.net.now () < t.consensus.valid_until then begin
     if n = 0 then Log.warn (fun m -> m "consensus refresh postponed: memory is short");
+    (* bound: one sleeper: the refresher thread waits here alone, a minute at a time *)
     let* () = t.net.sleep 60. in
     wait_for_memory t (n + 1)
   end
@@ -1359,6 +1371,7 @@ let rec wait_for_memory t n =
    BLOCKED pin refreshes through a fallback every 3 hours (RD7). *)
 let rec refresher t =
   match t.pin, t.blocked with
+  (* bound: one sleeper: the refresher thread, a day at a time *)
   | Some (Error _), _ -> t.net.sleep 86400. |> fun p -> Lwt.bind p (fun () -> refresher t)
   | _ ->
       let now = t.net.now () in
@@ -1369,6 +1382,7 @@ let rec refresher t =
           Float.min 1800. (60. *. (2. ** float_of_int (t.refresh_failures - 1))) *. (0.5 +. random_float ())
         else max 60. (c.fresh_until -. now +. (random_float () *. max 60. ((c.valid_until -. c.fresh_until) *. 0.5)))
       in
+      (* bound: one sleeper: the refresher thread, delay at most 3 hours *)
       let* () = t.net.sleep delay in
       let* () = wait_for_memory t 0 in
       let* r = refresh_result t in
@@ -1376,6 +1390,7 @@ let rec refresher t =
        | `Newer -> t.refresh_failures <- 0
        | `Same -> t.refresh_failures <- 0; ()
        | `Failed -> t.refresh_failures <- t.refresh_failures + 1);
+      (* bound: one sleeper: the refresher thread, at most 10 minutes *)
       let* () = if r = `Same then t.net.sleep (300. +. (300. *. random_float ())) else Lwt.return_unit in
       refresher t
 
@@ -1386,6 +1401,7 @@ let n_idle t = Hashtbl.fold (fun _ ps acc -> List.fold_left (fun a p -> if Circu
 
 (* per-client counters: a missing entry is 0 *)
 let count tbl k = Option.value ~default:0 (Hashtbl.find_opt tbl k)
+(* bound: one entry per client with a non-zero count, removed at 0; the counts are of builds and circuits, capped per client *)
 let bump tbl k d = let n = count tbl k + d in if n <= 0 then Hashtbl.remove tbl k else Hashtbl.replace tbl k n
 
 (* the pooled circuits of [owner], and how many of those carry streams *)
@@ -1418,6 +1434,7 @@ let sweep_hs t =
           (fun (c, first, _) -> Circuit.alive c && (now -. first < t.max_dirtiness || Circuit.n_streams c > 0))
           (Hashtbl.find t.hs_circs k)
       in
+      (* bound: one destroy per circuit dropped (this line and the next); the onion-service circuits are max_hs_circuits (32), the table's keys only shrink here *)
       List.iter (fun (c, _, _) -> Lwt.async (fun () -> Circuit.destroy c)) drop;
       if keep = [] then Hashtbl.remove t.hs_circs k else Hashtbl.replace t.hs_circs k keep)
     keys
@@ -1429,6 +1446,7 @@ let sweep t =
     (fun k ->
       let ps = Hashtbl.find t.pool k in
       let keep, drop = List.partition (fun p -> Circuit.alive p.circ && (fresh t p || Circuit.n_streams p.circ > 0)) ps in
+      (* bound: one destroy per circuit dropped (this line and the next); the pool is max_circuits (64), the table's keys only shrink here *)
       List.iter (fun p -> Lwt.async (fun () -> Circuit.destroy p.circ)) drop;
       if keep = [] then Hashtbl.remove t.pool k else Hashtbl.replace t.pool k keep)
     keys;
@@ -1455,6 +1473,7 @@ let drop_oldest_idle t mine =
   in
   match idle with
   | (k, p) :: _ ->
+      (* bound: one destroy for the one circuit evicted (this line and the next two); the entry only shrinks *)
       Lwt.async (fun () -> Circuit.destroy p.circ);
       let rest = List.filter (fun q -> q != p) (Option.value ~default:[] (Hashtbl.find_opt t.pool k)) in
       if rest = [] then Hashtbl.remove t.pool k else Hashtbl.replace t.pool k rest;
@@ -1539,6 +1558,7 @@ let rec acquire_slot ?(owner = "") t =
     if owner <> "" then bump t.client_building owner 1;
     Lwt.return_unit
   end
+  (* bound: one waiter per build waiting for a slot: max_waiting (32) builds, each waited for build_deadline at most *)
   else let* () = Lwt_condition.wait t.slot in acquire_slot ~owner t
 
 let release_slot ?(owner = "") t =
@@ -1611,16 +1631,19 @@ let circuit_for ?(owner = "") t ~isolation ~port =
                 (* the same for this client's share *)
                 Lwt.fail_with "too many circuits for this client"
               else begin
+                (* bound: one per build waiting (this line and the next): max_waiting (32) in all, max_waiting_per_client a client (checked above); removed from inflight in the finaliser below *)
                 let result, u = Lwt.wait () in
                 Hashtbl.replace t.inflight key result;
                 t.waiting <- t.waiting + 1;
                 if owner <> "" then bump t.client_waiting owner 1;
+                (* bound: one thread per build waiting: max_waiting (32), checked above; it ends with the build or its deadline (build_deadline) *)
                 Lwt.async (fun () ->
                     Lwt.finalize
                       (fun () ->
                         Lwt.catch
                           (fun () ->
                             (* the wait for a slot is bounded too: whoever waits gets an answer *)
+                            (* bound: one timer per build waiting (max_waiting), build_deadline at most *)
                             let* () = Io.with_timeout t.net build_deadline (acquire_slot ~owner t) in
                             (* The build is not cancelled at the deadline (a
                                cancel only half stops it: its retries took it
@@ -1642,10 +1665,12 @@ let circuit_for ?(owner = "") t ~isolation ~port =
                             p.owner <- owner;
                             if make_room ~owner t then begin
                               let live = List.filter (fun q -> Circuit.alive q.circ) (Option.value ~default:[] (Hashtbl.find_opt t.pool isolation)) in
+                              (* bound: make_room just above keeps the pool within max_circuits and the client's share; the dead are filtered out *)
                               Hashtbl.replace t.pool isolation (p :: live);
                               Lwt.wakeup_later u p
                             end
                             else begin
+                              (* bound: one destroy for the one circuit with no room *)
                               Lwt.async (fun () -> Circuit.destroy p.circ);
                               Lwt.wakeup_later_exn u (Failure "too many circuits")
                             end;
@@ -2275,6 +2300,7 @@ let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
 
 (* A rendezvous with the cached descriptor at [key] failed *)
 let hs_descriptor_failed tbl key =
+  (* bound: replaces the entry found for [key]: the table keeps max_hs_descs (64) *)
   match Hashtbl.find_opt tbl key with Some e -> Hashtbl.replace tbl key { e with hd_failed = true } | None -> ()
 
 let hs_descriptor ?(fresh = false) ?late t ~owner ~pubkey =

@@ -128,6 +128,7 @@ let n_flows holder = match holder.current with Some t -> Relink.n_flows t.flows 
    rest only counted (the count is logged when the uplink goes). *)
 let drop t why =
   let n = Option.value ~default:0 (Hashtbl.find_opt t.dropped why) in
+  (* bound: one counter per drop reason: Frames.check's fixed set of strings *)
   Hashtbl.replace t.dropped why (n + 1);
   if n = 0 then Log.warn (fun f -> f "uplink frame dropped: %s (logged once; further ones are counted)" why)
 
@@ -240,6 +241,7 @@ let rec serve holder qubesDB ~on_change (config, t) =
   let* why =
     Lwt.catch
       (fun () ->
+        (* bound: one per uplink served: one uplink at a time, the pick ends with it *)
         Lwt.pick
           [ Lwt.map (fun () -> "the netvm's network device went away") (backend_gone t);
             Lwt.map (fun () -> "the netvm changed") (config_changed qubesDB config);
@@ -267,6 +269,7 @@ let rec serve holder qubesDB ~on_change (config, t) =
         Lwt.return (config, t))
       (fun e ->
         Log.warn (fun f -> f "uplink: %s; trying again" (Printexc.to_string e));
+        (* bound: one sleeper: the reconnect loop waits here alone, 60 s at most *)
         let* () = Mirage_sleep.ns (Duration.of_sec (min 60 (5 * n))) in
         again (n + 1))
   in
@@ -283,4 +286,5 @@ let tor_net holder =
         | Some t -> connect_tls t ip port
         | None -> Lwt.return (Error "no uplink (the netvm is down or changing)"));
     now = (fun () -> Ptime.to_float_s (Mirage_ptime.now ()));
+    (* bound: the sleep given to Tor (Tor.Io.net), whose callers bound their own timers *)
     sleep = (fun s -> Mirage_sleep.ns (Int64.of_float (s *. 1e9))) }

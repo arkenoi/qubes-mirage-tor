@@ -117,12 +117,14 @@ module Automap = struct
   let compact (t : t) =
     let live = Queue.fold (fun acc (tk, (e : entry)) -> if e.tick = tk && current t e then (tk, e) :: acc else acc) [] t.lru in
     Queue.clear t.lru;
+    (* bound: the live entries only, at most cap (the table's size); transient rebuild of the queue *)
     List.iter (fun x -> Queue.push x t.lru) (List.rev live)
 
   let touch (t : t) (e : entry) =
     t.tick <- t.tick + 1;
     e.tick <- t.tick;
     e.used <- t.now ();
+    (* bound: one use per lookup; past 4 x cap + 64 the queue is compacted to the live entries (next line) *)
     Queue.push (t.tick, e) t.lru;
     if Queue.length t.lru > (4 * t.cap) + 64 then compact t
 
@@ -130,6 +132,7 @@ module Automap = struct
     if current t e then begin
       Hashtbl.remove t.by_ip e.ip;
       Hashtbl.remove t.by_name (key e.client e.name);
+      (* bound: one per name removed (this line and the next), names made at most rate x quarantine (20 a second a client, 600 s); purge drops them at their time *)
       Hashtbl.replace t.cooling e.ip ();
       Queue.push (t.now () +. quarantine, e.ip) t.cooling_q
     end
@@ -155,6 +158,7 @@ module Automap = struct
     let now = t.now () in
     let tokens, last = Option.value ~default:(burst, now) (Hashtbl.find_opt t.buckets client) in
     let tokens = Float.min burst (tokens +. (Float.max 0. (now -. last) *. rate)) in
+    (* bound: one bucket per attached client (this line and the next), as rate_ok's note above says; removed by forget_client *)
     if tokens >= 1. then (Hashtbl.replace t.buckets client (tokens -. 1., now); true)
     else (Hashtbl.replace t.buckets client (tokens, now); false)
 
@@ -180,6 +184,7 @@ module Automap = struct
           let ip = fresh_ip t 64 in
           (match Hashtbl.find_opt t.by_ip ip with Some old -> remove t old | None -> ());
           let e = { client; name; ip; used = 0.; tick = 0 } in
+          (* bound: cap entries (this line and the next): checked above, the least recently used evicted first; removed by remove and forget_client *)
           Hashtbl.replace t.by_name (key client name) e;
           Hashtbl.replace t.by_ip ip e;
           touch t e;
@@ -246,6 +251,7 @@ let clean_name s =
     let k = String.length l in
     k >= 1 && k <= 63 && String.for_all (fun c -> (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '-' || c = '_') l
   in
+  (* bound: the labels of one name of at most 253 bytes (checked first); transient *)
   if String.length s >= 1 && String.length s <= 253 && List.for_all label_ok (String.split_on_char '.' s) then Some s
   else None
 
@@ -257,6 +263,7 @@ let numeric_spelling name =
     (fun l ->
       String.for_all (fun c -> c >= '0' && c <= '9') l
       || (String.length l >= 2 && String.sub l 0 2 = "0x" && String.for_all hexdigit (String.sub l 2 (String.length l - 2))))
+    (* bound: the labels of one name already checked (at most 253 bytes); transient *)
     (String.split_on_char '.' name)
 
 (* The one check every host passes before it goes to an exit, after any
@@ -317,6 +324,7 @@ let rate_limited ?(per_minute = 30) ~now (r : Logs.reporter) =
           (t, 0, 0)
       | None -> (t, 0, 0)
     in
+    (* bound: one entry per log source (this line and the next): the libraries' and ours, a fixed set *)
     if n < per_minute then (Hashtbl.replace tbl name (w, n + 1, sup); r.Logs.report src level ~over k msgf)
     else (Hashtbl.replace tbl name (w, n, sup + 1); over (); k ())
   in
@@ -465,6 +473,7 @@ let run_flow on_flow flow =
 
 let tcp_input ?(admit = fun () -> true) tcp listening ~on_flow ~src ~dst seg =
   if Cstruct.length seg >= 14 && Cstruct.length seg <= max_segment then begin
+    (* bound: one segment of at most max_segment (checked above); replaces the frame's view *)
     let seg = Cstruct.sub_copy seg 0 (Cstruct.length seg) in
     let port = Cstruct.BE.get_uint16 seg 2 in
     let flags = Cstruct.get_uint8 seg 13 in
@@ -477,6 +486,7 @@ let tcp_input ?(admit = fun () -> true) tcp listening ~on_flow ~src ~dst seg =
             Hashtbl.iter (fun p () -> TT.unlisten tcp ~port:p) listening;
             Hashtbl.reset listening
           end;
+          (* bound: max_listeners (256): past it every port is unlistened and the table reset (above) *)
           Hashtbl.replace listening port ();
           TT.listen tcp ~port ~keepalive (run_flow on_flow)
         end;
@@ -663,6 +673,7 @@ let admit_syn ?tcp ctx ~cli =
         | None ->
             let share = float_of_int client_share in
             let b = { rate = syn_rate /. share; burst = syn_burst /. share; tokens = syn_burst /. share; last = now } in
+            (* bound: one bucket per attached client ([cli] is the vif's own address: clients.ml drops spoofed sources); removed by drop_client *)
             Hashtbl.replace ctx.client_syn cli b;
             b
       in
@@ -696,12 +707,14 @@ let note ctx msgf =
 
 exception Deadline
 
+(* bound: one sleeper per call, cancelled when [p] ends first; each caller has one deadline per flow *)
 let with_deadline ctx secs p = Lwt.pick [ p; (let* () = ctx.sleep secs in Lwt.fail Deadline) ]
 
 let flows_of ctx ip = Option.value ~default:0 (Hashtbl.find_opt ctx.client_flows ip)
 
 let count_flow ctx ip d =
   let n = flows_of ctx ip + d in
+  (* bound: one counter per attached client with flows, removed at 0; the flows are max_flows *)
   if n <= 0 then Hashtbl.remove ctx.client_flows ip else Hashtbl.replace ctx.client_flows ip n
 
 (* the flow leaves the table, if it is still there *)
@@ -862,6 +875,7 @@ let charge_kept ctx fid n =
    called when a client's vif comes; until then (and in tests) an address
    is attachment 0. *)
 let new_client ctx ip =
+  (* bound: one entry per attached client address (its vif); removed by drop_client *)
   Hashtbl.replace ctx.client_gen ip ctx.next_gen;
   ctx.next_gen <- ctx.next_gen + 1
 
@@ -943,6 +957,7 @@ let splice ?(leftover = "") ?next ctx flow s =
   let last_down = ref (ctx.mono ()) and last_up = ref (ctx.mono ()) and noted = ref false in
   let over () = !client_eof || (match s.Tor.Circuit.state with `Eof _ | `Failed _ -> true | `Open | `Opening -> false) in
   let rec watchdog () =
+    (* bound: one watchdog per spliced flow (max_flows), drain_check seconds at a time; it ends when the flow is finished *)
     let* () = ctx.sleep drain_check in
     if !finished then Lwt.return_unit
     else if over () && ctx.mono () -. !last > drain_timeout then (TT.abort flow; Lwt.return_unit)
@@ -955,8 +970,10 @@ let splice ?(leftover = "") ?next ctx flow s =
       watchdog ()
     end
   in
+  (* bound: one watchdog per spliced flow (max_flows); it ends with the flow (finished) *)
   Lwt.async watchdog;
   (* the TCP connection going, for whatever reason, ends the stream *)
+  (* bound: one per spliced flow (max_flows); it ends when the TCP connection goes *)
   Lwt.async (fun () -> let* () = TT.gone flow in Tor.Circuit.close s);
   let rec up () =
     let* r = next () in

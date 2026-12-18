@@ -85,6 +85,7 @@ let rec take r n =
     let* c = r.read () in
     match c with
     | None -> Lwt.fail_with "socks: EOF"
+    (* bound: reads only while fewer than n bytes are held, n at most 255 (one SOCKS field): n plus one read; transient, one handshake per flow *)
     | Some c -> r.buf <- r.buf ^ Cstruct.to_string c; take r n
 
 (* C tor's answer to an HTTP request on a SOCKS port, byte for byte

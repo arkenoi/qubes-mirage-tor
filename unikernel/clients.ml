@@ -177,6 +177,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
               flows and names *)
            if (match Ipaddr.V4.Map.find_opt ip t.clients with Some c -> c == client | None -> false) then begin
              t.clients <- Ipaddr.V4.Map.remove ip t.clients;
+             (* bound: one drop per client removed (this client only, once: removed from t.clients first) *)
              Lwt.async (fun () -> Term.drop_client t.ctx ip)
            end;
            (* its writes end (send_ipv4), and its frames' threads give
@@ -200,6 +201,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
        see [reshare]), so no client, nor all but one, can take it all. *)
     let gate = Tor.Membudget.Gate.create 0 in
     let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p } in
+    (* bound: one entry per client vif; dom0 decides the vifs (trusted); removed when the vif goes *)
     t.clients <- Ipaddr.V4.Map.add ip client t.clients;
     reshare t;
     Term.new_client t.ctx ip;
@@ -264,6 +266,7 @@ let watch t =
     (fun k ip ->
       if not (Dao.VifMap.mem k !known) then begin
         let c = Cleanup.create () in
+        (* bound: one entry per vif in xenstore (dom0's, trusted); removed above when it goes (this line and the next) *)
         known := Dao.VifMap.add k c !known;
         Lwt.async (fun () ->
             Lwt.catch (fun () -> add_client t k ip c)
@@ -286,6 +289,7 @@ let create ~gw ~dns_ips ~tor =
           ~memory:(fun () -> match Memory_pressure.status () with `Ok -> `Ok | `Memory_critical -> `Critical)
           ~mono:(fun () -> Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9)
           ~now:(fun () -> Ptime.to_float_s (Mirage_ptime.now ()))
+          (* bound: the sleep given to Term, which bounds its own timers (one watchdog per flow, max_flows) *)
           ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)) () }
   in
   term.lookup <- (fun ip -> Option.map (fun c -> send_ipv4 c) (Ipaddr.V4.Map.find_opt ip t.clients));

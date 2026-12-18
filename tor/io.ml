@@ -18,6 +18,7 @@ type net = {
 
 exception Timeout
 
+(* bound: one sleeper per call (this line and the next), cancelled when [p] ends first and then dropped by the mirage-xen patch's heap rebuild; each caller bounds its calls *)
 let with_timeout net secs p =
   Lwt.pick [ p; Lwt.bind (net.sleep secs) (fun () -> Lwt.fail Timeout) ]
 
@@ -50,6 +51,7 @@ let idle_guard net idle =
 (* Close gracefully if the peer lets us within [secs], and abort in any
    case: nothing is left waiting on the peer. *)
 let close_within net secs (f : flow) =
+  (* bound: one with_timeout of [secs] per close; a flow is closed once *)
   Lwt.catch (fun () -> with_timeout net secs (f.close ())) (fun _ -> Lwt.return_unit) |> fun p ->
   Lwt.map (fun () -> f.abort ()) p
 

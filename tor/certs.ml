@@ -83,6 +83,7 @@ let parse_certs_cell body =
     let len = Wire.u16 body (!o + 1) in
     let c = Wire.sub body (!o + 3) len in
     if Hashtbl.mem tbl typ then failwith "CERTS: duplicate cert type";
+    (* bound: a CERTS cell's entries, at most 255 (its count byte) in one variable cell (64 KB), a duplicate type refused; dropped with the cell *)
     Hashtbl.add tbl typ c;
     o := !o + 3 + len
   done;

@@ -126,6 +126,7 @@ let base32_decode s =
         bits := !bits + 5;
         if !bits >= 8 then begin
           bits := !bits - 8;
+          (* bound: 5/8 of the input: an onion address label, 56 characters (checked by the only caller); transient *)
           Buffer.add_char out (Char.chr ((!acc lsr !bits) land 0xff))
         end)
       s;
@@ -144,6 +145,7 @@ let is_onion host =
 let parse_address host =
   let h = String.lowercase_ascii host in
   let h = if String.ends_with ~suffix:"." h then String.sub h 0 (String.length h - 1) else h in
+  (* bound: the labels of one SOCKS host name (at most 255 bytes); transient *)
   match List.rev (String.split_on_char '.' h) with
   | "onion" :: label :: _ when String.length label = 56 -> (
       match base32_decode label with
@@ -234,6 +236,7 @@ let responsible ~(relays : (Netdoc.relay * string) list) ~srv ~(tp : period) ~bl
       while (not !stop) && !added < spread do
         let r = snd ring.(!i) in
         if not (List.exists (fun (x : Netdoc.relay) -> x.rsa_id = r.rsa_id) !chosen) then begin
+          (* bound: n_replicas x spread relays (at most 16 x 128, clamped where Client reads them); transient *)
           chosen := r :: !chosen;
           incr added
         end;
@@ -306,6 +309,7 @@ let c_b64 ?(destlen = max_int) s off len =
       if !idx = 4 then
         if not (room 3) then bad := true
         else begin
+          (* bound: destlen bytes: room is checked before each add (this line and the next two); transient *)
           Buffer.add_char out (Char.chr ((!n lsr 16) land 255));
           Buffer.add_char out (Char.chr ((!n lsr 8) land 255));
           Buffer.add_char out (Char.chr (!n land 255));
@@ -318,9 +322,11 @@ let c_b64 ?(destlen = max_int) s off len =
   else
     match !idx with
     | 1 -> None
+    (* bound: destlen bytes: room is checked before the add; transient *)
     | 2 -> if room 1 then (Buffer.add_char out (Char.chr ((!n lsr 4) land 255)); Some (Buffer.contents out)) else None
     | 3 ->
         if room 2 then begin
+          (* bound: destlen bytes: room is checked before each add (this line and the next); transient *)
           Buffer.add_char out (Char.chr ((!n lsr 10) land 255));
           Buffer.add_char out (Char.chr ((!n lsr 2) land 255));
           Some (Buffer.contents out)
@@ -495,6 +501,7 @@ module Tok = struct
     while !cp < eol do
       if !n = 512 then err "Far too many arguments";
       let j = find_ws s !cp eol in
+      (* bound: 512 arguments a line (checked above), within one descriptor (at most 128 KB, Hs.max_descriptor_local); transient *)
       acc := String.sub s !cp (j - !cp) :: !acc;
       incr n;
       cp := if j >= eol then eol else eat_ws s (j + 1) eol
@@ -575,6 +582,7 @@ module Tok = struct
     let toks = ref [] and pos = ref start in
     while !pos < stop do
       let t, after = next_token table s !pos stop in
+      (* bound: the tokens of one descriptor layer, at most 128 KB of text (Hs.max_descriptor_local); transient *)
       toks := t :: !toks;
       pos := eat_ws s after stop
     done;
@@ -814,6 +822,7 @@ let parse_lspecs raw =
     | 0, 6 | 1, 18 | 2, 20 | 3, 32 -> ()
     | (0 | 1 | 2 | 3), _ -> failwith "link specifier of the wrong length"
     | _ -> ());
+    (* bound: n link specifiers, n one byte (at most 255), each inside the field read; transient *)
     acc := (t, v) :: !acc;
     o := !o + 2 + l
   done;
@@ -1028,6 +1037,7 @@ let sections text =
 let decode_inner ~now ~signing_key ~sendme_inc text =
   let toks = Tok.tokenize encrypted_table text 0 (String.length text) in
   let* () =
+    (* bound: the fields of one create2-formats argument, inside a 128 KB descriptor; transient *)
     let pieces = String.split_on_char ' ' (Tok.find toks "create2-formats").args.(0) in
     if List.exists (fun p -> parse_int p ~min:1 ~max:0xffff = Some 2) pieces then Ok ()
     else Error "create2-formats without ntor"
@@ -1154,6 +1164,7 @@ let introduce1 ?x ?pow ~subcred (ip : intro_point) ~cookie ~rp_onion_key ~rp_lsp
   let extensions = match pow with None -> "\000" | Some p -> "\001" ^ Hs_pow.extension p in
   let plain = String.concat "" [ cookie; extensions; "\001"; Wire.be16 32; rp_onion_key; rp_lspecs ] in
   let pad = introduce1_min_size - String.length header - String.length plain in
+  (* bound: pad bytes up to introduce1_min_size (246): one cell; transient *)
   let plain = if pad > 0 then plain ^ String.make pad '\000' else plain in
   let module C = Mirage_crypto.AES.CTR in
   let encrypted =

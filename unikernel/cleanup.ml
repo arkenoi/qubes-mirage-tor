@@ -4,6 +4,7 @@
 type t = (unit -> unit) list ref
 
 let create () = ref []
+(* bound: one callback a client vif (Clients.add_client registers one); the list is run and dropped when the vif goes *)
 let on_cleanup t fn = t := fn :: !t
 
 let cleanup t =

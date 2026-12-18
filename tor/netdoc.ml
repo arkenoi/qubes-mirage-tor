@@ -1,6 +1,7 @@
 (* Directory documents: microdescriptor consensus, authority key
    certificates, microdescriptors (dir-spec/). *)
 
+(* bound: one certificate's signed text, at most max_cert (32 KB, checked by the only caller); transient *)
 let lines s = String.split_on_char '\n' s
 
 (* The fields of a line, separated by spaces (runs of them count as one),
@@ -51,6 +52,7 @@ let iter_lines ?(from = 0) ?upto ?(max_line = max_line) s f =
    (one certificate, one microdescriptor) that are parsed whole *)
 let lines_of ?(from = 0) ?upto s =
   let acc = ref [] in
+  (* bound: the lines of one certificate's signature, within max_cert (32 KB, checked by the only caller); transient *)
   iter_lines ~from ?upto s (fun l -> acc := l :: !acc);
   List.rev !acc
 
@@ -259,6 +261,7 @@ let parse_body sg =
     | Some r ->
         incr n;
         if !n > max_relays then failwith "consensus: too many relays";
+        (* bound: max_relays (20,000), the consensus failing past it (checked above); becomes the consensus array *)
         relays := r :: !relays;
         cur := None
     | None -> ()
@@ -533,6 +536,7 @@ let parse_ports s =
       match String.index_opt p '-' with
       | Some i -> (int_of_string (String.sub p 0 i), int_of_string (String.sub p (i + 1) (String.length p - i - 1)))
       | None -> let n = int_of_string p in (n, n))
+    (* bound: the ports of one p or p6 line (a line is at most 64 KB, iter_lines); interned per distinct policy *)
     (String.split_on_char ',' s)
 
 let allows policy port =
