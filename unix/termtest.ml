@@ -27,7 +27,10 @@
                        The control port answers from the start (0, 551
                        until Tor is ready); SOCKS refuses until then.
                        With "live", the client's circuits (isolation key,
-                       circuit id) are printed after each connection. *)
+                       circuit id) are printed after each connection.
+                       New connections are admitted as the unikernel
+                       admits a client qube's (Term.admit_syn: 10 a
+                       second for one client, a burst of 50). *)
 
 open Lwt.Syntax
 
@@ -57,14 +60,18 @@ let wire deliver fill =
            deliver ~src:ip.Ipv4_packet.src ~dst:ip.dst payload));
   Lwt.return_unit
 
-(* Returns the client stack, wired to a fresh terminating stack. *)
-let pair ~on_flow =
+(* Returns the client stack, wired to a fresh terminating stack. With
+   [admit], every new connection attempt is admitted (or dropped) by
+   Term.admit_syn with that context, as clients.ml does for a client qube;
+   without, all are let in. *)
+let pair ?admit ~on_flow () =
   let srv_ip = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
   let cli = { Term.Term_ip.gw = cli_ip; lookup = (fun _ -> None) } in
   let* srv = Term.connect_stack srv_ip in
   let* c = Term.TT.connect cli in
   let listening = Hashtbl.create 4 in
-  cli.lookup <- (fun _ -> Some (wire (fun ~src ~dst seg -> Term.tcp_input srv listening ~on_flow ~src ~dst seg)));
+  let admit ~src = match admit with Some ctx -> fun () -> Term.admit_syn ~tcp:srv ctx ~cli:src | None -> fun () -> true in
+  cli.lookup <- (fun _ -> Some (wire (fun ~src ~dst seg -> Term.tcp_input ~admit:(admit ~src) srv listening ~on_flow ~src ~dst seg)));
   srv_ip.lookup <-
     (fun dst -> if Term.ip_eq dst cli_ip then Some (wire (fun ~src ~dst seg -> Term.TT.input c ~src ~dst seg)) else None);
   Lwt.return c
@@ -186,7 +193,7 @@ let test_termination () =
     in
     echo ()
   in
-  let* c = pair ~on_flow in
+  let* c = pair ~on_flow () in
   let one ip port size =
     let ip = Ipaddr.V4.of_string_exn ip in
     let* f = connect c ip port in
@@ -205,7 +212,7 @@ let test_termination () =
 
 let test_unknown_virtual () =
   let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
-  let* c = pair ~on_flow:(Term.on_flow ctx) in
+  let* c = pair ~on_flow:(Term.on_flow ctx) () in
   let closed ip port =
     let* f = connect c (Ipaddr.V4.of_string_exn ip) port in
     let* r = timeout 10. (recv f) in
@@ -237,7 +244,7 @@ let test_unknown_virtual () =
    connection is still there (a reset would end it at once). *)
 let test_socks_http () =
   let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
-  let* c = pair ~on_flow:(Term.on_flow ctx) in
+  let* c = pair ~on_flow:(Term.on_flow ctx) () in
   let* f = connect c gw Socks.port in
   let* () = send f "GET / HTTP/1.1\r\nHost: 127.0.0.1:9050\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n" in
   let* r = timeout 10. (recv f) in
@@ -256,7 +263,7 @@ let test_socks_http () =
    them (checked byte for byte in controltest). *)
 let test_control () =
   let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
-  let* c = pair ~on_flow:(Term.on_flow ctx) in
+  let* c = pair ~on_flow:(Term.on_flow ctx) () in
   let stem =
     "PROTOCOLINFO 1\r\nAUTHENTICATE\r\nSETEVENTS \r\nGETCONF __OwningControllerProcess\r\nGETINFO version\r\n\
      SETEVENTS SIGNAL\r\nSETEVENTS SIGNAL CONF_CHANGED\r\nSETEVENTS SIGNAL CONF_CHANGED STATUS_SERVER\r\n\
@@ -327,7 +334,7 @@ let socks_exchange ?auth c req =
 
 let test_socks_resolve () =
   let ctx = Term.make_ctx ~gw ~tor:(fst (Lwt.wait ())) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
-  let* c = pair ~on_flow:(Term.on_flow ctx) in
+  let* c = pair ~on_flow:(Term.on_flow ctx) () in
   let expect what req want =
     let* r, finned = timeout 10. (socks_exchange c req) in
     if r <> want then fail "%s: %S back, not %S" what r want;
@@ -390,7 +397,10 @@ let bridge ?(live = false) ?(extra = []) port n =
     else Lwt.return_unit
   in
   let ctx = Term.make_ctx ~gw ~tor ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
-  let* c = pair ~on_flow:(Term.on_flow ctx) in
+  (* new connections admitted as clients.ml admits a client qube's (the
+     SYN rate, its share, half-open connections): measurements of load
+     through the bridge are then the unikernel's *)
+  let* c = pair ~admit:ctx ~on_flow:(Term.on_flow ctx) () in
   let maps = (port, (gw, Socks.port)) :: extra in
   let listen (hport, _) =
     let sock = Lwt_unix.socket Lwt_unix.PF_INET Lwt_unix.SOCK_STREAM 0 in
@@ -588,7 +598,7 @@ let socks_get c host port =
 let test_live () =
   let* tor = Hostnet.client () in
   let ctx = Term.make_ctx ~gw ~tor:(Lwt.return tor) ~now:Unix.gettimeofday ~sleep:Lwt_unix.sleep () in
-  let* c = pair ~on_flow:(Term.on_flow ctx) in
+  let* c = pair ~on_flow:(Term.on_flow ctx) () in
   (* names that DNS maps but that point inside: refused when dialled, no stream *)
   let* () =
     Lwt_list.iter_s
