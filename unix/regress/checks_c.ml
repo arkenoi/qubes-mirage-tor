@@ -141,41 +141,52 @@ let synrcvd_rst () =
       answered half held after )
 
 (* LB14: connections Term has closed whose FIN the client never
-   acknowledges stay in the stack (FIN-WAIT-1, retransmitting about 85 s)
+   acknowledges stay in the stack (FIN-WAIT-1, retransmitting about 180 s)
    after Term has let go of them (untrack): counted nowhere, bounded only
    by the client's SYN rate times that time. Here one client, admitted at
    its own rate, sends a request to the SOCKS port that Term answers with
    C tor's 501 page and a FIN, then never acknowledges anything, for
    [secs] of the stack's time: the most such connections at any time.
-   Now, past [Term.max_lingering] (the half-open limit, scaled with the
-   arena alike) or a client's share of it, Term resets instead of closing;
-   another client's connection still gets its FIN. *)
+   Now, past [Term.max_lingering] or its share, the client's own oldest is
+   reset (never the one being closed, nor one closed within
+   [Term.lingering_grace]); another client's connection still gets its
+   FIN. And with 12 clients attached (shares of 64 / 13), an
+   honest client that acknowledges everything, closing at its full rate,
+   some of its connections half-closed (FIN acknowledged, its own never
+   sent): none reset, every page whole. *)
+
+(* the 501 page's connection on [sport] of [cli]: SYN, ACK, the request *)
+let get = "GET / HTTP/1.0\r\n\r\n"
+
+let open_get ?cli t sport =
+  Raw.seg ?cli t ~sport ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts ""
+
+let send_get ?cli t sport =
+  match List.find_opt (fun (o : Raw.out) -> o.flags land Raw.syn <> 0) (Raw.outs t sport) with
+  | None -> false
+  | Some o ->
+      Raw.seg ?cli t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ o.seq) ~flags:Raw.ack "";
+      Raw.seg ?cli t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ o.seq) ~flags:(Raw.ack lor Raw.psh) get;
+      true
+
 let closing_cap () =
   let t = Raw.create () in
   let secs = 120 in
-  let get = "GET / HTTP/1.0\r\n\r\n" in
-  let peak = ref 0 and opened = ref 0 and port = ref 40000 in
+  let peak = ref 0 and peak_held = ref 0 and opened = ref 0 and port = ref 40000 in
   let lingering () = Raw.channels t - t.ctx.n_flows in
   let t0 = Mock.now () in
   let w0 = live_words () in
   let peak_words = ref 0 in
   for s = 1 to secs do
     let ports = List.init 12 (fun _ -> incr port; !port) in
-    List.iter (fun sport -> Raw.seg t ~sport ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "") ports;
+    List.iter (fun sport -> open_get t sport) ports;
     Raw.settle 0.01;
-    List.iter
-      (fun sport ->
-        match List.find_opt (fun (o : Raw.out) -> o.flags land Raw.syn <> 0) (Raw.outs t sport) with
-        | None -> ()
-        | Some o ->
-            incr opened;
-            Raw.seg t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ o.seq) ~flags:Raw.ack "";
-            Raw.seg t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ o.seq) ~flags:(Raw.ack lor Raw.psh) get)
-      ports;
+    List.iter (fun sport -> if send_get t sport then incr opened) ports;
     (* the rest of this second of the stack's time *)
     let until = t0 +. float_of_int s in
     while Mock.now () < until do Raw.settle 0.005 done;
     let l = lingering () in
+    peak_held := max !peak_held (t.ctx.lingering_now ());
     if l > !peak then begin
       peak := l;
       (* what Raw recorded is not the stack's *)
@@ -183,21 +194,12 @@ let closing_cap () =
       peak_words := max !peak_words (live_words () - w0)
     end
   done;
-  (* (measuring only) how long the last of them stay *)
-  (match Sys.getenv_opt "CLOSING_TAIL" with
-   | Some tail ->
-       let until = Mock.now () +. float_of_string tail in
-       let rec go last =
-         let l = lingering () in
-         if l <> last then Printf.printf "  %.0f s: %d lingering\n%!" (Mock.now () -. t0) l;
-         if l > 0 && Mock.now () < until then (Raw.settle 0.05; go l)
-       in
-       go (-1)
-   | None -> ());
   let per = if !peak = 0 then 0 else !peak_words * (Sys.word_size / 8) / !peak in
+  (* those closed within the grace are not reset: 12 a second here *)
+  let grace = Int64.to_int (Int64.div Term.lingering_grace 1_000_000_000L) in
   let resets = List.length (List.filter (fun p -> Raw.any t p (fun o -> o.flags land Raw.rst <> 0)) (List.init (!port - 40000) (fun i -> 40001 + i))) in
   (* another client, while the first one's are still there *)
-  let other = Raw.cli_ip |> fun _ -> Ipaddr.V4.of_string_exn "10.137.0.51" in
+  let other = Ipaddr.V4.of_string_exn "10.137.0.51" in
   let sport = 39000 in
   let fin =
     if not (Raw.handshake ~cli:other t ~sport) then "no handshake"
@@ -209,11 +211,48 @@ let closing_cap () =
       else "nothing"
     end
   in
-  let ok = !peak <= Term.max_lingering t.ctx && !opened >= 600 && fin = "FIN" in
+  (* an honest client among 12 attached ones, at its full rate *)
+  let h = Raw.create () in
+  List.iter (fun i -> Hashtbl.replace h.ctx.client_gen (Ipaddr.V4.of_string_exn (Printf.sprintf "10.137.0.%d" (60 + i))) i) (List.init 12 Fun.id);
+  let hcli = Ipaddr.V4.of_string_exn "10.137.0.60" in
+  let hport = ref 50000 and hopened = ref 0 and hbad = ref 0 and hreset = ref 0 in
+  let h0 = Mock.now () in
+  for s = 1 to 60 do
+    let ports = List.init 12 (fun _ -> incr hport; !hport) in
+    List.iter (fun sport -> open_get ~cli:hcli h sport) ports;
+    Raw.settle 0.01;
+    let ports = List.filter (fun sport -> send_get ~cli:hcli h sport) ports in
+    hopened := !hopened + List.length ports;
+    Raw.settle 0.02;
+    (* everything acknowledged, the FIN too; every other one closes its side *)
+    List.iteri
+      (fun k sport ->
+        let isn = Raw.isn h sport in
+        (* the page's length: the end of the furthest segment *)
+        let len =
+          List.fold_left (fun a (o : Raw.out) -> max a (Int32.to_int (Int32.sub o.seq (Int32.succ isn)) + String.length o.data)) 0
+            (List.filter (fun (o : Raw.out) -> o.flags land Raw.syn = 0 && o.data <> "") (Raw.outs h sport))
+        in
+        let fin = Raw.any h sport (fun o -> o.flags land Raw.fin <> 0) in
+        let top = Int32.add (Int32.succ isn) (Int32.of_int (len + if fin then 1 else 0)) in
+        let cseq = Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length get)) in
+        if len <> 730 || not fin then incr hbad;
+        Raw.seg ~cli:hcli h ~sport ~seq:cseq ~ack:top ~flags:Raw.ack "";
+        if k mod 2 = 0 then Raw.seg ~cli:hcli h ~sport ~seq:cseq ~ack:top ~flags:(Raw.ack lor Raw.fin) "")
+      ports;
+    let until = h0 +. float_of_int s in
+    while Mock.now () < until do Raw.settle 0.005 done
+  done;
+  Raw.settle 0.2;
+  for p = 50001 to !hport do if Raw.any h p (fun o -> o.flags land Raw.rst <> 0) then incr hreset done;
+  let ok =
+    !peak <= Term.max_lingering t.ctx + (12 * grace) && !opened >= 600 && fin = "FIN" && resets > 0
+    && !peak_held <= Term.lingering_budget t.ctx && !hopened >= 300 && !hreset = 0 && !hbad = 0
+  in
   ( ok,
     Printf.sprintf
-      "%d connections over %d s from one client, each answered with the 501 page and a FIN it never acknowledges: at most %d lingering after Term let go of them (at most %d), about %d bytes of heap each at the peak; %d of them reset instead; another client's then: %s"
-      !opened secs !peak (Term.max_lingering t.ctx) per resets fin )
+      "%d connections over %d s from one client, each answered with the 501 page and a FIN it never acknowledges: at most %d lingering after Term let go of them (at most %d, and those closed in the last %d s), holding at most %d bytes (budget %d), about %d bytes of heap each at the peak; %d of them reset (its oldest); another client's then: %s; an honest client among 12 attached, %d connections at its full rate, each acknowledged, half of them half-closed: %d reset, %d without the whole page and a FIN"
+      !opened secs !peak (Term.max_lingering t.ctx) grace !peak_held (Term.lingering_budget t.ctx) per resets fin !hopened !hreset !hbad )
 
 (* ---- F15 UK11: the DNS rate bucket of a client that went ---- *)
 
