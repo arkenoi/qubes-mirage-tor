@@ -45,8 +45,10 @@ let connect_deadline = 60.
 (* [within ~deadline ~late attempt]: [Ok x] if [attempt ()] gives [x]
    before [deadline ()] resolves; [Error `Timeout] if the deadline comes
    first, the attempt then cancelled (the net-xen patch's Netif.connect
-   gives back what it had made). An attempt that cannot be cancelled and
-   gives [x] after the deadline hands it to [late], never to the caller. *)
+   gives back what it had made). A deadline that fails (a xenstore watch
+   in it) counts as come: an attempt never goes on without one. An
+   attempt that cannot be cancelled and gives [x] after the deadline hands
+   it to [late], never to the caller. *)
 let within ~deadline ~late attempt =
   (* bound: one waiter, the caller's *)
   let result, resolver = Lwt.wait () in
@@ -67,12 +69,14 @@ let within ~deadline ~late attempt =
         Lwt.cancel d;
         Lwt.wakeup_later_exn resolver e
       end);
-  Lwt.on_success d (fun () ->
-      if not !settled then begin
-        settled := true;
-        Lwt.cancel a;
-        Lwt.wakeup_later resolver (Error `Timeout)
-      end);
+  let expire () =
+    if not !settled then begin
+      settled := true;
+      Lwt.cancel a;
+      Lwt.wakeup_later resolver (Error `Timeout)
+    end
+  in
+  Lwt.on_any d expire (function Lwt.Canceled -> () | _ -> expire ());
   result
 
 (* An uplink again, after one went: [config ()] (the netvm's addresses,

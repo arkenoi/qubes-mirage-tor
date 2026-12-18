@@ -229,6 +229,7 @@ let frontends_closed = ref 0
 let honest_close = ref false
 let backend_wait : (unit -> unit Lwt.t) ref = ref (fun () -> Lwt.return_unit)
 let backend_domid = ref 1
+let close_wait : (unit -> unit Lwt.t) ref = ref (fun () -> Lwt.return_unit)
 
 module Conf = struct
   open Nx.S
@@ -252,7 +253,7 @@ module Conf = struct
        match !frontend_conf with
        | Some c -> Xg.Export.unmap (Int32.to_int c.tx_ring_ref); Xg.Export.unmap (Int32.to_int c.rx_ring_ref)
        | None -> ());
-    Lwt.return_unit
+    !close_wait ()
   let disconnect_backend _ = incr backend_closed; Lwt.return_unit
   let wait_until_backend_connected _ = !backend_wait ()
   let read_backend _ = Lwt.return { frontend_id = 0; backend_id = !backend_domid; backend = "backend/vif/0/0"; features_available = features }
@@ -807,12 +808,26 @@ let netfront_cancel () =
   let r = N.connect "0" in
   settle ();
   let made = match Lwt.state r with Lwt.Return _ -> true | _ -> false in
+  (* a backend that never leaves Connected after our Closed: the next
+     netfront waits for it, and an attempt given up cancels that wait too,
+     so the one after goes on *)
+  close_wait := (fun () -> close_wait := (fun () -> Lwt.return_unit); fst (Lwt.task ()));
+  (match Lwt.state r with Lwt.Return d -> ignore (N.disconnect d) | _ -> ());
+  settle ();
+  let q2 = N.connect "0" in
+  settle ();
+  let waited = Lwt.state q2 = Lwt.Sleep in
+  Lwt.cancel q2;
+  settle ();
+  let r2 = N.connect "0" in
+  settle ();
+  let made2 = match Lwt.state r2 with Lwt.Return _ -> true | _ -> false in
   check "netfront_cancel"
     (pending && taken = 2 && bound1 = 1 && cancelled && left1 = 0 && bound_left1 = 0 && failed && left2 = 0 && bound_left2 = 0
-     && told = 2 && made)
-    "a backend that never connects: connect %s, %d grants and %d event channel taken; cancelled: %s, %d grants and %d event channels still taken; a wait that fails: connect %s, %d grants and %d event channels still taken; the backend told %d times; then it connects: a netfront %s"
+     && told = 2 && made && waited && made2)
+    "a backend that never connects: connect %s, %d grants and %d event channel taken; cancelled: %s, %d grants and %d event channels still taken; a wait that fails: connect %s, %d grants and %d event channels still taken; the backend told %d times; then it connects: a netfront %s; a backend that never leaves Connected after our Closed: the next connect waits %b, cancelled, the one after %s"
     (if pending then "waiting" else "not waiting") taken bound1 (state p) left1 bound_left1 (state q) left2 bound_left2 told
-    (state r)
+    (state r) waited (state r2)
 
 let () = add [ ("netfront_cancel", netfront_cancel) ]
 

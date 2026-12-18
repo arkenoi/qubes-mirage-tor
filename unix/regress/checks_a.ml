@@ -126,11 +126,24 @@ let uplink_rebuild_deadline ?(deadline_off = false) () =
   settle ();
   let got = match Lwt.state r with Lwt.Return (c, t) -> c ^ ": " ^ t | Lwt.Sleep -> "still waiting" | Lwt.Fail e -> Printexc.to_string e in
   let warns = List.rev !warns and sleeps = List.rev !sleeps in
+  (* a deadline that fails (its xenstore watch did) still ends the attempt *)
+  let gave_up = ref false in
+  let w =
+    Relink.within
+      ~deadline:(fun () -> if deadline_off then fst (Lwt.task ()) else Lwt.fail (Failure "the watch failed"))
+      ~late:ignore
+      (fun () ->
+        let p, _ = Lwt.task () in
+        Lwt.on_cancel p (fun () -> gave_up := true);
+        p)
+  in
+  settle ();
+  let failed_deadline = match Lwt.state w with Lwt.Return (Error `Timeout) -> "given up" | Lwt.Return (Ok ()) -> "made" | Lwt.Sleep -> "still waiting" | Lwt.Fail e -> Printexc.to_string e in
   let ok =
     got = "netvm: uplink on netvm" && !attempts = 4 && !cancelled = 1 && !late = [ "the late one" ]
-    && List.length warns = 3 && sleeps = [ 5; 10; 15 ]
+    && List.length warns = 3 && sleeps = [ 5; 10; 15 ] && failed_deadline = "given up" && !gave_up
   in
   ( ok,
-    Printf.sprintf "a first attempt that never ends, a second that ends after its deadline, a third that fails: the rebuild %s after %d attempts (%d cancelled at its deadline), late uplinks taken down: [%s]; lines: %s; waits %s s"
+    Printf.sprintf "a first attempt that never ends, a second that ends after its deadline, a third that fails: the rebuild %s after %d attempts (%d cancelled at its deadline), late uplinks taken down: [%s]; lines: %s; waits %s s; an attempt whose deadline fails: %s (cancelled %b)"
       got !attempts !cancelled (String.concat "; " !late) (String.concat " | " warns)
-      (String.concat "," (List.map string_of_int sleeps)) )
+      (String.concat "," (List.map string_of_int sleeps)) failed_deadline !gave_up )
