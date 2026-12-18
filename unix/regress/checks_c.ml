@@ -23,7 +23,7 @@ let der_len n =
 let tlv t v = String.make 1 (Char.chr t) ^ der_len (String.length v) ^ v
 
 (* a certificate whose signature AlgorithmIdentifier nests another in its
-   parameters [depth] times (x509's recursive grammar), as the critic's *)
+   parameters [depth] times (x509's recursive grammar), as in the audit *)
 let nested_cert depth =
   let oid = "\x06\x03\x2a\x03\x04" in
   let rec build d acc = if d = 0 then acc else build (d - 1) (tlv 0x30 (oid ^ tlv 0x30 acc)) in
@@ -68,7 +68,7 @@ let certs_cell ?c2 () =
   ("\004" ^ entry 4 c4 ^ entry 5 c5 ^ entry 2 c2 ^ entry 7 c7, tls_der)
 
 (* CR-M2b: a relay's CERTS cell whose RSA identity certificate is DER
-   nested a thousand deep (the critic's 23,829 bytes) went to
+   nested a thousand deep (the audit's 23,829 bytes) went to
    X509.Certificate.decode_der as it was. Now certs.ml refuses DER over
    8 KB or nested deeper than 16 before decoding it; a relay's real cell
    still validates. *)
