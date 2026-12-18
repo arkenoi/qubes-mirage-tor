@@ -342,7 +342,7 @@ let nested_der depth =
   Bytes.unsafe_to_string b
 
 let der_depth () =
-  (* the depth whose certificate is 23,829 bytes (the critic's) *)
+  (* the depth whose certificate is 23,829 bytes (the audit's measurement) *)
   let rec find d = let c = nested_der d in if String.length c >= 23_829 then c else find (d + 10) in
   let cert = find 1700 in
   Gc.compact ();
