@@ -5839,7 +5839,9 @@ let linger_end () =
   Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) "GET / HTTP/1.0\r\n\r\n";
   run_wait 5.;
   let fin = Raw.any t p (fun o -> o.flags land Raw.fin <> 0) in
-  let flows5, held5 = (t.ctx.n_flows, Term.stack_held t.ctx) in
+  (* its unacknowledged bytes are the stack's lingering ones (counted
+     once: Term.holds leaves them to lingering_room) *)
+  let flows5, held5 = (t.ctx.n_flows, Term.stack_held t.ctx + snd (t.ctx.lingering None `Count)) in
   let chans5 = Raw.channels t in
   run_wait (Term.drain_timeout +. Term.drain_check +. 10.);
   let flows_end, chans_end = (t.ctx.n_flows, Raw.channels t) in

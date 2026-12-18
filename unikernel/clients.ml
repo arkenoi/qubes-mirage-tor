@@ -108,6 +108,12 @@ let inflight t = (t.client_gate.Tor.Membudget.Gate.held, t.client_gate.Tor.Membu
    connections reset for it *)
 let stack t = (Term.stack_held t.ctx, t.ctx.stack_budget, t.ctx.stack_shed)
 
+(* connections closed here whose FIN is not acknowledged yet: how many,
+   and what they hold (Term.lingering_room). Each is a tracked flow too
+   while it closes (Term.linger), its unacknowledged bytes counted here,
+   not in [stack]'s. *)
+let lingering t = t.ctx.lingering None `Count
+
 (* Each client may hold at most limit / (clients + 1) of the shared gate
    (Gate.share). *)
 let reshare t =

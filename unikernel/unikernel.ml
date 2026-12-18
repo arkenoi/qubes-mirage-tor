@@ -132,6 +132,7 @@ let mem_line mem holder clients tor =
   let g = Uplink.gate in
   let cheld, cdropped = Clients.inflight clients in
   let sheld, sbudget, sshed = Clients.stack clients in
+  let lnum, lheld = Clients.lingering clients in
   let tor_part =
     match Lwt.state tor with
     | Lwt.Return c ->
@@ -151,13 +152,16 @@ let mem_line mem holder clients tor =
      (Netif.held_after_disconnect: past 256 KB no new uplink is made);
      client-frames-queued: frames waiting for a client to post receive
      requests (Netif.backlogged, 256 KB at most), client-frames-starved
-     those dropped from it *)
+     those dropped from it; client-stack: what client connections hold in
+     the TCP stack, client-stack-lingering those closed whose FIN is not
+     acknowledged yet, and what they hold (each byte in one of the two;
+     the closing ones are in flows= too until they are gone) *)
   let timers, cancelled = Xen_os.Time.stats () in
   Printf.sprintf
-    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d client-frames-starved=%d client-frames-queued=%dKB flows=%d/%d control-sessions=%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-resets=%d channel-sends=%d timers=%d (%d cancelled) grants-free=%d netfront-held=%dKB"
+    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d client-frames-starved=%d client-frames-queued=%dKB flows=%d/%d control-sessions=%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-lingering=%d (%dKB) client-stack-resets=%d channel-sends=%d timers=%d (%d cancelled) grants-free=%d netfront-held=%dKB"
     (B.line mem) (kb (Memory_pressure.malloc_used ())) (kb g.held) g.frames (kb g.peak) (kb g.limit) g.dropped (kb cheld)
     cdropped (Netif.rx_starved ()) (kb (Netif.backlogged ())) (Uplink.n_flows holder) (Clients.n_flows clients) (Clients.control_sessions clients) tor_part
-    (kb !Tor.Circuit.queued_total) (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) sshed !Tor.Channel.sends_pending timers cancelled
+    (kb !Tor.Circuit.queued_total) (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) lnum (kb lheld) sshed !Tor.Channel.sends_pending timers cancelled
     (Xen_os.Xen.Export.num_free_grants ()) (kb (Netif.held_after_disconnect ()))
 
 (* Under this many free grant references, the memory line is a warning:

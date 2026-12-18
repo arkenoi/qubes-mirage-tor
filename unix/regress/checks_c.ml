@@ -344,7 +344,10 @@ let closing_cap () =
   let t = Raw.create () in
   let secs = 120 in
   let peak = ref 0 and peak_held = ref 0 and opened = ref 0 and port = ref 40000 in
-  let lingering () = Raw.channels t - t.ctx.n_flows in
+  (* the stack's count: these are tracked flows too while they close
+     (Term.linger), so connections in the stack less the tracked flows
+     is no measure of them *)
+  let lingering () = fst (t.ctx.lingering None `Count) in
   let t0 = Mock.now () in
   let w0 = live_words () in
   let peak_words = ref 0 in

@@ -561,6 +561,7 @@ type flow_rec = {
   cli : Ipaddr.V4.t;
   abort : unit -> unit;
   held : unit -> int; (* what its connection holds in the TCP stack, bytes *)
+  unacked : unit -> int; (* of that, what we wrote and the client has not acknowledged *)
   mutable kept : int; (* what was read from it and is kept here until its stream is open (watch_client), bytes *)
   since : float;
   mutable socks_pending : bool; (* still in the SOCKS handshake *)
@@ -758,7 +759,8 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
   let fid = ctx.next_flow in
   ctx.next_flow <- ctx.next_flow + 1;
   let r =
-    { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); held = (fun () -> TT.held flow); kept = 0; since = ctx.mono ();
+    { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); held = (fun () -> TT.held flow);
+      unacked = (fun () -> TT.unacked flow); kept = 0; since = ctx.mono ();
       socks_pending = socks; closing = false }
   in
   (* bound: max_flows (make_room in on_flow, before every tracked flow); removed once by untrack *)
@@ -774,11 +776,14 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
     (fun () -> untrack ctx r; Lwt.return_unit)
 
 (* Connections closed here whose FIN the client has not acknowledged stay
-   in the stack, out of [flows], holding what they sent: about 3 minutes
-   and 7.6 KB each for a client that acknowledges nothing, and up to the
-   tx window (128 KB) for one that stopped acknowledging a download, which
-   at a client's SYN rate was 1,300 connections and 10 MB from one client
-   in 2 minutes (regress closing_cap). [lingering_room] keeps them to
+   in the stack holding what they sent: about 3 minutes and 7.6 KB each
+   for a client that acknowledges nothing, and up to the tx window
+   (128 KB) for one that stopped acknowledging a download, which at a
+   client's SYN rate was 1,300 connections and 10 MB from one client in 2
+   minutes (regress closing_cap). Each is also a tracked flow while it
+   closes ([linger]: its slot, reset after [drain_timeout] without
+   progress), but what it sent and is not acknowledged is counted here,
+   not in [holds]: each byte once. [lingering_room] keeps them to
    [max_lingering] and [lingering_budget] bytes, each attached client to
    [lingering_share] of both (as half-open connections: limit / (clients
    + 1)): past one, the client's oldest is reset, past the totals anyone's
@@ -790,9 +795,9 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
    second in the unikernel), so that those closed together, or closed
    while nothing else closes, are brought down too once the grace is over.
    Their bytes have [lingering_budget] of the stack's budget to themselves
-   ([shed_stack] keeps the tracked flows to the rest), and past the whole
-   budget [shed_stack] resets them before any tracked flow, the young ones
-   too.
+   ([shed_stack] keeps the rest of the tracked flows' bytes to the rest),
+   and past the whole budget [shed_stack] resets them before any flow
+   still open, the young ones too.
    bound: max_lingering (a quarter of max_half_open: 64 at 96 MB) and
    lingering_budget (an eighth of stack_budget) once lingering_grace and
    the next shed_stack have passed, an attached client its share of each;
@@ -830,8 +835,11 @@ let lingering_room ?cli ~extra ctx =
    (up to [watch_cap] and a read) counts as the connection's too: it came
    out of the stack's receive window, which the client then fills again.
    Looked at every 256 KB handed to the stack or kept (Tor's rate bounds
-   how fast it grows) and every second (unikernel.ml). *)
-let holds r = r.held () + r.kept
+   how fast it grows) and every second (unikernel.ml). A closing flow's
+   (see [linger]) sent and unacknowledged bytes are the lingering
+   connections' ([lingering_room] counts them): not counted here again,
+   or the stack's budget would be reached at half of it. *)
+let holds r = r.held () - (if r.closing then r.unacked () else 0) + r.kept
 
 let stack_held ctx = Hashtbl.fold (fun _ r n -> n + holds r) ctx.flows 0
 
