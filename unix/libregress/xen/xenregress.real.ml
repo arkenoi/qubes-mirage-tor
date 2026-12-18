@@ -264,6 +264,9 @@ end
 
 module N = Nx.Netif.Make (Conf)
 
+(* a library without the patch has no close_frontend to call *)
+let _ = Conf.close_frontend
+
 (* A client qube's frontend, played here: its two ring pages (granted as
    1 and 2), our netback on them. *)
 type client = { tx_buf : Cstruct.t; rx_buf : Cstruct.t; rx_front : (unit, int) Ring.Rpc.Front.t; tx_front : (unit, int) Ring.Rpc.Front.t; dev : N.t; evtchn : int }
