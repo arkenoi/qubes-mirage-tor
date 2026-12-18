@@ -3344,6 +3344,13 @@ from a C client. Every run got HTTP 200:
 measured before. One decision line per run, also where two proofs were
 solved.
 
+**Image.** Built from `054a43c` (the tree above: the tracked files, every
+library patch reporting itself already applied with this tree's patches'
+stamps, `pack-tor.sh`, `dune build --profile release --root . dist`):
+16,201,208 bytes, sha256
+`efe1541daccf3dd740d47d8004cb49d82f649afeec8e2037eacf475b53ea0bb4`; the
+new log texts are in it. **Never booted.**
+
 ## liteqube: core-tor duties
 
 | core-tor duty today | used by | unikernel |
