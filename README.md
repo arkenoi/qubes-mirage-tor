@@ -1057,7 +1057,7 @@ ends below 85%. Critical was never reached, not even at 30 MB: refusing
 connections and leaving that level are untested on a real allocator.
 
 **The worst case under the bounds** (as of this branch; recomputed on
-2026-12-18 with the growth audit's changes, 62.2 MB, 71%: see
+2026-12-18 with the growth audit's changes, 62.5 MB, 71%: see
 [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) (96 MB VM, 88 MB arena), checked
 by `regress client_bounds` from measured costs (`regress bulk costs`: a
 client connection 10.4 KB of OCaml heap with no data, a half-open one
@@ -2043,10 +2043,12 @@ the solver. There, as before, the levels are part of the bound.
 
 ### Tests, throughput and the Xen link
 
-These were run at `de30b7a`, the last commit that changes code, one at a
-time; the commits after it change only this file (the throughput's
-`regress bulk` runs also at `f7e317b`, whose code on their path is the
-same). (The run before the
+These were run at `de30b7a`, one at a time (the throughput's `regress
+bulk` runs also at `f7e317b`, whose code on their path is the same).
+`85400fa`, the last commit that changes code, changes only
+`unikernel/uplink.ml`, which no unix suite links: `dune runtest` and the
+Xen link were run again at it. The commits after it change only this
+file. (The run before the
 last fixes was at `8abf53c`, the merge's own at `f6b577e`.)
 
 **Fixes after the run at `8abf53c`** (each above, with its check):
@@ -2061,7 +2063,10 @@ last fixes was at `8abf53c`, the merge's own at `f6b577e`.)
 - netback dropped any burst longer than a client's posted ring
   (`netback_burst`, `netback_norx`, `netback_backlog_bound`);
 - the uplink's deadline is a pick of a timer and a xenstore watch, and a
-  watch that failed took the timer with it (`uplink_rebuild_deadline`).
+  watch that failed took the timer with it (`uplink_rebuild_deadline`);
+  now a failed deadline counts as come, and the watch, which a failure
+  would then make end every attempt at once, logs its failure and leaves
+  the attempt its timer (`85400fa`, compiled only).
 
 Kept as it was: the netvm-pages gate counts every backend's pages
 together, so a netvm that keeps pages also holds the uplink down after a
@@ -2148,15 +2153,16 @@ netback not slower; tls 388-568 MB/s against 30.8-35.6.)
   were reversed (and the net-xen patch's intermediate version,
   `fb571cf8`), the libraries compared equal to the release and the
   stamps deleted.
-- *Then,* at `de30b7a` (and at `f7e317b` before it):
+- *Then,* at `85400fa` (and at `f7e317b` and `de30b7a` before it):
   - the tree's files were copied in;
-  - the nine patch scripts were run (net-xen patched, the others
-    already); a second run says "already patched" for each;
+  - the nine patch scripts were run (at `f7e317b` tls and net-xen
+    patched, the others already; at the later two, all already); a
+    second run says "already patched" for each;
   - `check-bounds.sh -libs duniverse` found no unannotated site;
   - `scripts/pack-tor.sh` passed its gate;
   - `dune build --profile release --root . dist` built.
-- *The image.* `dist/qubes-tor.xen` is 16,147,920 bytes, sha256
-  `959ec5a84617a79cae11c41cca5433bdc86c87ef0a28197dd6761b2bdede2f2c`.
+- *The image.* `dist/qubes-tor.xen` is 16,153,312 bytes, sha256
+  `96c28bd40c29260d181d5fe58c849477ef9f00ee43cc810696f84f3f3bf60e4e`.
   The build is deterministic, but the image holds its build directory's
   path and the source positions of the code, so the hash holds only for
   this code built in that directory: another path gives another size and
