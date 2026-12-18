@@ -1595,6 +1595,27 @@ let () =
         [ (G.b64 (String.make 32 's'), "0", "2027-01-01T00:00:00", 1798761600.);
           (G.b64np (String.make 32 's'), "4294967295", "2027-02-31T23:59:60", 1804118400.);
           (G.b64np (String.make 32 's'), "614", "2024-04-11T05:15:37", 1712812537.) ]);
+   (* the HSDir line on the console: what the parameters say, in our words
+      and numbers; the descriptor's own text (its seed, other arguments,
+      other types' lines) never *)
+   let note head =
+     match G.dec (G.build ~inner:(G.inner ~head:("create2-formats 2\n" ^ head) G.two) ()) with
+     | Ok (d, _) -> Some (Tor.Client.pow_params_note d.pow)
+     | Error _ -> None
+   in
+   let evil = "<b>EVIL\027[31m" in
+   let seed = G.b64 "EVIL seed text, 32 bytes long ;)" in
+   let contains s w = Tor.Hs.find_sub s 0 (String.length s) w <> None in
+   let no_text = function Some n -> not (List.exists (contains n) [ "EVIL"; "<"; "\027"; seed ]) | None -> false in
+   d_ "the HSDir line says pow-params v1 (suggested effort, seed expiry UTC) or no pow-params, never the descriptor's text"
+     (let v1 = note (Printf.sprintf "pow-params v2 %s\npow-params v1 %s 4294967295 2027-02-31T23:59:60 %s\n" evil seed evil) in
+      let far = note (Printf.sprintf "pow-params v1 %s 64 99999-01-01T00:00:00\n" seed) in
+      let none = note (Printf.sprintf "pow-params v2 %s\n" evil) in
+      let plain = note "" in
+      v1 = Some "pow-params v1: suggested effort 4294967295, seed expires 2027-03-04 00:00:00 UTC"
+      && far = Some "pow-params v1: suggested effort 64, seed expires after 9999-12-31 23:59:59 UTC"
+      && none = Some "no pow-params" && plain = Some "no pow-params"
+      && List.for_all no_text [ v1; far; none; plain ]);
    d_ "R40 a bad object inside a section fails the whole descriptor (first pass), not one section"
      (inner [ G.section ~i:1 (); G.section ~i:2 ~extra:[ "foo"; "-----BEGIN X-----"; "AA!A"; "-----END X-----" ] () ] = None);
    d_ "R47 an indented or tab-separated introduction-point is no separator: the section before it is skipped"

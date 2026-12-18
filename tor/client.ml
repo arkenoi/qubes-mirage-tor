@@ -44,6 +44,7 @@ type hs_job = {
   mutable spare : (string * Hs_pow.solution) option;
   mutable off_slot : (unit -> Hs_pow.solution option Lwt.t) -> Hs_pow.solution option Lwt.t;
   mutable proofs : string list; (* what each INTRODUCE1 carried, latest first *)
+  mutable pow_notes : string list; (* the proof-of-work notes logged for the join, each once *)
   mutable last_rendezvous : string option; (* why the last rendezvous that was tried again failed *)
 }
 
@@ -133,6 +134,7 @@ type t = {
   mutable pow_ctx_used : float; (* last used at *)
   mutable pow_test_effort : int option; (* torcat's --pow-effort only: this effort whenever a descriptor has v1 parameters *)
   mutable pow_test_tamper : bool; (* torcat's --pow-tamper only: each proof sent with its last byte changed *)
+  pow_min_effort : int; (* the boot option --pow-min-effort (torcat's too), testing only: the least effort while a descriptor's v1 seed is unexpired; 0: off *)
 }
 
 let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
@@ -1041,7 +1043,7 @@ let guard_md_round ?(skip_guard = false) t =
   t.paths <- path_fraction t;
   Lwt.return_unit
 
-let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = default_connect) net =
+let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = default_connect) ?(pow_min_effort = 0) net =
   let pinned = pin_of guard_id in
   let* cached, certs = load_cached net cache in
   (* At bootstrap the guard's microdescriptor comes from the fallback, so
@@ -1093,7 +1095,8 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       md_failures = 0; md_retry_at = 0.; gmd_asked = 0; gmd_rounds = 0; gmd_next = 0.; gmd_pos = 0;
       hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
-      pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false }
+      pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false;
+      pow_min_effort = max 0 pow_min_effort }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
   (* the guard did not send its own microdescriptor, or did not answer:
@@ -1921,6 +1924,23 @@ let shuffle l =
    of it *)
 let printable s = String.escaped (if String.length s > 200 then String.sub s 0 200 ^ "..." else s)
 
+(* A time as "YYYY-MM-DD HH:MM:SS UTC" (a descriptor's may lie past what
+   Ptime takes, year 9999) *)
+let utc_time f =
+  match Ptime.of_float_s f with
+  | Some p ->
+      let (y, mo, d), ((h, mi, s), _) = Ptime.to_date_time p in
+      Printf.sprintf "%04d-%02d-%02d %02d:%02d:%02d UTC" y mo d h mi s
+  | None -> "after 9999-12-31 23:59:59 UTC"
+
+(* What a descriptor's proof-of-work parameters say, for the console: our
+   own words and numbers only (no text of the descriptor, which the
+   service chose: the console is read in dom0) *)
+let pow_params_note = function
+  | None -> "no pow-params"
+  | Some (p : Hs_pow.params) ->
+      Printf.sprintf "pow-params v1: suggested effort %d, seed expires %s" p.suggested_effort (utc_time p.expiration)
+
 (* A join that has run past its deadline ([late] in fetch_hs_descriptor,
    hs_rendezvous, join_rounds): nothing more is begun for it *)
 exception Late
@@ -1959,7 +1979,8 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(
             match r with
             | Ok desc ->
                 Log.info (fun m ->
-                    m "onion descriptor from HSDir %s: %d introduction points" (printable d.nickname) (List.length desc.Hs.intro_points));
+                    m "onion descriptor from HSDir %s: %d introduction points; %s" (printable d.nickname)
+                      (List.length desc.Hs.intro_points) (pow_params_note desc.pow));
                 Lwt.return (desc, blinded)
             | Error e when e = Hs.need_client_auth ->
                 (* C tor stores such a descriptor and asks no other HSDir *)
@@ -2018,21 +2039,64 @@ let new_job owner =
   (* bound: one per onion setup (hs_inflight: max_waiting), dropped with its job *)
   let abandoned, abandon = Lwt.wait () in
   { j_owner = owner; waiters = 0; abandoned; abandon; pow_left = pow_budget; spare = None; off_slot = (fun f -> f ()); proofs = [];
-    last_rendezvous = None }
+    pow_notes = []; last_rendezvous = None }
+
+(* A proof-of-work note for a join, at info: each one once per join (the
+   console reporter rate-limits them further) *)
+let pow_note job note =
+  if not (List.mem note job.pow_notes) then begin
+    (* bound: one per distinct note of the join, at most one per call of proof (one per introduction point tried and one before each rendezvous round: (Hs.max_intro_points + 1) x rendezvous_rounds, twice with a fresh descriptor) plus the one of solve_proof *)
+    job.pow_notes <- note :: job.pow_notes;
+    Log.info (fun m -> m "proof of work: %s" note)
+  end
 
 let intro_key ~owner ~pubkey (ip : Hs.intro_point) = String.concat "\000" [ owner; pubkey; ip.auth_key ]
 
-(* The effort for a request through [ip]: C's (or torcat's forced one),
-   within our cap; 0 means no proof *)
-let pow_effort t ~owner ~pubkey (params : Hs_pow.params) ip =
-  let e =
-    match t.pow_test_effort with
-    | Some e -> e
-    | None ->
-        let n = Hs_pow.Intro_state.unreachable t.hs_intro ~now:(t.net.now ()) (intro_key ~owner ~pubkey ip) in
-        Hs_pow.client_effort ~suggested:params.suggested_effort ~unreachable:n
-  in
-  min e pow_max_effort
+(* The boot option --pow-min-effort (unikernel.ml; torcat's too): decimal
+   digits only, at most 2^32 - 1 (an effort is a u32); capped at
+   pow_max_effort where it is used *)
+let pow_min_effort_of_string s =
+  if s = "" || String.length s > 10 || not (String.for_all (fun c -> c >= '0' && c <= '9') s) then
+    Error "expected a decimal number from 0 to 4294967295"
+  else
+    let v = int_of_string s in
+    if v > 0xFFFF_FFFF then Error "expected a decimal number from 0 to 4294967295" else Ok v
+
+(* The effort for a request through [ip] and why, as a note: none without
+   v1 parameters; else C's (or torcat's forced one), raised to the test
+   option pow_min_effort while the seed is unexpired, within our cap; 0
+   means no proof *)
+let pow_decision t ~owner ~pubkey (params : Hs_pow.params option) ip =
+  match params with
+  | None -> (0, "none (the descriptor has no pow-params)")
+  | Some params ->
+      let capped e = if e > pow_max_effort then Printf.sprintf ", capped at %d" pow_max_effort else "" in
+      let say e why = ((if e = 0 then "none (" else Printf.sprintf "effort %d (" e) ^ why ^ ")") in
+      let expired = Hs_pow.expired ~now:(t.net.now ()) params in
+      let seed = if expired then "; the seed has expired" else "" in
+      let suggested = params.suggested_effort in
+      match t.pow_test_effort with
+      | Some e ->
+          let f = min e pow_max_effort in
+          (f, say f (Printf.sprintf "forced by torcat's --pow-effort %d%s; suggested effort %d%s" e (capped e) suggested seed))
+      | None ->
+          let n = Hs_pow.Intro_state.unreachable t.hs_intro ~now:(t.net.now ()) (intro_key ~owner ~pubkey ip) in
+          let raw = Hs_pow.client_effort ~suggested ~unreachable:n in
+          let c = min raw pow_max_effort in
+          let computed =
+            if raw > min suggested Hs_pow.client_max_effort then
+              Printf.sprintf "suggested effort %d, raised by %d failures of this introduction point%s" suggested n (capped raw)
+            else Printf.sprintf "suggested effort %d%s" suggested (capped raw)
+          in
+          let m = t.pow_min_effort in
+          if m = 0 then (c, say c (computed ^ seed))
+          else if expired then (c, say c (computed ^ seed ^ ": the test option pow-min-effort does not apply"))
+          else
+            let e = min (max c m) pow_max_effort in
+            if e > c then (e, say e (Printf.sprintf "test option pow-min-effort=%d%s; %s" m (capped m) computed))
+            else (c, say c (Printf.sprintf "%s; at least the test option pow-min-effort=%d" computed m))
+
+let pow_effort t ~owner ~pubkey (params : Hs_pow.params) ip = fst (pow_decision t ~owner ~pubkey (Some params) ip)
 
 (* The solver's turn: one solve at a time; a client's next request for a
    turn waits behind its own first. Returns the release. *)
@@ -2065,7 +2129,7 @@ let pow_turn t owner =
 let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
   let owner = job.j_owner in
   if job.pow_left <= 0. then begin
-    Log.debug (fun m -> m "proof of work: no solving time left for this connection; the request goes without a proof");
+    pow_note job "no solving time left for this connection; the request goes without a proof";
     Lwt.return_none
   end
   else if !memory_short () then begin
@@ -2180,12 +2244,14 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
             job.pow_left <- (if !over then 0. else Float.max 0. (job.pow_left -. Float.max 0. (t.net.now () -. t0)));
             Lwt.return_unit))
 
-(* The proof for a request through [ip], if the descriptor asks for one *)
+(* The proof for a request through [ip], if the descriptor asks for one;
+   the decision noted once per join *)
 let proof t ~job ~pubkey ~blinded (desc : Hs.descriptor) ip =
+  let effort, note = pow_decision t ~owner:job.j_owner ~pubkey desc.pow ip in
+  pow_note job note;
   match desc.pow with
   | None -> Lwt.return_none
   | Some params -> (
-      let effort = pow_effort t ~owner:job.j_owner ~pubkey params ip in
       if effort <= 0 then Lwt.return_none
       else
         let key = blinded ^ params.seed in

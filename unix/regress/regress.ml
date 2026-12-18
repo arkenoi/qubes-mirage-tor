@@ -2674,7 +2674,7 @@ let gso_fin_overlap () =
 
 (* ---------- proof of work for onion services (2026-12-17) ---------- *)
 
-let pow_params ?(suggested = 0) () = { T.Hs_pow.seed = String.make 32 's'; suggested_effort = suggested; expiration = 0. }
+let pow_params ?(suggested = 0) ?(expiration = 0.) () = { T.Hs_pow.seed = String.make 32 's'; suggested_effort = suggested; expiration }
 
 let fake_ip n =
   { T.Hs.lspecs = ""; ip = Ipaddr.V4.localhost; port = 1; rsa_id = String.make 20 'r'; ed_id = None; onion_key = "";
@@ -2709,6 +2709,105 @@ let pow_effort () =
     (let a, _, _ = fresh in a) (let _, b, _ = fresh in b) (let _, _, c = fresh in c)
     (let a, _, _, _ = raised in a) (let _, b, _, _ = raised in b) (let _, _, c, _ = raised in c) (let _, _, _, d = raised in d)
     usable4 usable5 (fst later) (snd later) (fst forced) (snd forced) forced_cap
+
+(* The test option pow-min-effort (the unikernel's --pow-min-effort,
+   torcat's too): the effort is at least N, capped at 800, only for a
+   descriptor with v1 parameters whose seed has not expired; 0 changes
+   nothing; without v1 parameters never a proof. Each decision says why. *)
+let pow_min_effort () =
+  let ip0 = fake_ip 0 and ip1 = fake_ip 1 in
+  let fresh ?suggested () = pow_params ?suggested ~expiration:(Mock.now () +. 3600.) () in
+  let stale ?suggested () = pow_params ?suggested ~expiration:(Mock.now () -. 1.) () in
+  let e t ?(ip = ip0) p = T.Client.pow_effort t ~owner:"a" ~pubkey:"P" p ip in
+  let why t ?(ip = ip0) p = snd (T.Client.pow_decision t ~owner:"a" ~pubkey:"P" p ip) in
+  let t0 = Compat.mk_client () and t50 = Compat.mk_client ~pow_min_effort:50 () in
+  let t5000 = Compat.mk_client ~pow_min_effort:5000 () in
+  let plain =
+    List.concat_map (fun p -> List.map (fun s -> e t0 (p s)) [ 0; 64; 5000 ])
+      [ (fun s -> fresh ~suggested:s ()); (fun s -> stale ~suggested:s ()) ]
+  in
+  let raised =
+    let k = T.Client.intro_key ~owner:"a" ~pubkey:"P" ip1 in
+    List.iter (fun _ -> T.Hs_pow.Intro_state.note_unreachable t50.hs_intro ~now:(Mock.now ()) k) [ 1; 2; 3 ];
+    (e t50 ~ip:ip1 (fresh ()), e t50 ~ip:ip1 (fresh ~suggested:40 ()))
+  in
+  let with50 = (e t50 (fresh ()), e t50 (fresh ~suggested:64 ()), e t50 (fresh ~suggested:5000 ()), e t50 (stale ()), e t50 (stale ~suggested:64 ())) in
+  let clamped = e t5000 (fresh ()) in
+  let none = T.Client.pow_decision t50 ~owner:"a" ~pubkey:"P" None ip0 in
+  let notes =
+    [ why t0 (Some (fresh ())); why t0 (Some (fresh ~suggested:5000 ())); why t50 (Some (fresh ())); why t5000 (Some (fresh ()));
+      why t50 (Some (stale ())); why t50 ~ip:ip1 (Some (fresh ~suggested:64 ())) ]
+  in
+  let want_notes =
+    [ "none (suggested effort 0)"; "effort 800 (suggested effort 5000, capped at 800)";
+      "effort 50 (test option pow-min-effort=50; suggested effort 0)";
+      "effort 800 (test option pow-min-effort=5000, capped at 800; suggested effort 0)";
+      "none (suggested effort 0; the seed has expired: the test option pow-min-effort does not apply)";
+      "effort 512 (suggested effort 64, raised by 3 failures of this introduction point; at least the test option pow-min-effort=50)" ]
+  in
+  check "pow_min_effort"
+    (plain = [ 0; 64; 800; 0; 64; 800 ] && raised = (50, 320) && with50 = (50, 64, 800, 0, 64) && clamped = 800
+    && none = (0, "none (the descriptor has no pow-params)") && notes = want_notes)
+    "off: %s; 50 after 3 failures: %d, %d; 50: %d, %d, %d, expired %d, %d; 5000: %d; no params: %d %S; notes: %s"
+    (String.concat "/" (List.map string_of_int plain)) (fst raised) (snd raised)
+    (let a, _, _, _, _ = with50 in a) (let _, b, _, _, _ = with50 in b) (let _, _, c, _, _ = with50 in c)
+    (let _, _, _, d, _ = with50 in d) (let _, _, _, _, f = with50 in f) clamped (fst none) (snd none)
+    (String.concat " | " (List.map2 (fun n w -> if n = w then "ok" else Printf.sprintf "%S" n) notes want_notes))
+
+(* The decision for a join's requests is on the console at info once per
+   join, however many introduction points it tries: a descriptor without
+   v1 parameters says so and no proof goes; with the test option and an
+   unexpired seed, one proof at the option's effort *)
+let pow_note_once () =
+  let lines = ref [] in
+  Logs.set_reporter
+    { Logs.report =
+        (fun src level ~over k msgf ->
+          msgf (fun ?header:_ ?tags:_ fmt ->
+              Format.kasprintf
+                (fun m ->
+                  if Logs.Src.name src = "tor.client" && level = Logs.Info && String.starts_with ~prefix:"proof of work:" m then
+                    lines := m :: !lines;
+                  over ();
+                  k ())
+                fmt)) };
+  Logs.Src.list () |> List.iter (fun src -> if Logs.Src.name src = "tor.client" then Logs.Src.set_level src (Some Logs.Info));
+  let t = Compat.mk_client ~pow_min_effort:1 () in
+  let desc pow = { T.Hs.intro_points = [ fake_ip 0; fake_ip 1 ]; single_onion = false; pow; revision = 0L } in
+  let run job d ip = Lwt_main.run (T.Client.proof t ~job ~pubkey:"P" ~blinded:(String.make 32 'b') d ip) in
+  let job = T.Client.new_job "a" in
+  job.waiters <- 1;
+  let bare = List.map (fun ip -> run job (desc None) ip) [ fake_ip 0; fake_ip 1; fake_ip 0 ] in
+  let bare_lines = List.rev !lines in
+  lines := [];
+  let job = T.Client.new_job "a" in
+  job.waiters <- 1;
+  let d = desc (Some (pow_params ~expiration:(Mock.now () +. 3600.) ())) in
+  let proofs = List.map (fun ip -> run job d ip) [ fake_ip 0; fake_ip 1; fake_ip 0 ] in
+  let pow_lines = List.rev !lines in
+  let decided = List.filter (fun l -> String.starts_with ~prefix:"proof of work: effort 1 (" l) pow_lines in
+  let efforts = List.map (function Some (s : T.Hs_pow.solution) -> s.effort | None -> 0) proofs in
+  check "pow_note_once"
+    (List.for_all Option.is_none bare
+    && bare_lines = [ "proof of work: none (the descriptor has no pow-params)" ]
+    && efforts = [ 1; 1; 1 ]
+    && decided = [ "proof of work: effort 1 (test option pow-min-effort=1; suggested effort 0)" ])
+    "no params: %d proofs, lines %s; v1 with the option at 1: efforts %s, lines %s"
+    (List.length (List.filter Option.is_some bare)) (String.concat " | " bare_lines)
+    (String.concat "/" (List.map string_of_int efforts)) (String.concat " | " pow_lines)
+
+(* The boot option's value: decimal digits only, to 2^32 - 1; a sign, a
+   blank, hex, an underscore, nothing, or more is refused (Cmdliner stops
+   the unikernel at boot with the message) *)
+let pow_min_effort_opt () =
+  let p = T.Client.pow_min_effort_of_string in
+  let good = [ ("0", 0); ("1", 1); ("50", 50); ("0800", 800); ("10000", 10000); ("4294967295", 4294967295) ] in
+  let bad = [ ""; "-1"; "-50"; "+5"; " 5"; "5 "; "0x10"; "1_000"; "5e2"; "abc"; "50abc"; "4294967296"; "99999999999"; "1.5" ] in
+  let good_ok = List.filter (fun (s, v) -> p s <> Ok v) good and bad_ok = List.filter (fun s -> Result.is_ok (p s)) bad in
+  check "pow_min_effort_opt" (good_ok = [] && bad_ok = [])
+    "junk accepted: %s; good values refused: %s"
+    (String.concat ", " (List.map (fun s -> Printf.sprintf "%S" s) bad_ok))
+    (String.concat ", " (List.map (fun (s, _) -> Printf.sprintf "%S" s) good_ok))
 
 (* A join's solving time is bounded: past it, no proof (the request goes
    without), and nothing left for the next *)
@@ -6635,7 +6734,9 @@ let tests =
     ("guard_md_sources", 100., guard_md_sources); ("guard_dir_link", 1., guard_dir_link);
     (* the release candidate's review (2026-12-18) *)
     ("hs_room", 100., hs_room); ("refuse_flood", 10., refuse_flood);
-    ("linger_end", 10., linger_end) ]
+    ("linger_end", 10., linger_end);
+    (* proof-of-work diagnostics and the test option pow-min-effort (2026-12-18) *)
+    ("pow_min_effort", 1., pow_min_effort); ("pow_note_once", 1., pow_note_once); ("pow_min_effort_opt", 1., pow_min_effort_opt) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

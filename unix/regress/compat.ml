@@ -16,7 +16,7 @@ let mk_chan ?(reader = true) ?(rsa_id = Printf.sprintf "%020d" 1) ?(ed_id = T.Cr
    holds the microdescriptors [have] says it holds (default: all). *)
 let no_channel ~addr:_ ~port:_ ~rsa_id:_ ~ed_id:_ = Lwt.return (Error "no network in this test")
 
-let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) ?(connect = no_channel) ?pin () =
+let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) ?(connect = no_channel) ?pin ?(pow_min_effort = 0) () =
   let relays = match relays with Some r -> r | None -> Mock.relays () in
   let mds = Hashtbl.create 16 in
   Array.iter (fun (r : T.Netdoc.relay) -> if have r then Hashtbl.replace mds r.md_digest (Mock.md_of_relay r)) relays;
@@ -32,7 +32,8 @@ let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) ?(connect 
       gmd_asked = 0; gmd_rounds = 0; gmd_next = 0.; gmd_pos = 0;
       hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7; hs_inflight = Hashtbl.create 7;
       hs_intro = T.Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create (); pow_queue = Hashtbl.create 7;
-      pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false; attached = (fun () -> []) }
+      pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false; pow_min_effort;
+      attached = (fun () -> []) }
   in
   t.paths <- T.Client.path_fraction t;
   t

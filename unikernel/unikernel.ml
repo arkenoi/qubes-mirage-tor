@@ -19,6 +19,21 @@ let guard =
   let doc = Arg.info ~doc:"Pin the entry guard (RSA fingerprint, hex). Set via qvm-prefs kernelopts." [ "guard" ] in
   Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
 
+(* Testing only: the least proof-of-work effort for an onion service whose
+   descriptor has v1 parameters with an unexpired seed (Tor.Client's
+   pow_decision; capped at Tor.Client.pow_max_effort). A value that is not
+   a decimal number stops the unikernel at boot (exit 64). *)
+let pow_min_effort =
+  let conv = Arg.conv' ~docv:"N" (Tor.Client.pow_min_effort_of_string, Format.pp_print_int) in
+  let doc =
+    Arg.info
+      ~doc:
+        "Testing only: solve proofs of work at effort N at least (capped) for onion services whose descriptor has \
+         v1 proof-of-work parameters with an unexpired seed; 0 (the default) is off. Set via qvm-prefs kernelopts."
+      [ "pow-min-effort" ]
+  in
+  Mirage_runtime.register_arg Arg.(value & opt conv 0 doc)
+
 (* A failing detached thread is logged; only a burst of them (a loop that
    keeps failing) stops the VM, which fails closed. *)
 let async_failures = ref []
@@ -197,6 +212,8 @@ let start () =
       else if String.starts_with ~prefix:"tcp" n then Logs.Src.set_level src (Some Logs.Warning))
     (Logs.Src.list ());
   Logs.set_reporter (Term_.rate_limited ~now:mono (Logs.reporter ()));
+  let pow_min_effort = pow_min_effort () in
+  if pow_min_effort > 0 then Log.warn (fun f -> f "proof of work: test option pow-min-effort=%d (testing only)" pow_min_effort);
   let* qrexec = RExec.connect ~domid:0 () in
   let agent_listener = RExec.listen qrexec ~handler:Command.handler () in
   let* qubesDB = DB.connect ~domid:0 () in
@@ -279,7 +296,7 @@ let start () =
      uplink should not mean a full consensus download every minute. *)
   let rec boot n =
     Lwt.catch
-      (fun () -> Tor.Client.create ?guard_id:(guard ()) net)
+      (fun () -> Tor.Client.create ?guard_id:(guard ()) ~pow_min_effort net)
       (fun e ->
         let delay = min 1800 (30 * (1 lsl min 6 (n - 1))) in
         let why = printable (Printexc.to_string e) in

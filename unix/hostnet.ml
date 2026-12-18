@@ -70,6 +70,6 @@ let cache =
         Out_channel.with_open_bin (path k) (fun oc -> Out_channel.output_string oc v);
         Lwt.return_unit) }
 
-let client () =
+let client ?pow_min_effort () =
   let guard_id = Sys.getenv_opt "TOR_GUARD" in
-  Tor.Client.create ~cache ?guard_id net
+  Tor.Client.create ~cache ?guard_id ?pow_min_effort net

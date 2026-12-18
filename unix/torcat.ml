@@ -8,6 +8,9 @@
                                     onion service; tests only, not in the unikernel: --pow-effort
                                     solves at N whenever the descriptor has v1 proof-of-work
                                     parameters, --pow-tamper sends each proof with a byte changed
+     torcat onion --pow-min-effort N [--twice] ADDR.onion PORT [PATH] - the same with the unikernel's
+                                    test option: at least effort N (capped) while the descriptor's
+                                    v1 seed is unexpired
      torcat socks [PORT]            - SOCKS5 proxy on 127.0.0.1 (IsolateSOCKSAuth)
      torcat time [N]                - this machine's clock against the Date: of N relays
      torcat time-of RELAY...        - the same, from relays given by nickname, IP or fingerprint
@@ -144,13 +147,14 @@ let hscorpus dir =
   Lwt.return_unit
 
 (* Stage 2: a GET over an onion service. [pow_effort]: the test-only
-   forced effort (never sent to a service without v1 parameters). *)
-let onion ?pow_effort ?(pow_tamper = false) ?(twice = false) addr port path =
+   forced effort (never sent to a service without v1 parameters).
+   [pow_min_effort]: the unikernel's test option, the same path. *)
+let onion ?pow_effort ?pow_min_effort ?(pow_tamper = false) ?(twice = false) addr port path =
   match Tor.Hs.parse_address addr with
   | Error e -> prerr_endline e; exit 2
   | Ok pubkey ->
       ignore pubkey;
-      let* c = client () in
+      let* c = client ?pow_min_effort () in
       c.Tor.Client.pow_test_effort <- pow_effort;
       c.pow_test_tamper <- pow_tamper;
       let get isolation =
@@ -458,6 +462,15 @@ let () =
         onion ~pow_effort:(int_of_string e) ~twice:true addr (int_of_string port) path
     | [ "onion"; "--pow-effort"; e; "--pow-tamper"; addr; port; path ] ->
         onion ~pow_effort:(int_of_string e) ~pow_tamper:true addr (int_of_string port) path
+    | "onion" :: "--pow-min-effort" :: n :: rest -> (
+        match Tor.Client.pow_min_effort_of_string n with
+        | Error e -> prerr_endline ("--pow-min-effort: " ^ e); exit 2
+        | Ok m -> (
+            match rest with
+            | [ addr; port ] -> onion ~pow_min_effort:m addr (int_of_string port) "/"
+            | [ addr; port; path ] -> onion ~pow_min_effort:m addr (int_of_string port) path
+            | [ "--twice"; addr; port; path ] -> onion ~pow_min_effort:m ~twice:true addr (int_of_string port) path
+            | _ -> prerr_endline "usage: torcat onion --pow-min-effort N [--twice] ADDR.onion PORT [PATH]"; exit 2))
     | [ "onionload"; addr; port; path; n; up ] -> onionload addr (int_of_string port) path (int_of_string n) (int_of_string up)
     | [ "mem"; n ] -> mem (int_of_string n)
     | [ "socks" ] -> let* c = client () in socks c 9150
