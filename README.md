@@ -37,7 +37,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the four together (2026-12-17, branch `feat/integrated`: `feat/mem-bound` with `feat/socks-resolve`, `feat/onion-pow` and `feat/control-port` merged) | every unix suite passes (`unix/regress` 139, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); what the merged branches hold or wait for put under the memory budget, 3 new checks each failing before its fix (see [The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated)); throughput as `feat/mem-bound`'s; the Xen image builds and links (15.2 MB); **never booted** |
 | the memory budget's open issues, on the four together (2026-12-17, branch `feat/integrated`) | 7 new `unix/regress` checks: `gate_latch`, `retire_inflight`, `half_open_three`, `ack_flood` and `cwnd_rule` each failing on the commit before its fix, `tcp_keepalive` showing keep-alive unchanged and `stall_note` a debug line; `mem_latch` rewritten, failing before its fix; every unix suite passes (`unix/regress` 146, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before, uploads ramp faster; the Xen image builds and links (15.2 MB); **never booted** (see [The memory budget's open issues](#the-memory-budgets-open-issues-fixed-2026-12-17-branch-featintegrated)) |
 | the review of those fixes (2026-12-17, branch `feat/integrated`) | segments of at least 536 bytes whatever MSS a client gives, a reserve of Tor streams, circuit waits and pooled circuits for each attached client, a real fast-recovery case in `ack_flood`, comments and counts made true; 2 new `unix/regress` checks (`small_mss`, `stream_reserve`), each failing before its fix, and `ack_flood`'s new case failing with the patch's guard taken out; every unix suite passes (`unix/regress` 148, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before; the Xen image builds and links (15.2 MB); **never booted** (see [The review of the fixes](#the-review-of-the-fixes-2026-12-17-branch-featintegrated)) |
-| the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 180, twice; new `unix/libregress/xen`, 13, and `unix/libregress/tls`, 8, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; the 96 MB worst case recomputed (62.2 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
+| the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 180, twice; new `unix/libregress/xen`, 15, and `unix/libregress/tls`, 8, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; the 96 MB worst case recomputed (62.2 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -295,9 +295,10 @@ QubesDB's `/qubes-gateway` and `/qubes-ip` (another netvm, or none); on a
 change it aborts Tor's connections, takes the stack down, waits for the
 next netvm and rebuilds it, and the Tor client drops its old links.
 **Written by reading only: it needs a Xen test** (restart `fw-net`, and
-change `core-tor-u`'s netvm, while it runs). Each rebuild may leave the old
-netfront's receive pages (about 1 MB) behind: mirage-net-xen does not free
-them on disconnect. The netfront accepts aggregated TCP frames of up to
+change `core-tor-u`'s netvm, while it runs). The net-xen patch gives the
+old netfront's grants, pages and event channel back on disconnect, and
+makes no new netfront while the netvm still maps more than 256 KB of the
+old ones' pages (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)). The netfront accepts aggregated TCP frames of up to
 64 KB (GSO, see [GSO](#gso-aggregated-frames-on-the-uplink)).
 
 **Tor client** (`tor/`, about 7,500 lines in the image, a third of them
@@ -1537,6 +1538,17 @@ does not link:
   them, with Xen stubbed (`glue/`);
 - `unix/libregress/tls`: tls and asn1-combinators, pristine or patched.
 
+Four of the 32 new `unix/regress` checks pass before their fix too, by
+design, so 28 fail before:
+- `sendme_honest` guards against a fix that would end an honest circuit
+  during a write stall; `drip_guard` measures the channel's queue behind
+  a guard that reads a cell a second, which showed that no cap was
+  needed;
+- `dir_alarm` and `md_crowded` check new behaviour that did not exist
+  before (the directory's alarm takes every microdescriptor; a relay
+  with a crowded family line is kept but unusable). The growth they go
+  with is checked by `md_family_heavy`, which fails before.
+
 ### The Xen-side libraries
 
 - **Ring indices** (new `patches/shared-memory-ring-3.2.1.patch`).
@@ -1942,66 +1954,98 @@ the solver. There, as before, the levels are part of the bound.
 
 ### Tests, throughput and the Xen link
 
-These were run on the merged tree at `f6b577e`, one at a time. Since then
-only this file and one comment in `tor/client.ml` have changed.
+These were run at `572a16b`, the last commit that changes code, one at a
+time; the commits after it change only this file. (The merge's own run,
+before the fixes below, was at `f6b577e`.)
+
+**Fixes after the merge.** A review of the merged branch found:
+- the ring patch did not refuse a request producer moved back behind the
+  requests consumed (F1, above: `ring_index`, `netback_rx_rewind`);
+- a netvm could keep the pages of every netfront it was given (above:
+  `netfront_held`, and a row in the worst case);
+- `check-bounds.sh` took a definition-level `bounds: none` or
+  `bounds: TODO`, and the note of the definition before, as
+  annotations (its self-test now has both);
+- `tls_keyupdate` failed on pristine tls with one exception before
+  measuring anything (it now reports each part);
+- the patch scripts pointed at `make depend` for a pristine tree.
 
 **The suites.** All pass:
 - `unix/regress`: 180 of 180, twice (148 at `416bf59`; 3 new from
-  `feat/hyg-a`, 24 from `feat/hyg-b` and 5 from `feat/hyg-c`).
-- `unix/libregress/xen`: 13 of 13. Against the libraries as `416bf59`
-  patches them, 13 of 13 fail.
+  `feat/hyg-a`, 24 from `feat/hyg-b` and 5 from `feat/hyg-c`; of the 32,
+  28 fail before their fix, see above).
+- `unix/libregress/xen`: 15 of 15. Against the libraries as `416bf59`
+  patches them, 15 of 15 fail. Against the patches as merged (before the
+  fixes above), `ring_index`, `netback_rx_rewind` and `netfront_held`
+  fail.
 - `unix/libregress/tls`: 8 of 8. Against the pristine tls and
   asn1-combinators, 8 of 8 fail.
 - `hstest` (388), `powtest` (265), `controltest` (114), `timetest`,
   `doctest`, and `termtest` offline and live (`IsTor:true`, through the
-  transparent path and SOCKS).
-- A live `torcat fetch example.com 80 /` from a cold start: 9,423
-  microdescriptors held, fetched in batches sized by bytes, over the
-  patched TLS; HTTP 200.
+  transparent path and through SOCKS RESOLVE then CONNECT).
+- A live `torcat fetch example.com 80 /` from a cold start, at the merge:
+  9,423 microdescriptors held, fetched in batches sized by bytes, over
+  the patched TLS; HTTP 200. Nothing it runs has changed since.
 - `dune runtest`: the growth-site check and its self-test.
 
 **Throughput,** interleaved against `416bf59` with the order
-alternating:
+alternating (the micro-benches also against the patches as merged,
+`55048cf`'s, the order rotating):
 
-| run | `416bf59` | `feat/hygiene` |
-|---|---|---|
-| `regress bulk term 16 policy`, 6 each | 28.1-30.6 MB/s (mean 29.2), 0.032-0.035 CPU s/MB | 26.0-32.6 MB/s (mean 29.2), 0.030-0.038 CPU s/MB |
-| `regress bulk uplink 100 100 0 5`, 5 each | 11.36-11.41 MB/s | 11.36-11.39 MB/s |
-| `regress bulk upload 100 100 8`, 8 each | 84.7-90.4 Mbit/s (mean 88.0) | 86.1-91.6 Mbit/s (mean 88.4) |
-| `regress bulk upload 100 20 5`, 8 each | 97.2 Mbit/s; 8.0-8.6 MB acknowledged at 1 s | 97.2 Mbit/s; 8.2-8.9 MB at 1 s |
-| `xenregress bench ring 200000000`, pinned, 8 each | 87.8-108.3 M slots/s (mean 96.6) | 80.8-102.8 M slots/s (mean 92.2) |
-| `xenregress bench netback 2000000`, pinned, 8 each | 1.61-1.80 M frames/s (mean 1.73) | 1.78-1.94 M frames/s (mean 1.86) |
-| `tlsregress bench 64`, pinned, 5 each, pristine tls against patched | 32.8-35.9 MB/s | 406-565 MB/s |
+| run | `416bf59` | as merged | `feat/hygiene` |
+|---|---|---|---|
+| `regress bulk term 16 policy`, 6 each | 22.3-29.5 MB/s (mean 25.2), 0.033-0.043 CPU s/MB | | 22.1-27.7 MB/s (mean 24.8), 0.036-0.044 CPU s/MB |
+| `regress bulk uplink 100 100 0 5`, 5 each | 11.36-11.43 MB/s | | 11.36-11.43 MB/s |
+| `regress bulk upload 100 100 8`, 8 each | 85.6-89.7 Mbit/s (mean 87.5) | | 85.9-91.5 Mbit/s (mean 88.8) |
+| `regress bulk upload 100 20 5`, 4 each | 97.2 Mbit/s; 7.95-8.92 MB acknowledged at 1 s | | 97.2 Mbit/s; 8.30-8.34 MB at 1 s |
+| `xenregress bench ring 200000000`, pinned, 9 each | 87.0-106.0 M slots/s (mean 95.4) | 78.8-95.0 (mean 86.2) | 80.0-91.1 (mean 85.7) |
+| `xenregress bench netback 2000000`, pinned, 9 each | 1.66-2.04 M frames/s (mean 1.85) | 1.68-1.96 (mean 1.86) | 1.75-2.09 (mean 1.90) |
+| `tlsregress bench 64`, pinned, 5 each, pristine tls against patched | 32.0-38.2 MB/s | | 454-560 MB/s |
 
-There is no regression beyond the runs' spread, except the ring itself:
-about 5% slower with both ends of one ring in one process, which is the
-masked indices and the overflow checks. Netback, which does real work per
-frame, is not slower.
+The `regress` runs do not reach the code changed after the merge (the
+uplink's netfront and the rings are Xen's), and they show no regression
+beyond the runs' spread; the bulk term runs were slower on both sides
+than at the merge. The ring itself, with both ends of one ring in one
+process: about 10% slower than `416bf59` in this run (5% in the merge's),
+which is the masked indices and the overflow checks, about 1 ns a slot;
+the check added after the merge costs nothing measurable (85.7 against
+86.2). Netback, which does real work per frame, is not slower.
 
-**The Xen link.** This ran in a copy of the `feat/mem-bound` build tree.
-- *Pristine libraries first.* Its patched libraries were made pristine:
+**The Xen link.** This ran in a copy of the `feat/mem-bound` build tree,
+`~/devel/qubes-mirage-tor-xenbuild-hyg`.
+- *Pristine libraries first.* At the merge, its patched libraries were
+  made pristine:
   - tcpip: `1272e04`'s patch reversed;
   - net-xen and xen: `416bf59`'s patches reversed;
   - each compared with its release, then the stamps deleted.
-- *Then:*
-  - the merged tree's files were copied in;
-  - the nine patch scripts were run; a second run says "already patched"
-    for each;
+
+  For the fixes, the ring and net-xen patches as merged were reversed,
+  their stamps deleted, and both libraries compared equal to the
+  release again.
+- *Then,* at `572a16b`:
+  - the tree's files were copied in;
+  - the nine patch scripts were run (ring and net-xen patched, the
+    others already); a second run says "already patched" for each;
   - `check-bounds.sh -libs duniverse` found no unannotated site;
   - `scripts/pack-tor.sh` passed its gate;
   - `dune build --profile release --root . dist` built.
-- *The image.* `dist/qubes-tor.xen` is 16,102,344 bytes, sha256
-  `f80e4020cbd4771ef3e664f342007295e55c85e6a4d3e71982d689766fa7023f`.
-  It holds the new code: the ring's, vchan's, the tls patch's and
-  certs.ml's messages, and the memory line's new fields.
+- *The image.* `dist/qubes-tor.xen` is 16,106,344 bytes, sha256
+  `79093488215f985fec5f6a6012ed4ba18fed8ba030e387704d0ebdf2a153c4f0`.
+  The build is deterministic, but the image holds its build directory's
+  path and the source positions of the code, so the hash holds only for
+  this code built in that directory: another path gives another size and
+  hash, and so does a changed comment. It holds the new code: the ring's
+  (both refusals), vchan's, the tls patch's and certs.ml's messages, the
+  net-xen patch's refusal to make a netfront, and the memory line's new
+  fields (`netfront-held` among them).
 - *Not booted.* It goes with the build and is not a release.
 - *The patches' sha256 stamps:*
 
 | patch | stamp |
 |---|---|
 | tcpip | `a2c58f5c` (was `f7420f10` at `416bf59`) |
-| shared-memory-ring | `b0573f50` |
-| mirage-net-xen | `80df37f5` (was `9b5ac554`) |
+| shared-memory-ring | `d6b3fef8` (`b0573f50` as merged) |
+| mirage-net-xen | `9e1f7098` (`80df37f5` as merged, `9b5ac554` at `416bf59`) |
 | mirage-xen | `39f66cbb` (was `7340aed7`) |
 | xenstore | `41ee92b4` |
 | vchan | `0514026c` |
@@ -2033,9 +2077,16 @@ the old version, delete the stamp, and run the script again.
   A connect abandoned at its deadline keeps its relay-connection slot
   until tcpip gives up (about 93 s), so during an outage the cap of 32
   may bind.
-- **Ring micro-bench.** It is about 5% slower (about 0.5 ns a slot) with
-  both ends of a ring in one process. The netback path shows no
+- **Ring micro-bench.** It is 5 to 10% slower (0.5 to 1 ns a slot)
+  with both ends of a ring in one process. The netback path shows no
   difference.
+- **Pages a netvm keeps.** `Netif.connect`'s refusal past 256 KB was
+  checked on a stub only. A netvm that keeps a netfront's pages mapped
+  keeps the uplink down until it lets go (as it could by dropping
+  frames); an honest one that takes more than a rebuild's wait to unmap
+  delays the rebuild by up to a retry (5 to 60 s). The live netfront's
+  own pages are taken to be in the 3 MB "rings and onion caches"
+  estimate.
 - **`refresh_peak` judges what the refresh adds above the harness's own
   per-cell garbage** (4.6 MB, measured apart): at most 1.75 times the
   text. The 2.5 times the text in all that the audit proposed cannot be
@@ -2719,7 +2770,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
     ./_build/default/unix/regress/regress.exe   # the regression checks (180; about 16 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (13; about a minute)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (15; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/tls/tlsregress.exe   # checks of the tls and asn1 patches (8)
