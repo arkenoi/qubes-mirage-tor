@@ -1,0 +1,50 @@
+== a.ml
+a.ml:5: [table] Hashtbl.replace t 1 2;
+a.ml:6: [queue] Queue.push 1 q
+stderr: -- 6 growth hits: table 2 (unannotated 1), queue 1 (unannotated 1), cons 0 (unannotated 0), string 0 (unannotated 0), alloc 1 (unannotated 0), split 0 (unannotated 0), spawn 1 (unannotated 0), wait 0 (unannotated 0), timer 1 (unannotated 0)
+stderr: -- 2 unannotated, 0 tolerated by the baseline (0 lines), 0 baseline lines unused, 0 without a reason
+exit 1
+== b.ml
+b.ml:2: [queue] Queue.push 1 q;
+b.ml:3: [queue] Queue.push 1 q;
+stderr: -- 2 growth hits: table 0 (unannotated 0), queue 2 (unannotated 2), cons 0 (unannotated 0), string 0 (unannotated 0), alloc 0 (unannotated 0), split 0 (unannotated 0), spawn 0 (unannotated 0), wait 0 (unannotated 0), timer 0 (unannotated 0)
+stderr: -- 2 unannotated, 0 tolerated by the baseline (0 lines), 0 baseline lines unused, 0 without a reason
+exit 1
+== -baseline b.base b.ml
+b.ml:3: [queue] Queue.push 1 q;
+stderr: -- 2 growth hits: table 0 (unannotated 0), queue 2 (unannotated 1), cons 0 (unannotated 0), string 0 (unannotated 0), alloc 0 (unannotated 0), split 0 (unannotated 0), spawn 0 (unannotated 0), wait 0 (unannotated 0), timer 0 (unannotated 0)
+stderr: -- 1 unannotated, 1 tolerated by the baseline (1 lines), 0 baseline lines unused, 0 without a reason
+exit 1
+== -baseline b2.base b.ml
+stderr: -- 2 growth hits: table 0 (unannotated 0), queue 2 (unannotated 0), cons 0 (unannotated 0), string 0 (unannotated 0), alloc 0 (unannotated 0), split 0 (unannotated 0), spawn 0 (unannotated 0), wait 0 (unannotated 0), timer 0 (unannotated 0)
+stderr: -- 0 unannotated, 2 tolerated by the baseline (2 lines), 0 baseline lines unused, 0 without a reason
+exit 0
+== -baseline b3.base b.ml
+baseline line tolerating no hit (remove it): b.ml	queue	Queue.push 1 q;
+stderr: -- 2 growth hits: table 0 (unannotated 0), queue 2 (unannotated 0), cons 0 (unannotated 0), string 0 (unannotated 0), alloc 0 (unannotated 0), split 0 (unannotated 0), spawn 0 (unannotated 0), wait 0 (unannotated 0), timer 0 (unannotated 0)
+stderr: -- 0 unannotated, 2 tolerated by the baseline (3 lines), 1 baseline lines unused, 0 without a reason
+exit 1
+== -baseline b4.base b.ml
+b4.base: baseline line without a reason: b.ml	queue	Queue.push 1 q;
+b4.base: baseline line without a reason: b.ml	queue	Queue.push 1 q;	# REASON
+stderr: -- 2 growth hits: table 0 (unannotated 0), queue 2 (unannotated 0), cons 0 (unannotated 0), string 0 (unannotated 0), alloc 0 (unannotated 0), split 0 (unannotated 0), spawn 0 (unannotated 0), wait 0 (unannotated 0), timer 0 (unannotated 0)
+stderr: -- 0 unannotated, 2 tolerated by the baseline (2 lines), 0 baseline lines unused, 2 without a reason
+exit 1
+== -mkbaseline -baseline b.base b.ml
+b.ml	queue	Queue.push 1 q;	# selftest: one of the two copies tolerated
+b.ml	queue	Queue.push 1 q;	# selftest: one of the two copies tolerated
+stderr: -- 2 growth hits: table 0 (unannotated 0), queue 2 (unannotated 2), cons 0 (unannotated 0), string 0 (unannotated 0), alloc 0 (unannotated 0), split 0 (unannotated 0), spawn 0 (unannotated 0), wait 0 (unannotated 0), timer 0 (unannotated 0)
+stderr: -- 2 unannotated, 0 tolerated by the baseline (1 lines), 0 baseline lines unused, 0 without a reason
+exit 0
+== -C . b.ml
+b.ml:2: [queue] Queue.push 1 q;
+b.ml:3: [queue] Queue.push 1 q;
+stderr: -- 2 growth hits: table 0 (unannotated 0), queue 2 (unannotated 2), cons 0 (unannotated 0), string 0 (unannotated 0), alloc 0 (unannotated 0), split 0 (unannotated 0), spawn 0 (unannotated 0), wait 0 (unannotated 0), timer 0 (unannotated 0)
+stderr: -- 2 unannotated, 0 tolerated by the baseline (0 lines), 0 baseline lines unused, 0 without a reason
+exit 1
+== missing.ml
+stderr: check-bounds: cannot read missing.ml
+exit 2
+== 
+stderr: check-bounds: no files to check
+exit 2

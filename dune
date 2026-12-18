@@ -1,4 +1,9 @@
-(dirs tor unix vendor)
+(dirs tor unix vendor unikernel scripts)
+
+; unikernel/ and scripts/ are read, never built here: unikernel/ has a
+; mirage build of its own, and unix/dune's runtest rules check their files
+; (scripts/check-bounds.sh: every growth site carries a bound note).
+(data_only_dirs unikernel scripts)
 
 ; vendor/mirage-tcpip: mirage-tcpip 9.0.1 with patches/mirage-tcpip-9.0.1.patch
 ; applied (scripts/vendor-tcpip.sh); dune prefers it to the installed tcpip.

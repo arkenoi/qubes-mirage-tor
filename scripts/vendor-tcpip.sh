@@ -17,3 +17,5 @@ cp -r "$src"/{src,dune-project,tcpip.opam,LICENSE.md} vendor/mirage-tcpip/
 chmod -R u+w vendor/mirage-tcpip
 [ -z "$tmp" ] || rm -rf "$tmp"
 scripts/patch-tcpip.sh vendor/mirage-tcpip
+# growth sites the patch adds carry their bound notes (README "Bounded growth")
+sh scripts/check-bounds.sh -lib tcpip vendor/mirage-tcpip

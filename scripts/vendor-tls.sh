@@ -56,3 +56,6 @@ if $pristine; then
 fi
 if [ -e patches/tls-2.0.3.patch ]; then scripts/patch-tls.sh vendor/ocaml-tls; fi
 if [ -e patches/asn1-combinators-0.3.2.patch ]; then scripts/patch-asn1.sh vendor/ocaml-asn1-combinators; fi
+# growth sites the patches add carry their bound notes (README "Bounded growth")
+sh scripts/check-bounds.sh -lib tls vendor/ocaml-tls
+sh scripts/check-bounds.sh -lib asn1 vendor/ocaml-asn1-combinators

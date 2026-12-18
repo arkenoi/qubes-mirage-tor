@@ -1,0 +1,6 @@
+# Growth sites in the image's own code (scripts/check-bounds.sh -default)
+# that are tolerated without a bound note. Lines:
+#   file<TAB>category<TAB>code<TAB># reason
+# This file may only shrink: a new growth site gets a "(* bound: ... *)" note
+# (bound, what happens past it, where it is removed), never a line here.
+# Empty: every site in tor/ and unikernel/ carries its note.

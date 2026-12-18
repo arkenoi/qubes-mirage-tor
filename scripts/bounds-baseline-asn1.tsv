@@ -1,0 +1,12 @@
+# Growth sites of asn1-combinators 0.3.2 as released, tolerated in the patched tree
+# (scripts/check-bounds.sh -lib asn1). Upstream code, not annotated there; the
+# growth audit reviewed the library (README "Bounded growth"). A site the
+# patch adds or changes carries a PATCH note with "bound:" instead.
+# Regenerate only with a new version of the library or of its patch.
+src/asn_cache.ml	table	KV.mapv (inj var) v |> Hashtbl.add t k ; v	# upstream asn1-combinators 0.3.2, audited
+src/asn_combinators.ml	cons	| true -> try r := M2.find i ixa :: !r with Not_found -> ());	# upstream asn1-combinators 0.3.2, audited
+src/asn_combinators.ml	alloc	let arr = Array.make n false in	# upstream asn1-combinators 0.3.2, audited
+src/asn_prim.ml	alloc	String.init (random_size size)	# upstream asn1-combinators 0.3.2, audited
+src/asn_prim.ml	alloc	Array.init (String.length cs * 8 - unused) @@ fun i ->	# upstream asn1-combinators 0.3.2, audited
+src/asn_prim.ml	alloc	let buf = Bytes.create ((Array.length arr + 7) / 8) in	# upstream asn1-combinators 0.3.2, audited
+src/asn_writer.ml	alloc	let buf = Bytes.create n in	# upstream asn1-combinators 0.3.2, audited

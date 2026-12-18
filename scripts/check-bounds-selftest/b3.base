@@ -1,0 +1,5 @@
+# a comment line, and a blank one
+
+b.ml	queue	Queue.push 1 q;	# selftest: tolerated
+b.ml	queue	Queue.push 1 q;	# selftest: tolerated
+b.ml	queue	Queue.push 1 q;	# selftest: a third copy that tolerates nothing

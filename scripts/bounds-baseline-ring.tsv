@@ -1,0 +1,11 @@
+# Growth sites of shared-memory-ring 3.2.1 as released, tolerated in the patched tree
+# (scripts/check-bounds.sh -lib ring). Upstream code, not annotated there; the
+# growth audit reviewed the library (README "Bounded growth"). A site the
+# patch adds or changes carries a PATCH note with "bound:" instead.
+# Regenerate only with a new version of the library or of its patch.
+lwt/lwt_ring.ml	wait	let th, u = Lwt.task () in	# upstream shared-memory-ring 3.2.1, audited
+lwt/lwt_ring.ml	queue	let node = Lwt_dllist.add_r u t.waiters in	# upstream shared-memory-ring 3.2.1, audited
+lwt/lwt_ring.ml	wait	let th, u = Lwt.task () in	# upstream shared-memory-ring 3.2.1, audited
+lwt/lwt_ring.ml	queue	let node = Lwt_dllist.add_r u t.waiters in	# upstream shared-memory-ring 3.2.1, audited
+lwt/lwt_ring.ml	wait	let th, u = Lwt.task () in	# upstream shared-memory-ring 3.2.1, audited
+lwt/lwt_ring.ml	table	Hashtbl.add t.wakers id u;	# upstream shared-memory-ring 3.2.1, audited

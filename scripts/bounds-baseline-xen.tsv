@@ -1,0 +1,17 @@
+# Growth sites of mirage-xen 9.0.1 as released, tolerated in the patched tree
+# (scripts/check-bounds.sh -lib xen). Upstream code, not annotated there; the
+# growth audit reviewed the library (README "Bounded growth"). A site the
+# patch adds or changes carries a PATCH note with "bound:" instead.
+# Regenerate only with a new version of the library or of its patch.
+lib/activations.ml	alloc	let event_cb = Array.init nr_events (fun _ -> Lwt_dllist.create ())	# upstream mirage-xen 9.0.1, audited
+lib/activations.ml	alloc	Array.init nr_events (fun _port ->	# upstream mirage-xen 9.0.1, audited
+lib/activations.ml	wait	Lwt_condition.wait ports.(port).c >>= fun () -> loop ()	# upstream mirage-xen 9.0.1, audited
+lib/activations.ml	wait	let th, u = Lwt.task () in	# upstream mirage-xen 9.0.1, audited
+lib/activations.ml	queue	let node = Lwt_dllist.add_l u event_cb.(port) in	# upstream mirage-xen 9.0.1, audited
+lib/time.ml	wait	{ time = time (); canceled = false; thread = Lwt.wait () |> snd }	# upstream mirage-xen 9.0.1, audited
+lib/xen.ml	alloc	let grant_array = Array.make (count * 2) 0 in	# upstream mirage-xen 9.0.1, audited
+lib/xen.ml	queue	List.iter (fun gntref -> Queue.push gntref free_list) acc;	# upstream mirage-xen 9.0.1, audited
+lib/xen.ml	alloc	let exports : Io_page.t option array = Array.make (nr_entries ()) None	# upstream mirage-xen 9.0.1, audited
+lib/xen.ml	timer	Mirage_sleep.ns ten_seconds_in_ns >>= fun () ->	# upstream mirage-xen 9.0.1, audited
+lib/xen.ml	timer	Mirage_sleep.ns ten_seconds_in_ns >>= fun () -> unshare ~release_refs t	# upstream mirage-xen 9.0.1, audited
+lib/xen.ml	alloc	let block = Io_page.get count in	# upstream mirage-xen 9.0.1, audited
