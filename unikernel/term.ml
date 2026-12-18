@@ -149,6 +149,8 @@ module Automap = struct
         else if t.now () -. e.used < ttl then false
         else (ignore (Queue.pop t.lru); remove t e; true)
 
+  (* bound: one bucket per client address attached (clients.ml's vifs,
+     each a single address); removed by forget_client when its qube goes *)
   let rate_ok t client =
     let now = t.now () in
     let tokens, last = Option.value ~default:(burst, now) (Hashtbl.find_opt t.buckets client) in
@@ -191,9 +193,12 @@ module Automap = struct
     | Some e when Ipaddr.V4.compare e.client client = 0 -> touch t e; Some e.name
     | _ -> None
 
+  (* a client that is gone (Term.drop_client): its names, and its rate
+     bucket (kept for every address ever seen before) *)
   let forget_client t client =
     Hashtbl.fold (fun _ e acc -> if Ipaddr.V4.compare e.client client = 0 then e :: acc else acc) t.by_ip []
-    |> List.iter (remove t)
+    |> List.iter (remove t);
+    Hashtbl.remove t.buckets client
 end
 
 (* ---- hosts a client may ask for ---- *)
@@ -591,7 +596,12 @@ type ctx = {
   mutable log_count : int;
   mutable suppressed : int;
   control : control; (* the control port (control_flow) *)
+  mutable lingering : (Ipaddr.V4.t -> bool) option -> [ `Count | `Reset_older_than of int64 ] -> int * int;
+  (* the stack's connections closed and not let go (TT.lingering_stack, from the first close: lingering_room) *)
 }
+
+(* until the first close (close_with_room) *)
+let no_lingering _ _ = (0, 0)
 
 (* Defaults for a 96 MB VM; the unikernel derives them from its arena
    (Tor.Membudget). *)
@@ -611,7 +621,8 @@ let make_ctx ?(max_flows = max_flows) ?(max_half_open = max_half_open) ?(stack_b
     syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = mono () }; client_syn = Hashtbl.create 7;
     client_gen = Hashtbl.create 7; next_gen = 1;
     log_window = mono (); log_count = 0; suppressed = 0;
-    control = { sessions = Hashtbl.create 8; next_sid = 0; epochs = Hashtbl.create 4; timers = 0 } }
+    control = { sessions = Hashtbl.create 8; next_sid = 0; epochs = Hashtbl.create 4; timers = 0 };
+    lingering = no_lingering }
   in
   (* Tor.Client keeps a reserve of its streams and circuit waits for each
      client attached (Tor.Client.reserved) *)
@@ -719,6 +730,50 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
     (fun () -> Lwt.catch body (fun _ -> TT.abort flow; Lwt.return_unit))
     (fun () -> untrack ctx r; Lwt.return_unit)
 
+(* Connections closed here whose FIN the client has not acknowledged stay
+   in the stack, out of [flows], holding what they sent: about 3 minutes
+   and 7.6 KB each for a client that acknowledges nothing, and up to the
+   tx window (128 KB) for one that stopped acknowledging a download, which
+   at a client's SYN rate was 1,300 connections and 10 MB from one client
+   in 2 minutes (regress closing_cap). [lingering_room] keeps them to
+   [max_lingering] and [lingering_budget] bytes, each attached client to
+   [lingering_share] of both (as half-open connections: limit / (clients
+   + 1)): past one, the client's oldest is reset, past the totals anyone's
+   oldest. Never one closed within [lingering_grace]: an honest client
+   acknowledges a FIN at once (a retransmission or two included), even
+   with many closed at once, so it keeps none past that; only one that
+   stops acknowledging loses its oldest. It runs before each close (room
+   for one more; never the one being closed) and from [shed_stack] (every
+   second in the unikernel), so that those closed together, or closed
+   while nothing else closes, are brought down too once the grace is over.
+   Their bytes have [lingering_budget] of the stack's budget to themselves
+   ([shed_stack] keeps the tracked flows to the rest), and past the whole
+   budget [shed_stack] resets them before any tracked flow, the young ones
+   too.
+   bound: max_lingering (a quarter of max_half_open: 64 at 96 MB) and
+   lingering_budget (an eighth of stack_budget) once lingering_grace and
+   the next shed_stack have passed, an attached client its share of each;
+   in bytes, with the tracked flows, stack_budget at every shed_stack;
+   those closed within the grace were tracked flows; ended by the client's
+   ACK, the retransmissions running out or the reset here *)
+let max_lingering ctx = max 1 (ctx.max_half_open / 4)
+let lingering_budget ctx = ctx.stack_budget / 8
+let lingering_share ctx n = max 1 (n / (max 1 (Hashtbl.length ctx.client_gen) + 1))
+let lingering_grace = 5_000_000_000L (* ns *)
+
+(* [extra]: 1 before a close (room for it), 0 otherwise *)
+let lingering_room ?cli ~extra ctx =
+  let l = ctx.lingering in
+  let over from cap budget =
+    let n, held = l from `Count in
+    n + extra > cap || held + extra > budget
+  in
+  let reset from = fst (l from (`Reset_older_than lingering_grace)) > 0 in
+  let rec fit from cap budget = if over from cap budget && reset from then fit from cap budget in
+  let client c = fit (Some (ip_eq c)) (lingering_share ctx (max_lingering ctx)) (lingering_share ctx (lingering_budget ctx)) in
+  (match cli with Some c -> client c | None -> Hashtbl.iter (fun c _ -> client c) ctx.client_gen);
+  fit None (max_lingering ctx) (lingering_budget ctx)
+
 (* What client connections hold in the TCP stack: sent and not yet
    acknowledged (at most [tx_window] each), written and not yet sent (16 KB
    each), received and not yet read (the [rx_window]). Each is bounded, but
@@ -739,13 +794,27 @@ let stack_held ctx = Hashtbl.fold (fun _ r n -> n + holds r) ctx.flows 0
 
 let shed_stack ctx =
   ctx.stack_written <- 0;
+  (* the connections closed and not yet let go first (lingering_room); and
+     past the whole budget with the tracked flows, those closed within the
+     grace too (whose bytes are bounded by nothing else meanwhile), oldest
+     first, before any tracked flow; the tracked ones have the budget but
+     the lingering eighth *)
+  lingering_room ~extra:0 ctx;
+  let tracked = stack_held ctx in
+  let rec trim () =
+    if tracked + snd (ctx.lingering None `Count) > ctx.stack_budget
+       && fst (ctx.lingering None (`Reset_older_than (-1L))) > 0
+    then trim ()
+  in
+  trim ();
+  let budget = ctx.stack_budget - lingering_budget ctx in
   let total = stack_held ctx in
-  if total > ctx.stack_budget then begin
+  if total > budget then begin
     let per = Hashtbl.create 7 in
     let held = Hashtbl.fold (fun _ r acc -> (r, holds r) :: acc) ctx.flows [] in
     (* bound: one entry per client with a flow; the table is dropped on return *)
     List.iter (fun (r, h) -> Hashtbl.replace per r.cli (h + Option.value ~default:0 (Hashtbl.find_opt per r.cli))) held;
-    let target = ctx.stack_budget / 8 * 7 in
+    let target = budget / 8 * 7 in
     let rec go total held =
       if total > target then
         let hog = Hashtbl.fold (fun c n acc -> match acc with Some (_, m) when m >= n -> acc | _ -> Some (c, n)) per None in
@@ -761,7 +830,7 @@ let shed_stack ctx =
             | Some (r, h) when h > 0 ->
                 Log.warn (fun f ->
                     f "%a: connection reset: it held %d KB in the TCP stack, unread or unacknowledged (all clients' connections %d KB, budget %d KB)"
-                      Ipaddr.V4.pp c (h / 1024) (total / 1024) (ctx.stack_budget / 1024));
+                      Ipaddr.V4.pp c (h / 1024) (total / 1024) (budget / 1024));
                 untrack ctx r;
                 r.abort ();
                 ctx.stack_shed <- ctx.stack_shed + 1;
@@ -829,9 +898,15 @@ let drop_client ctx ip =
   |> List.iter (fun r -> r.abort ());
   Lwt.return_unit
 
+let close_with_room ctx flow =
+  if ctx.lingering == no_lingering then ctx.lingering <- TT.lingering_stack flow;
+  let cli, _ = TT.dst flow in
+  lingering_room ~cli ~extra:1 ctx;
+  TT.close flow
+
 (* A graceful close if the client lets us within [secs], else a reset. *)
 let close_within ctx secs flow =
-  Lwt.catch (fun () -> with_deadline ctx secs (TT.close flow)) (fun _ -> TT.abort flow; Lwt.return_unit)
+  Lwt.catch (fun () -> with_deadline ctx secs (close_with_room ctx flow)) (fun _ -> TT.abort flow; Lwt.return_unit)
 
 (* One debug line for a stream with no data from Tor for [stall_after]
    seconds (splice's watchdog calls it once per quiet spell), at most
@@ -890,6 +965,8 @@ let splice ?(leftover = "") ?next ctx flow s =
     | Ok `Eof | Error _ -> client_eof := true; Tor.Circuit.close s
   in
   let start () = if leftover = "" then up () else let* () = Tor.Circuit.write s leftover in up () in
+  (* bound: one per spliced flow (n_streams, at most max_flows); ends with
+     the client's EOF or error, or when the stream's writes fail *)
   Lwt.async (fun () -> Lwt.catch start (fun _ -> Tor.Circuit.close s));
   let rec down () =
     let* d = Tor.Circuit.read s in
@@ -909,8 +986,8 @@ let splice ?(leftover = "") ?next ctx flow s =
         (fun () ->
           let* () = down () in
           (* over and handed to TCP: a FIN once it is flushed (the watchdog
-             bounds the wait) *)
-          TT.close flow)
+             bounds the wait), room made among the lingering ones *)
+          close_with_room ctx flow)
         (fun _ -> TT.abort flow; Lwt.return_unit))
     (fun () ->
       finished := true;

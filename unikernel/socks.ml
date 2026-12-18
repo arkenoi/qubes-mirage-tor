@@ -258,6 +258,7 @@ let addr_parse s =
 let nonrfc_hostname s =
   s <> "" && ipv4_literal s = None
   &&
+  (* bound: a SOCKS5 name's 255 bytes, so at most 128 labels; for this call *)
   let labels = String.split_on_char '.' s in
   let labels = match List.rev labels with "" :: rest -> List.rev rest | _ -> labels in
   let alnum c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
@@ -294,7 +295,8 @@ let dns_internal ip =
         w 0 land 0xfe00 = 0xfc00 || w 0 land 0xffc0 = 0xfe80 || w 0 land 0xffc0 = 0xfec0
         || (String.sub o 0 15 = String.make 15 '\000' && Char.code o.[15] <= 1))
 
-(* tor_addr_to_PTR_name: the name a RESOLVE_PTR asks the exit for *)
+(* tor_addr_to_PTR_name: the name a RESOLVE_PTR asks the exit for
+   bounds: 72 bytes (16 octets of 4 characters, "ip6.arpa"), for this call *)
 let ptr_name = function
   | Ipaddr.V4 a ->
       let o = Ipaddr.V4.to_octets a in
