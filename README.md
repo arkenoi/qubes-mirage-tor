@@ -15,7 +15,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 > (see [Fingerprinting](#what-it-does-not-do--fingerprinting)). It is fit for
 > testing the integration, not for protecting anyone.
 
-## Status (2026-12-18: the growth audit's fixes and its enforcement, branch `feat/hygiene`, on the memory budget, SOCKS RESOLVE, onion-service proof of work and the control port of branch `feat/integrated`)
+## Status (2026-12-18: the release candidate with the growth audit, branch `feat/integrated2`: `feat/hygiene` merged into `feat/integrated`)
 
 | what | state |
 |---|---|
@@ -40,6 +40,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the guard's microdescriptor at bootstrap (2026-12-17, branch `feat/integrated`) | the live failures "waiting for the guard's microdescriptor" found and fixed: the guard serves its own microdescriptor over a directory link checked by RSA identity (as C tor uses a directory guard without its descriptor), other sources in turn on a bounded schedule that never gives up, a status that says what it waits for; 2 new `unix/regress` checks (`guard_md_sources`, `guard_dir_link`), each failing at `660c9c7`; 80 live bootstraps with `torcat boot` (20 cold and 20 warm before, the same after): every one ready, warm ones no longer stall on a dead fallback; every unix suite passes (`unix/regress` 150, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline, `timetest`, `doctest`); `termtest live` passed all 18 in 3 of 6 runs; the other 3 stopped at the transparent TLS step (`attempted to write to a closed flow`), as the binary from before the change did in 3 of 4 runs alongside them; the Xen image not rebuilt; **never booted** (see [The guard's microdescriptor at bootstrap](#the-guards-microdescriptor-at-bootstrap-2026-12-17-branch-featintegrated)) |
 | a review of the release candidate (2026-12-18, branch `feat/integrated`) | a client that never acknowledges our reply and FIN no longer leaves connections in the stack that no bound counts (3,486 and 26 MB from two clients at the SYN rate, now at most the flow table, all counted); onion-service circuits idle after use make room at a cap instead of refusing new onion keys for 10 minutes; `termtest bridge` admits connections as the unikernel does (its unbounded flood was the harness's); 3 new `unix/regress` checks (`refuse_flood`, `linger_end`, `hs_room`), each failing at `71a6e4f`; every unix suite passes (`unix/regress` 153, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8, `timetest` 20, `doctest` 12); `termtest live`, 28 runs alternating with `71a6e4f`'s binary: all 18 in 19 (`71a6e4f`: 24), and with a fresh home each, 11 of 12 against 10 of 12; every failure, on both, at a TLS step to check.torproject.org:443 (in the one failure examined, the exit ended the stream with CONNRESET just after the ClientHello): no regression shown, none excluded; throughput as before; the Xen image not rebuilt; **never booted** (see [A review of the release candidate](#a-review-of-the-release-candidate-2026-12-18-branch-featintegrated)) |
 | the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 181, twice; new `unix/libregress/xen`, 19, and `unix/libregress/tls`, 9, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; then no finite-field DHE to relays, netfronts that say they closed, uplink rebuilds with a deadline and a bounded backlog for client frames; the 96 MB worst case recomputed (62.5 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
+| the release candidate with the growth audit (2026-12-18, branch `feat/integrated2`: `feat/hygiene` merged into `feat/integrated` at `e127245`) | the two sides joined where they meet: the guard's microdescriptor rounds with the byte-sized directory batches, one eviction for joined onion circuits (the 5 s grace now also when a join completes), and closing flows tracked until gone with their unacknowledged bytes counted once (at the merge they were counted twice and the stack budget was reached at half of it: `closing_bytes` failed, fixed in `9cc4316`); a `client-stack-lingering` field in the `[mem]` line; every unix suite passes (`unix/regress` 186, twice, `libregress/xen` 19, `libregress/tls` 9, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8 and live, `timetest` 20, `doctest` 12, `dune runtest`); live bootstraps ready, cold and warm; the 96 MB worst case 62.6 MB, 71% (65.9 MB with the solver, 0.1 MB under the high level); throughput as `e127245`'s; the Xen image builds and links (16.2 MB); **never booted** (see [The release candidate with the growth audit](#the-release-candidate-with-the-growth-audit-2026-12-18-branch-featintegrated2)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -1556,7 +1557,9 @@ that joins under way (which may never be held) close nobody's.
 `regress hs_room` covers the client's cap, the total, streams and young
 circuits kept, nine keys in nine minutes, nine at once, and a client
 with joins under way. Not enforced when a join completes: as before,
-concurrent joins can take a client past 8 (at most its 16 waits). NEWNYM
+concurrent joins can take a client past 8 (at most its 16 waits); since
+the merge with `feat/hygiene` a join that completes is checked again
+(`hs_hold`, with the same eviction and the same 5 s grace). NEWNYM
 closes no onion circuits; they go as room is needed.
 
 **A bound note.** A debug line had rewritten a growth site out of
@@ -1680,6 +1683,143 @@ every QEMU test, refresh included, but in one run it went down to 20%
 arena free with a single client.
 
 Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get 64.
+
+## The release candidate with the growth audit (2026-12-18, branch `feat/integrated2`)
+
+`feat/integrated2` is `feat/integrated` at `e127245` (the guard's
+microdescriptor rounds, closing flows tracked until they are gone, idle
+onion circuits making room at the caps: see [A review of the release
+candidate](#a-review-of-the-release-candidate-2026-12-18-branch-featintegrated))
+with `feat/hygiene` at `3f897a4` (the growth audit's fixes, their checks
+and their enforcement: see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene))
+merged in. Both sides started from `416bf59`. The libraries' patches and
+the scripts are `feat/hygiene`'s, unchanged.
+
+**Where the two met.**
+- *The guard's microdescriptor and the directory's batches*
+  (`tor/client.ml`). The guard's directory link without a
+  microdescriptor (the rounds' first source) is kept; its waiters have
+  `feat/hygiene`'s bound note, the rounds added to it (one at a time, from
+  `create` and the janitor). `fetch_mds_into` takes the rounds' 60 s
+  deadline per request and keeps the batches sized by bytes: a reply over
+  `max_md_batch` raises the size estimate and is split (in a round, the
+  next source then gets a smaller batch). The rounds' requests, the
+  bootstrap's and the janitor's go through the same relay connections as
+  every other one: TLS without DHE, under Relink's cap.
+- *Deadlines.* The rounds have their own (a request 60 s, no source
+  started after 120 s) and hold no build slot; `feat/hygiene`'s
+  deadlines on builds, onion joins and exit connections are unchanged.
+  While the guard's microdescriptor is missing, the janitor's round runs
+  before its other steps, as on `feat/integrated`.
+- *Joined onion circuits.* One eviction serves both sides:
+  `drop_oldest_idle_hs` (the oldest joined circuit without streams, none
+  joined within `hs_evict_grace`, 5 s; one already closed first). The
+  admission makes room with it as on `feat/integrated`, and `hs_hold`
+  (`feat/hygiene`: the caps checked again when a join completes) now
+  uses it too, so it no longer closes a circuit joined a moment ago whose
+  caller is about to open its first stream. Joins that complete together
+  past a client's 8 with none to take are not kept (the new circuit is
+  destroyed and its caller refused), as on `feat/hygiene`. A join whose
+  waiter has gone still destroys its circuit, never held.
+  `hs_circs_insert` now waits out the grace before it expects the oldest
+  idle circuit to go, and checks that a young one is kept.
+- *Closing connections.* `feat/integrated` keeps a flow tracked while
+  its connection closes (`linger`: its slot, reset after `drain_timeout`
+  without progress); `feat/hygiene` counts the connections closed whose
+  FIN is not acknowledged, and their bytes, in the tcpip patch, and caps
+  them after a 5 s grace (`lingering_room`). Merged as they were, each of
+  those bytes was counted twice, in the flow's share of the stack budget
+  and in the lingering count, so `shed_stack` reached the budget at half
+  of it and reset connections closed within the grace (`closing_bytes`
+  failed at the merge, `0398a33`: 338 KB lingering where its 32 stalled
+  downloads hold 788 KB). Now (`9cc4316`) a closing flow's unacknowledged
+  bytes count only as lingering; what it received and was not read stays
+  the flow's. Both bounds hold: the flow table and the client's share
+  (closing flows first to go when either is full), and the lingering
+  count and bytes. `closing_cap` measured lingering connections as those
+  in the stack less the tracked flows, 0 once closing flows stay tracked;
+  it now reads the stack's count (72 at most, as on `feat/hygiene`).
+  `linger_end` counts its 499 bytes in both.
+- *The `[mem]` line* gets `client-stack-lingering=N (NKB)`; `flows`
+  includes the closing flows.
+- *Bound notes.* `scripts/check-bounds.sh -default`: 262 growth sites, 0
+  unannotated, no baseline; `-libs` on the Xen build's duniverse: 0
+  unannotated.
+
+**The worst case** (`regress client_bounds`) at 96 MB: 62.6 MB, 71%, and 65.9 MB with the proof-of-work solver, against the high level at 66.0 MB (75%); at 64 MB, 48.0 MB (86%) and 51.4 MB (92%). The table is in [The worst case under the bounds](#the-worst-case-under-the-bounds). A client
+connection measures 10.5 KB (10.3 KB on `feat/hygiene`, 10.5 KB on
+`feat/integrated`, each side having added to the flow record). The row "connections closed, not yet let go" (2.6 MB) is now
+inside "client connections" too, since those connections hold flow
+slots: the sum counts them twice, to the safe side. The margin under the
+high level is about 0.1 MB: a few hundred bytes more per client
+connection would fail the check.
+
+**Tests** at `9cc4316` (exported with `git archive`, one at a time):
+- `unix/regress`: 186 of 186, twice (18 minutes each): `e127245`'s 153
+  and `feat/hygiene`'s 181 share `416bf59`'s 148. At the merge commit,
+  `0398a33`, `closing_bytes` fails (above).
+- `unix/libregress/xen` 19 of 19, `unix/libregress/tls` 9 of 9.
+- `hstest` 388, `powtest` 265, `controltest` 114, `timetest` 20,
+  `doctest` 12, `termtest` offline 8; `dune runtest`.
+- `termtest live`: all 18 in 6 of 7 runs; the seventh stopped at the TLS
+  step to check.torproject.org (`attempted to write to a closed flow`),
+  the failure both parents showed before. Alternating with `e127245`'s
+  binary, a fresh home each, 4 runs each: all 18 in every one.
+- `torcat fetch example.com 80 /` from an empty home: HTTP 200.
+- `torcat boot 300`, cold (empty home) and warm, 3 each: all ready, at 6.8,
+  16.1 and 142.1 s cold (in the slow one the guard's first microdescriptor
+  batch timed out and the janitor's next round, a minute later, finished
+  it), 6.2 to 17.0 s warm; one cold request to check.torproject.org came
+  back empty (the stream ended without data). Alternating with
+  `e127245`, 4 cold boots each: ready at 8.7 to 21.0 s, `e127245` 11.0 to
+  57.0 s; every request answered.
+
+**Throughput,** interleaved against `e127245` with the order alternating:
+
+| run | `e127245` | `feat/integrated2` |
+|---|---|---|
+| `regress bulk term 16 policy`, 12 each | 21.7-32.0 MB/s (median 27.0) | 23.1-30.8 MB/s (median 27.3) |
+| `regress bulk uplink 100 100 0 5`, 5 each | 11.36-11.42 MB/s | 11.37-11.41 MB/s |
+| `regress bulk upload 100 100 8`, 3 each | 86.4-86.6 Mbit/s | 86.2-89.5 Mbit/s |
+| `regress bulk upload 100 20 5`, 3 each | 97.2 Mbit/s | 97.2 Mbit/s |
+
+No regression beyond the spread. The library benches are
+`feat/hygiene`'s, whose libraries are unchanged here.
+
+**The Xen image** (not booted): built in a copy of `feat/hygiene`'s Xen build tree,
+`~/devel/qubes-mirage-tor-xenbuild-int2`. The patches are the same files
+as there (the stamps: tcpip `a2c58f5c`, shared-memory-ring `d6b3fef8`,
+mirage-net-xen `3102976f`, mirage-xen `39f66cbb`, xenstore `41ee92b4`,
+vchan `0514026c`, mirage-qubes `e8a8b92c`, tls `f8f8ecee`,
+asn1-combinators `831dd7e7`), so no library was patched again: every
+script says "already patched", twice. `check-bounds.sh -default` and
+`-libs duniverse` find nothing unannotated, `pack-tor.sh` passes its gate,
+and `dune build --profile release --root . dist` builds
+`dist/qubes-tor.xen`: 16,184,880 bytes, sha256
+`ee079da8280afa51565605f801fa05df9a613d23c604ceb26697b0055e41b4c6` at
+`9cc4316`. The commits after it change only this file, and the image
+built from them is the same. It holds both sides' code (the
+microdescriptor rounds' status, the retired guard's 2 hour limit, the
+`[mem]` line's `client-frames-queued`, `netfront-held` and
+`client-stack-lingering`). As before, the hash holds only for this code
+built in that directory. **Never booted.**
+
+**Before booting it.**
+- Nothing of this merge ran on Xen: the image is linked, not booted.
+  The Xen-only items of [What remains](#what-remains) all stand (the
+  netfront's `Closed` and the uplink rebuild's deadline, the client
+  backlog, the `[mem]` line), and so does the pages gate: a netvm that
+  keeps a torn-down netfront's pages past 256 KB in all keeps the uplink
+  down, also after a switch to another netvm, until it lets go or is
+  shut down (the refusal names its domain at every retry). The fw-net
+  build's known hot-detach bug makes rebuilds likely; an honest netvm
+  unmaps on our `Closed` (`netfront_close`: 40 rebuilds).
+- The worst case has about 0.1 MB left under the high level.
+- A client's onion joins that complete together past its 8 joined
+  circuits, with none idle for 5 s, are refused (the new circuit
+  destroyed), where `feat/integrated` alone held them over the cap.
+- `termtest live`'s TLS step to check.torproject.org still fails now
+  and then, on both parents.
 
 ## Bounded growth (2026-12-18, branch `feat/hygiene`)
 
@@ -2052,6 +2192,10 @@ design, so 28 fail before:
     client its share. It resets the oldest, before each close and every
     second.
   - *Checks:* `closing_cap` (now at most 72), `closing_bytes`.
+  - *With `feat/integrated`'s closing flows* (`feat/integrated2`): such a
+    connection is also a tracked flow until it is gone, and its
+    unacknowledged bytes are counted here only, not in the flow's (see
+    [The release candidate with the growth audit](#the-release-candidate-with-the-growth-audit-2026-12-18-branch-featintegrated2)).
 - **DNS rate buckets** go with their client (`buckets_forget`).
 
 **The `[mem]` line** gains:
@@ -2063,7 +2207,11 @@ design, so 28 fail before:
 - `grants-free`: under 512, the line is a warning;
 - `netfront-held`, the pages of torn-down netfronts the netvm still maps;
 - `dir`, the directory held, estimated;
-- `dir-alarms`.
+- `dir-alarms`;
+- since the merge into the release candidate, `client-stack-lingering=N
+  (NKB)`: connections closed whose FIN is not acknowledged yet, and what
+  they hold. Their bytes are not in `client-stack` (each byte is in one
+  of the two); the connections are in `flows` too until they are gone.
 
 ### Enforcement
 
@@ -2177,11 +2325,14 @@ passes.
 ### The worst case under the bounds
 
 This is checked by `regress client_bounds`, everything at its bound at
-once:
+once. The figures are those of the merged release candidate
+(`feat/integrated2`, `9cc4316`); `feat/hygiene` alone (`de30b7a`) had
+5.0 MB for client connections (10.3 KB each), 62.5 MB in all and 65.8 MB
+with the solver:
 
 | what | 96 MB VM (88 MB arena) | basis |
 |---|---|---|
-| client connections (512) | 5.0 MB | measured, 10.3 KB each |
+| client connections (512) | 5.2 MB | measured, 10.5 KB each |
 | half-open connections (256) | 1.5 MB | measured, 6.2 KB each |
 | their data in the TCP stack | 8.3 MB | the budget and its bookkeeping (`small_mss`) |
 | names and cooling addresses | 4.6 MB | measured |
@@ -2190,7 +2341,7 @@ once:
 | Tor streams and circuits | 1.0 MB | estimated |
 | **new:** cells waiting for a channel | 0.7 MB | about 3,000 at 256 bytes; 74 at most measured |
 | directory, and a refresh's second copy | 11.1 MB | today's directory, 5 MB measured; the refresh's text in one buffer, 4.1 MB, and the consensus parsed, 2.0 MB (9.5 MB before, with the pieces and their join) |
-| **new:** connections closed, not yet let go | 2.6 MB | 64, and the 220 SYN admissions of their grace, at 9.5 KB each (0.6 MB outside such a burst) |
+| **new:** connections closed, not yet let go | 2.6 MB | 64, and the 220 SYN admissions of their grace, at 9.5 KB each (0.6 MB outside such a burst); since the merge these are tracked flows too, so this row is also inside the first: counted twice, to the safe side |
 | rings and onion caches | 3.0 MB | estimated, never broken down; taken to include the live netfront's pages (1 MB of receive pages, at most 512 KB of transmit pages, two rings) |
 | **new:** netfronts' pages the netvm keeps | 0.25 MB | `Netif.connect` makes no new netfront past 256 KB of them; while more are held, they stand in for the next netfront's pages |
 | **new:** frames queued for client qubes | 0.25 MB | the net-xen patch's backlog: 128 KB a vif, 256 KB for all, its bookkeeping charged in it |
@@ -2199,10 +2350,12 @@ once:
 | uplink sent and unacknowledged | 4.0 MB | the window and its bookkeeping |
 | **new:** relay connections' TLS handshakes | 0.7 MB | three at once, 224 KB each at the tls patch's caps |
 | control sessions' lines | 0.3 MB | the caps |
-| **all** | **62.5 MB, 71%** (65.8 MB, 74.8%, with the proof-of-work solver, which the high level at 75% drops) | the check asserts 72% and 75% |
+| **all** | **62.6 MB, 71%** (65.9 MB, 74.9%, with the proof-of-work solver, which the high level at 75% drops) | the check asserts 72% and 75% |
 
-At 64 MB (56 MB arena) the same sum is 47.9 MB, 86%, or 51.3 MB, 92%, with
-the solver. There, as before, the levels are part of the bound.
+At 64 MB (56 MB arena) the same sum is 48.0 MB, 86%, or 51.4 MB, 92%, with
+the solver. There, as before, the levels are part of the bound. With the
+solver the sum is about 0.1 MB under the high level (66.0 MB): a few
+hundred bytes more per client connection would fail the check.
 
 **Notes on the rows.**
 - **TLS handshakes.** The Tor client opens relay connections from three
@@ -2233,7 +2386,7 @@ the solver. There, as before, the levels are part of the bound.
   never holds pages past our `Closed`. Counting the pages per backend
   would let a switch go through, but only by keeping the old netvm's
   pages beside a new netfront's: about 1.3 MB more in this table, which
-  has 0.2 MB left under the high level.
+  has 0.1 MB left under the high level (0.2 MB on `feat/hygiene`).
 
 ### Tests, throughput and the Xen link
 
@@ -2431,7 +2584,8 @@ the old version, delete the stamp, and run the script again.
   "rings and onion caches" estimate.
 - **`feat/integrated`** (the image built from `e127245`) has none of
   this branch's fixes; its uplink still offers DHE (the same
-  `Tls.Config.client` call).
+  `Tls.Config.client` call). `feat/integrated2` has them all, merged with
+  `feat/integrated`'s last round (below).
 - **`refresh_peak` judges what the refresh adds above the harness's own
   per-cell garbage** (4.6 MB, measured apart): at most 1.75 times the
   text. The 2.5 times the text in all that the audit proposed cannot be
@@ -3117,11 +3271,11 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (180; about 16 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (15; a few seconds)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (186; about 17 minutes)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (19; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
-    ./_build/default/unix/libregress/tls/tlsregress.exe   # checks of the tls and asn1 patches (8)
+    ./_build/default/unix/libregress/tls/tlsregress.exe   # checks of the tls and asn1 patches (9)
     ./_build/default/unix/libregress/tls/tlsregress.exe bench 64   # the TLS record path: 64 MB of cells as records
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
     ./_build/default/unix/regress/regress.exe bulk upload 100 100 8      # upload: our stack to a relay, the slow-start ramp
