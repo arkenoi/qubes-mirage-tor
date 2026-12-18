@@ -1,6 +1,6 @@
 #!/bin/sh
 # check-bounds.sh: every growth site in the image's OCaml code must say what
-# bounds it (README "Bounded growth", rules in the policy's section 5).
+# bounds it (README "Bounded growth": the rules, and what a review must add).
 #
 #   check-bounds.sh [-v] [-baseline FILE] [-mkbaseline] -default
 #   check-bounds.sh [-v] [-baseline FILE] [-mkbaseline] [-C DIR] FILE.ml ...

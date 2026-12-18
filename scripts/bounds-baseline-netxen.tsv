@@ -1,25 +1,25 @@
 # Growth sites of mirage-net-xen 2.1.9 as released, tolerated in the patched tree
-# (scripts/check-bounds.sh -lib netxen). Upstream code, not annotated there; the
-# growth audit reviewed the library (README "Bounded growth"). A site the
-# patch adds or changes carries a PATCH note with "bound:" instead.
+# (scripts/check-bounds.sh -lib netxen): upstream code, not annotated there. The
+# growth audit read the parts the image uses (README "Bounded growth"). A site
+# the patch adds or changes carries a PATCH note with "bound:" instead.
 # Regenerate only with a new version of the library or of its patch.
-lib/assemble.ml	cons	messages := base_msg :: !messages;	# upstream mirage-net-xen 2.1.9, audited
-lib/assemble.ml	cons	pending_extras := extra :: !pending_extras;	# upstream mirage-net-xen 2.1.9, audited
-lib/assemble.ml	cons	messages := C.set_extras base_msg (List.rev !pending_extras) :: !messages;	# upstream mirage-net-xen 2.1.9, audited
-lib/assemble.ml	cons	messages := msg :: !messages	# upstream mirage-net-xen 2.1.9, audited
-lib/assemble.ml	cons	| Ok msg -> messages := msg :: !messages	# upstream mirage-net-xen 2.1.9, audited
-lib/assemble.ml	cons	messages := C.set_extras base_msg (List.rev !pending_extras) :: !messages	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	queue	let push t fn = Stack.push fn t	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	cons	nf.t.free_pages <- page :: nf.t.free_pages	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	table	Hashtbl.add rx_map id (gnt, page);	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	queue	ignore(Lwt_dllist.add_r req rx_grants)	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	table	Hashtbl.add devices id' dev;	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	spawn	Lwt.async (fun () ->	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	wait	Lwt_mutex.with_lock nf.t.tx_mutex (fun () ->	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	alloc	| Front _ -> (Cstruct.create size, None)	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	alloc	let page = Io_page.get pages in	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	spawn	Lwt.join (List.map snd fragments))	# upstream mirage-net-xen 2.1.9, audited
-lib/netif.ml	alloc	let data = Cstruct.create packet.total_size in	# upstream mirage-net-xen 2.1.9, audited
-lib/shared_page_pool.ml	spawn	Lwt.async (fun () -> Export.end_access ~release_ref:true gref)	# upstream mirage-net-xen 2.1.9, audited
-lib/shared_page_pool.ml	cons	t.blocks <- block :: t.blocks;	# upstream mirage-net-xen 2.1.9, audited
-lib/shared_page_pool.ml	wait	Lwt_condition.wait t.avail >>= fun () -> use t fn	# upstream mirage-net-xen 2.1.9, audited
+lib/assemble.ml	cons	messages := base_msg :: !messages;	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/assemble.ml	cons	pending_extras := extra :: !pending_extras;	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/assemble.ml	cons	messages := C.set_extras base_msg (List.rev !pending_extras) :: !messages;	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/assemble.ml	cons	messages := msg :: !messages	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/assemble.ml	cons	| Ok msg -> messages := msg :: !messages	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/assemble.ml	cons	messages := C.set_extras base_msg (List.rev !pending_extras) :: !messages	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	queue	let push t fn = Stack.push fn t	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	cons	nf.t.free_pages <- page :: nf.t.free_pages	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	table	Hashtbl.add rx_map id (gnt, page);	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	queue	ignore(Lwt_dllist.add_r req rx_grants)	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	table	Hashtbl.add devices id' dev;	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	spawn	Lwt.async (fun () ->	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	wait	Lwt_mutex.with_lock nf.t.tx_mutex (fun () ->	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	alloc	| Front _ -> (Cstruct.create size, None)	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	alloc	let page = Io_page.get pages in	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	spawn	Lwt.join (List.map snd fragments))	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/netif.ml	alloc	let data = Cstruct.create packet.total_size in	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/shared_page_pool.ml	spawn	Lwt.async (fun () -> Export.end_access ~release_ref:true gref)	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/shared_page_pool.ml	cons	t.blocks <- block :: t.blocks;	# upstream mirage-net-xen 2.1.9 as released, not annotated there
+lib/shared_page_pool.ml	wait	Lwt_condition.wait t.avail >>= fun () -> use t fn	# upstream mirage-net-xen 2.1.9 as released, not annotated there

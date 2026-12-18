@@ -1,33 +1,33 @@
 # Growth sites of ocaml-xenstore 2.4.0 as released, tolerated in the patched tree
-# (scripts/check-bounds.sh -lib xenstore). Upstream code, not annotated there; the
-# growth audit reviewed the library (README "Bounded growth"). A site the
-# patch adds or changes carries a PATCH note with "bound:" instead.
+# (scripts/check-bounds.sh -lib xenstore): upstream code, not annotated there. The
+# growth audit read the parts the image uses (README "Bounded growth"). A site
+# the patch adds or changes carries a PATCH note with "bound:" instead.
 # Regenerate only with a new version of the library or of its patch.
-client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock x.m (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	table	x.paths <- StringSet.add path x.paths;	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock x.m (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_condition.wait ~mutex:x.m x.c >>= fun () -> loop ()	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock x.m (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock t.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock t.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock client_cache_m (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock t.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_condition.wait ~mutex:t.suspended_m t.suspended_c	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock t.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock c.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_condition.wait ~mutex:c.suspended_m c.suspended_c	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	table	Hashtbl.add c.rid_to_wakeup rid u;	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock c.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	table	Hashtbl.add client.watchevents token watcher;	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	wait	let result, wakener = Lwt.task () in	# upstream ocaml-xenstore 2.4.0, audited
-client_lwt/xs_client_lwt.ml	spawn	Lwt.async (fun () ->	# upstream ocaml-xenstore 2.4.0, audited
-core/xs_handle.ml	table	h.accessed_paths <- Some (StringSet.add path ps);	# upstream ocaml-xenstore 2.4.0, audited
-core/xs_handle.ml	table	h.watched_paths <- StringSet.add path h.watched_paths;	# upstream ocaml-xenstore 2.4.0, audited
-core/xs_protocol.ml	split	let l = List.map perm_of_string (String.split_on_char '\000' s) in	# upstream ocaml-xenstore 2.4.0, audited
-core/xs_protocol.ml	alloc	let result = Bytes.create (sizeof_header + len) in	# upstream ocaml-xenstore 2.4.0, audited
-core/xs_protocol.ml	alloc	let start () = ReadingHeader (0, Bytes.make sizeof_header '\000')	# upstream ocaml-xenstore 2.4.0, audited
-core/xs_protocol.ml	string	Buffer.add_string x.data bytes;	# upstream ocaml-xenstore 2.4.0, audited
-core/xs_protocol.ml	alloc	let buf = Bytes.make x '\000' in	# upstream ocaml-xenstore 2.4.0, audited
-core/xs_protocol.ml	string	Buffer.add_string b data;	# upstream ocaml-xenstore 2.4.0, audited
-core/xs_protocol.ml	split	let strings data = String.split_on_char '\000' data	# upstream ocaml-xenstore 2.4.0, audited
-core/xs_protocol.ml	split	let list = some ++ String.split_on_char '\000' ++ get_data	# upstream ocaml-xenstore 2.4.0, audited
+client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock x.m (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	table	x.paths <- StringSet.add path x.paths;	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock x.m (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_condition.wait ~mutex:x.m x.c >>= fun () -> loop ()	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock x.m (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock t.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock t.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock client_cache_m (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock t.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_condition.wait ~mutex:t.suspended_m t.suspended_c	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock t.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock c.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_condition.wait ~mutex:c.suspended_m c.suspended_c	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	table	Hashtbl.add c.rid_to_wakeup rid u;	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	Lwt_mutex.with_lock c.suspended_m (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	table	Hashtbl.add client.watchevents token watcher;	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	wait	let result, wakener = Lwt.task () in	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+client_lwt/xs_client_lwt.ml	spawn	Lwt.async (fun () ->	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+core/xs_handle.ml	table	h.accessed_paths <- Some (StringSet.add path ps);	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+core/xs_handle.ml	table	h.watched_paths <- StringSet.add path h.watched_paths;	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+core/xs_protocol.ml	split	let l = List.map perm_of_string (String.split_on_char '\000' s) in	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+core/xs_protocol.ml	alloc	let result = Bytes.create (sizeof_header + len) in	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+core/xs_protocol.ml	alloc	let start () = ReadingHeader (0, Bytes.make sizeof_header '\000')	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+core/xs_protocol.ml	string	Buffer.add_string x.data bytes;	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+core/xs_protocol.ml	alloc	let buf = Bytes.make x '\000' in	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+core/xs_protocol.ml	string	Buffer.add_string b data;	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+core/xs_protocol.ml	split	let strings data = String.split_on_char '\000' data	# upstream ocaml-xenstore 2.4.0 as released, not annotated there
+core/xs_protocol.ml	split	let list = some ++ String.split_on_char '\000' ++ get_data	# upstream ocaml-xenstore 2.4.0 as released, not annotated there

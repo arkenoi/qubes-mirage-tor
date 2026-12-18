@@ -1,43 +1,43 @@
 # Growth sites of mirage-qubes 2.1.0 (9196ab9) as released, tolerated in the patched tree
-# (scripts/check-bounds.sh -lib qubes). Upstream code, not annotated there; the
-# growth audit reviewed the library (README "Bounded growth"). A site the
-# patch adds or changes carries a PATCH note with "bound:" instead.
+# (scripts/check-bounds.sh -lib qubes): upstream code, not annotated there. The
+# growth audit read the parts the image uses (README "Bounded growth"). A site
+# the patch adds or changes carries a PATCH note with "bound:" instead.
 # Regenerate only with a new version of the library or of its patch.
-lib/dB.ml	table	t.store <- t.store |> KeyMap.add path data;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/dB.ml	table	t.committed_store <- KeyMap.add k (values_for_key t.store k) t.committed_store)	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/dB.ml	table	t.store |> KeyMap.add path value |> update t;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/dB.ml	table	t.committed_store <- KeyMap.add path (values_for_key t.store path) t.committed_store;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/dB.ml	spawn	Lwt.async (fun () -> listen t);	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/dB.ml	wait	Lwt_condition.wait t.notify >>= fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/dB.ml	wait	Lwt_condition.wait t.commit >>= fun key' ->	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/formats.ml	alloc	String.make (sizeof_msg_wmname-String.(length wmname)) '\000' ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/gUI.ml	wait	Lwt_mvar.take window.mvar	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/gUI.ml	cons	t.mvar <- w :: t.mvar ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/gUI.ml	spawn	Lwt.async (debug_window main_window) ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/gUI.ml	wait	| w -> Lwt_mvar.put w.mvar event	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/msg_chan.ml	wait	Lwt_mutex.with_lock t.read_lock (fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/msg_chan.ml	wait	Lwt_mutex.with_lock t.read_lock (fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/msg_chan.ml	wait	Lwt_mutex.with_lock t.read_lock @@ fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/msg_chan.ml	wait	Lwt_mutex.with_lock t.write_lock (fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_int64_le b (Int64.of_int (String.length s));	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_string b s	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_int64_le b sequence;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_int32_le b 0l ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_string b "" ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_uint8 b 0 ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_int32_le b 0l ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_int64_le b 0L ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_uint8 b 0 ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_int32_le b (-1l) ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	string	Buffer.add_uint8 b 0 ;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	wait	let connected, u = Lwt.wait () in	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/notification.ml	spawn	Lwt.async (fun () -> drain flow);	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/rExec.ml	string	flow.stdin_buf <- flow.stdin_buf ^ buf;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/rExec.ml	string	t.stdout_buf <- t.stdout_buf ^ data;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/rExec.ml	string	t.stderr_buf <- t.stderr_buf ^ data;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/rExec.ml	spawn	Lwt.async (fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/rExec.ml	spawn	Lwt.async (fun () -> client `Permission_denied);	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/rExec.ml	spawn	Lwt.async (fun () -> start_connection data t.clients);	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/rExec.ml	alloc	String.init len (fun i -> if i < String.length s then s.[i] else '\000')	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/rExec.ml	table	Hashtbl.add t.clients request_id client;	# upstream mirage-qubes 2.1.0 (9196ab9), audited
-lib/rExec.ml	spawn	Lwt.async (fun () -> client (`Error ""));	# upstream mirage-qubes 2.1.0 (9196ab9), audited
+lib/dB.ml	table	t.store <- t.store |> KeyMap.add path data;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/dB.ml	table	t.committed_store <- KeyMap.add k (values_for_key t.store k) t.committed_store)	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/dB.ml	table	t.store |> KeyMap.add path value |> update t;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/dB.ml	table	t.committed_store <- KeyMap.add path (values_for_key t.store path) t.committed_store;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/dB.ml	spawn	Lwt.async (fun () -> listen t);	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/dB.ml	wait	Lwt_condition.wait t.notify >>= fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/dB.ml	wait	Lwt_condition.wait t.commit >>= fun key' ->	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/formats.ml	alloc	String.make (sizeof_msg_wmname-String.(length wmname)) '\000' ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/gUI.ml	wait	Lwt_mvar.take window.mvar	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/gUI.ml	cons	t.mvar <- w :: t.mvar ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/gUI.ml	spawn	Lwt.async (debug_window main_window) ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/gUI.ml	wait	| w -> Lwt_mvar.put w.mvar event	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/msg_chan.ml	wait	Lwt_mutex.with_lock t.read_lock (fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/msg_chan.ml	wait	Lwt_mutex.with_lock t.read_lock (fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/msg_chan.ml	wait	Lwt_mutex.with_lock t.read_lock @@ fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/msg_chan.ml	wait	Lwt_mutex.with_lock t.write_lock (fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_int64_le b (Int64.of_int (String.length s));	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_string b s	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_int64_le b sequence;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_int32_le b 0l ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_string b "" ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_uint8 b 0 ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_int32_le b 0l ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_int64_le b 0L ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_uint8 b 0 ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_int32_le b (-1l) ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	string	Buffer.add_uint8 b 0 ;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	wait	let connected, u = Lwt.wait () in	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/notification.ml	spawn	Lwt.async (fun () -> drain flow);	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/rExec.ml	string	flow.stdin_buf <- flow.stdin_buf ^ buf;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/rExec.ml	string	t.stdout_buf <- t.stdout_buf ^ data;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/rExec.ml	string	t.stderr_buf <- t.stderr_buf ^ data;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/rExec.ml	spawn	Lwt.async (fun () ->	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/rExec.ml	spawn	Lwt.async (fun () -> client `Permission_denied);	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/rExec.ml	spawn	Lwt.async (fun () -> start_connection data t.clients);	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/rExec.ml	alloc	String.init len (fun i -> if i < String.length s then s.[i] else '\000')	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/rExec.ml	table	Hashtbl.add t.clients request_id client;	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
+lib/rExec.ml	spawn	Lwt.async (fun () -> client (`Error ""));	# upstream mirage-qubes 2.1.0 (9196ab9) as released, not annotated there
