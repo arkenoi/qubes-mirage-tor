@@ -1,12 +1,16 @@
 diff -ruN a/lib/config.ml b/lib/config.ml
 --- a/lib/config.ml
 +++ b/lib/config.ml
-@@ -192,6 +192,9 @@
+@@ -192,6 +192,13 @@
  
  let min_rsa_key_size = 1024
  
 +(* PATCH (qubes-mirage-tor): the largest RSA key a peer may present *)
 +let max_rsa_key_size = 4096
++
++(* PATCH (qubes-mirage-tor): the largest finite-field DH modulus a TLS 1.2
++   server may choose, in bits *)
++let max_dh_size = 8192
 +
  let supported_groups =
    [ `X25519 ; `P384 ; `P256 ; `P521 ;
@@ -14,13 +18,20 @@ diff -ruN a/lib/config.ml b/lib/config.ml
 diff -ruN a/lib/config.mli b/lib/config.mli
 --- a/lib/config.mli
 +++ b/lib/config.mli
-@@ -125,6 +125,10 @@
+@@ -125,6 +125,17 @@
  (** [min_rsa_key_size] is minimal RSA modulus key size in bits (currently 1024) *)
  val min_rsa_key_size : int
  
 +(** PATCH (qubes-mirage-tor): [max_rsa_key_size] is the largest RSA modulus
 +    a peer may present, in bits (4096): larger is refused. *)
 +val max_rsa_key_size : int
++
++(** PATCH (qubes-mirage-tor): [max_dh_size] is the largest finite-field
++    Diffie-Hellman modulus a TLS 1.2 server may choose, in bits (8192, as
++    RFC 7919's largest group): larger is refused before the group is
++    checked, a primality test that costs time without bound in the
++    modulus's size and runs before the server's signature is. *)
++val max_dh_size : int
 +
  (** Cipher selection *)
  module Ciphers : sig
@@ -225,6 +236,26 @@ diff -ruN a/lib/engine.mli b/lib/engine.mli
  (** {1 Session information} *)
  
  (** [epoch state] is [epoch], which contains the session
+diff -ruN a/lib/handshake_client.ml b/lib/handshake_client.ml
+--- a/lib/handshake_client.ml
++++ b/lib/handshake_client.ml
+@@ -273,6 +273,16 @@
+       let* dh_params, raw_dh_params, leftover =
+         map_reader_error (Reader.parse_dh_parameters kex)
+       in
++      (* PATCH (qubes-mirage-tor): the modulus's size first. Dh.group runs a
++         primality test on p, unauthenticated (the signature is checked
++         below) and in one call: 18 s of CPU for a 5.6 KB p, which the
++         64 KB handshake message lets be ten times longer. *)
++      let* () =
++        let p = dh_params.Core.dh_p in
++        let rec zeros i = if i < String.length p && p.[i] = '\000' then zeros (i + 1) else i in
++        guard ((String.length p - zeros 0) * 8 <= Config.max_dh_size)
++          (`Fatal (`Handshake (`BadDH "too large")))
++      in
+       let* group, shared = unpack_dh dh_params in
+       let* () =
+         guard (Mirage_crypto_pk.Dh.modulus_size group >= Config.min_dh_size)
 diff -ruN a/lib/handshake_client13.ml b/lib/handshake_client13.ml
 --- a/lib/handshake_client13.ml
 +++ b/lib/handshake_client13.ml

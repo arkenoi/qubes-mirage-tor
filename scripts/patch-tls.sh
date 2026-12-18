@@ -26,8 +26,12 @@
 # into records by copying the rest of it once per record, the data of each
 # record joined to that of the records after it: now by offset, the data
 # joined once. And a peer's RSA key of any size was used to check its
-# signature: now over 4096 bits is refused. See the patch's PATCH comments
-# and README "TLS and DER input".
+# signature: now over 4096 bits is refused. And a TLS 1.2 server's
+# finite-field DH modulus of any size was checked (a primality test, before
+# the server's signature, 18 s of CPU for 5.6 KB): now over 8192 bits is
+# refused first (the uplink offers no DHE suite either, see
+# unikernel/relay_tls.ml). See the patch's PATCH comments and README "TLS
+# and DER input".
 set -euo pipefail
 dir=${1:?usage: patch-tls.sh OCAML_TLS_DIR}
 p=$(realpath "$(dirname "$0")/../patches/tls-2.0.3.patch")

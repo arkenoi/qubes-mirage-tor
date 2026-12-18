@@ -79,8 +79,9 @@ let self_signed ?(bits = 2048) kind =
 
 let accept_any ?ip:_ ~host:_ _ = Ok None
 
-(* as uplink.ml: Tls.Config.client with an authenticator that takes any *)
-let client_cfg ?version () = ok_exn (Tls.Config.client ?version ~authenticator:accept_any ())
+(* the uplink's: an authenticator that takes any certificate, no
+   finite-field DHE (relay_tls.ml is a link to unikernel/relay_tls.ml) *)
+let client_cfg ?version () = Relay_tls.client ?version ()
 
 let server_cfg ?version ?(cert = self_signed `ED25519) () =
   let chain, key = cert in
@@ -468,6 +469,135 @@ let tls_rsa_big () =
   check "tls_rsa_big" (big <> "connected" && big12 <> "connected" && ok4096 = "connected" && ok2048 = "connected")
     "a relay's RSA key of 4160 bits: TLS 1.3 %s, TLS 1.2 %s (refused past 4096); 4096 bits: %s; 2048: %s" big big12 ok4096 ok2048
 
+(* ---- a TLS 1.2 server's DH modulus ---- *)
+
+(* The cipher suites a ClientHello (the client's first flight, one record)
+   offers, as the numbers on the wire *)
+let offered flight =
+  let hs = String.sub flight 5 (String.get_uint16_be flight 3) in
+  (* type, length (4), version (2), random (32), session id *)
+  let sid = Char.code hs.[38] in
+  let at = 39 + sid in
+  let n = String.get_uint16_be hs at / 2 in
+  List.init n (fun i -> String.get_uint16_be hs (at + 2 + (2 * i)))
+
+let code cs = Tls.Packet.any_ciphersuite_to_int (Tls.Ciphersuite.ciphersuite_to_any_ciphersuite cs)
+
+(* The server's first flight with the ServerKeyExchange's p replaced by
+   [p] (big-endian), its handshake messages framed again in 16 KB records.
+   The signature no longer matches, which a client finds only after it has
+   checked the group. *)
+let with_dh_p flight p =
+  let hs = Buffer.create 4096 in
+  let rec recs off =
+    if off < String.length flight then begin
+      let l = String.get_uint16_be flight (off + 3) in
+      Buffer.add_string hs (String.sub flight (off + 5) l);
+      recs (off + 5 + l)
+    end
+  in
+  recs 0;
+  let hs = Buffer.contents hs in
+  let out = Buffer.create 8192 and seen = ref false in
+  let rec msgs off =
+    if off < String.length hs then begin
+      let ty = Char.code hs.[off] in
+      let l = (Char.code hs.[off + 1] lsl 16) lor (Char.code hs.[off + 2] lsl 8) lor Char.code hs.[off + 3] in
+      let body = String.sub hs (off + 4) l in
+      let body =
+        if ty <> 12 then body
+        else begin
+          seen := true;
+          let pl = String.get_uint16_be body 0 in
+          u16 (String.length p) ^ p ^ String.sub body (2 + pl) (String.length body - 2 - pl)
+        end
+      in
+      Buffer.add_string out (String.make 1 (Char.chr ty) ^ u24 (String.length body) ^ body);
+      msgs (off + 4 + l)
+    end
+  in
+  msgs 0;
+  let all = Buffer.contents out in
+  let rec frame off acc =
+    if off >= String.length all then String.concat "" (List.rev acc)
+    else
+      let l = min 16384 (String.length all - off) in
+      frame (off + l) (record handshake_ty (String.sub all off l) :: acc)
+  in
+  (frame 0 [], !seen)
+
+(* 2^k - 1, big-endian: a Mersenne prime for k = 21701 *)
+let mersenne k =
+  let n = (k + 7) / 8 in
+  String.init n (fun i -> if i = 0 && k mod 8 <> 0 then Char.chr ((1 lsl (k mod 8)) - 1) else '\255')
+
+(* A TLS 1.2 server that picks DHE chooses the group's modulus p, and
+   ocaml-tls checked it (Dh.group's primality test) before the server's
+   signature, in one handle_tls: 2.6 s of CPU for a 2.7 KB p, 18 s for
+   5.6 KB, and a handshake message may be 64 KB. The uplink's client no
+   longer offers DHE (relay_tls.ml), and the tls patch refuses a p over
+   8192 bits (Config.max_dh_size) before checking it. Parts: the uplink's
+   ClientHello; a client with ocaml-tls's default suites (DHE offered)
+   against a DHE server whose p is 2^21701 - 1, refused at once for its
+   size; the same client and an honest DHE server (a 2048-bit group); and
+   the uplink's client against TLS 1.3 and TLS 1.2 ECDHE servers. *)
+let tls_dhe () =
+  let rsa = self_signed `RSA in
+  let dhe_server () =
+    Tls.Engine.server
+      (ok_exn
+         (Tls.Config.server ~version:(`TLS_1_2, `TLS_1_2) ~ciphers:[ `DHE_RSA_WITH_AES_128_GCM_SHA256 ]
+            ~certificates:(`Single rsa) ()))
+  in
+  let default_client () = ok_exn (Tls.Config.client ~authenticator:accept_any ~ciphers:Tls.Config.Ciphers.default ()) in
+  (* 1: no FFDHE suite in the uplink's ClientHello *)
+  let _, ch = Tls.Engine.client (client_cfg ()) in
+  let dhe_codes = List.map code (List.filter Tls.Ciphersuite.dhe_only Tls.Config.Ciphers.supported) in
+  let offers = offered ch in
+  let dhe_offered = List.length (List.filter (fun c -> List.mem c dhe_codes) offers) in
+  (* 2: a default client, a DHE server's flight with p = 2^21701 - 1 *)
+  let c, ch2 = Tls.Engine.client (default_client ()) in
+  let _, flight, _ = feed_exn (dhe_server ()) ch2 in
+  let wire, seen = with_dh_p flight (mersenne 21701) in
+  let t0 = Unix.gettimeofday () in
+  let big = match feed c wire with Ok _ -> "accepted" | Error f -> failure_s f in
+  let dt = Unix.gettimeofday () -. t0 in
+  (* 3 and 4: whole handshakes *)
+  let complete cfg s =
+    let c, ch = Tls.Engine.client cfg in
+    let rec pump c s to_s n =
+      if n > 20 then Error "the handshake did not finish"
+      else
+        match feed s to_s with
+        | Error f -> Error ("server: " ^ failure_s f)
+        | Ok (s, to_c, _) -> (
+            match if to_c = "" then Ok (c, "", "") else feed c to_c with
+            | Error f -> Error (failure_s f)
+            | Ok (c, to_s, _) ->
+                if (not (Tls.Engine.handshake_in_progress c)) && not (Tls.Engine.handshake_in_progress s) then
+                  Ok (match Tls.Engine.epoch c with Ok e -> Fmt.str "%a" Tls.Ciphersuite.pp_ciphersuite e.Tls.Core.ciphersuite | Error () -> "?")
+                else if to_s = "" then Error "stalled"
+                else pump c s to_s (n + 1))
+    in
+    match pump c s ch 0 with Ok cs -> "connected (" ^ cs ^ ")" | Error e -> "failed: " ^ e
+  in
+  let honest_dhe = complete (default_client ()) (dhe_server ()) in
+  let tls13 = complete (client_cfg ()) (Tls.Engine.server (server_cfg ~cert:rsa ())) in
+  let ecdhe12 =
+    complete (client_cfg ())
+      (Tls.Engine.server
+         (ok_exn
+            (Tls.Config.server ~version:(`TLS_1_2, `TLS_1_2) ~ciphers:[ `ECDHE_RSA_WITH_AES_128_GCM_SHA256 ]
+               ~certificates:(`Single rsa) ())))
+  in
+  let uplink_to_dhe = complete (client_cfg ()) (dhe_server ()) in
+  let connected s = String.starts_with ~prefix:"connected" s in
+  check "tls_dhe"
+    (dhe_offered = 0 && List.length offers > 0 && seen && dt < 0.01 && contains big "too large" && connected honest_dhe
+     && connected tls13 && connected ecdhe12 && not (connected uplink_to_dhe))
+    "the uplink's ClientHello offers %d suites, %d of them FFDHE; a client offering DHE, a server's p of 2^21701-1 (2,713 bytes; ServerKeyExchange found %b): %s after %.4f s (at most 0.01, for its size); the same client and an honest DHE server: %s; the uplink's client and a TLS 1.3 server: %s, a TLS 1.2 ECDHE server: %s, a DHE-only server: %s"
+    (List.length offers) dhe_offered seen big dt honest_dhe tls13 ecdhe12 uplink_to_dhe
+
 (* ---- the record path's throughput (not a check) ---- *)
 
 (* [mb] MB from a server to a client, one cell (514 bytes) a write as the
@@ -495,7 +625,7 @@ let bench mb =
 let tests =
   [ ("tls_hs_len", tls_hs_len); ("tls_hs_pieces", tls_hs_pieces); ("tls_certlist", tls_certlist);
     ("tls_keyupdate", tls_keyupdate); ("der_depth", der_depth); ("tls_linger", tls_linger);
-    ("tls_records_fold", tls_records_fold); ("tls_rsa_big", tls_rsa_big) ]
+    ("tls_records_fold", tls_records_fold); ("tls_rsa_big", tls_rsa_big); ("tls_dhe", tls_dhe) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();

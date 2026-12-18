@@ -173,12 +173,9 @@ let listen t =
   | Ok () -> Lwt.return_unit
   | Error e -> Log.err (fun f -> f "uplink listen: %a" Netif.pp_error e); Lwt.return_unit
 
-let tls_config =
-  (* Relay TLS certificates are self-signed and meaningless on their own;
-     identity is established by the CERTS cell (Tor.Certs). *)
-  match Tls.Config.client ~authenticator:(fun ?ip:_ ~host:_ _ -> Ok None) () with
-  | Ok c -> c
-  | Error (`Msg m) -> failwith m
+(* any certificate (Tor authenticates the relay from its CERTS cell), and
+   no finite-field DHE: see relay_tls.ml *)
+let tls_config = Relay_tls.config
 
 (* A TLS connection to a relay within Io.connect_deadline (Relink.connect:
    whatever goes wrong, a TLS handshake that raises included, the TCP

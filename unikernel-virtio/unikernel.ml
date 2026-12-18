@@ -9,10 +9,8 @@ module Main (S : Tcpip.Stack.V4V6) = struct
   module T = S.TCP
   module Tls_t = Tls_mirage.Make (T)
 
-  let tls_config =
-    match Tls.Config.client ~authenticator:(fun ?ip:_ ~host:_ _ -> Ok None) () with
-    | Ok c -> c
-    | Error (`Msg m) -> failwith m
+  (* the Xen unikernel's (relay_tls.ml is a link to ../unikernel/relay_tls.ml) *)
+  let tls_config = Relay_tls.config
 
   let connect_tls tcp ip port =
     let* r = T.create_connection tcp (Ipaddr.V4 ip, port) in
