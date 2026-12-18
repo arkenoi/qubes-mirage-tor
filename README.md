@@ -42,6 +42,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 181, twice; new `unix/libregress/xen`, 19, and `unix/libregress/tls`, 9, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; then no finite-field DHE to relays, netfronts that say they closed, uplink rebuilds with a deadline and a bounded backlog for client frames; the 96 MB worst case recomputed (62.5 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
 | the release candidate with the growth audit (2026-12-18, branch `feat/integrated2`: `feat/hygiene` merged into `feat/integrated` at `e127245`) | the two sides joined where they meet: the guard's microdescriptor rounds with the byte-sized directory batches, one eviction for joined onion circuits (the 5 s grace now also when a join completes), and closing flows tracked until gone with their unacknowledged bytes counted once (at the merge they were counted twice and the stack budget was reached at half of it: `closing_bytes` failed, fixed in `9cc4316`); a `client-stack-lingering` field in the `[mem]` line; every unix suite passes (`unix/regress` 186, twice, `libregress/xen` 19, `libregress/tls` 9, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8 and live, `timetest` 20, `doctest` 12, `dune runtest`); live bootstraps ready, cold and warm; the 96 MB worst case 62.6 MB, 71% (65.9 MB with the solver, 0.1 MB under the high level); throughput as `e127245`'s; the Xen image builds and links (16.2 MB); **never booted** (see [The release candidate with the growth audit](#the-release-candidate-with-the-growth-audit-2026-12-18-branch-featintegrated2)) |
 | proof-of-work diagnostics and the test option `--pow-min-effort` (2026-12-18, branch `feat/pow-diag`, from `feat/integrated2`) | the HSDir line says whether a descriptor asks for proof of work (suggested effort, seed expiry), each onion connection says once what it solved at and why; `--pow-min-effort=N` (kernelopts, testing only) makes the unikernel solve for services with v1 parameters, and a value that is not a number is ignored with a warning; `lq-mirage-tor.sh pin-guard` keeps it, and now passes its value to qvm-prefs after `--` (before, qvm-prefs refused `--guard=FP`); 4 new `unix/regress` checks and 1 `hstest` check, each failing with the change taken out; every unix suite passes; live against the Whonix forum and securedrop.org at efforts 20 to 800, all HTTP 200; **never booted** (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) |
+| the emergency reinit (2026-12-18, branch `feat/oom-reinit`, from `feat/pow-diag`) | a last resort normal operation never reaches: past the critical level's shedding (92% of the arena in use after two major GC cycles or 3 s, 96% at once, or an `Out_of_memory` caught while critical) every client connection is reset and every circuit closed in place, the domain, uplink, vifs and guard kept, then a compaction with its pacing credit paid back (the cause of "never call `Gc.compact`", measured on unix and under QEMU); an ERROR line, dom0's notice, `emergency-reinits=N` in the status and `[mem]` lines; a repeat within 10 minutes drops the directory and degrades (no new connections or streams, 1 to 15 minutes); a 1 MB parachute taken from the uplink frames' budget; `--test-mem-hog=N` (testing only); 10 new `unix/regress` checks, each failing with its piece taken out (two pieces shown redundant or defensive), and the trigger asserted never due in 20 heavy-load and hostile checks and the throughput harnesses; under QEMU (virtio, 96 MB, live Tor) the hog fired it at 92.5%: done in 1.14 s, the arena from 93% to 13%, six downloads reset and started again, Tor ready throughout; the directory dropped and fetched again live (`torcat reinit --drop-dir`) in 6 to 18 s; every unix suite passes; **never booted on Xen** (see [The emergency reinit](#the-emergency-reinit-2026-12-18-branch-featoom-reinit)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -793,7 +794,8 @@ no memory figures):
   byte about ten times (TCP segment, TLS record, cells), and at OCaml's
   default `space_overhead` (120) the heap grew to four times the live data.
   OCaml 5.3 keeps the pools it frees for itself (only `Gc.compact` returns
-  them, and it must not be called), so the high-water mark is held for
+  them, and it must not be called in normal operation: the emergency
+  reinit calls it once and pays its credit back), so the high-water mark is held for
   good. Under a load of downloads, onion fetches and slow readers the 96 MB
   VM died in three runs of three (in the last, with 86.5 of 87.9 MB in
   use and a heap of 66.7 MB).
@@ -818,7 +820,7 @@ figure is read at boot, the arena, and the rest follows from it:
 |---|---|---|---|---|
 | GC pacing | `space_overhead` 40 (OCaml's default 120; a `--space-overhead` boot option other than 120 is taken instead, by reading mirage's GC options: not tried), 25 past 55% of the arena in use, 15 past 70%; `custom_major_ratio` 20 | | | costs CPU only |
 | data queued in Tor streams for readers that do not take it | arena / 12, 2 to 8 MB | 7.3 MB | 4.7 MB | the streams whose readers waited longest are dropped (C tor's OOM handler) |
-| uplink frames whose thread has not finished | arena / 16, 1 to 8 MB, each frame charged its length + 1 KB | 5.5 MB | 3.5 MB | the frame is dropped, as a NIC drops what it has no buffer for; TCP sends it again |
+| uplink frames whose thread has not finished | arena / 20 (arena / 16 before the emergency reinit's parachute came out of it), 1 to 8 MB, each frame charged its length + 1 KB | 4.4 MB | 2.8 MB | the frame is dropped, as a NIC drops what it has no buffer for; TCP sends it again |
 | client frames whose thread has not finished, all clients | arena / 32, 1 to 4 MB; each client at most limit / (clients + 1); a client that goes gives its share back at once (its threads are not cancelled: its writes end and its connections are aborted) | 2.75 MB | 1.75 MB | the same |
 | what client connections hold in the TCP stack (sent and not acknowledged, written and not sent, received and not read), all together | arena / 16, 1 to 8 MB; looked at every 256 KB handed to the stack and every second | 5.5 MB | 3.5 MB | the connections of the client holding the most are reset, the biggest first, down to 7/8 of it |
 | sent and not acknowledged, per connection | 128 KB on a client connection; the receive window on the uplink | 128 KB / 2.75 MB | 128 KB / 1.75 MB | writes wait (the data stays in Tor's queue, where the queued-data budget counts it) |
@@ -828,6 +830,7 @@ figure is read at boot, the arena, and the rest follows from it:
 | listeners (one per destination port dialled) | 256 | | | all removed and registered again as SYNs come (connections keep theirs) |
 | receive window offered to relays (uplink) | arena / 32, 256 KB to 4 MB | 2.75 MB | 1.75 MB | (a window) |
 | out-of-order data on the uplink | the window and a quarter, at least 2 MB | 3.4 MB | 2.2 MB | the segment is dropped and sent again |
+| the emergency reinit's parachute (branch `feat/oom-reinit`) | arena / 88, 0.5 to 2 MB, of malloc, from boot | 1.0 MB | 0.6 MB | dropped when a reinit begins; taken again after 10 minutes at the normal level (see [The emergency reinit](#the-emergency-reinit-2026-12-18-branch-featoom-reinit)) |
 | IPv4 fragments from the netvm | none | | | dropped (Tor's TCP never needs them) |
 | the onion-service proof-of-work solver's context (Equi-X tables, HashX scratch; branch `feat/onion-pow`) | one, 3,424 KB live, from the first solve until 5 minutes after the last | 3.3 MB | 3.3 MB | none at the high and critical levels: no solve starts, one under way stops, the context is dropped |
 | control-port sessions (branch `feat/control-port`) | 32, 8 per client; a line buffer up to 10 KB each, their unacknowledged replies in the stack budget above | 0.3 MB | 0.3 MB | a FIN for a new one, or an idle one reset |
@@ -874,8 +877,13 @@ is never below high while less than arena / 8 is left to malloc: quiet
 spells cannot walk malloc's use to the top at the normal level (`regress
 mem_latch`).
 Each crossing is logged once (`memory: past 75% of the arena: ...`). The
-guard's channel and the consensus are never shed. Nothing forces a
-collection at run time: no `Gc.full_major`, no `Gc.compact`, and no
+guard's channel and the consensus are never shed. Past the critical
+level's shedding, at 92% (96% at once), comes the emergency reinit, a
+last resort that resets every connection and circuit in place (see
+[The emergency reinit](#the-emergency-reinit-2026-12-18-branch-featoom-reinit)).
+Nothing else forces a
+collection at run time: no `Gc.full_major`, no `Gc.compact` (but the
+reinit's one, its credit paid back), and no
 `Gc.stat` (a full major in OCaml 5.3); the figures come from
 `Gc.quick_stat` and ocaml-solo5's allocator counter. The budget is looked
 at every second and every 256 KB of frames, so it follows a burst when
@@ -896,7 +904,11 @@ fields):
       level=normal malloc=NKB uplink-frames-inflight=NKB (N, peak NKB, budget NKB) uplink-frames-dropped=N
       client-frames-inflight=NKB client-frames-dropped=N flows=N/N control-sessions=N circuits=N streams=N
       onion-descs=N onion-circs=N pow-solver=none pow-parked=N queued-for-clients=NKB/NKB client-stack=NKB/NKB
-      client-stack-resets=N
+      client-stack-resets=N ... emergency-reinits=N parachute=1001KB degraded=0s
+
+(the last three since branch `feat/oom-reinit`: reinits since boot, the
+parachute held or `down`, the degraded spell left; see [The emergency
+reinit](#the-emergency-reinit-2026-12-18-branch-featoom-reinit))
 
 `heap`, `top-heap`: the OCaml major heap now and its high-water mark;
 `arena-used`: what malloc has handed out, OCaml heap and bigarrays
@@ -1664,7 +1676,9 @@ What the numbers say:
   limited at all, and (until the review of round 2) a segment kept the
   whole frame it came in: 1024 padded out-of-order segments held 64 MB.
 - **Never call `Gc.compact`.** One call on this runtime made the heap grow
-  with every byte forwarded until the VM died. That happened at 64 MB; at
+  with every byte forwarded until the VM died. (2026-12-18: why, and the
+  one exception, the emergency reinit, which pays the credit back: see
+  [The emergency reinit](#the-emergency-reinit-2026-12-18-branch-featoom-reinit).) That happened at 64 MB; at
   96 MB `top_heap` reached 60 MB.
 - **The firewall's memory policy did not fit.** `unikernel/memory_pressure.ml`
   started as qubes-mirage-firewall's: a full GC on *every packet* below 50%
@@ -1685,6 +1699,387 @@ every QEMU test, refresh included, but in one run it went down to 20%
 arena free with a single client.
 
 Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get 64.
+
+## The emergency reinit (2026-12-18, branch `feat/oom-reinit`)
+
+A last resort that normal operation never reaches. The budget above
+fixed the crash: a 6.5-hour live Xen run peaked at 34% of the arena, at
+the normal level throughout. But if the domain ever dies, every attached
+Whonix workstation's kernel panics (`kernel.warn_limit=1` turns the
+netfront's warning into a panic), and OCaml 5.3's `Fatal error:
+allocation failure during minor GC` cannot be caught. So, past the
+critical level's shedding and before the allocator fails, the unikernel
+resets itself in place, as a Tor restart would, and keeps the domain.
+
+**What triggers it** (`tor/membudget.ml`, `check` and `alarm`), by what
+malloc has handed out (the raw figure: OCaml's kept pools count, since a
+Cstruct cannot use them):
+- 92% of the arena in use while the level is critical, once the critical
+  level's shedding has had its chance: the level was critical at an
+  earlier look, and since then two major GC cycles have ended (so what was
+  shed had a whole cycle to be collected; the Gc alarm counts them) or
+  3 s have passed;
+- 96% at any look (after that look's shedding, if it entered a level).
+  The level counts OCaml's kept pools as free (the credit above) and may
+  then read high; malloc is short all the same, and only the compaction
+  gives those pools back;
+- an `Out_of_memory` caught with 90% or more in use (a Cstruct malloc
+  could not give: `Bigarray.create` raises it), from the async exception
+  hook, the uplink's and the clients' frame handlers and a client
+  connection's body. Under 90% it is logged and ignored: a request too
+  large for any arena (a length from a peer) must not reset us. The
+  netfront's own catch (`[Frontend-RX] ... Out of memory`, in the patched
+  library) is not routed.
+
+The budget is looked at every second, every 256 KB of frames, at each
+new connection, and the Gc alarm (`Gc.create_alarm`: the end of each
+major cycle) notes the condition for the next look; the alarm itself
+only counts and notes, since it runs wherever an allocation happens to
+be. A trigger fires once: it is held until memory has left the critical
+level after the reinit, and what malloc has handed out is under 85%, so a
+reinit that freed nothing is not repeated in a loop (another would free
+nothing more; it says so in a line). A burst of failing background
+threads (past 100 a minute) still stops the unikernel, as before, but
+not during a reinit and the minute after it, which ends every connection
+and circuit at once.
+
+**What it does** (`unikernel/reinit.ml`), in order:
+1. the parachute (below) is dropped, and the test hog's memory, if any;
+2. the client side (`Term.reset_all`): every client connection reset
+   (RST), every control-port session ended, the NEWNYM epochs and their
+   deferred timers dropped, every mapped DNS name dropped (its address to
+   the 10-minute quarantine, so an answer a client still caches cannot
+   reach another name), the closing connections reset; new connections
+   are refused meanwhile (the level is critical);
+3. Tor (`Tor.Client.emergency_reset`): the guard's channel and any
+   retired one aborted (no TLS close), which fails every circuit on them
+   and every stream; the circuit pool, the onion-service descriptors,
+   joined circuits and introduction-failure counts, the proof-of-work
+   solver's context and all queued stream data dropped; onion setups under
+   way abandoned (their solves stop at the next yield). Builds under way
+   are not cancelled (cancelling inside the client did harm: `regress
+   retire_inflight`): they fail with the channel, or finish on the next
+   one. The counters of streams, waits and slots are left to the threads
+   that hold them, which give them back as they fail;
+4. up to 2 s for those threads to unwind (client flows and Tor streams
+   given back);
+5. `Gc.compact`, with the credit it leaves paid back (below), and a look
+   at the budget: the level, the GC's pacing and the budgets back where
+   memory now is;
+6. one ERROR line with the figures; dom0's notice; on a repeat, the
+   degraded mode and the directory fetched again.
+
+What stays: the domain, the uplink's netfront, every client's vif and
+netback, their addresses and QubesDB configuration, the listeners, each
+client's attachment (`client_gen`) and SYN bucket, the guard (and the
+guards used since boot), the authority certificates, and the consensus
+and microdescriptors unless the directory is over its budget
+(`Client.dir_bytes` past `dir_budget`: then it may be what grew) or the
+reinit is a repeat. Re-bootstrapping costs a 3.6 MB consensus download
+at the worst moment, so the first reinit keeps it. Tor.Client then opens
+a channel to the same guard and builds circuits as at any time.
+
+**What clients see**: every TCP connection reset at once, as when C tor
+restarts; DNS answers for names they had mapped stop working until they
+ask again (their TTL is 60 s); the network itself never goes away (no
+vif, no address and no route changes).
+
+**The log** (source `emergency`, ERROR):
+
+    EMERGENCY REINIT 1: 92.5% of the arena in use, past 92%, 2 major GC cycles after the critical level's shedding; 81.1 of 87.6 MB in use (93%; OCaml heap 45.6 MB, its peak 48.8 MB); level critical: resetting every client connection and closing every circuit (the domain, the uplink and the clients' vifs stay)
+    EMERGENCY REINIT 1 done in 1.14 s: arena in use 81.1 MB (93%) at the trigger, 46.6 MB (53%) before the compaction, 11.5 MB (13%) after; OCaml heap 45.6 MB (its peak 48.8 MB), 9.5 MB before the compaction, 6.3 MB after; level critical, now normal; dropped: N client connections reset (N control sessions) and N closing ones, N NEWNYM epochs and N mapped names dropped; 1 channels and their circuits closed (6 pooled, 0 onion-service), 0 onion descriptors and 0 onion setups dropped, the proof-of-work solver's context not held, 32 KB of queued stream data dropped; the directory (about 5098 KB) kept; the test hog's 58368 KB; 0 client flows or Tor streams still unwinding; the compaction's credit paid back (6 blocks of 43 KB)
+
+(from the QEMU run below, but for the client part: Term's on Xen, as
+here; the virtio target's is "7 SOCKS connections closed"). With memory still critical after it:
+`emergency reinit N: memory still critical after it (...): no other
+reinit until it is below 85% again`. On a repeat: `emergency reinit N
+came S s after the one before: degraded mode for D s: ...`, and later
+`emergency: degraded mode over: ...`.
+
+**dom0's notice**, through liteqube.SignalTor as core-tor's monitor
+sends it: for 12 s after the reinit (at least two of the 5 s samples) the
+unikernel's Tor state reads disconnected, so dom0 gets
+`liteqube.SignalTor+200` ("Tor disconnected"), then `+100` ("Tor
+connected") at the next sample once Tor is ready; the notice is sent
+after the compaction (a qrexec call allocates). **The status line**
+(`lq-mirage-tor.sh status`) gains `emergency-reinits=N` at its end, after
+every existing field (and `degraded=Ns` while degraded), so it still
+starts with `ready guard=<40 hex> ` for `pin-guard`. **The `[mem]` line**
+ends with `emergency-reinits=N parachute=NKB|down degraded=Ns` (1019 KB
+under QEMU).
+
+**Loop protection.** A reinit within 10 minutes of the one before is a
+repeat. It still resets everything (memory is at the edge again), and
+also drops the directory, fetched again in place through the same guard
+once memory is not short, one fetch at a time, backing off from 30 s to
+10 minutes (meanwhile the status says `NOT READY (the directory was
+dropped (emergency reinit): fetching it again)` and dom0 is told Tor is
+disconnected). Then a degraded spell refuses new client connections (at
+SYN admission: a SOCKS connection or a control-port session is one) and
+new streams, while what was made before it goes on: 1 minute, doubled at
+each repeat, 15 minutes at most; after an hour without a reinit the next
+is a first again. The unikernel never stops itself on purpose.
+
+**The parachute.** Nothing in the image frees memory at once: there is
+no explicit free for a Bigarray (stdlib, io-page, cstruct), and OCaml's
+kept pools go back to malloc only through compaction. So:
+- a malloc reserve comes back at the first sweep after it is dropped:
+  measured under QEMU (solo5, 96 MB, the same runtime and allocator as
+  Xen), a dropped 8 MB Bigarray was back in malloc within 500 ms under the
+  normal pacing (the major GC runs several cycles a second at that heap);
+- an OCaml-heap reserve cannot stay reserved (by the runtime's design,
+  not measured): any allocation takes free pools first, and its blocks go
+  back to malloc only through compaction. It does not help;
+- the reinit itself needs little before its compaction: under QEMU the
+  arena in use fell between the trigger and the compaction in every run
+  (81.1 to 46.6 MB, 80.9 to 48.3 MB, and 80.8 to 79.8 MB in an earlier
+  build's run); on unix, with four clients' 148 connections and 116
+  streams reset (`regress emergency_full`), the OCaml heap grew by 0.2 MB
+  and this process's resident memory by 0.4 MB from the trigger to the
+  compaction.
+
+So the parachute is a malloc reserve, arena / 88 (1.0 MB at 96 MB, 0.6 MB
+at 64 MB): taken at boot, dropped when a reinit begins (back in malloc at
+the next sweep, or at the compaction at the latest), a margin for a late
+trigger (an `Out_of_memory` caught, the 96% mark). It is taken again only
+after 10 minutes at the normal level, and only while the arena with it
+stays under 55%: taking it must not be what fills the arena. It is in the
+worst case's table: it came out of the uplink frames-in-flight budget
+(arena / 16, 5.5 MB, now arena / 20, 4.4 MB), the budget that matters
+least while the stack keeps up (it bites only when the stack stalls; a
+ring batch is at most 1 MB).
+
+**The compaction's credit.** The README said never to call `Gc.compact`:
+one call on this runtime made the heap grow with every byte forwarded
+until the VM died. The cause is in OCaml 5.3's pacing
+(`runtime/major_gc.c`): a forced cycle counts its work as the GC's, ahead
+of the allocation (`work_counter`), and no automatic major slice runs
+until the allocation has caught up; a compaction is three forced cycles.
+Measured:
+- unix: a heap that had held 60 MB of live data, compacted with 10 MB
+  live, then went to 41 MB under a churn whose heap is 18 MB otherwise
+  (`regress emergency_compact`);
+- QEMU, 96 MB, two live downloads (about 1.2 MB/s) through the unikernel,
+  50 MB dropped and compacted at once: the major GC did not run for about
+  3 s (its cycle count stood still) while the heap tripled, and
+  `top_heap` reached 68.6 MB; at Xen's rates that is the crash.
+
+The credit is paid back at once by counting allocation that is not
+there: a custom block declaring as much memory as the major GC's custom
+budget counts as a whole cycle of work (`caml_adjust_gc_speed`). With
+`custom_major_ratio` at 1 for the moment, a Bigarray of heap / 150 bytes
+(garbage at once) is such a block; 6 x heap before / (1.7 x heap after)
+of them, 128 at most, overpay the credit (at most three cycles of the
+heap before; a cycle afterwards is about 1.7 times the heap after), and
+overpaying costs GC time, never memory. With them: on unix the heap
+stays at the churn's 18 MB (half as many already do; a quarter leaves a
+20 MB peak); under QEMU the major GC kept running from the first second
+and the heap stayed at 10 MB. They come to about the heap before / 42 of
+malloc for a moment (6 blocks of 43 KB in the run below, its heap 9.5 MB
+before the compaction; 26 in an earlier run whose heap was 45.4 MB).
+
+**The test option `--test-mem-hog=N`** (kernelopts; testing only, default
+off). N seconds after Tor is ready, memory is taken and kept, 512 KB
+every quarter second (half OCaml heap, in blocks its pools hold, half
+malloc, as a Cstruct is), with a line every 8 MB and a look at the budget
+after each step, until the reinit fires; the reinit drops it, and it never
+starts again (until the next boot, if the option is still set). It stops
+taking the moment the trigger fires. At boot, as a warning:
+
+    TEST OPTION ON: --test-mem-hog=N: N s after Tor is ready, memory is taken until the emergency reinit fires (once); clear kernelopts after the test
+
+N is decimal digits, 1 to 86400 (0: off). Anything else is ignored with a
+warning that does not repeat the value (`test-mem-hog: ignoring the test
+option, ...; no hog`). As for `--pow-min-effort`, what the command-line
+parser itself refuses (the option without a value, twice, misspelled)
+stops the unikernel at boot. Set it, in dom0 (the value goes after `--`):
+
+    qvm-prefs core-tor-u kernelopts -- '--test-mem-hog=60'
+    qvm-prefs core-tor-u kernelopts -- '--guard=FP --test-mem-hog=60'    # with a pinned guard
+    qvm-shutdown --wait core-tor-u; qvm-start core-tor-u     # (shut down the qubes attached to it first)
+
+Unset it after the test:
+
+    qvm-prefs core-tor-u kernelopts ''                       # or -- '--guard=FP' to keep a pinned guard
+
+`lq-mirage-tor.sh pin-guard` drops it (it keeps only `--pow-min-effort`).
+**Older images refuse options they do not know** (Cmdliner: exit 64 at
+boot): clear kernelopts of `--test-mem-hog` before rolling back to an
+image from before this branch.
+
+**Tests.** `unix/regress` (200, 10 new):
+- `emergency_trigger` (on readings the check sets): never at 89% or 91%,
+  however long, alarms or not; at 93% not at the look that enters
+  critical, not 2 s later, at 3 s; two major cycles (the alarm's note,
+  then the next look), and two cycles ended under the mark, then 93% at
+  that look; 97% at once, after the shedding; an `Out_of_memory` at 80%
+  ignored, at 90.5% at once; held while running and while still critical,
+  again once below; with OCaml's kept pools counted as free (50 MB of
+  credit granted at 91%), 93.5% reads high and nothing fires, 96.5% fires;
+- `emergency_reinit` (the terminating stack and a Tor client on the mock
+  network, `unikernel/reinit.ml` linked): before, a transparent download
+  its client does not read (496 KB queued in its stream), another
+  download, a control session, a NEWNYM epoch, a mapped name, the solver's
+  context, an introduction failure, the hog's 1 MB, the parachute; after,
+  the queued data gone right after the drops (before any thread unwound),
+  each of the rest gone, the address quarantined, the client's attachment
+  kept, every connection reset as the client sees it, no async exception,
+  the line with its figures; then the same client connects again, through
+  a new channel to the same guard, and data flows; the counter is 1;
+- `emergency_full`: four clients, 148 flows (116 Tor streams with data
+  queued for readers that stopped, the rest in their SOCKS handshake)
+  reset at once: no async exception (the unikernel stops past 100 a
+  minute), every counter back to 0, 20 new connections admitted; from the
+  trigger to the compaction the OCaml heap grew 0.2 MB and this process's
+  resident memory 0.4 MB (the parachute's size, above);
+- `emergency_onion`: the guard's link stalled, two exit builds hang in the
+  client's two build slots and an onion setup waits for one; after the
+  reinit every slot, build, wait and setup is back to 0 (the aborted
+  channel fails the write under way: `Channel.close ~abort`), and a new
+  connection gets data through a new link;
+- `emergency_loop`: the second reinit 2 minutes after the first drops the
+  directory and degrades for 60 s (a new connection refused, a new stream
+  refused with the reason; admitted again after it); the next six give
+  120, 240, 480, 900, 900, 900 s; an hour later a first again (none,
+  directory kept), then 60 s again; eight repeats start one directory fetch;
+- `emergency_rebootstrap`: the directory dropped, no request for it while
+  memory is short (90 s), requests once it is not; the status says why it
+  is not ready (the mock cannot sign a consensus; a fetch that succeeds is
+  `torcat reinit --drop-dir`, below);
+- `emergency_parachute`: taken at boot, dropped by a reinit, not again
+  after 599 s at the normal level, nor after a second at high and 599 s,
+  but at 601 s; never while the arena with it would pass 55%;
+- `emergency_compact`: the two compactions above, side by side;
+- `emergency_hog`: the option's values and junk, the hog stopping when
+  the trigger fires (at 96.8% from 40%), all of it given back, never
+  started again;
+- `emergency_watch_fires`: the watch below, against a 20 MB arena with
+  24 MB kept, does fire.
+
+None of this exists at `c1fb1a3`. Each check was run with its piece of
+the change taken out, on a copy of the tree, and failed: the dwell (the
+trigger fired 2 s after the critical look), the cycle rule, the hold's
+release only below critical (it fired again at every look), names kept,
+the solver's context and introduction failures kept, the queued data
+kept (508,872 bytes right after the drops), the connections not reset,
+the channels not aborted (the onion setup and builds kept their slots),
+no payback (the heap after it 41.4 MB, as without), no doubling of the
+backoff, the parachute taken again at once, junk taken by the option's
+parser, the rebootstrap's wait for memory (2 requests while short), and
+a rebootstrap started at each repeat (8). Two pieces showed no
+difference and are redundant or defensive: the trigger's "critical at an
+earlier look" (the dwell and the cycle count imply it) and the 96% mark
+read whatever the level (the kept-pools credit lapses after arena / 32 of
+growth, so it cannot hold that far up: the level reads critical there).
+
+Both full runs of `unix/regress` on the final code (`008778f`): 0 of 200
+failed, twice (a run before the last changes, 0 of 197). Every other unix
+suite passes on it: `libregress/xen` 19, `libregress/tls` 9, `hstest`
+389, `powtest` 265, `controltest` 114, `timetest` 20, `doctest` 12,
+`termtest` offline 8 and live 18, `torcat fetch`, `dune runtest`.
+
+The heavy-load and hostile checks (`ack_flood`, `refuse_flood`,
+`linger_end`, `half_open_three`, `client_bounds`, `flow_table_full`,
+`control_memory`, `control_slowloris`, `newnym_spam`, `stream_reserve`,
+`hs_room`, `automap_flood`, `review_automap_hog`, `mem_queued`,
+`mem_gate_client`, `mem_gate_uplink`, `gso_many_unread`,
+`sendme_unknown_flood`, `drip_guard`, `closing_cap`) each also assert
+that the trigger is never due (a `NAME_emergency` line). The harness
+injects its memory readings elsewhere, so a bare counter would say
+nothing: here the budget reads this process's real resident memory
+(VmRSS; OCaml's pools included, as the arena counts them) against the
+96 MB VM's 88 MB arena, every 0.1 s and at the end of each major cycle.
+The harness itself (the mock network, the client qube's stack, the
+bookkeeping) is in that reading too, so it errs towards firing; the
+highest was 45.2 MB, 51% (`closing_cap`), the level normal in every one.
+`regress bulk` (the throughput harnesses) prints the same line: 15 to 18
+MB. `emergency_watch_fires` shows the watch does fire.
+
+**Xen-only differences, checked in the sources:**
+- the arena: `Xen_os.Memory.quick_stat` (mirage-xen 9.0.1
+  `lib/bindings/main.c`) reads `malloc_memory_usage`, ocaml-solo5's
+  dlmalloc counter, as mirage-solo5 does on virtio: the same figure, which
+  falls when a block is freed;
+- the Gc alarm: the same OCaml 5.3 runtime (ocaml-solo5's, both targets
+  are built with the solo5 toolchain); `Gc.create_alarm` is a finaliser,
+  measured firing under QEMU (several a second under load);
+- freeing a Bigarray: its finaliser calls `free`, and the compaction's
+  pools go back through ocaml-solo5's `munmap`, which is `free`
+  (`nolibc/mmap.c`): the same dlmalloc on both targets; measured under
+  QEMU (8 MB back within 500 ms; 57.5 MB of kept pools back at a
+  compaction);
+- the compaction moves OCaml blocks: no C stub the image links keeps a
+  pointer into one across calls (mirage-xen's bindings, io-page,
+  shared-memory-ring, vchan, cstruct, mirage-crypto: `String_val` and
+  `Bytes_val` within one call; grant-mapped pages and Bigarray data are
+  outside the OCaml heap, not moved).
+Never seen on Xen: the trigger under real load, the compaction's time at
+Xen's heap (60 to 76 ms under QEMU's emulated CPU for a 56-58 MB heap),
+the netfront and netbacks across a reinit (a client's RSTs go out
+through its netback), dom0's notice and the status line.
+
+**Under QEMU** (2026-12-18, the virtio test target built from this
+branch, 96 MB, the live Tor network; `--test-mem-hog=60`; on the host six
+SOCKS downloads of a 112 MB file in a loop, each its own circuit, and a
+canary fetch of check.torproject.org/api/ip every 15 s). The virtio target
+runs the same Tor client, the same budget and the same
+`unikernel/reinit.ml`; its client side is SOCKS only (below). Times UTC:
+
+| time | what |
+|---|---|
+| 17:39:11 | boot: `TEST OPTION ON: --test-mem-hog=60`; the parachute held (`parachute=1019KB` in the lines) |
+| 17:39:26 | bootstrapped (the cached directory: none here, a fresh download), SOCKS listening; 6 downloads at about 190 KB/s each, 23% of the arena in use |
+| 17:40:27 | the hog begins: 22% in use; a line every 8 MB |
+| 17:40:50 | `memory: past 75% of the arena` (shedding: halves) |
+| 17:40:56 | `memory: past 90% of the arena` (new connections refused, quarters); the canary started at 17:40:55 got no SOCKS reply (refused while critical, or closed by the reinit) |
+| 17:40:57 | `EMERGENCY REINIT 1: 92.5% of the arena in use, past 92%, 2 major GC cycles after the critical level's shedding; 81.1 of 87.6 MB in use (93%; OCaml heap 45.6 MB, its peak 48.8 MB); level critical` |
+| 17:40:58 | `EMERGENCY REINIT 1 done in 1.14 s: arena in use 81.1 MB (93%) at the trigger, 46.6 MB (53%) before the compaction, 11.5 MB (13%) after; OCaml heap 45.6 MB (its peak 48.8 MB), 9.5 MB before the compaction, 6.3 MB after; level critical, now normal; dropped: 7 SOCKS connections closed; 1 channels and their circuits closed (6 pooled, 0 onion-service), ..., 32 KB of queued stream data dropped; the directory (about 5098 KB) kept; the test hog's 58368 KB; 0 client flows or Tor streams still unwinding; the compaction's credit paid back (6 blocks of 43 KB)` |
+| 17:41:00 | the six downloads, cut at the reinit (curl: unexpected EOF), start again and run |
+| 17:41:12 | 21% in use; Tor ready (it never stopped being: the directory was kept); 6 circuits, 6 streams |
+| 17:41:13 | the canary: `IsTor:true`; every later one too but one, which timed out at 17:41:35 while circuits were being built |
+| 17:41 to 17:45 | 17-21% in use, the parachute `down` (taken again only after 10 minutes at the normal level); stopped at 17:45, alive |
+
+The unwind (up to 2 s) took most of the 1.14 s: in it the normal GC
+collected the hog's 58 MB, so the compaction met a 9.5 MB heap and 46.6
+MB in use, most of it pools OCaml kept, which it gave back. A repeat of
+the run (17:45 to 17:52): the reinit at 92.2%, done in 0.22 s, 92% to 55%
+before the compaction to 13% after; the downloads at about 207 KB/s each
+before it and about 210 KB/s each after it (62 to 64 MB each in the 5
+minutes after). In the first run the downloads after it ran at about
+60 KB/s each until the end: other circuits (the repeat and the run before
+showed no slowdown). An earlier build of the branch (the parachute 2 MB,
+two downloads): at 92.2%, done in 0.36 s, 92% to 13%.
+
+Not exercised there, since the virtio target has none of it: `Term`
+(the transparent and DNS paths, `Term.reset_all`, the control port; it
+closes its SOCKS connections where Term resets), the clients' vifs and
+netbacks, the uplink's netfront, QubesDB, dom0's notice and the status
+line, the repeat (the hog fires once): the degraded mode and the
+directory fetched again, and the tls and asn1 patches (this target's
+duniverse has them unpatched, as before).
+
+**Live, `torcat reinit`** (unix, the live network: the reinit's Tor part,
+`Client.emergency_reset`, between two fetches through Tor). Keeping the
+directory: one channel and its circuit closed, the directory (5,098 KB)
+kept, ready at once with the same guard, the fetch after it in 1.5 s.
+Dropping it, three runs: the consensus (9,961 relays, 9 authority
+signatures) and all 9,482 microdescriptors fetched again through the
+same guard in 6.1, 10.4 and 18.3 s, the status meanwhile `NOT READY (the
+directory was dropped (emergency reinit): fetching it again)`; the fetch
+after it answered in two (0.8 and 2.4 s); in the first, the stream
+through exit artikel10ber109 ended with no data (not examined).
+
+**Throughput** (the `regress bulk` harnesses, three rounds interleaved
+with `c1fb1a3`'s binary): upload and the client side within noise
+(84-88 against 86-90 Mbit/s after the ramp; 23-28 against 25-32 MB/s);
+the uplink 11.12-11.24 against 11.38-11.42 MB/s, the gate never binding
+(65 KB in flight at most, none refused, of 4.4 MB now or 5.5 MB before).
+The 1.5% is the harness's own watch for the emergency trigger (this
+process's resident memory read every 0.1 s, test only): the same tree
+without it gives 11.37-11.41 MB/s.
+
+**Image.** See the next commit's note: built from this branch's head, its
+hash and size given there.
 
 ## The release candidate with the growth audit (2026-12-18, branch `feat/integrated2`)
 
@@ -2327,10 +2722,12 @@ passes.
 ### The worst case under the bounds
 
 This is checked by `regress client_bounds`, everything at its bound at
-once. The figures are those of the merged release candidate
-(`feat/integrated2`, `9cc4316`); `feat/hygiene` alone (`de30b7a`) had
-5.0 MB for client connections (10.3 KB each), 62.5 MB in all and 65.8 MB
-with the solver:
+once. The figures are those of branch `feat/oom-reinit`: the emergency
+reinit's parachute (1.0 MB) added, the uplink frames' budget 1.1 MB
+smaller to make room for it; the merged release candidate
+(`feat/integrated2`, `9cc4316`) had 62.6 MB in all and 65.9 MB with the
+solver, `feat/hygiene` alone (`de30b7a`) 5.0 MB for client connections
+(10.3 KB each), 62.5 MB in all and 65.8 MB with the solver:
 
 | what | 96 MB VM (88 MB arena) | basis |
 |---|---|---|
@@ -2347,16 +2744,17 @@ with the solver:
 | rings and onion caches | 3.0 MB | estimated, never broken down; taken to include the live netfront's pages (1 MB of receive pages, at most 512 KB of transmit pages, two rings) |
 | **new:** netfronts' pages the netvm keeps | 0.25 MB | `Netif.connect` makes no new netfront past 256 KB of them; while more are held, they stand in for the next netfront's pages |
 | **new:** frames queued for client qubes | 0.25 MB | the net-xen patch's backlog: 128 KB a vif, 256 KB for all, its bookkeeping charged in it |
-| uplink frames in flight | 5.5 MB | the gate |
+| uplink frames in flight | 4.4 MB | the gate (5.5 MB before the parachute came out of it) |
+| **new:** the emergency reinit's parachute | 1.0 MB | arena / 88, held from boot |
 | uplink out-of-order data | 3.4 MB | the window |
 | uplink sent and unacknowledged | 4.0 MB | the window and its bookkeeping |
 | **new:** relay connections' TLS handshakes | 0.7 MB | three at once, 224 KB each at the tls patch's caps |
 | control sessions' lines | 0.3 MB | the caps |
-| **all** | **62.6 MB, 71%** (65.9 MB, 74.9%, with the proof-of-work solver, which the high level at 75% drops) | the check asserts 72% and 75% |
+| **all** | **62.5 MB, 71%** (65.8 MB, 74.8%, with the proof-of-work solver, which the high level at 75% drops) | the check asserts 72% and 75% |
 
-At 64 MB (56 MB arena) the same sum is 48.0 MB, 86%, or 51.4 MB, 92%, with
+At 64 MB (56 MB arena) the same sum is 48.0 MB, 86%, or 51.3 MB, 92%, with
 the solver. There, as before, the levels are part of the bound. With the
-solver the sum is about 0.1 MB under the high level (66.0 MB): a few
+solver the sum is about 0.2 MB under the high level (66.0 MB): a few
 hundred bytes more per client connection would fail the check.
 
 **Notes on the rows.**
@@ -3419,7 +3817,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (190; about 17 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (197; about 18 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (19; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
@@ -3510,6 +3908,8 @@ image with the tls and asn1 patches has not been built).
     # in a torified AppVM: curl https://check.torproject.org/api/ip  -> "IsTor":true
     bash lq-mirage-tor.sh pin-guard   # keep the guard across restarts (only while status says ready)
     qvm-prefs core-tor-u kernelopts   # what is set: "--guard=FP", and "--pow-min-effort=N" while testing proof of work
+                                      # (or "--test-mem-hog=N" while testing the emergency reinit: clear it after;
+                                      # see The emergency reinit)
     bash lq-mirage-tor.sh rollback    # fw-tor back on core-tor
 
 The script tries the unikernel behind `fw-tor`; without `fw-tor`, `switch`
@@ -3670,7 +4070,8 @@ Nothing here has run on Xen yet.
                          Vchan_xen, the grant-table and clock externals); src/ and gen/ are made by
                          scripts/vendor-xenlibs.sh (not in git)
     unix/libregress/tls  checks of the tls and asn1 patches, and the TLS record path's bench
-    unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, relink (the uplink's rebuild backoff, its
+    unikernel/           Qubes netvm unikernel (xen): unikernel, reinit (the emergency reinit: no Xen, linked into
+                         unix/regress and unikernel-virtio), uplink, relink (the uplink's rebuild backoff, its
                          attempts' deadline and relay connections; no Xen, linked into unix/regress), relay_tls (the
                          TLS client configuration for relays, no DHE; linked by unikernel-virtio, unix and
                          unix/libregress/tls), torsignal (notices to dom0, one at a time),
@@ -3678,7 +4079,8 @@ Nothing here has run on Xen yet.
                          control (the control port's lines, caps and NEWNYM rate limit; pure), command;
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
     unikernel-virtio/    test unikernel: Tor + SOCKS over a solo5 virtio stack (QEMU); logs [mem] every 15 s
-                         and forces a consensus refresh 25 s after bootstrap (test hook)
+                         and forces a consensus refresh 25 s after bootstrap (test hook); the emergency reinit
+                         and --test-mem-hog as the Xen unikernel's (Tor side and its SOCKS connections)
     liteqube/            lq-mirage-tor.sh (dom0 install/switch/status/pin-guard/rollback)
     scripts/             toolchain bootstrap, env, pack-tor.sh, gen-dirs.py (authorities + fallbacks from tor's source),
                          patch-*.sh and vendor-*.sh (above); check-bounds.sh (every growth site's bound note),

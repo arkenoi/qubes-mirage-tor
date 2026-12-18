@@ -508,9 +508,9 @@ module Emergency = struct
   let rearm_below = 0.55
 
   (* 1 MB at 96 MB (88 MB arena), 0.6 MB at 64 MB: what the reinit was
-     measured to need before its compaction (regress emergency_full: 2 MB
-     allocated on the OCaml heap for a client's 64 connections, nearly all
-     of it short-lived; under QEMU the arena in use fell between the
+     measured to need before its compaction (regress emergency_full: the
+     OCaml heap 0.2 MB and the resident memory 0.4 MB more, four clients'
+     148 connections reset; under QEMU the arena in use fell between the
      trigger and the compaction), as a margin for a late trigger *)
   let parachute_bytes a = clamp (512 * kib) (2 * mib) (a / 88)
 
