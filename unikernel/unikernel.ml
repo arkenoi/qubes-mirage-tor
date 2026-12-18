@@ -25,6 +25,7 @@ let async_failures = ref []
 
 let on_async_exception e =
   let now = Ptime.to_float_s (Mirage_ptime.now ()) in
+  (* bound: the failures of the last 60 s; past 100 the VM stops (below) *)
   async_failures := now :: List.filter (fun t -> now -. t < 60.) !async_failures;
   Log.err (fun f -> f "uncaught exception in a background thread: %s" (Printexc.to_string e));
   if List.length !async_failures > 100 then begin
@@ -69,6 +70,7 @@ let signal_tor qrexec n =
     | None -> ()
   in
   let call =
+    (* bound: one per notice to dom0, one notice in flight at a time (Torsignal.send) *)
     let finished, u = Lwt.wait () in
     let over () = if Lwt.is_sleeping finished then Lwt.wakeup_later u () in
     let client = function
@@ -135,19 +137,22 @@ let mem_line mem holder clients tor =
     | Lwt.Return c ->
         let descs, hcircs = Tor.Client.n_onion c in
         let solver, parked = Tor.Client.pow_state c in
-        Printf.sprintf "circuits=%d streams=%d onion-descs=%d onion-circs=%d pow-solver=%s pow-parked=%d" (Tor.Client.n_circuits c)
-          (Tor.Client.n_streams c) descs hcircs (if solver then "held" else "none") parked
-    | _ -> "circuits=- streams=- onion-descs=- onion-circs=- pow-solver=- pow-parked=-"
+        (* dir: the directory held, estimated (Tor.Client.dir_bytes); over
+           its budget, an alarm counted in dir-alarms, never a refusal *)
+        Printf.sprintf "circuits=%d streams=%d onion-descs=%d onion-circs=%d pow-solver=%s pow-parked=%d dir=%dKB dir-alarms=%d"
+          (Tor.Client.n_circuits c) (Tor.Client.n_streams c) descs hcircs (if solver then "held" else "none") parked
+          (kb (Tor.Client.dir_bytes c)) !Tor.Client.dir_alarms
+    | _ -> "circuits=- streams=- onion-descs=- onion-circs=- pow-solver=- pow-parked=- dir=- dir-alarms=-"
   in
   (* the timer heap (mirage-xen's Time.stats: entries, cancelled ones not
      yet dropped) and the grant table's free references (each netfront,
      netback page and vchan holds some; under 512 is an alarm, see start) *)
   let timers, cancelled = Xen_os.Time.stats () in
   Printf.sprintf
-    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d client-frames-starved=%d flows=%d/%d control-sessions=%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-resets=%d timers=%d (%d cancelled) grants-free=%d"
+    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d client-frames-starved=%d flows=%d/%d control-sessions=%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-resets=%d channel-sends=%d timers=%d (%d cancelled) grants-free=%d"
     (B.line mem) (kb (Memory_pressure.malloc_used ())) (kb g.held) g.frames (kb g.peak) (kb g.limit) g.dropped (kb cheld)
     cdropped (Netif.rx_starved ()) (Uplink.n_flows holder) (Clients.n_flows clients) (Clients.control_sessions clients) tor_part
-    (kb !Tor.Circuit.queued_total) (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) sshed timers cancelled
+    (kb !Tor.Circuit.queued_total) (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) sshed !Tor.Channel.sends_pending timers cancelled
     (Xen_os.Xen.Export.num_free_grants ())
 
 (* Under this many free grant references, the memory line is a warning:
@@ -167,6 +172,7 @@ let start () =
   let mem = Memory_pressure.init () in
   let full_queued = B.queued_budget mem.arena and full_gate = B.inflight_budget mem.arena in
   Tor.Circuit.max_queued := full_queued;
+  Tor.Client.dir_budget := B.dir_budget mem.arena;
   Uplink.window := B.uplink_window mem.arena;
   Uplink.gate.limit <- full_gate;
   Uplink.on_bytes := B.tick mem;
@@ -194,6 +200,7 @@ let start () =
   let* uplink = Uplink.connect config in
   let holder = Uplink.holder () in
   let net = Uplink.tor_net holder in
+  (* bound: once, at boot *)
   let tor, tor_ready = Lwt.wait () in
   (* a netvm that restarts or changes: the uplink is rebuilt on the new one,
      and what the Tor client had open on the old one is dropped *)
@@ -269,9 +276,11 @@ let start () =
         let why = printable (Printexc.to_string e) in
         Log.warn (fun f -> f "Tor bootstrap failed (%s); next try in %d s" why delay);
         Command.status := (fun () -> Printf.sprintf "bootstrap failed (%s), retrying; %s %s" why (Clients.status clients) (mem_status mem clients));
+        (* bound: one sleeper: the bootstrap loop waits here alone, 30 minutes at most *)
         let* () = Mirage_sleep.ns (Duration.of_sec delay) in
         boot (n + 1))
   in
+  (* bound: once, at boot *)
   Lwt.async (fun () ->
       let* client = boot 1 in
       Log.info (fun f -> f "Tor ready: %s" (Tor.Client.status client));
@@ -282,5 +291,6 @@ let start () =
       Lwt.wakeup tor_ready client;
       Lwt.async (fun () -> Tor.Client.janitor client);
       Tor.Client.refresher client);
+  (* bound: once: the main thread's four listeners (this line and the next, the last second at shutdown) *)
   let* () = Lwt.choose [ agent_listener; uplink_listener; Clients.watch clients; shutdown_rq ] in
   Mirage_sleep.ns (Duration.of_sec 1)
