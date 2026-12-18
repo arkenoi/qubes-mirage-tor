@@ -6764,6 +6764,16 @@ let emergency_trigger () =
   let alarm_alone = n () in
   look b;
   let c2 = n () in
+  (* the two cycles end while use is under the mark (the alarm notes
+     nothing), then it passes it: at that look *)
+  let b = mk () in
+  used := at 0.91;
+  look b;
+  B.alarm b; B.alarm b;
+  let under = n () in
+  used := at 0.93;
+  look b;
+  let passed = n () in
   (* 97% at once: at the look that enters critical, after its shedding *)
   let b = mk () in
   used := at 0.97;
@@ -6810,12 +6820,12 @@ let emergency_trigger () =
   let credit_hard = n () in
   let ok =
     below = 0 && entry = 0 && s2 = 0 && s3 = 1 && order = [ "shed critical"; "EMERGENCY 93.0%" ] && once = 1 && c1 = 0 && alarm_alone = 0
-    && c2 = 1 && hard = 1 && hard_order = [ "shed critical"; "EMERGENCY 97.0%" ] && oom80 = 0 && oom90 = 1 && running = 1 && still = 1
+    && c2 = 1 && under = 0 && passed = 1 && hard = 1 && hard_order = [ "shed critical"; "EMERGENCY 97.0%" ] && oom80 = 0 && oom90 = 1 && running = 1 && still = 1
     && again = 2 && credit_level = "high" && credit_kb > 0 && credit_n = 0 && credit_hard = 1
   in
   check "emergency_trigger" ok
-    "89%% then 91%% for 12 minutes: %d; 93%%: at the critical look %d, 2 s later %d, 3 s later %d (%s), 2 minutes more %d; 93%% and one major cycle %d, two (alarm alone %d, next look %d); 97%%: %d (%s); Out_of_memory caught at 80%% %d, at 90.5%% %d; held while running %d, while still critical after %d, below critical then 97%% %d; kept pools counted as free (%d KB) at 93.5%%: level %s, %d; at 96.5%%: %d"
-    below entry s2 s3 (String.concat ", " order) once c1 alarm_alone c2 hard (String.concat ", " hard_order) oom80 oom90 running still again
+    "89%% then 91%% for 12 minutes: %d; 93%%: at the critical look %d, 2 s later %d, 3 s later %d (%s), 2 minutes more %d; 93%% and one major cycle %d, two (alarm alone %d, next look %d); two cycles at 91%% %d, then 93%% %d; 97%%: %d (%s); Out_of_memory caught at 80%% %d, at 90.5%% %d; held while running %d, while still critical after %d, below critical then 97%% %d; kept pools counted as free (%d KB) at 93.5%%: level %s, %d; at 96.5%%: %d"
+    below entry s2 s3 (String.concat ", " order) once c1 alarm_alone c2 under passed hard (String.concat ", " hard_order) oom80 oom90 running still again
     credit_kb credit_level credit_n credit_hard
 
 (* a Tor client on the mock network whose guard can be dialled again:
