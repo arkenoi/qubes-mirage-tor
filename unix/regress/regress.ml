@@ -5139,8 +5139,9 @@ let client_bounds () =
            20 a second) younger; about 9.5 KB each beside their data, which
            is in the stack's budget (regress closing_cap) *)
         ("connections closed, not yet let go", ((Memshim.max_half_open arena / 4) + 220) * 9728);
-        (* with the live netfront's own pages (its 1 MB receive block, at
-           most 512 KB of transmit pages, two rings) *)
+        (* an estimate, taken to include the live netfront's own pages (its
+           1 MB receive block, at most 512 KB of transmit pages, two rings);
+           no breakdown of the 3 MB was ever measured *)
         ("rings and onion caches", 3 lsl 20);
         (* pages of torn-down netfronts the netvm still maps, which stay
            ours until it lets go: the net-xen patch's Netif.connect makes no

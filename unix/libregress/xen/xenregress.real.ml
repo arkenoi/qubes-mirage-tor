@@ -556,15 +556,51 @@ let netfront_held () =
         let h = held () in
         let q = N.connect "0" in
         settle ();
-        Printf.sprintf "%d KB held, a new netfront %s" (h / 1024) (state q)
+        let st = state q in
+        (match Lwt.state q with Lwt.Return d -> ignore (N.disconnect d); settle () | _ -> ());
+        Printf.sprintf "%d KB held, a new netfront %s" (h / 1024) st
     | _ -> "-"
+  in
+  (* the netvm answers one receive request and keeps that page mapped, and
+     nothing else: the page has left rx_map (the receive path is ending its
+     grant) when we disconnect, and still keeps the 1 MB block *)
+  Xg.Export.unmap_all ();
+  settle ();
+  let answered =
+    let dev, _listener, conf = frontend () in
+    let rx = Io_page.to_cstruct (Hashtbl.find Xg.Export.granted (Int32.to_int conf.Nx.S.rx_ring_ref)) in
+    let back = Ring.Rpc.Back.init ~sring:(Ring.Rpc.of_buf_no_init ~buf:rx ~idx_size:Nx.RX.total_size ~name:"netvm RX") in
+    let first = ref None in
+    Ring.Rpc.Back.ack_requests back (fun slot -> if !first = None then first := Some (Nx.RX.Request.read slot));
+    let r = Option.get !first in
+    Hashtbl.replace Xg.Export.busy (Int32.to_int r.Nx.RX.Request.gref) ();
+    Nx.RX.Response.write
+      { Nx.RX.Response.id = r.Nx.RX.Request.id; offset = 0; flags = Nx.Flags.empty; size = Ok 60; extras = [] }
+      (Ring.Rpc.Back.slot back (Ring.Rpc.Back.next_res_id back));
+    ignore (Ring.Rpc.Back.push_responses_and_check_notify back);
+    Xen_os.Activations.fire (int_of_string conf.Nx.S.event_channel);
+    settle ();
+    ignore (N.disconnect dev);
+    settle ();
+    let h = held () in
+    let q = N.connect "0" in
+    settle ();
+    let refused = match Lwt.state q with Lwt.Fail _ -> true | _ -> false in
+    Xg.Export.unmap_all ();
+    settle ();
+    let h0 = held () in
+    let q2 = N.connect "0" in
+    settle ();
+    Printf.sprintf "%d KB held, a new netfront refused %b; unmapped: %d KB, a netfront %s" (h / 1024) refused (h0 / 1024)
+      (state q2)
   in
   let expected = (256 * 4096) + (4 * 4096) + (2 * 4096) in
   check "netfront_held"
     (held1 = expected && !made = 0 && !refused = 5 && held5 = expected && held0 = 0 && made_after
-     && rings_only = "8 KB held, a new netfront resolved")
-    "the netvm keeps every page of a netfront mapped after we disconnect: %d KB held (the receive block, 4 transmit pages, 2 rings); 5 rebuilds meanwhile: %d netfronts made, %d refused (%s); grants still mapped %d, %d KB held; the netvm unmaps them: %d KB held, a netfront made %b; only the two rings still mapped: %s"
-    (held1 / 1024) !made !refused !why mapped (held5 / 1024) (held0 / 1024) made_after rings_only
+     && rings_only = "8 KB held, a new netfront resolved"
+     && answered = "1024 KB held, a new netfront refused true; unmapped: 0 KB, a netfront resolved")
+    "the netvm keeps every page of a netfront mapped after we disconnect: %d KB held (the receive block, 4 transmit pages, 2 rings); 5 rebuilds meanwhile: %d netfronts made, %d refused (%s); grants still mapped %d, %d KB held; the netvm unmaps them: %d KB held, a netfront made %b; only the two rings still mapped: %s; only the page of one receive request it answered: %s"
+    (held1 / 1024) !made !refused !why mapped (held5 / 1024) (held0 / 1024) made_after rings_only answered
 
 let () = add [ ("netfront_held", netfront_held) ]
 

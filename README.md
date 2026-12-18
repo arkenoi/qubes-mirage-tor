@@ -1611,11 +1611,17 @@ design, so 28 fail before:
     rebuild loop tries again (every 5 to 60 s) and goes on once the netvm
     lets go. An honest netvm that still maps the two rings for a moment
     (8 KB) does not hold the rebuild up. `netfront-held` in the `[mem]`
-    line.
+    line. A receive page the netvm answered but still maps has left
+    `rx_map` when we disconnect (the receive path is ending its grant):
+    it is counted too, since it keeps the whole block (the first version
+    of this fix missed it: 0 KB counted, and a new netfront made, for
+    each rebuild).
   - *Checks:* `netfront_teardown`, `export_exhausted`, `netfront_held`
     (the netvm keeps every page of a netfront: before, 5 rebuilds made 5
     netfronts and left 1,552 grants mapped; now 1,048 KB held, all 5
-    refused, and a netfront is made once the netvm unmaps).
+    refused, and a netfront is made once the netvm unmaps; and the netvm
+    keeping only the page of one receive request it answered: 1,024 KB
+    held and the next netfront refused).
 - **qrexec calls close their vchan** (new `patches/mirage-qubes-2.1.0.patch`).
   - *Change.* `RExec.Client_flow.close` is new. `signal_tor` closes its
     call's vchan without waiting: dom0 unmaps on its own time.
@@ -1916,7 +1922,7 @@ once:
 | **new:** cells waiting for a channel | 0.7 MB | about 3,000 at 256 bytes; 74 at most measured |
 | directory, and a refresh's second copy | 11.1 MB | today's directory, 5 MB measured; the refresh's text in one buffer, 4.1 MB, and the consensus parsed, 2.0 MB (9.5 MB before, with the pieces and their join) |
 | **new:** connections closed, not yet let go | 2.6 MB | 64, and the 220 SYN admissions of their grace, at 9.5 KB each (0.6 MB outside such a burst) |
-| rings and onion caches | 3.0 MB | estimated; it includes the live netfront's pages (1 MB of receive pages, at most 512 KB of transmit pages, two rings) |
+| rings and onion caches | 3.0 MB | estimated, never broken down; taken to include the live netfront's pages (1 MB of receive pages, at most 512 KB of transmit pages, two rings) |
 | **new:** netfronts' pages the netvm keeps | 0.25 MB | `Netif.connect` makes no new netfront past 256 KB of them; while more are held, they stand in for the next netfront's pages |
 | uplink frames in flight | 5.5 MB | the gate |
 | uplink out-of-order data | 3.4 MB | the window |

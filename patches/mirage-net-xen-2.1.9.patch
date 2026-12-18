@@ -114,7 +114,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  (* NETIF_RSP_ERROR: the response slot could not be filled and the peer must
     discard the frame. *)
  let netif_rsp_error = -1
-@@ -74,6 +93,12 @@
+@@ -74,6 +93,17 @@
  
    evtchn: Xen_os.Eventchn.t;
    stats: Mirage_net.stats;
@@ -124,10 +124,15 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +  (* PATCH (qubes-mirage-tor): a frontend's grants and event channel have
 +     been given back (disconnect) *)
 +  mutable released: bool;
++  (* PATCH (qubes-mirage-tor): a frontend's receive grants whose access is
++     still being ended (the backend maps them: end_rx_access), and whether
++     its receive block is counted in held_bytes for them *)
++  mutable rx_ending: int;
++  mutable rx_block_held: bool;
    (* Set once the rings have been unmapped. The backend rings are the peer's
       pages and touching them after that is a use after free. *)
    mutable closed: bool;
-@@ -95,6 +120,11 @@
+@@ -95,6 +125,11 @@
    (* Only the frontend has anything to do here: it owns the pages behind the
       receive ring and grants fresh ones as the ring is refilled. *)
    get_rx_grants: transport -> int -> (Xen_os.Xen.Gntref.t * Io_page.t) list Lwt.t;
@@ -139,7 +144,42 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  }
  
  (* Whether this end may hand the peer a frame larger than the link, which needs
-@@ -139,6 +169,7 @@
+@@ -136,9 +171,42 @@
+ 
+ let h = Xen_os.Eventchn.init ()
+ 
++(* PATCH (qubes-mirage-tor): a frontend's receive pages are one block,
++   kept whole while the backend maps any of them *)
++let rx_block_bytes = 256 * Io_page.page_size
++
++(* PATCH (qubes-mirage-tor): end a receive page's grant. While the backend
++   still maps it (end_access retries every 10 s) it is counted in
++   t.rx_ending; once the frontend is disconnected, the block is in
++   held_bytes until the last of them ends. The receive path ends grants
++   this way too, so a page the backend answered but still maps, taken out
++   of rx_map before disconnect, is not missed. *)
++let end_rx_access t gref =
++  t.rx_ending <- t.rx_ending + 1;
++  Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
++  t.rx_ending <- t.rx_ending - 1;
++  if t.rx_ending = 0 && t.rx_block_held then begin
++    t.rx_block_held <- false;
++    held_bytes := !held_bytes - rx_block_bytes
++  end
++
++(* PATCH (qubes-mirage-tor): end the grant of a page of its own (a ring),
++   counted in held_bytes while the backend maps it *)
++let end_page_access gref =
++  match Xen_os.Xen.Export.try_end_access ~release_ref:true gref with
++  | Ok () -> ()
++  | Error `Busy ->
++    held_bytes := !held_bytes + Io_page.page_size;
++    (* bound: one retry thread per ring page the backend still maps (two
++       a netfront, and one per failed connect), ended with the grant *)
++    Lwt.async (fun () ->
++      Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
++      held_bytes := !held_bytes - Io_page.page_size)
++
  let frontend_allocate_ring ~domid =
    let page = Io_page.get 1 in
    let x = Io_page.to_cstruct page in
@@ -147,7 +187,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
    Xen_os.Xen.Export.get () >>= fun gnt ->
    Cstruct.memset x 0;
    Xen_os.Xen.Export.grant_access ~domid ~writable:true gnt page;
-@@ -159,8 +190,16 @@
+@@ -159,8 +227,16 @@
    let bring = Ring.Rpc.Back.init ~sring in
    Lwt.return (bring, mapping)
  
@@ -166,7 +206,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  let backend_get_n_grefs t rx_ring rx_grants n =
    (* Bind the head before recursing. OCaml evaluates the arguments of a
       constructor right to left, so [take_l seq :: take seq (n - 1)] drains the
-@@ -172,22 +211,30 @@
+@@ -172,22 +248,30 @@
          let head = Lwt_dllist.take_l seq in
          head :: take seq (n - 1)
    in
@@ -206,7 +246,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
  module Unified_TX_Ops = struct
    (* Frame lengths count this, mtu does not. The two are not interchangeable. *)
-@@ -319,7 +366,9 @@
+@@ -319,7 +403,9 @@
             Writing one more response than we consume requests is what puts the
             two streams permanently out of step. *)
          let slots_needed = if use_gso then pages_needed + 1 else pages_needed in
@@ -217,7 +257,25 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          (* The descriptor follows the first response, so the second consumed
             request is the one spent on it. *)
          let reqs =
-@@ -512,10 +561,14 @@
+@@ -458,7 +544,7 @@
+           Lwt.return_unit
+         | Some (gref, page) ->
+           Hashtbl.remove rx_map id;
+-          Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
++          end_rx_access nf.t gref >|= fun () ->
+           return_page nf page)
+     | Back { tx_ring ; _ } -> (* Backend: answer so the peer can reuse its blocks *)
+       List.iter (fun frag ->
+@@ -490,7 +576,7 @@
+           Lwt.return_unit
+         | Some (gref, page) ->
+           Hashtbl.remove rx_map id;
+-          Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
++          end_rx_access nf.t gref >|= fun () ->
+           return_page nf page)
+     | Back { tx_ring ; _ } -> (* Backend: only the slot, answered so the peer reclaims it *)
+       List.iter (fun _id ->
+@@ -512,10 +598,14 @@
           Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
           Lwt.fail_with (Printf.sprintf "Netif: no RX page registered for id %d" id)
         | Some (gref, page) ->
@@ -230,12 +288,12 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +         Lwt.finalize
 +           (fun () -> read (Io_page.to_cstruct page); Lwt.return_unit)
 +           (fun () ->
-+              Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
++              end_rx_access nf.t gref >|= fun () ->
 +              return_page nf page))
  
      | Back { tx_ring ; rx_scratch ; _ } -> (* Backend: the page is the peer's, reached through its grant *)
        (* Only frag.size bytes move, where the mapping cost a whole page plus the
-@@ -599,8 +652,16 @@
+@@ -599,8 +689,15 @@
      frontend_create_ring ~domid:backend_id ~idx_size:TX.total_size
        (Printf.sprintf "Netif.TX.%d" vif_id)
      >>= fun (tx_gnt, tx_ring) ->
@@ -248,31 +306,30 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +        frontend_create_ring ~domid:backend_id ~idx_size:RX.total_size
 +          (Printf.sprintf "Netif.RX.%d" vif_id))
 +      (fun ex ->
-+        (* bound: one, ends with the grant *)
-+        Lwt.async (fun () -> Xen_os.Xen.Export.end_access ~release_ref:true tx_gnt);
++        end_page_access tx_gnt;
 +        Lwt.fail ex)
      >>= fun (rx_gnt, rx_ring) ->
      let evtchn = Xen_os.Eventchn.bind_unbound_port h backend_id in
      Log.info (fun f -> f "[Frontend] Event channel: %d"
-@@ -616,7 +677,7 @@
+@@ -616,7 +713,7 @@
        rx_gnt;
        rx_id = 0;
        free_pages = Io_page.to_pages (Io_page.get 256);
 -      evtchn; stats = Mirage_net.Stats.create (); closed = false;
-+      evtchn; stats = Mirage_net.Stats.create (); closed = false; starved = 0; released = false;
++      evtchn; stats = Mirage_net.Stats.create (); closed = false; starved = 0; released = false; rx_ending = 0; rx_block_held = false;
        ending;
        peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
        accepts_gso_v4 = Features.supported.gso_tcpv4;
-@@ -648,7 +709,7 @@
+@@ -648,7 +745,7 @@
        rx_gnt = Xen_os.Xen.Gntref.of_int32 rx_ring_ref;
        rx_id = 0;
        free_pages = [];
 -      evtchn = channel; stats = Mirage_net.Stats.create (); closed = false;
-+      evtchn = channel; stats = Mirage_net.Stats.create (); closed = false; starved = 0; released = false;
++      evtchn = channel; stats = Mirage_net.Stats.create (); closed = false; starved = 0; released = false; rx_ending = 0; rx_block_held = false;
        ending;
        peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
        accepts_gso_v4;
-@@ -683,17 +744,30 @@
+@@ -683,17 +780,30 @@
        in
        let to_grant, remaining = take [] n t.free_pages in
        t.free_pages <- remaining;
@@ -308,7 +365,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      }
  
    let connect id =
-@@ -703,6 +777,12 @@
+@@ -703,6 +813,12 @@
      | Some id' -> begin
          if Hashtbl.mem devices id' then
            Lwt.return (Hashtbl.find devices id')
@@ -321,7 +378,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          else begin
            Log.info (fun f -> f "connect %d" id');
            plug_frontend id' >>= fun dev ->
-@@ -749,6 +829,11 @@
+@@ -749,6 +865,11 @@
        l = Lwt_mutex.create ();
        c = Lwt_condition.create ();
        get_rx_grants = (fun _t _n -> Lwt.return []);
@@ -333,7 +390,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      } in
      (* Last pushed, first performed: stop anyone touching the rings before they
         are unmapped. *)
-@@ -802,10 +887,21 @@
+@@ -802,10 +923,21 @@
           if len > size then failwith "length exceeds total size";
           Unified_TX_Ops.fragment_data nf.t ?src_page (Cstruct.sub data 0 len)
           >|= fun fragments -> (len, fragments)) >|= fun (total_size, fragments) ->
@@ -357,7 +414,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
    let rec write nf ~size fillf =
      match nf.t.ending with
      | Back _ ->
-@@ -815,30 +911,60 @@
+@@ -815,30 +947,60 @@
          (fun () -> write_locked nf ~size fillf >|= fun _released -> Ok ())
          (function
            | Netback_shutdown -> Lwt.return (Error `Disconnected)
@@ -429,7 +486,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
    let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
  
-@@ -847,21 +973,37 @@
+@@ -847,21 +1009,37 @@
         data the peer controls. *)
      match Unified_RX_Ops.read_packets nf with
      | exception Netback_shutdown -> Lwt.fail Netback_shutdown
@@ -472,7 +529,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
            (* Lwt.async here would let the next frame start before this one has
               finished, and would put the callback outside the catch below. The
-@@ -889,6 +1031,11 @@
+@@ -889,6 +1067,11 @@
        (fun () -> loop Xen_os.Activations.program_start)
        (function
          | Netback_shutdown -> Lwt.return (Ok ())
@@ -484,7 +541,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          | ex -> Lwt.fail ex)
  
    let frontend_mac nf =
-@@ -913,13 +1060,56 @@
+@@ -913,13 +1096,53 @@
  
    (* Unplug shouldn't block, although the Xen one might need to due
       to Xenstore? XXX *)
@@ -512,27 +569,24 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +      nf.t.released <- true;
 +      Lwt_ring.Front.shutdown tx_client;
 +      Lwt_ring.Front.shutdown rx_client;
-+      let release ~held ~ended gref =
-+        match Xen_os.Xen.Export.try_end_access ~release_ref:true gref with
-+        | Ok () -> ()
-+        | Error `Busy ->
-+          held ();
-+          (* held_bytes counts their pages; connect makes no new netfront
-+             past max_held. bound: one retry thread per grant the netvm
-+             still maps (386 at most per netfront), ended with the grant *)
-+          Lwt.async (fun () -> Xen_os.Xen.Export.end_access ~release_ref:true gref >|= ended)
-+      in
-+      (* the receive pages are one block: kept whole while any is mapped *)
-+      let rx_block = 256 * Io_page.page_size and rx_mapped = ref 0 in
-+      let rx_held () = if !rx_mapped = 0 then held_bytes := !held_bytes + rx_block; incr rx_mapped in
-+      let rx_ended () = decr rx_mapped; if !rx_mapped = 0 then held_bytes := !held_bytes - rx_block in
-+      let page_held () = held_bytes := !held_bytes + Io_page.page_size in
-+      let page_ended () = held_bytes := !held_bytes - Io_page.page_size in
-+      Hashtbl.iter (fun _id (gref, _page) -> release ~held:rx_held ~ended:rx_ended gref) rx_map;
++      Hashtbl.iter (fun _id (gref, _page) ->
++          match Xen_os.Xen.Export.try_end_access ~release_ref:true gref with
++          | Ok () -> ()
++          | Error `Busy ->
++            (* bound: one retry thread per receive grant the netvm still
++               maps (256 at most per netfront), ended with the grant *)
++            Lwt.async (fun () -> end_rx_access nf.t gref))
++        rx_map;
 +      Hashtbl.reset rx_map;
 +      nf.t.free_pages <- [];
-+      release ~held:page_held ~ended:page_ended nf.t.tx_gnt;
-+      release ~held:page_held ~ended:page_ended nf.t.rx_gnt;
++      (* the receive block stays while any of its grants is mapped: those
++         above, and any the receive path was already ending *)
++      if nf.t.rx_ending > 0 then begin
++        nf.t.rx_block_held <- true;
++        held_bytes := !held_bytes + rx_block_bytes
++      end;
++      end_page_access nf.t.tx_gnt;
++      end_page_access nf.t.rx_gnt;
        Shared_page_pool.shutdown tx_pool;
 -      Hashtbl.remove devices nf.t.vif_id;
 +      (try Xen_os.Eventchn.unbind h nf.t.evtchn
