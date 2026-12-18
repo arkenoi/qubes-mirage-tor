@@ -15,8 +15,11 @@
 # keeps each one; an honest ring would have done the same after 2^32
 # slots. The patch keeps the counters modulo 2^32, compares masked
 # distances, and refuses (Ring.Ring_overflow, nothing consumed) more
-# requests unanswered than the ring has slots or more responses than
-# requests; the net-xen patch then closes that vif or uplink. It also
+# requests unanswered than the ring has slots, a request producer moved
+# back behind the requests already consumed (netback always holds requests
+# it consumed and has not answered: without this one check the loop ran
+# about 2^32 times), or more responses than requests; the net-xen patch
+# then closes that vif or uplink. It also
 # turns lwt_ring's printf on a response with an unknown id into a
 # rate-limited warning. See the patch's PATCH comments.
 set -euo pipefail

@@ -125,13 +125,23 @@ let ring_index () =
   for _ = 1 to 4 do ignore (Ring.Rpc.Front.next_req_id front) done;
   Ring.unsafe_save_uint32 buf 8 4;
   let n7, o7 = count_acks (Ring.Rpc.Front.ack_responses front) in
+  (* Back, as netback always is: 10 requests consumed and none answered yet
+     (they wait for frames), then req_prod moved back to 5, behind what we
+     consumed but not behind what we answered *)
+  let buf, sring = mk_ring () in
+  let back = Ring.Rpc.Back.init ~sring in
+  Ring.unsafe_save_uint32 buf 0 10;
+  let n8a, o8a = count_acks (Ring.Rpc.Back.ack_requests back) in
+  Ring.unsafe_save_uint32 buf 0 5;
+  let n8, o8 = count_acks (Ring.Rpc.Back.ack_requests back) in
   let ok =
     n1 = 0 && raised_overflow o1 && n2 = 0 && raised_overflow o2 && n3 = 256 && o3 = "returned" && n4 = 0
     && raised_overflow o4 && n5 = 0 && raised_overflow o5 && n6 = 0 && raised_overflow o6 && n7 = 4 && o7 = "returned"
+    && n8a = 10 && o8a = "returned" && n8 = 0 && raised_overflow o8
   in
   check "ring_index" ok
-    "Back, req_prod 10M ahead: %d callbacks, %s; set behind ours: %d, %s; 256 then 256 more unanswered: %d, %s then %d, %s; Front, 10M responses to no request: %d, %s; 5 responses to 4 requests: %d, %s; 4 to 4: %d, %s"
-    n1 o1 n2 o2 n3 o3 n4 o4 n5 o5 n6 o6 n7 o7
+    "Back, req_prod 10M ahead: %d callbacks, %s; set behind ours: %d, %s; 256 then 256 more unanswered: %d, %s then %d, %s; Front, 10M responses to no request: %d, %s; 5 responses to 4 requests: %d, %s; 4 to 4: %d, %s; Back, 10 consumed (%d, %s) and none answered, req_prod moved back to 5: %d callbacks, %s"
+    n1 o1 n2 o2 n3 o3 n4 o4 n5 o5 n6 o6 n7 o7 n8a o8a n8 o8
 
 let ring_wrap () =
   (* Back: both counters at 2^32 - 5, then 10 requests: req_prod wraps to 5 *)
@@ -391,6 +401,47 @@ let bench_netback frames =
     (float (!sent * 1514) /. dt /. 1e6) dropped
 
 let () = add [ ("netback_norx", netback_norx) ]; benches := ("netback", bench_netback) :: !benches
+
+(* A check that runs without end on a library without the fix, allocating
+   all the while (each turn of the loop keeps what it took), fails here once
+   the heap passes 64 MB, instead of taking the machine's memory. *)
+let heap_guard name =
+  ignore
+    (Gc.create_alarm (fun () ->
+         let b = (Gc.quick_stat ()).Gc.heap_words * (Sys.word_size / 8) in
+         if b > 64 lsl 20 then begin
+           check name false "the heap passed 64 MB (%d MB): the loop does not end" (b lsr 20);
+           exit 1
+         end))
+
+(* netback banks the receive requests a client posts (rx_grants) until
+   frames come for it, so it has always consumed requests it has not yet
+   answered. The client moves its receive producer back, behind what we
+   consumed but not behind what we answered. *)
+let netback_rx_rewind () =
+  heap_guard "netback_rx_rewind";
+  let c = client () in
+  let closed0 = !backend_closed in
+  let l = N.listen c.dev ~header_size:14 (fun _ -> Lwt.return_unit) in
+  settle ();
+  post_rx c 4;
+  Xen_os.Activations.fire c.evtchn;
+  settle ();
+  let banked = Lwt.state l = Lwt.Sleep in
+  Ring.unsafe_save_uint32 c.rx_buf 0 2;
+  Xen_os.Activations.fire c.evtchn;
+  settle ();
+  let ended = match Lwt.state l with Lwt.Return (Ok ()) -> true | _ -> false in
+  let closed = !backend_closed - closed0 in
+  let w = N.write c.dev ~size:60 (frame 60) in
+  settle ();
+  let heap_mb = (Gc.quick_stat ()).Gc.heap_words * (Sys.word_size / 8) lsr 20 in
+  check "netback_rx_rewind"
+    (banked && ended && closed = 1 && (match Lwt.state w with Lwt.Return (Error `Disconnected) -> true | _ -> false))
+    "4 receive requests banked (listen still on: %b), then the client's receive producer moved back to 2: listen %s, the vif's backend torn down %d time(s), a write %s; heap %d MB"
+    banked (state l) closed (state w) heap_mb
+
+let () = add [ ("netback_rx_rewind", netback_rx_rewind) ]
 
 (* ==== export ==== *)
 

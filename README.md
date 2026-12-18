@@ -1545,15 +1545,28 @@ does not link:
     forever; one far ahead handed netif up to 2^32 slots, each of which
     it keeps.
   - *Now.* Counters are kept modulo 2^32 and distances are compared
-    masked. More requests unanswered than the ring has slots, or more
-    responses than requests, raise `Ring_overflow`, and nothing is
-    consumed. Linux has the same check (`RING_*_PROD_OVERFLOW`).
+    masked. `Ring_overflow` is raised, and nothing is consumed, for:
+    - more requests unanswered than the ring has slots;
+    - a request producer moved back behind the requests already
+      consumed. Netback is always in the state this needs: it consumes
+      the receive requests a client posts and answers them only as
+      frames come. The first version of the patch had only the first
+      check, and a client that moved its receive producer back between
+      the two made netback loop about 2^32 times, keeping each request
+      (on unix, out of memory under a 2 GB limit within 6 s);
+    - more responses than requests.
+  - *Linux.* Its ring macros have the first and the last
+    (`RING_REQUEST_PROD_OVERFLOW`, `RING_RESPONSE_PROD_OVERFLOW`). Its
+    netback refuses a transmit producer more than a ring ahead of what it
+    consumed, which is the second check on that ring.
   - *What happens then.* Netback closes that vif. The uplink's listen
     ends, and the uplink is rebuilt.
   - *Logging.* lwt_ring's printf on a response with an unknown id
     becomes a warning at the 1st, 10th, 100th and so on.
   - *Checks:* `ring_index`, `ring_wrap` (Back and Front),
-    `netback_overflow`, `netfront_overflow`.
+    `netback_overflow`, `netfront_overflow`, `netback_rx_rewind` (4
+    receive requests banked, the producer moved back to 2: the vif is
+    closed).
 - **The timer heap** (mirage-xen patch).
   - *Change.* Past twice the sleepers live at the last rebuild plus
     1024, the heap is rebuilt without the cancelled ones.

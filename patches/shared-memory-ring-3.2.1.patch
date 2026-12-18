@@ -1,7 +1,7 @@
 diff -ruN a/lib/ring.ml b/lib/ring.ml
 --- a/lib/ring.ml
 +++ b/lib/ring.ml
-@@ -31,6 +31,26 @@
+@@ -31,6 +31,28 @@
     [byte_offset] using a single store instruction. *)
  external unsafe_save_uint32: Cstruct.t -> int -> int -> unit = "caml_cstruct_unsafe_save_uint32"
  
@@ -15,9 +15,11 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
 +   assembler's message list). Counters are now kept modulo 2^32 and
 +   compared by masked distance, as the C macros do with unsigned
 +   arithmetic, and a distance the protocol cannot produce (more requests
-+   outstanding than the ring has slots; more responses than requests) is
-+   refused before anything is consumed (Linux: RING_REQUEST_PROD_OVERFLOW,
-+   RING_RESPONSE_PROD_OVERFLOW, XSA-391). *)
++   outstanding than the ring has slots; a request producer behind the
++   requests already consumed; more responses than requests) is refused
++   before anything is consumed (Linux: RING_REQUEST_PROD_OVERFLOW,
++   RING_RESPONSE_PROD_OVERFLOW, XSA-391; its netback refuses a transmit
++   producer more than a ring ahead of what it consumed). *)
 +exception Ring_overflow of string
 +
 +let idx_mask = 0xFFFF_FFFF
@@ -28,7 +30,7 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
  module Rpc = struct
  
  (*
-@@ -143,13 +163,13 @@
+@@ -143,13 +165,13 @@
      let nr_ents t = t.sring.nr_ents
  
      let get_free_requests t =
@@ -44,7 +46,7 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
  
      let push_requests t =
        sring_push_requests t.sring t.req_prod_pvt
-@@ -158,33 +178,40 @@
+@@ -158,33 +180,40 @@
        let old_idx = sring_req_prod t.sring in
        let new_idx = t.req_prod_pvt in
        push_requests t;
@@ -91,7 +93,7 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
        let nr_free_requests = get_free_requests t in
        Printf.sprintf "Front { req_prod = %d; rsp_prod = %d; req_event = %d; rsp_event = %d; rsp_cons = %d; req_prod_pvt = %d; %s; %s }"
          (sring_req_prod t.sring)
-@@ -219,8 +246,8 @@
+@@ -219,8 +248,8 @@
      let nr_ents t = t.sring.nr_ents
  
      let has_unconsumed_requests t =
@@ -102,7 +104,7 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
        if req < rsp then (req > 0) else (rsp > 0)
  
      let push_responses t =
-@@ -230,19 +257,19 @@
+@@ -230,19 +259,19 @@
        let old_idx = sring_rsp_prod t.sring in
        let new_idx = t.rsp_prod_pvt in
        push_responses t;
@@ -125,7 +127,7 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
        s
  
      let _next_slot t =
-@@ -251,7 +278,7 @@
+@@ -251,7 +280,7 @@
      let final_check_for_requests t =
        has_unconsumed_requests t ||
        begin
@@ -134,21 +136,31 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
          has_unconsumed_requests t
        end
  
-@@ -268,12 +295,20 @@
+@@ -268,12 +297,30 @@
        let rsp_event = sring_rsp_event t.sring in
        Printf.sprintf "{ req_prod=%d rsp_prod=%d req_event=%d rsp_event=%d rsp_prod_pvt=%d req_cons=%d }" req_prod rsp_prod req_event rsp_event t.rsp_prod_pvt t.req_cons
  
-+    (* bound: requests unanswered (consumed or not) <= nr_ents, else
++    (* bound: requests unanswered (consumed or not) <= nr_ents, and the
++       peer's producer index never behind the requests we consumed, else
 +       Ring_overflow with nothing consumed; the caller closes the ring. So
-+       what a caller keeps per consumed request is at most nr_ents. *)
++       one call consumes at most nr_ents, and what a caller keeps per
++       consumed request until it answers it is at most nr_ents. *)
      let rec ack_requests t fn =
        let req_prod = sring_req_prod t.sring in
 -      while t.req_cons != req_prod do
-+      let n = dist req_prod t.req_cons in
-+      if dist req_prod t.rsp_prod_pvt > t.sring.nr_ents then
++      let unanswered = dist req_prod t.rsp_prod_pvt in
++      if unanswered > t.sring.nr_ents then
 +        raise (Ring_overflow (Printf.sprintf
 +          "%s: %d requests unanswered, the ring has %d slots (req_prod %d, req_cons %d, rsp_prod_pvt %d)"
-+          t.sring.name (dist req_prod t.rsp_prod_pvt) t.sring.nr_ents req_prod t.req_cons t.rsp_prod_pvt));
++          t.sring.name unanswered t.sring.nr_ents req_prod t.req_cons t.rsp_prod_pvt));
++      (* the peer moved req_prod back, behind what we consumed but not
++         behind what we answered: the check above passes, and the distance
++         to req_cons is nearly 2^32 *)
++      if dist t.req_cons t.rsp_prod_pvt > unanswered then
++        raise (Ring_overflow (Printf.sprintf
++          "%s: the producer index went back, behind the requests consumed (req_prod %d, req_cons %d, rsp_prod_pvt %d)"
++          t.sring.name req_prod t.req_cons t.rsp_prod_pvt));
++      let n = dist req_prod t.req_cons in
 +      for _ = 1 to n do
          let slot_id = t.req_cons in
          let slot = slot t slot_id in
@@ -160,16 +172,18 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
 diff -ruN a/lib/ring.mli b/lib/ring.mli
 --- a/lib/ring.mli
 +++ b/lib/ring.mli
-@@ -19,6 +19,13 @@
+@@ -19,6 +19,15 @@
  
  type buf = Cstruct.t
  
 +exception Ring_overflow of string
 +(** PATCH (qubes-mirage-tor): raised by [Front.ack_responses] and
 +    [Back.ack_requests], before anything is consumed, when the peer's
-+    producer index is further ahead than the protocol allows: more
-+    responses than requests outstanding, or more requests unanswered than
-+    the ring has slots. The ring is unusable from then on; close it. *)
++    producer index is further ahead than the protocol allows, or behind
++    what was already consumed: more responses than requests outstanding,
++    more requests unanswered than the ring has slots, or a request
++    producer moved back behind the requests consumed. The ring is unusable
++    from then on; close it. *)
 +
  module Rpc : sig
  
