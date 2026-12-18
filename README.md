@@ -38,6 +38,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the memory budget's open issues, on the four together (2026-12-17, branch `feat/integrated`) | 7 new `unix/regress` checks: `gate_latch`, `retire_inflight`, `half_open_three`, `ack_flood` and `cwnd_rule` each failing on the commit before its fix, `tcp_keepalive` showing keep-alive unchanged and `stall_note` a debug line; `mem_latch` rewritten, failing before its fix; every unix suite passes (`unix/regress` 146, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before, uploads ramp faster; the Xen image builds and links (15.2 MB); **never booted** (see [The memory budget's open issues](#the-memory-budgets-open-issues-fixed-2026-12-17-branch-featintegrated)) |
 | the review of those fixes (2026-12-17, branch `feat/integrated`) | segments of at least 536 bytes whatever MSS a client gives, a reserve of Tor streams, circuit waits and pooled circuits for each attached client, a real fast-recovery case in `ack_flood`, comments and counts made true; 2 new `unix/regress` checks (`small_mss`, `stream_reserve`), each failing before its fix, and `ack_flood`'s new case failing with the patch's guard taken out; every unix suite passes (`unix/regress` 148, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before; the Xen image builds and links (15.2 MB); **never booted** (see [The review of the fixes](#the-review-of-the-fixes-2026-12-17-branch-featintegrated)) |
 | the guard's microdescriptor at bootstrap (2026-12-17, branch `feat/integrated`) | the live failures "waiting for the guard's microdescriptor" found and fixed: the guard serves its own microdescriptor over a directory link checked by RSA identity (as C tor uses a directory guard without its descriptor), other sources in turn on a bounded schedule that never gives up, a status that says what it waits for; 2 new `unix/regress` checks (`guard_md_sources`, `guard_dir_link`), each failing at `660c9c7`; 80 live bootstraps with `torcat boot` (20 cold and 20 warm before, the same after): every one ready, warm ones no longer stall on a dead fallback; every unix suite passes (`unix/regress` 150, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline, `timetest`, `doctest`); `termtest live` passed all 18 in 3 of 6 runs; the other 3 stopped at the transparent TLS step (`attempted to write to a closed flow`), as the binary from before the change did in 3 of 4 runs alongside them; the Xen image not rebuilt; **never booted** (see [The guard's microdescriptor at bootstrap](#the-guards-microdescriptor-at-bootstrap-2026-12-17-branch-featintegrated)) |
+| a review of the release candidate (2026-12-18, branch `feat/integrated`) | a client that never acknowledges our reply and FIN no longer leaves connections in the stack that no bound counts (3,486 and 26 MB from two clients at the SYN rate, now at most the flow table, all counted); onion-service circuits idle after use make room at a cap instead of refusing new onion keys for 10 minutes; `termtest bridge` admits connections as the unikernel does (its unbounded flood was the harness's); 3 new `unix/regress` checks (`refuse_flood`, `linger_end`, `hs_room`), each failing at `71a6e4f`; every unix suite passes (`unix/regress` 153, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8, `timetest` 20, `doctest` 12); `termtest live`, 28 runs alternating with `71a6e4f`'s binary: all 18 in 19 (`71a6e4f`: 24), and with a fresh home each, 11 of 12 against 10 of 12; every failure, on both, at a TLS step to check.torproject.org:443 (in the one failure examined, the exit ended the stream with CONNRESET just after the ClientHello): no regression shown, none excluded; throughput as before; the Xen image not rebuilt; **never booted** (see [A review of the release candidate](#a-review-of-the-release-candidate-2026-12-18-branch-featintegrated)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -562,11 +563,9 @@ for 10 s), it touches that client only. Not done yet: the client's old
 circuits are not closed; they take no new streams, and leave the pool
 once idle past the 10-minute dirtiness or when the client's share needs
 room (they count in its share until then). Its joined onion-service
-circuits are not evicted at all: one of the old epoch stays until 10
-minutes after its first use, and counts in the client's 8 onion circuits
-until then, so a client that NEWNYMs while using many onion services can
-have new ones refused ("too many onion-service circuits for this client")
-for up to 10 minutes. Its cached onion-service descriptors are kept (C tor
+circuits likewise: at the client's 8 (or all clients' 32), the oldest
+one without streams is closed for a new onion key (since 2026-12-18;
+before, every new key was refused for up to 10 minutes). Its cached onion-service descriptors are kept (C tor
 purges them), and so are its introduction points' recent failures, which
 raise a proof of work's effort for 2 minutes (C purges those too). Streams already open go on.
 `drop_client` takes the epoch and a deferred NEWNYM's timer with it; a
@@ -1493,6 +1492,101 @@ spreads microdescriptor requests over several directory sources, and
 counts paths before it has them all; here one guard serves every batch,
 and `create` waits for the round (at most 600 s).
 
+### A review of the release candidate (2026-12-18, branch `feat/integrated`)
+
+Three reports on `71a6e4f`, each checked here first.
+
+**A client that reconnects as soon as it is refused.** Reported: through
+`termtest bridge`, SOCKS RESOLVEs and transparent connections refused at
+about 500 a second drove Term's stack to thousands of connections and
+the harness out of memory (17 to 174 MB live in 16 s). That mechanism is
+the harness's, not the unikernel's: the bridge handed segments to
+`Term.tcp_input` without `~admit`, so every SYN got in, while
+`clients.ml` (the only caller in `unikernel/`) passes `Term.admit_syn`
+for every client segment. Measured offline (Tor never ready, `res.py`
+with 16 threads, 60 s): without admission, 136,219 refusals, 6,500 to
+8,100 connections in TIME_WAIT (2 s each) and 100 to 350 MB live; with
+it, 632 refusals (10 a second, one client's share of the SYN rate), at
+most 30 connections and at most 2.1 MB live. The bridge now admits as
+`clients.ml` does, and keeps only the relays still running (it kept one
+per connection). `regress refuse_flood` runs the flood through the real
+path: three clients, 16 connections at a time each, half SOCKS RESOLVE
+(a reply and a FIN), half transparent (a reset), for 60 s: about 1,300
+admitted, at most about 50 connections in the stack, 2.5 MB live at
+most, nothing left once the closed connections' keep-alive sleeps are
+due (300 s).
+
+The same check found the part that was real: a client that does not
+acknowledge our reply and FIN. A flow left Term's table as soon as its
+FIN was queued; the connection stayed in the stack while TCP sent it
+again (about 170 s), counted by no bound of ours, its unacknowledged
+data (up to a stream's last 128 KB) out of the stack budget. Two such
+clients, at the SYN rate for 400 s: 3,486 connections and 26 MB, none
+of them tracked. Now a flow stays tracked (its slot, its client's share,
+the stack budget) until its connection is gone, and is reset once what
+it holds unacknowledged has not shrunk for `drain_timeout` (60 s); a
+client's oldest closing flow makes room first when its share or the
+table is full; a control session leaves the session table when it ends.
+The same two clients now hold at most the flow table (512 here), all
+counted, 7.9 MB at most, nothing 300 s later; `regress linger_end`
+checks a stream's end to a silent client (the flow tracked and charged,
+reset after 60 s; before, untracked at once and still in the stack 85 s
+later). Five older checks whose raw clients sent a FIN and never
+acknowledged ours, or looked during TIME_WAIT, now acknowledge it or
+wait 3 s; their assertions are unchanged.
+
+**Onion-service circuits held after use.** Joined rendezvous circuits
+stayed for 10 minutes after their last stream, and at a client's 8 (all
+clients' 32) every new onion key was refused at once. Tor Browser keys
+each first-party site separately, and the key includes the service, so
+a workstation reached 8 in a few pages. Through `termtest bridge live`,
+ten SOCKS credentials in turn to one onion service, then the first
+again: on `71a6e4f` the 9th and 10th refused in 3 to 8 ms (`curl: (97)`);
+now all 11 answered. At a cap, the oldest joined circuit that carries no
+stream and was joined more than 5 s ago is closed, the client's own
+first; another client's only when the circuits held fill the total, so
+that joins under way (which may never be held) close nobody's.
+`regress hs_room` covers the client's cap, the total, streams and young
+circuits kept, nine keys in nine minutes, nine at once, and a client
+with joins under way. Not enforced when a join completes: as before,
+concurrent joins can take a client past 8 (at most its 16 waits). NEWNYM
+closes no onion circuits; they go as room is needed.
+
+**A bound note.** A debug line had rewritten a growth site out of
+`check-bounds.sh`'s baseline; it is annotated, and `tor/client.ml` is
+back to 10 unannotated hits.
+
+**Tests** (binaries of `294ed94`, the last code commit). `unix/regress`
+153 of 153, twice (951 s each); `hstest` 388, `powtest` 265,
+`controltest` 114, `timetest` 20, `doctest` 12, `termtest` offline 8;
+`torcat fetch example.com 80` and `torcat resolve`. `termtest live`, 28
+runs alternating with `71a6e4f`'s binary: all 18 in 19 (`71a6e4f`: 24);
+the 16 that shared one home passed 8 and 14, the 12 with a fresh home
+each 11 and 10. Every failure, on both, is `tls: attempted to write to a
+closed flow` at a TLS step to check.torproject.org:443 (the transparent
+one, or the SOCKS CONNECT after torsocks' RESOLVE), as in the last
+round. With a line at the end of each splice, the one failing run
+examined showed why: the exit ended the stream with reason CONNRESET
+0.9 s after the ClientHello (two DATA cells), so the server's side reset
+the connection; Term only relays it. The other failures were not
+examined; no regression is shown, none is excluded. Why
+check.torproject.org resets some of these is not known. Throughput
+(`regress bulk`, interleaved with `71a6e4f`): through Term 27.3 against
+26.8 MB/s (median of 12 rounds each), the uplink 95.5 against 95.5
+Mbit/s, uploads the same within their spread. Through the bridge, now
+admitting as the unikernel does, a RESOLVE flood refused for 10 minutes
+(about 6,000 refusals) held live memory at 1.8 to 5.5 MB, 1.6 MB a
+minute after it ended.
+
+**Still open.** Closed connections' keep-alive sleeps stay queued until
+due (`after`, 300 s): in the unix harness about 1 KB of live memory per
+closed connection meanwhile (about 4 MB at one client's share of the SYN
+rate sustained, 5 MB at all of it), where the tcpip patch counts 112 B
+on Xen; not measured on Xen. Closing connections now count in their client's share and in the
+table, and the oldest of them is reset when either is full. No Xen or
+virtio image was built at this head, although `unikernel/term.ml` and
+`tor/client.ml` are in the Xen image.
+
 ### Before the budget (measurements up to 2026-12-16)
 
 These are measured numbers, not guesses. The first table was taken before
@@ -1724,9 +1818,12 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   new keeps the cached descriptor. A joined circuit is reused for the
   same isolation key and service while it is younger than 10 minutes, as
   exit circuits are, and every joined circuit stays tracked (and counted)
-  until the janitor destroys it once its streams are done; setups for one
-  key are shared, hold a build slot, and count against the client's
-  share.
+  until the janitor destroys it once its streams are done, or until a
+  new key needs its room: at a client's 8 joined circuits (all clients'
+  32) the oldest one that carries no stream (and was joined more than 5 s
+  ago) is closed, the client's own first, as the exit-circuit pool makes
+  room; setups for one key are shared, hold a build slot, and count
+  against the client's share.
 - `.onion` never reaches an exit: `Client.connect` sends a v3 address to
   the service and fails without falling back, and `Circuit.connect`,
   `Circuit.resolve_cell` and `Client.lookup` refuse any `.onion` name.
@@ -2205,7 +2302,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (150; about 14 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (153; about 16 minutes)
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
     ./_build/default/unix/regress/regress.exe bulk upload 100 100 8      # upload: our stack to a relay, the slow-start ramp
     ./_build/default/unix/regress/regress.exe bulk term 8 policy        # throughput: 8 MB through Term, the VM's GC pacing
