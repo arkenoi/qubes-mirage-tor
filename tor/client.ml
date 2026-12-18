@@ -2283,6 +2283,35 @@ let hs_join t ~job ~pubkey =
 let max_hs_circuits = 32 (* joined rendezvous circuits held *)
 let max_hs_circuits_per_client = max_hs_circuits / Circuit.client_share / 2
 
+(* A joined circuit is listed before its caller opens the first stream on
+   it (microseconds later): none younger than this is taken for room *)
+let hs_evict_grace = 5.
+
+(* Destroy the oldest joined rendezvous circuit that carries no stream
+   (and is past [hs_evict_grace]) among those whose owner [mine] accepts;
+   false if there is none. As drop_oldest_idle for the pool. *)
+let drop_oldest_idle_hs t mine =
+  let now = t.net.now () in
+  let idle =
+    Hashtbl.fold
+      (fun k l acc ->
+        List.fold_left
+          (fun a ((c, first, o) as e) ->
+            if mine o && Circuit.alive c && Circuit.n_streams c = 0 && now -. first >= hs_evict_grace then (k, e) :: a else a)
+          acc l)
+      t.hs_circs []
+    |> List.sort (fun (_, (_, a, _)) (_, (_, b, _)) -> compare a b)
+  in
+  match idle with
+  | (k, ((c, _, _) as e)) :: _ ->
+      (* bound: one destroy per circuit closed, within the channel's 60 s write deadline *)
+      Lwt.async (fun () -> Circuit.destroy c);
+      let rest = List.filter (fun x -> x != e) (Option.value ~default:[] (Hashtbl.find_opt t.hs_circs k)) in
+      (* bound: a key already listed, one circuit fewer *)
+      if rest = [] then Hashtbl.remove t.hs_circs k else Hashtbl.replace t.hs_circs k rest;
+      true
+  | [] -> false
+
 (* A join's build slot while it may solve proofs of work: whether it holds
    it, whether it is solving now, and the time spent solving so far *)
 type slot_state = { mutable holding : bool; mutable solving : bool; mutable excluded : float }
@@ -2354,7 +2383,8 @@ let wait_join job result ?gone () =
    circuits: one in use and not dirtier than max_dirtiness is shared; a
    setup under way for the same key is waited for; at most [max_waiting]
    (and the owner's share) wait, a setup holds one build slot, and the
-   joined circuits held are capped, for each owner too. A setup gives its
+   joined circuits held are capped, for each owner too (at a cap, the
+   oldest one without streams is closed to make room). A setup gives its
    slot up while it solves a proof of work, and that time does not count
    toward its build deadline (the solve has its own, pow_budget). [gone]:
    resolved if the caller's client goes away (see wait_join).
@@ -2374,18 +2404,33 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
           match Hashtbl.find_opt t.hs_inflight key with
           | Some (pending, job) -> wait_join job pending ?gone ()
           | None ->
-              let total = Hashtbl.fold (fun _ l acc -> acc + List.length l) t.hs_circs 0 in
+              let total () = Hashtbl.fold (fun _ l acc -> acc + List.length l) t.hs_circs 0 in
               let held_by o =
                 Hashtbl.fold (fun _ l acc -> acc + List.length (List.filter (fun (_, _, o') -> o' = o) l)) t.hs_circs 0
+              in
+              let inflight_by o = Hashtbl.fold (fun _ (_, j) n -> if j.j_owner = o then n + 1 else n) t.hs_inflight 0 in
+              (* Room for one more: at a cap (the joins under way counted
+                 too, as they will be held), the oldest held circuit that
+                 carries no stream goes, the owner's own first, as the
+                 pool makes room (make_room). Before, an idle one stayed
+                 for max_dirtiness (10 minutes) and every new onion key
+                 was refused meanwhile. A refusal is only for circuits
+                 actually held, as before. *)
+              let own_full () = owner <> "" && held_by owner >= max_hs_circuits_per_client in
+              let all_full () = total () >= max_hs_circuits in
+              let room () =
+                if owner <> "" && held_by owner + inflight_by owner >= max_hs_circuits_per_client then
+                  ignore (drop_oldest_idle_hs t (fun o -> o = owner));
+                if (not (own_full ())) && total () + Hashtbl.length t.hs_inflight >= max_hs_circuits then
+                  ignore (drop_oldest_idle_hs t (fun o -> o = owner) || drop_oldest_idle_hs t (fun _ -> true))
               in
               if t.waiting >= max_waiting then Lwt.fail_with "too many circuits waiting to be built"
               else if owner <> "" && count t.client_waiting owner >= max_waiting_per_client then
                 Lwt.fail_with "too many circuits waiting to be built for this client"
               else if t.waiting + 1 + reserved t t.client_waiting ~limit:max_waiting owner > max_waiting then
                 Lwt.fail_with "too many circuits waiting to be built (the rest is kept for other clients)"
-              else if total >= max_hs_circuits then Lwt.fail_with "too many onion-service circuits"
-              else if owner <> "" && held_by owner >= max_hs_circuits_per_client then
-                Lwt.fail_with "too many onion-service circuits for this client"
+              else if (room (); all_full ()) then Lwt.fail_with "too many onion-service circuits"
+              else if own_full () then Lwt.fail_with "too many onion-service circuits for this client"
               else begin
                 let result, u = Lwt.wait () in
                 let job = new_job owner in

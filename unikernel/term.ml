@@ -1187,7 +1187,8 @@ let control_answers ctx =
    once C tor's 10 s since its last one have passed (one deferred NEWNYM
    at a time, so one timer per client). Its old circuits are not closed:
    new streams never join them, and they leave the pool when idle past
-   Tor.Client's max_dirtiness, or as the client's share needs room. *)
+   Tor.Client's max_dirtiness, or as the client's share needs room (joined
+   onion-service circuits too: Tor.Client.hs_circuit_for). *)
 let newnym ctx ip =
   let c = ctx.control in
   let e =

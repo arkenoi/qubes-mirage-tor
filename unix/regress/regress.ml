@@ -5542,6 +5542,77 @@ let stream_reserve () =
     "three clients attached; two ask for %d RESOLVEs each that the exit never answers: %d and %d held (a share: %d; the third's reserve: %d), %d streams in all; the third then: RESOLVE %s, CONNECT %s; two ask for 40 new circuits each: %s; %s; the third: %s; two hold silent RESOLVEs on keys of their own (a circuit each): %d and %d; the third's CONNECT: %s"
     (T.Client.max_streams_per_client + 2) na nb T.Client.max_streams_per_client reserve streams c cc (tally wa) (tally wb) wc ka kb kc
 
+(* Joined rendezvous circuits held after their streams ended: at a cap
+   (a client's, or all clients'), the oldest without streams is closed for
+   a new onion key. They stayed for max_dirtiness (10 minutes), and every
+   new key was refused meanwhile: Tor Browser's per-site keys reached a
+   workstation's 8 in a few pages. One that carries a stream, or was joined
+   a moment ago, is never taken. *)
+let hs_room () =
+  let pubkey = Result.get_ok (T.Hs.parse_address "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion") in
+  let fresh () = let flow, _ = Mock.mk_link () in Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let n = ref 0 in
+  let circ t =
+    incr n;
+    let p = Lwt_main.run (T.Client.circuit_for ~owner:"builder" t ~isolation:(Printf.sprintf "build/%d" !n) ~port:443) in
+    Hashtbl.reset t.T.Client.pool;
+    p.circ
+  in
+  let key o i = Printf.sprintf "%s/%d\000onion\000%s" o i pubkey in
+  let hold t o i ~age =
+    let c = circ t in
+    Hashtbl.replace t.T.Client.hs_circs (key o i) [ (c, Mock.now () -. age, o) ];
+    c
+  in
+  let held t o = Hashtbl.fold (fun _ l acc -> acc + List.length (List.filter (fun (_, _, o') -> o = "" || o' = o) l)) t.T.Client.hs_circs 0 in
+  (* a refusal comes at once; anything else is a join under way (or its own failure) *)
+  let ask t o i =
+    let p = outcome (T.Client.hs_circuit_for ~owner:o t ~isolation:(Printf.sprintf "%s/%d" o i) ~pubkey) in
+    run_wait 0.5;
+    match Lwt.state p with Lwt.Return s when contains s "too many onion-service circuits" -> s | _ -> "admitted"
+  in
+  let cap = T.Client.max_hs_circuits_per_client in
+  (* a client at its share, every circuit idle (joined 50 s to 400 s ago,
+     within max_dirtiness) *)
+  let t1 = fresh () in
+  let cs = List.init cap (fun i -> hold t1 "a" i ~age:(float_of_int (50 * (i + 1)))) in
+  let r1 = ask t1 "a" cap in
+  let oldest = List.nth cs (cap - 1) in
+  run_wait 0.5;
+  let gone1 = (not (Hashtbl.mem t1.hs_circs (key "a" (cap - 1)))) && not (T.Circuit.alive oldest) in
+  let h1 = held t1 "a" in
+  (* every one carries a stream *)
+  let t2 = fresh () in
+  let cs2 = List.init cap (fun i -> let c = hold t2 "a" i ~age:300. in ignore (T.Circuit.new_stream c `Connect); c) in
+  let r2 = ask t2 "a" cap in
+  let alive2 = count T.Circuit.alive cs2 in
+  (* every one joined a moment ago *)
+  let t3 = fresh () in
+  let _ = List.init cap (fun i -> hold t3 "a" i ~age:0.5) in
+  let r3 = ask t3 "a" cap in
+  (* all clients' cap: four clients at their share; a fifth asks *)
+  let t4 = fresh () in
+  let owners = List.init (T.Client.max_hs_circuits / cap) (fun k -> Printf.sprintf "o%d" k) in
+  List.iteri (fun k o -> List.iter (fun i -> ignore (hold t4 o i ~age:(float_of_int (100 + (10 * i) + k)))) (List.init cap Fun.id)) owners;
+  let r4 = ask t4 "f" 0 in
+  let h4 = held t4 "" in
+  (* nine keys in nine minutes, each joined (here: listed) once admitted *)
+  let t5 = fresh () in
+  let peak = ref 0 in
+  let r5 =
+    List.init (cap + 1) (fun i ->
+        let r = ask t5 "a" i in
+        if r = "admitted" then ignore (hold t5 "a" i ~age:0.);
+        peak := max !peak (held t5 "a");
+        run_wait 60.;
+        r)
+  in
+  check "hs_room"
+    (r1 = "admitted" && gone1 && h1 = cap - 1 && contains r2 "for this client" && alive2 = cap && contains r3 "for this client"
+     && r4 = "admitted" && h4 = T.Client.max_hs_circuits - 1 && List.for_all (( = ) "admitted") r5 && !peak <= cap)
+    "a client holding its %d joined circuits, all idle, asks for a new onion key: %s; the oldest closed: %b; held %d. All carrying streams: %s (%d still open). All joined 0.5 s ago: %s. Four clients at their share, a fifth asks: %s; held %d. Nine keys a minute apart: %s; at most %d held"
+    cap r1 gone1 h1 r2 alive2 r3 r4 h4 (tally r5) !peak
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5614,7 +5685,9 @@ let tests =
     (* the review of the open issues' fixes (2026-12-17) *)
     ("small_mss", 1., small_mss); ("stream_reserve", 1., stream_reserve);
     (* the guard's own microdescriptor at bootstrap (2026-12-17) *)
-    ("guard_md_sources", 100., guard_md_sources); ("guard_dir_link", 1., guard_dir_link) ]
+    ("guard_md_sources", 100., guard_md_sources); ("guard_dir_link", 1., guard_dir_link);
+    (* the release candidate's review (2026-12-18) *)
+    ("hs_room", 100., hs_room) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
