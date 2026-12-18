@@ -1,7 +1,8 @@
 (* The uplink's decisions that need no Xen, so that unix/regress can check
    them (unix/regress/relink.ml is a link to this file): how long to wait
-   before rebuilding an uplink that went, and the bookkeeping of Tor's
-   connections to relays on one uplink (Uplink.connect_tls). *)
+   before rebuilding an uplink that went, the rebuild's attempts and their
+   deadline, and the bookkeeping of Tor's connections to relays on one
+   uplink (Uplink.connect_tls). *)
 
 (* ---- rebuilding the uplink ---- *)
 
@@ -32,6 +33,74 @@ let next_wait b ~lasted =
     b.delay <- (if b.delay <= 0. then first else Float.min longest (2. *. b.delay));
     b.delay
   end
+
+(* Each attempt at a new uplink has [connect_deadline] seconds. Netif's
+   connect waits for the netvm's backend to be Connected, a wait with no
+   end of its own: right after a netvm went, the vif's xenstore entry may
+   still name the old netvm's backend, which never comes back, and the
+   rebuild waited for good, the uplink down with nothing in the log. *)
+let connect_deadline = 60.
+
+(* [within ~deadline ~late attempt]: [Ok x] if [attempt ()] gives [x]
+   before [deadline ()] resolves; [Error `Timeout] if the deadline comes
+   first, the attempt then cancelled (the net-xen patch's Netif.connect
+   gives back what it had made). An attempt that cannot be cancelled and
+   gives [x] after the deadline hands it to [late], never to the caller. *)
+let within ~deadline ~late attempt =
+  (* bound: one waiter, the caller's *)
+  let result, resolver = Lwt.wait () in
+  let settled = ref false in
+  let a = attempt () in
+  let d = deadline () in
+  Lwt.on_any a
+    (fun x ->
+      if !settled then late x
+      else begin
+        settled := true;
+        Lwt.cancel d;
+        Lwt.wakeup_later resolver (Ok x)
+      end)
+    (fun e ->
+      if not !settled then begin
+        settled := true;
+        Lwt.cancel d;
+        Lwt.wakeup_later_exn resolver e
+      end);
+  Lwt.on_success d (fun () ->
+      if not !settled then begin
+        settled := true;
+        Lwt.cancel a;
+        Lwt.wakeup_later resolver (Error `Timeout)
+      end);
+  result
+
+(* An uplink again, after one went: [config ()] (the netvm's addresses,
+   which may wait for QubesDB to give them), then [connect config] within
+   [deadline ()], until one gives an uplink. Each failure or timeout is a
+   [warn] line, and a wait of 5 s, 10 s, ... up to 60 s ([sleep] seconds)
+   before the next. *)
+let rebuild ~config ~connect ~deadline ~late ~sleep ~warn =
+  let rec again n =
+    Lwt.bind
+      (Lwt.catch
+         (fun () ->
+           Lwt.bind (config ()) (fun c ->
+               Lwt.map
+                 (function
+                   | Ok t -> Ok (c, t)
+                   | Error `Timeout ->
+                       Error
+                         (Printf.sprintf "no uplink within %.0f s (the netvm's backend never became Connected)"
+                            connect_deadline))
+                 (within ~deadline ~late (fun () -> connect c))))
+         (fun e -> Lwt.return (Error (Printexc.to_string e))))
+      (function
+        | Ok r -> Lwt.return r
+        | Error why ->
+            warn why;
+            Lwt.bind (sleep (min 60 (5 * n))) (fun () -> again (n + 1)))
+  in
+  again 1
 
 (* ---- relay connections on one uplink ---- *)
 

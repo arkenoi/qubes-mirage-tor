@@ -5148,6 +5148,11 @@ let client_bounds () =
            new netfront past 256 KB of them (libregress/xen netfront_held),
            so a netvm that keeps them all holds the next netfront's place *)
         ("netfronts' pages the netvm keeps", 256 lsl 10);
+        (* frames for client qubes that have not posted receive requests
+           for them yet: the net-xen patch's backlog, 128 KB a vif and
+           256 KB for all, each frame's bookkeeping charged in it
+           (libregress/xen netback_backlog_bound) *)
+        ("frames queued for client qubes", 256 lsl 10);
         ("uplink frames in flight", Memshim.inflight_budget arena);
         ("uplink out-of-order data", Memshim.uplink_window arena * 5 / 4);
         (* one TLS record a cell, so a segment of about 543 bytes each:
@@ -6179,6 +6184,7 @@ let tests =
     ("automap_flood", 1., automap_flood); ("log_flood", 1., log_flood); ("clock_step", 1., clock_step);
     ("torsignal", 1., torsignal);
     ("signal_single_flight", 1., fun () -> let ok, m = Checks_a.signal_single_flight () in check "signal_single_flight" ok "%s" m); ("uplink_backoff", 1., fun () -> let ok, m = Checks_a.uplink_backoff () in check "uplink_backoff" ok "%s" m); ("uplink_flows_raise", 1., fun () -> let ok, m = Checks_a.uplink_flows_raise () in check "uplink_flows_raise" ok "%s" m);
+    ("uplink_rebuild_deadline", 1., fun () -> let ok, m = Checks_a.uplink_rebuild_deadline () in check "uplink_rebuild_deadline" ok "%s" m);
     (* the independent review's demonstrations (2026-12-14) *)
     ("review_http_leak", 1., review_http_leak); ("review_padded", 1., review_padded);
     ("review_automap_hog", 1., review_automap_hog); ("review_padded_ooo", 1., review_padded_ooo);

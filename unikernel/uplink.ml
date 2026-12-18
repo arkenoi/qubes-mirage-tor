@@ -258,19 +258,25 @@ let rec serve holder qubesDB ~on_change (config, t) =
   let* () = teardown t in
   (* bound: one timer, 5 minutes at most, while no uplink is up *)
   let* () = if wait > 0. then Mirage_sleep.ns (Duration.of_f wait) else Lwt.return_unit in
-  let rec again n =
-    Lwt.catch
-      (fun () ->
-        let* config = Dao.read_network_config qubesDB in
-        let* t = connect config in
-        Lwt.return (config, t))
-      (fun e ->
-        Log.warn (fun f -> f "uplink: %s; trying again" (Printexc.to_string e));
-        (* bound: one sleeper: the reconnect loop waits here alone, 60 s at most *)
-        let* () = Mirage_sleep.ns (Duration.of_sec (min 60 (5 * n))) in
-        again (n + 1))
+  (* each attempt within Relink.connect_deadline: a netfront whose backend
+     never becomes Connected is given up (and gives back what it made), and
+     the next attempt reads the vif's backend again *)
+  let* next =
+    Relink.rebuild
+      ~config:(fun () -> Dao.read_network_config qubesDB)
+      ~connect
+      (* bound: one timer per attempt, one attempt at a time, cancelled when it ends *)
+      ~deadline:(fun () -> Mirage_sleep.ns (Duration.of_f Relink.connect_deadline))
+      (* an attempt that could not be cancelled and made an uplink after
+         its deadline: taken down at once *)
+      ~late:(fun t ->
+        Log.warn (fun f -> f "uplink: an attempt past its deadline made an uplink; taking it down");
+        (* bound: one per late attempt, each attempt late at most once *)
+        Lwt.async (fun () -> teardown t))
+      (* bound: one sleeper: the reconnect loop waits here alone, 60 s at most *)
+      ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_sec s))
+      ~warn:(fun why -> Log.warn (fun f -> f "uplink: %s; trying again" why))
   in
-  let* next = again 1 in
   Dao.print_network_config (fst next);
   holder.current <- Some (snd next);
   on_change ();

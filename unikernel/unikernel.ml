@@ -148,12 +148,15 @@ let mem_line mem holder clients tor =
      yet dropped), the grant table's free references (each netfront,
      netback page and vchan holds some; under 512 is an alarm, see start)
      and the pages of torn-down netfronts the netvm still maps
-     (Netif.held_after_disconnect: past 256 KB no new uplink is made) *)
+     (Netif.held_after_disconnect: past 256 KB no new uplink is made);
+     client-frames-queued: frames waiting for a client to post receive
+     requests (Netif.backlogged, 256 KB at most), client-frames-starved
+     those dropped from it *)
   let timers, cancelled = Xen_os.Time.stats () in
   Printf.sprintf
-    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d client-frames-starved=%d flows=%d/%d control-sessions=%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-resets=%d channel-sends=%d timers=%d (%d cancelled) grants-free=%d netfront-held=%dKB"
+    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d client-frames-starved=%d client-frames-queued=%dKB flows=%d/%d control-sessions=%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-resets=%d channel-sends=%d timers=%d (%d cancelled) grants-free=%d netfront-held=%dKB"
     (B.line mem) (kb (Memory_pressure.malloc_used ())) (kb g.held) g.frames (kb g.peak) (kb g.limit) g.dropped (kb cheld)
-    cdropped (Netif.rx_starved ()) (Uplink.n_flows holder) (Clients.n_flows clients) (Clients.control_sessions clients) tor_part
+    cdropped (Netif.rx_starved ()) (kb (Netif.backlogged ())) (Uplink.n_flows holder) (Clients.n_flows clients) (Clients.control_sessions clients) tor_part
     (kb !Tor.Circuit.queued_total) (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) sshed !Tor.Channel.sends_pending timers cancelled
     (Xen_os.Xen.Export.num_free_grants ()) (kb (Netif.held_after_disconnect ()))
 

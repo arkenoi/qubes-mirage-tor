@@ -118,4 +118,5 @@ marker() {
 if grep -q 'let stats' "$x/gen/sleep/time.ml"; then marker xr_time_stats; fi
 if grep -q 'rx_starved' "$x/gen/netxen/netif.ml"; then marker xr_rx_starved; fi
 if grep -q 'held_after_disconnect' "$x/gen/netxen/netif.ml"; then marker xr_netif_held; fi
+if grep -q 'backlogged' "$x/gen/netxen/netif.ml"; then marker xr_netif_backlog; fi
 echo "vendor-xenlibs: $x/gen ready; dune build ./$x/xenregress.exe"

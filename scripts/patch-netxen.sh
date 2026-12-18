@@ -21,9 +21,12 @@
 # patch, scripts/patch-ring.sh).
 #
 # A backend no longer waits, holding tx_mutex, for its client to post
-# receive requests: with too few posted, the frame is dropped and counted
-# (Netif.rx_starved), as Linux's netback does; a client that stopped
-# posting held every later writer, and their frames, for good.
+# receive requests (a client that stopped posting held every later writer,
+# and their frames, for good): with too few posted, the frame's bytes wait
+# in the vif's backlog and go out, in order, as requests come, as Linux's
+# netback queues them; at most 256 frames and 128 KB a vif and 256 KB for
+# all (Netif.backlogged), past which the oldest are dropped and counted
+# (Netif.rx_starved).
 #
 # And a frontend's disconnect gives back what it holds: every receive
 # page's grant and both rings' (a grant the netvm still maps is retried in
@@ -32,10 +35,16 @@
 # netvm restart kept about 258 grant references and 1 MB, and the grant
 # table has 2040. The pages behind grants the netvm still maps are counted
 # (Netif.held_after_disconnect), and connect makes no new netfront while
-# more than 256 KB are: a netvm that kept every page pinned about 1.5 MB
-# per uplink rebuild. A grant that cannot be had (Export.get fails with the
-# mirage-xen patch) drops a frame or fails the connect, never waits. See
-# the patch's PATCH comments and README "GSO".
+# more than 256 KB are, naming the domains that keep them: a netvm that
+# kept every page pinned about 1.5 MB per uplink rebuild. A disconnected
+# netfront tells its backend through xenstore that it closed (2.1.9 never
+# did, so a backend that stayed up kept even the rings mapped), and the
+# next netfront for the vif waits until the backend has left Connected. A
+# netfront that fails to connect, or whose caller gives up waiting for the
+# backend (the uplink's rebuild has a deadline), gives back what it made.
+# A grant that cannot be had (Export.get fails with the mirage-xen patch)
+# drops a frame or fails the connect, never waits. See the patch's PATCH
+# comments and README "GSO".
 set -euo pipefail
 dir=${1:?usage: patch-netxen.sh MIRAGE_NET_XEN_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-net-xen-2.1.9.patch")

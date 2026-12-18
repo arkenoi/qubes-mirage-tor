@@ -75,3 +75,62 @@ let uplink_flows_raise () =
   ( ok,
     Printf.sprintf "a TLS handshake that raises: %s, flows left %d, admitted %d, TCP aborted %d; 40 connects that hang: %d refused, %d admitted"
       raising left admitted !aborted refused (Relink.n_admitted g) )
+
+(* An uplink rebuild (Relink.rebuild, as Uplink.serve calls it) whose first
+   attempt never ends: Netif.connect waiting for a backend that never
+   becomes Connected (the vif still naming the netvm that went). Before,
+   the rebuild waited with it for good, the uplink down and nothing in the
+   log. Now the attempt is cancelled at its deadline and a line says so.
+   The second cannot be cancelled and makes an uplink only after its
+   deadline: that one is handed to [late] (taken down), never used. The
+   third fails; the fourth makes the uplink. [deadline] here is a promise
+   the check resolves itself. *)
+let uplink_rebuild_deadline ?(deadline_off = false) () =
+  let deadlines = ref [] in
+  let deadline () =
+    let p, u = Lwt.task () in
+    if not deadline_off then deadlines := u :: !deadlines;
+    p
+  in
+  let fire () = match !deadlines with u :: _ -> (try Lwt.wakeup u () with Invalid_argument _ -> ()) | [] -> () in
+  let warns = ref [] and sleeps = ref [] and late = ref [] in
+  let attempts = ref 0 and cancelled = ref 0 and late_u = ref None in
+  let connect c =
+    incr attempts;
+    match !attempts with
+    | 1 ->
+        let p, _ = Lwt.task () in
+        Lwt.on_cancel p (fun () -> incr cancelled);
+        p
+    | 2 ->
+        let p, u = Lwt.wait () in
+        late_u := Some u;
+        p
+    | 3 -> Lwt.fail (Failure "no grant reference free")
+    | _ -> Lwt.return ("uplink on " ^ c)
+  in
+  let r =
+    Relink.rebuild
+      ~config:(fun () -> Lwt.return "netvm")
+      ~connect ~deadline
+      ~late:(fun t -> late := t :: !late)
+      ~sleep:(fun s -> sleeps := s :: !sleeps; Lwt.return_unit)
+      ~warn:(fun w -> warns := w :: !warns)
+  in
+  settle ();
+  fire ();
+  settle ();
+  fire ();
+  settle ();
+  Option.iter (fun u -> Lwt.wakeup u "the late one") !late_u;
+  settle ();
+  let got = match Lwt.state r with Lwt.Return (c, t) -> c ^ ": " ^ t | Lwt.Sleep -> "still waiting" | Lwt.Fail e -> Printexc.to_string e in
+  let warns = List.rev !warns and sleeps = List.rev !sleeps in
+  let ok =
+    got = "netvm: uplink on netvm" && !attempts = 4 && !cancelled = 1 && !late = [ "the late one" ]
+    && List.length warns = 3 && sleeps = [ 5; 10; 15 ]
+  in
+  ( ok,
+    Printf.sprintf "a first attempt that never ends, a second that ends after its deadline, a third that fails: the rebuild %s after %d attempts (%d cancelled at its deadline), late uplinks taken down: [%s]; lines: %s; waits %s s"
+      got !attempts !cancelled (String.concat "; " !late) (String.concat " | " warns)
+      (String.concat "," (List.map string_of_int sleeps)) )

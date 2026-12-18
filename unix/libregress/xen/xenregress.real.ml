@@ -217,9 +217,17 @@ let page () =
   p
 
 (* What netif asks of xenstore, answered here. [backend_closed] counts the
-   backend directories deleted (a vif's switch turned off). *)
+   backend directories deleted (a vif's switch turned off). The uplink's
+   netvm as the checks play it: [frontends_closed] counts the times it was
+   told a netfront closed (frontend state Closed); with [honest_close] it
+   then unmaps that netfront's two rings, as Linux's netback does;
+   [backend_wait] is its wait to be Connected, [backend_domid] its domain. *)
 let backend_closed = ref 0
 let frontend_conf = ref None
+let frontends_closed = ref 0
+let honest_close = ref false
+let backend_wait : (unit -> unit Lwt.t) ref = ref (fun () -> Lwt.return_unit)
+let backend_domid = ref 1
 
 module Conf = struct
   open Nx.S
@@ -236,10 +244,16 @@ module Conf = struct
   let write_frontend_configuration _ c = frontend_conf := Some c; Lwt.return_unit
   let enumerate () = Lwt.return [ "0" ]
   let connect _ = Lwt.return_unit
-  let disconnect_frontend _ = Lwt.return_unit
+  let disconnect_frontend _ =
+    incr frontends_closed;
+    (if !honest_close then
+       match !frontend_conf with
+       | Some c -> Xg.Export.unmap (Int32.to_int c.tx_ring_ref); Xg.Export.unmap (Int32.to_int c.rx_ring_ref)
+       | None -> ());
+    Lwt.return_unit
   let disconnect_backend _ = incr backend_closed; Lwt.return_unit
-  let wait_until_backend_connected _ = Lwt.return_unit
-  let read_backend _ = Lwt.return { frontend_id = 0; backend_id = 1; backend = "backend/vif/0/0"; features_available = features }
+  let wait_until_backend_connected _ = !backend_wait ()
+  let read_backend _ = Lwt.return { frontend_id = 0; backend_id = !backend_domid; backend = "backend/vif/0/0"; features_available = features }
   let init_backend _ _ = read_backend ()
   let description = "the library checks"
   let wait_for_frontend_closing _ = fst (Lwt.wait ())
@@ -264,6 +278,9 @@ let client () =
   { tx_buf; rx_buf; rx_front; tx_front; dev; evtchn }
 
 let frame n b = Cstruct.memset (Cstruct.sub b 0 n) 0; Cstruct.BE.set_uint16 b 12 0x0800; n
+
+(* the same, numbered [k] (16 bits, after the Ethernet header) *)
+let frame_k k n b = ignore (frame n b); Cstruct.BE.set_uint16 b 14 (k land 0xffff); n
 
 (* the uplink's netfront, its backend (the netvm) played here *)
 let frontend () =
@@ -362,25 +379,115 @@ let post_rx c n =
 (* and takes the responses back *)
 let take_rx c = let n = ref 0 in Ring.Rpc.Front.ack_responses c.rx_front (fun _ -> incr n); !n
 
+let backlogged () = match Api_backlog.backlogged with Some f -> f () | None -> -1
+
+(* the numbers of the frames the client has been answered with, in order,
+   read from its pages (post_rx's) *)
+let take_rx_marks c =
+  let got = ref [] in
+  Ring.Rpc.Front.ack_responses c.rx_front (fun slot ->
+      match Nx.RX.Response.read slot with
+      | Ok r ->
+          let page = Hashtbl.find Xg.Import.pages (100 + (r.Nx.RX.Response.id land 255)) in
+          got := Cstruct.BE.get_uint16 (Io_page.to_cstruct page) 14 :: !got
+      | Error _ -> got := -1 :: !got);
+  List.rev !got
+
+(* A client that has posted no receive buffer yet: a write never waits
+   (2.1.9 waited, holding tx_mutex, so the one behind it waited too), and
+   its frame waits in the vif's backlog until the client posts; the first
+   version of the patch dropped it. *)
 let netback_norx () =
   let c = client () in
   let starved0 = match Api_netif.rx_starved with Some f -> f () | None -> 0 in
-  (* no receive buffer posted, and none ever will be: the event channel
-     stays quiet *)
-  let w1 = N.write c.dev ~size:60 (frame 60) in
-  let w2 = N.write c.dev ~size:60 (frame 60) in
+  let w1 = N.write c.dev ~size:60 (frame_k 1 60) in
+  let w2 = N.write c.dev ~size:60 (frame_k 2 60) in
   settle ();
   let s1 = state w1 and s2 = state w2 in
   let done_ok p = match Lwt.state p with Lwt.Return (Ok ()) -> true | _ -> false in
-  let dropped = match Api_netif.rx_starved with Some f -> f () - starved0 | None -> -1 in
-  (* then the client posts buffers: frames go through again *)
+  let queued = backlogged () in
+  (* then the client posts buffers: the two go first, then a third *)
   post_rx c 4;
-  let w3 = N.write c.dev ~size:60 (frame 60) in
+  let w3 = N.write c.dev ~size:60 (frame_k 3 60) in
   settle ();
-  let got = take_rx c in
-  check "netback_norx" (done_ok w1 && done_ok w2 && dropped = 2 && done_ok w3 && got = 1)
-    "a client that posts no receive buffer: a write %s, the next one (behind tx_mutex) %s, %d counted as dropped; after it posts 4, a write %s and the client has %d response"
-    s1 s2 dropped (state w3) got
+  let got = take_rx_marks c in
+  let dropped = match Api_netif.rx_starved with Some f -> f () - starved0 | None -> -1 in
+  check "netback_norx"
+    (done_ok w1 && done_ok w2 && queued = 2 * (60 + 64) && done_ok w3 && got = [ 1; 2; 3 ] && dropped = 0 && backlogged () = 0)
+    "a client that posts no receive buffer: a write %s, the next one (behind tx_mutex) %s, %d bytes queued (2 frames of 60, 64 more each); after it posts 4, a write %s and the client has frames %s (1, 2, 3), %d dropped, %d bytes still queued"
+    s1 s2 queued (state w3) (String.concat "," (List.map string_of_int got)) dropped (backlogged ())
+
+(* A client with a full ring of receive buffers posted (256) whose vCPU is
+   not running while 270 frames of 1514 bytes come (three bulk TCP flows'
+   windows reopening at once): Linux's netback queues the 14 the ring has
+   no room for; the first version of the patch dropped them. Then the
+   client runs: it takes the responses and posts its ring again. *)
+let netback_burst () =
+  let c = client () in
+  let starved0 = match Api_netif.rx_starved with Some f -> f () | None -> 0 in
+  let l = N.listen c.dev ~header_size:14 (fun _ -> Lwt.return_unit) in
+  settle ();
+  post_rx c 256;
+  Xen_os.Activations.fire c.evtchn;
+  settle ();
+  let n = 270 in
+  let ws = List.init n (fun k -> N.write c.dev ~size:1514 (frame_k k 1514)) in
+  settle ();
+  let all_ok = List.for_all (fun p -> match Lwt.state p with Lwt.Return (Ok ()) -> true | _ -> false) ws in
+  let queued = backlogged () in
+  let first = take_rx_marks c in
+  post_rx c 256;
+  Xen_os.Activations.fire c.evtchn;
+  settle ();
+  let rest = take_rx_marks c in
+  let got = first @ rest in
+  let dropped = match Api_netif.rx_starved with Some f -> f () - starved0 | None -> -1 in
+  check "netback_burst"
+    (all_ok && List.length first = 256 && got = List.init n Fun.id && dropped = 0 && backlogged () = 0 && Lwt.state l = Lwt.Sleep)
+    "256 receive buffers posted, then %d frames of 1514 bytes before the client runs: every write done at once %b, %d bytes queued; the client takes %d, posts 256 again and takes %d more: all %d in order %b, %d dropped, %d bytes still queued"
+    n all_ok queued (List.length first) (List.length rest) n (got = List.init n Fun.id) dropped (backlogged ())
+
+(* Clients that never post a receive buffer, 1,000 frames of 1514 bytes
+   each: what waits for them stays within the bounds (128 KB a vif, 256 KB
+   for all), the rest dropped and counted; a vif that goes takes its
+   frames with it, and another client can queue again. *)
+let netback_backlog_bound () =
+  let starved0 = match Api_netif.rx_starved with Some f -> f () | None -> 0 in
+  let write_all c = List.init 1000 (fun k -> N.write c.dev ~size:1514 (frame_k k 1514)) in
+  let c1 = client () in
+  let l1 = N.listen c1.dev ~header_size:14 (fun _ -> Lwt.return_unit) in
+  settle ();
+  let ws1 = write_all c1 in
+  settle ();
+  let one = backlogged () in
+  let c2 = client () in
+  let ws2 = write_all c2 in
+  let c3 = client () in
+  let ws3 = write_all c3 in
+  let ws = ws1 @ ws2 @ ws3 in
+  settle ();
+  let all_ok = List.for_all (fun p -> match Lwt.state p with Lwt.Return (Ok ()) -> true | _ -> false) ws in
+  let three = backlogged () in
+  let dropped = match Api_netif.rx_starved with Some f -> f () - starved0 | None -> -1 in
+  (* the first client breaks its ring: its vif is closed *)
+  Ring.unsafe_save_uint32 c1.tx_buf 0 300;
+  Xen_os.Activations.fire c1.evtchn;
+  settle ();
+  let closed = match Lwt.state l1 with Lwt.Return _ -> true | _ -> false in
+  let after = backlogged () in
+  (* the third, whose frames found the backlog full, queues again *)
+  ignore (N.write c3.dev ~size:1514 (frame_k 0 1514));
+  settle ();
+  let again = backlogged () in
+  let per = 1514 + 64 in
+  let vif_cap = 128 * 1024 / per * per in
+  check "netback_backlog_bound"
+    (all_ok && one = vif_cap && three <= 256 * 1024 && three >= 256 * 1024 - per && dropped = 3000 - (three / per) && closed
+     && after = three - one && again = after + per)
+    "clients that never post, 1,000 frames of 1514 bytes each: one client's queue %d bytes (%d frames), three clients' %d bytes (at most 256 KB), every write done at once %b, %d dropped; the first vif closed %b: %d bytes queued; the third client's next frame queued: %d"
+    one (one / per) three all_ok dropped closed after again
+
+let () = add [ ("netback_norx", netback_norx); ("netback_burst", netback_burst); ("netback_backlog_bound", netback_backlog_bound) ]
 
 (* netback's transmit path to an honest client that refills: 256 receive
    buffers posted, 256 frames of 1514 bytes written, the responses taken *)
@@ -400,7 +507,7 @@ let bench_netback frames =
   Printf.printf "bench netback: %d frames in %.3f s: %.0f frames/s, %.1f MB/s (dropped %s)\n%!" !sent dt (float !sent /. dt)
     (float (!sent * 1514) /. dt /. 1e6) dropped
 
-let () = add [ ("netback_norx", netback_norx) ]; benches := ("netback", bench_netback) :: !benches
+let () = benches := ("netback", bench_netback) :: !benches
 
 (* A check that runs without end on a library without the fix, allocating
    all the while (each turn of the loop keeps what it took), fails here once
@@ -603,6 +710,94 @@ let netfront_held () =
     (held1 / 1024) !made !refused !why mapped (held5 / 1024) (held0 / 1024) made_after rings_only answered
 
 let () = add [ ("netfront_held", netfront_held) ]
+
+(* The netvm maps both rings of each netfront while connected, and keeps
+   them mapped after we disconnect until it is told that the frontend
+   closed (frontend state Closed in xenstore), as Linux's netback does.
+   Before, nothing told it: each rebuild left the 8 KB of rings held, and
+   from the 34th the gate refused every new netfront (the uplink stayed
+   down). 40 rebuilds here. Then a netvm that keeps the rings anyway: the
+   gate's bound holds, and the refusal names the domain that keeps them. *)
+let netfront_close () =
+  let held () = match Api_held.held with Some f -> f () | None -> -1 in
+  let run n =
+    let made = ref 0 and first_refused = ref 0 and peak = ref 0 and why = ref "-" in
+    let closed0 = !frontends_closed in
+    for i = 1 to n do
+      let p = N.connect "0" in
+      settle ();
+      match Lwt.state p with
+      | Lwt.Return d ->
+          incr made;
+          ignore (N.listen d ~header_size:14 (fun _ -> Lwt.return_unit));
+          settle ();
+          let c = Option.get !frontend_conf in
+          Hashtbl.replace Xg.Export.busy (Int32.to_int c.Nx.S.tx_ring_ref) ();
+          Hashtbl.replace Xg.Export.busy (Int32.to_int c.Nx.S.rx_ring_ref) ();
+          ignore (N.disconnect d);
+          settle ();
+          peak := max !peak (held ())
+      | Lwt.Fail e -> if !first_refused = 0 then (first_refused := i; why := Printexc.to_string e)
+      | Lwt.Sleep -> ()
+    done;
+    (!made, !first_refused, !peak, !frontends_closed - closed0, !why)
+  in
+  Xg.Export.reset ~size:2040;
+  honest_close := true;
+  let m1, r1, p1, c1, _ = run 40 in
+  honest_close := false;
+  backend_domid := 5;
+  let m2, r2, _, _, why2 = run 40 in
+  Xg.Export.unmap_all ();
+  settle ();
+  let h0 = held () in
+  let q = N.connect "0" in
+  settle ();
+  check "netfront_close"
+    (m1 = 40 && r1 = 0 && p1 = 0 && c1 = 40 && m2 = 33 && r2 = 34 && contains why2 "dom5 264 KB" && h0 = 0
+     && (match Lwt.state q with Lwt.Return _ -> true | _ -> false))
+    "40 rebuilds, the netvm unmapping the rings once told the frontend closed: %d netfronts made, first refused at %d, at most %d KB held, told %d times; a netvm that keeps them anyway: %d made, the first refused at %d (%s); it unmaps: %d KB held, a netfront %s"
+    m1 r1 (p1 / 1024) c1 m2 r2 why2 (h0 / 1024) (state q)
+
+let () = add [ ("netfront_close", netfront_close) ]
+
+(* A netfront whose backend never reaches Connected (its vif is gone with
+   the old netvm, and the wait has no end of its own): the uplink's rebuild
+   gives up (Uplink: a deadline, which cancels Netif.connect), or the wait
+   fails. Each time the half-made netfront gives back its grants and its
+   event channel, and the backend is told it closed; before, they stayed
+   taken. Then the backend connects: a new netfront is made. *)
+let netfront_cancel () =
+  Xg.Export.reset ~size:2040;
+  let free0 = Xg.Export.num_free_grants () and bound0 = Hashtbl.length Xen_os.Eventchn.bound in
+  let closed0 = !frontends_closed in
+  backend_wait := (fun () -> fst (Lwt.task ()));
+  let p = N.connect "0" in
+  settle ();
+  let pending = Lwt.state p = Lwt.Sleep in
+  let taken = free0 - Xg.Export.num_free_grants () and bound1 = Hashtbl.length Xen_os.Eventchn.bound - bound0 in
+  Lwt.cancel p;
+  settle ();
+  let cancelled = match Lwt.state p with Lwt.Fail Lwt.Canceled -> true | _ -> false in
+  let left1 = free0 - Xg.Export.num_free_grants () and bound_left1 = Hashtbl.length Xen_os.Eventchn.bound - bound0 in
+  backend_wait := (fun () -> Lwt.fail (Failure "the backend's directory is gone"));
+  let q = N.connect "0" in
+  settle ();
+  let failed = match Lwt.state q with Lwt.Fail (Failure _) -> true | _ -> false in
+  let left2 = free0 - Xg.Export.num_free_grants () and bound_left2 = Hashtbl.length Xen_os.Eventchn.bound - bound0 in
+  let told = !frontends_closed - closed0 in
+  backend_wait := (fun () -> Lwt.return_unit);
+  let r = N.connect "0" in
+  settle ();
+  let made = match Lwt.state r with Lwt.Return _ -> true | _ -> false in
+  check "netfront_cancel"
+    (pending && taken = 2 && bound1 = 1 && cancelled && left1 = 0 && bound_left1 = 0 && failed && left2 = 0 && bound_left2 = 0
+     && told = 2 && made)
+    "a backend that never connects: connect %s, %d grants and %d event channel taken; cancelled: %s, %d grants and %d event channels still taken; a wait that fails: connect %s, %d grants and %d event channels still taken; the backend told %d times; then it connects: a netfront %s"
+    (if pending then "waiting" else "not waiting") taken bound1 (state p) left1 bound_left1 (state q) left2 bound_left2 told
+    (state r)
+
+let () = add [ ("netfront_cancel", netfront_cancel) ]
 
 (* ==== qubes ==== *)
 
