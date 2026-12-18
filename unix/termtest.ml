@@ -484,7 +484,9 @@ let bridge ?(live = false) ?(extra = []) port n =
           incr count;
           let i = !count in
           if n > 0 && i >= n then Lwt.wakeup_later finish ();
-          serve sock target (relay i target fd :: running)
+          (* only the relays still running: with no limit (N = 0) the
+             list kept every connection's for the bridge's life *)
+          serve sock target (relay i target fd :: List.filter Lwt.is_sleeping running)
   in
   let* () = Lwt.join (List.map2 (fun sock (_, target) -> serve sock target []) socks maps) in
   Lwt_list.iter_s Lwt_unix.close socks
