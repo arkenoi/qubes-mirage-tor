@@ -747,11 +747,14 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
    second in the unikernel), so that those closed together, or closed
    while nothing else closes, are brought down too once the grace is over.
    Their bytes have [lingering_budget] of the stack's budget to themselves
-   ([shed_stack] keeps the tracked flows to the rest).
+   ([shed_stack] keeps the tracked flows to the rest), and past the whole
+   budget [shed_stack] resets them before any tracked flow, the young ones
+   too.
    bound: max_lingering (a quarter of max_half_open: 64 at 96 MB) and
    lingering_budget (an eighth of stack_budget) once lingering_grace and
    the next shed_stack have passed, an attached client its share of each;
-   those closed within that time were tracked flows; ended by the client's
+   in bytes, with the tracked flows, stack_budget at every shed_stack;
+   those closed within the grace were tracked flows; ended by the client's
    ACK, the retransmissions running out or the reset here *)
 let max_lingering ctx = max 1 (ctx.max_half_open / 4)
 let lingering_budget ctx = ctx.stack_budget / 8
@@ -791,9 +794,19 @@ let stack_held ctx = Hashtbl.fold (fun _ r n -> n + holds r) ctx.flows 0
 
 let shed_stack ctx =
   ctx.stack_written <- 0;
-  (* the connections closed and not yet let go first (lingering_room); the
-     tracked ones have the budget but theirs *)
+  (* the connections closed and not yet let go first (lingering_room); and
+     past the whole budget with the tracked flows, those closed within the
+     grace too (whose bytes are bounded by nothing else meanwhile), oldest
+     first, before any tracked flow; the tracked ones have the budget but
+     the lingering eighth *)
   lingering_room ~extra:0 ctx;
+  let tracked = stack_held ctx in
+  let rec trim () =
+    if tracked + snd (ctx.lingering None `Count) > ctx.stack_budget
+       && fst (ctx.lingering None (`Reset_older_than (-1L))) > 0
+    then trim ()
+  in
+  trim ();
   let budget = ctx.stack_budget - lingering_budget ctx in
   let total = stack_held ctx in
   if total > budget then begin
