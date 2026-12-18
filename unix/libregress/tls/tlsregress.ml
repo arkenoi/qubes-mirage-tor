@@ -562,6 +562,12 @@ let tls_dhe () =
   let t0 = Unix.gettimeofday () in
   let big = match feed c wire with Ok _ -> "accepted" | Error f -> failure_s f in
   let dt = Unix.gettimeofday () -. t0 in
+  (* the same flight to the uplink's client: refused at the ServerHello,
+     for a suite it did not offer, before any DH parameter is read *)
+  let u, _ = Tls.Engine.client (client_cfg ()) in
+  let t1 = Unix.gettimeofday () in
+  let uplink_big = match feed u wire with Ok _ -> "accepted" | Error f -> failure_s f in
+  let dt_uplink = Unix.gettimeofday () -. t1 in
   (* 3 and 4: whole handshakes *)
   let complete cfg s =
     let c, ch = Tls.Engine.client cfg in
@@ -593,10 +599,11 @@ let tls_dhe () =
   let uplink_to_dhe = complete (client_cfg ()) (dhe_server ()) in
   let connected s = String.starts_with ~prefix:"connected" s in
   check "tls_dhe"
-    (dhe_offered = 0 && List.length offers > 0 && seen && dt < 0.01 && contains big "too large" && connected honest_dhe
+    (dhe_offered = 0 && List.length offers > 0 && seen && dt < 0.01 && contains big "too large"
+     && contains uplink_big "ciphersuite" && (not (contains uplink_big "bad DH")) && dt_uplink < 0.01 && connected honest_dhe
      && connected tls13 && connected ecdhe12 && not (connected uplink_to_dhe))
-    "the uplink's ClientHello offers %d suites, %d of them FFDHE; a client offering DHE, a server's p of 2^21701-1 (2,713 bytes; ServerKeyExchange found %b): %s after %.4f s (at most 0.01, for its size); the same client and an honest DHE server: %s; the uplink's client and a TLS 1.3 server: %s, a TLS 1.2 ECDHE server: %s, a DHE-only server: %s"
-    (List.length offers) dhe_offered seen big dt honest_dhe tls13 ecdhe12 uplink_to_dhe
+    "the uplink's ClientHello offers %d suites, %d of them FFDHE; a client offering DHE, a server's p of 2^21701-1 (2,713 bytes; ServerKeyExchange found %b): %s after %.4f s (at most 0.01, for its size); the same flight to the uplink's client: %s after %.4f s (before any DH parameter); the client offering DHE and an honest DHE server: %s; the uplink's client and a TLS 1.3 server: %s, a TLS 1.2 ECDHE server: %s, a DHE-only server: %s"
+    (List.length offers) dhe_offered seen big dt uplink_big dt_uplink honest_dhe tls13 ecdhe12 uplink_to_dhe
 
 (* ---- the record path's throughput (not a check) ---- *)
 

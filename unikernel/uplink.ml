@@ -104,6 +104,22 @@ let backend_gone t =
             | _ -> Lwt.return_unit)
         (function Xs_protocol.Enoent _ -> Lwt.return_unit | e -> Lwt.fail e))
 
+(* Resolves once the vif names a backend other than [from] (a new netvm's
+   vif): an attempt still waiting on the old one is given up then. While
+   the vif has no backend, or had none at first (Netif.connect waits for
+   one), it waits. *)
+let backend_moved ~from =
+  (* bound: one per attempt (its deadline), cancelled when it ends *)
+  if from = "" then fst (Lwt.task ())
+  else
+    let* xs = Xen_os.Xs.make () in
+    Xen_os.Xs.wait xs (fun h ->
+        Lwt.catch
+          (fun () ->
+            let* be = Xen_os.Xs.read h (vif ^ "/backend") in
+            if be <> from then Lwt.return_unit else Lwt.fail Xs_protocol.Eagain)
+          (function Xs_protocol.Enoent _ -> Lwt.fail Xs_protocol.Eagain | e -> Lwt.fail e))
+
 (* Resolves when QubesDB gives us another netvm (gateway) or our own
    address changes, or they are removed (netvm set to none): as
    qubes-mirage-firewall's uplink_wait_update. *)
@@ -258,15 +274,19 @@ let rec serve holder qubesDB ~on_change (config, t) =
   let* () = teardown t in
   (* bound: one timer, 5 minutes at most, while no uplink is up *)
   let* () = if wait > 0. then Mirage_sleep.ns (Duration.of_f wait) else Lwt.return_unit in
-  (* each attempt within Relink.connect_deadline: a netfront whose backend
-     never becomes Connected is given up (and gives back what it made), and
-     the next attempt reads the vif's backend again *)
+  (* each attempt within Relink.connect_deadline, and given up sooner if
+     the vif names another backend: a netfront whose backend never becomes
+     Connected is given up (and gives back what it made), and the next
+     attempt reads the vif's backend again *)
   let* next =
     Relink.rebuild
       ~config:(fun () -> Dao.read_network_config qubesDB)
       ~connect
-      (* bound: one timer per attempt, one attempt at a time, cancelled when it ends *)
-      ~deadline:(fun () -> Mirage_sleep.ns (Duration.of_f Relink.connect_deadline))
+      ~deadline:(fun () ->
+        let* from = Lwt.catch read_backend (fun _ -> Lwt.return "") in
+        (* bound: one timer and one xenstore watch per attempt, one attempt
+           at a time, both cancelled when it ends *)
+        Lwt.pick [ Mirage_sleep.ns (Duration.of_f Relink.connect_deadline); backend_moved ~from ])
       (* an attempt that could not be cancelled and made an uplink after
          its deadline: taken down at once *)
       ~late:(fun t ->

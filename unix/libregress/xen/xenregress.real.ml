@@ -219,8 +219,9 @@ let page () =
 (* What netif asks of xenstore, answered here. [backend_closed] counts the
    backend directories deleted (a vif's switch turned off). The uplink's
    netvm as the checks play it: [frontends_closed] counts the times it was
-   told a netfront closed (frontend state Closed); with [honest_close] it
-   then unmaps that netfront's two rings, as Linux's netback does;
+   told a netfront closed (close_frontend: frontend state Closed); with
+   [honest_close] it then unmaps that netfront's two rings, as Linux's
+   netback does;
    [backend_wait] is its wait to be Connected, [backend_domid] its domain. *)
 let backend_closed = ref 0
 let frontend_conf = ref None
@@ -244,7 +245,8 @@ module Conf = struct
   let write_frontend_configuration _ c = frontend_conf := Some c; Lwt.return_unit
   let enumerate () = Lwt.return [ "0" ]
   let connect _ = Lwt.return_unit
-  let disconnect_frontend _ =
+  let disconnect_frontend _ = Lwt.return_unit
+  let close_frontend _ ~backend:_ =
     incr frontends_closed;
     (if !honest_close then
        match !frontend_conf with
@@ -447,10 +449,12 @@ let netback_burst () =
     "256 receive buffers posted, then %d frames of 1514 bytes before the client runs: every write done at once %b, %d bytes queued; the client takes %d, posts 256 again and takes %d more: all %d in order %b, %d dropped, %d bytes still queued"
     n all_ok queued (List.length first) (List.length rest) n (got = List.init n Fun.id) dropped (backlogged ())
 
-(* Clients that never post a receive buffer, 1,000 frames of 1514 bytes
-   each: what waits for them stays within the bounds (128 KB a vif, 256 KB
-   for all), the rest dropped and counted; a vif that goes takes its
-   frames with it, and another client can queue again. *)
+(* Clients whose vCPU is not running (paused, or never posting), 1,000
+   frames of 1514 bytes each: what waits for them stays within the bounds
+   (128 KB a vif, 256 KB for all), the rest dropped and counted. Two fill
+   the 256 KB; the third's frames still queue (the vif that holds most
+   gives its oldest), and once it runs it gets its newest, in order. A vif
+   that goes takes its frames with it. *)
 let netback_backlog_bound () =
   let starved0 = match Api_netif.rx_starved with Some f -> f () | None -> 0 in
   let write_all c = List.init 1000 (fun k -> N.write c.dev ~size:1514 (frame_k k 1514)) in
@@ -462,30 +466,40 @@ let netback_backlog_bound () =
   let one = backlogged () in
   let c2 = client () in
   let ws2 = write_all c2 in
-  let c3 = client () in
-  let ws3 = write_all c3 in
-  let ws = ws1 @ ws2 @ ws3 in
   settle ();
-  let all_ok = List.for_all (fun p -> match Lwt.state p with Lwt.Return (Ok ()) -> true | _ -> false) ws in
+  let two = backlogged () in
+  let c3 = client () in
+  let _l3 = N.listen c3.dev ~header_size:14 (fun _ -> Lwt.return_unit) in
+  settle ();
+  let ws3 = write_all c3 in
+  settle ();
   let three = backlogged () in
+  let all_ok = List.for_all (fun p -> match Lwt.state p with Lwt.Return (Ok ()) -> true | _ -> false) (ws1 @ ws2 @ ws3) in
   let dropped = match Api_netif.rx_starved with Some f -> f () - starved0 | None -> -1 in
-  (* the first client breaks its ring: its vif is closed *)
+  (* the third runs *)
+  post_rx c3 256;
+  Xen_os.Activations.fire c3.evtchn;
+  settle ();
+  let got3 = take_rx_marks c3 in
+  let drained = backlogged () in
+  (* the first breaks its ring: its vif is closed *)
   Ring.unsafe_save_uint32 c1.tx_buf 0 300;
   Xen_os.Activations.fire c1.evtchn;
   settle ();
   let closed = match Lwt.state l1 with Lwt.Return _ -> true | _ -> false in
   let after = backlogged () in
-  (* the third, whose frames found the backlog full, queues again *)
-  ignore (N.write c3.dev ~size:1514 (frame_k 0 1514));
-  settle ();
-  let again = backlogged () in
   let per = 1514 + 64 in
   let vif_cap = 128 * 1024 / per * per in
+  let n3 = List.length got3 in
+  let rec rising = function a :: (b :: _ as r) -> b = a + 1 && rising r | _ -> true in
   check "netback_backlog_bound"
-    (all_ok && one = vif_cap && three <= 256 * 1024 && three >= 256 * 1024 - per && dropped = 3000 - (three / per) && closed
-     && after = three - one && again = after + per)
-    "clients that never post, 1,000 frames of 1514 bytes each: one client's queue %d bytes (%d frames), three clients' %d bytes (at most 256 KB), every write done at once %b, %d dropped; the first vif closed %b: %d bytes queued; the third client's next frame queued: %d"
-    one (one / per) three all_ok dropped closed after again
+    (all_ok && one = vif_cap && two = 2 * vif_cap && three <= 256 * 1024 && three >= (256 * 1024) - per
+     && dropped = 3000 - (three / per) && n3 >= 40 && rising got3 && List.rev got3 <> [] && List.hd (List.rev got3) = 999
+     && drained = three - (n3 * per) && closed && after < drained && after > 0)
+    "clients that never post, 1,000 frames of 1514 bytes each: one client's queue %d bytes (%d frames), two clients' %d, three clients' %d (at most 256 KB), every write done at once %b, %d dropped; the third runs: it gets %d frames (%s), %d bytes still queued; the first vif closed %b: %d bytes queued"
+    one (one / per) two three all_ok dropped n3
+    (match got3 with [] -> "none" | a :: _ -> Printf.sprintf "%d to %d" a (List.hd (List.rev got3)))
+    drained closed after
 
 let () = add [ ("netback_norx", netback_norx); ("netback_burst", netback_burst); ("netback_backlog_bound", netback_backlog_bound) ]
 

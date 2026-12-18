@@ -38,7 +38,8 @@ let next_wait b ~lasted =
    connect waits for the netvm's backend to be Connected, a wait with no
    end of its own: right after a netvm went, the vif's xenstore entry may
    still name the old netvm's backend, which never comes back, and the
-   rebuild waited for good, the uplink down with nothing in the log. *)
+   rebuild waited for good, the uplink down with nothing in the log. (The
+   uplink also gives an attempt up once the vif names another backend.) *)
 let connect_deadline = 60.
 
 (* [within ~deadline ~late attempt]: [Ok x] if [attempt ()] gives [x]
@@ -90,7 +91,8 @@ let rebuild ~config ~connect ~deadline ~late ~sleep ~warn =
                    | Ok t -> Ok (c, t)
                    | Error `Timeout ->
                        Error
-                         (Printf.sprintf "no uplink within %.0f s (the netvm's backend never became Connected)"
+                         (Printf.sprintf
+                            "attempt given up at its deadline (%.0f s, or the vif naming another backend): the netvm's backend did not become Connected"
                             connect_deadline))
                  (within ~deadline ~late (fun () -> connect c))))
          (fun e -> Lwt.return (Error (Printexc.to_string e))))
