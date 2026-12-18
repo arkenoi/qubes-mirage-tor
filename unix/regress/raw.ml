@@ -105,3 +105,23 @@ let handshake ?cli ?on_flow ?admit ?dispatch ?(pause = 0.05) ?(win = 65535) ?(is
       true
 
 let channels t = Term.TT.num_open_channels t.tcp
+
+(* The client side of an honest close of [sport]'s connection: acknowledge
+   everything the stack sent (its FIN too) and send our FIN, at the
+   sequence number the stack last acknowledged. The stack's side is then
+   in TIME_WAIT (2 s) and gone after it. [fin:false]: our FIN was sent
+   already, only the acknowledgment. *)
+let close_peer ?(cli = cli_ip) ?(fin : bool = true) t ~sport =
+  let with_fin = fin and fin = 0x01 in
+  match outs t sport with
+  | [] -> ()
+  | os ->
+      let top =
+        List.fold_left
+          (fun a o ->
+            let e = Int32.add o.seq (Int32.of_int (String.length o.data + (if o.flags land fin <> 0 then 1 else 0) + if o.flags land syn <> 0 then 1 else 0)) in
+            if Int32.compare (Int32.sub e a) 0l > 0 then e else a)
+          (List.hd os).seq os
+      in
+      let last = List.hd os in
+      seg ~cli t ~sport ~seq:last.ack ~ack:top ~flags:(if with_fin then ack lor fin else ack) ""

@@ -549,6 +549,7 @@ type flow_rec = {
   mutable kept : int; (* what was read from it and is kept here until its stream is open (watch_client), bytes *)
   since : float;
   mutable socks_pending : bool; (* still in the SOCKS handshake *)
+  mutable closing : bool; (* its body is over; the connection is not gone yet (linger) *)
 }
 
 (* A control-port session (see control_flow): its client, when it last
@@ -701,22 +702,49 @@ let untrack ctx r =
     count_flow ctx r.cli (-1)
   end
 
-(* Every flow is registered under its client until it is gone. Whatever
-   [body] does, the flow is aborted when it fails, and the slot is given
-   back exactly once. *)
+(* A connection whose body is over (a reply and a FIN after a refusal or a
+   RESOLVE, a stream's last data and a FIN, a control session's end) stays
+   in the stack until the client has acknowledged what we sent and our FIN,
+   and for TCP's own short timers after that (FIN_WAIT_2 10 s, TIME_WAIT
+   2 s). A client that never acknowledges (or stops reading) kept it there
+   while the stack retransmitted, about 170 s, out of every count of ours:
+   at the SYN rate, 3,500 connections and 26 MB (regress refuse_flood),
+   and a stream's last 128 KB unacknowledged (tx_window) each. So the flow
+   stays tracked (its slot, the stack budget) until the connection is gone,
+   and is reset once what it holds unacknowledged has not shrunk for
+   [drain_timeout], as splice's watchdog does while the data is flushed.
+   bounds: one sleep (drain_check) at a time per closing flow, each a
+   tracked flow (max_flows); a cancelled one stays queued 10 s at most *)
+let rec linger ctx flow ~unacked ~since =
+  if not (Lwt.is_sleeping (TT.gone flow)) then Lwt.return_unit
+  else
+    let* () = Lwt.pick [ Lwt.protected (TT.gone flow); ctx.sleep drain_check ] in
+    let u = TT.unacked flow and now = ctx.mono () in
+    if not (Lwt.is_sleeping (TT.gone flow)) then Lwt.return_unit
+    else if u < unacked then linger ctx flow ~unacked:u ~since:now
+    else if u > 0 && now -. since >= drain_timeout then (TT.abort flow; Lwt.return_unit)
+    else linger ctx flow ~unacked:u ~since
+
+(* Every flow is registered under its client until it is gone: through
+   [body], then while it closes ([linger]). Whatever [body] does, the flow
+   is aborted when it fails, and the slot is given back exactly once. *)
 let tracked ?(socks = false) ctx ~cli_ip flow body =
   let fid = ctx.next_flow in
   ctx.next_flow <- ctx.next_flow + 1;
   let r =
     { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); held = (fun () -> TT.held flow); kept = 0; since = ctx.mono ();
-      socks_pending = socks }
+      socks_pending = socks; closing = false }
   in
   (* bound: max_flows (make_room in on_flow, before every tracked flow); removed once by untrack *)
   Hashtbl.replace ctx.flows fid r;
   ctx.n_flows <- ctx.n_flows + 1;
   count_flow ctx cli_ip 1;
   Lwt.finalize
-    (fun () -> Lwt.catch body (fun _ -> TT.abort flow; Lwt.return_unit))
+    (fun () ->
+      let* () = Lwt.catch body (fun _ -> TT.abort flow; Lwt.return_unit) in
+      r.closing <- true;
+      r.socks_pending <- false;
+      linger ctx flow ~unacked:(TT.unacked flow) ~since:(ctx.mono ()))
     (fun () -> untrack ctx r; Lwt.return_unit)
 
 (* What client connections hold in the TCP stack: sent and not yet
@@ -1140,20 +1168,28 @@ let socks_flow ?(on_handshake = ignore) ?charge ?(listener = Option.get (Socks.l
               if not ok then (TT.abort flow; Tor.Circuit.finish s)
               else Lwt.catch (fun () -> splice ~leftover ~next ctx flow s) (fun _ -> TT.abort flow; Tor.Circuit.finish s)))
 
-(* The oldest SOCKS handshake that has taken more than a second (an honest
-   one takes milliseconds), of [cli] if given. *)
+(* The flow to give up for a new one, of [cli] if given: the oldest that
+   is closing (its body is over: see [linger]), else the oldest SOCKS
+   handshake that has taken more than a second (an honest one takes
+   milliseconds). *)
 let stale_handshake ?cli ctx now =
-  Hashtbl.fold
-    (fun _ r acc ->
-      if r.socks_pending && now -. r.since > 1. && match cli with None -> true | Some c -> ip_eq c r.cli then
-        match acc with Some o when o.since <= r.since -> acc | _ -> Some r
-      else acc)
-    ctx.flows None
+  let oldest p =
+    Hashtbl.fold
+      (fun _ r acc ->
+        if p r && match cli with None -> true | Some c -> ip_eq c r.cli then
+          match acc with Some o when o.since <= r.since -> acc | _ -> Some r
+        else acc)
+      ctx.flows None
+  in
+  match oldest (fun r -> r.closing) with
+  | Some r -> Some r
+  | None -> oldest (fun r -> r.socks_pending && now -. r.since > 1.)
 
 (* Room for a new connection of [cli]. With the client at its share, one of
-   its own stale SOCKS handshakes makes room; with the table full, anyone's.
-   Under the SYN rate the table does not fill otherwise: open streams are
-   capped (Tor.Client.max_streams) and every other phase ends on its own. *)
+   its own closing flows or stale SOCKS handshakes makes room; with the
+   table full, anyone's. Under the SYN rate the table does not fill
+   otherwise: open streams are capped (Tor.Client.max_streams) and every
+   other phase ends on its own. *)
 let make_room ctx ~cli =
   let now = ctx.mono () in
   let room ?cli full =
@@ -1337,15 +1373,18 @@ let control_flow ctx flow ~cli_ip =
                 until Float.infinity;
                 session chunk pos)
       in
-      Lwt.finalize
-        (fun () -> tracked ctx ~cli_ip flow (fun () -> session "" 0))
-        (fun () ->
-          (match Hashtbl.find_opt c.sessions sid with Some s' when s' == s -> Hashtbl.remove c.sessions sid | _ -> ());
-          until Float.infinity;
-          note ctx (fun f ->
-              f "control %a: closed after %.0f s, %d commands, %d filtered" Ipaddr.V4.pp cli_ip (ctx.mono () -. since)
-                (Control.commands m) (Control.filtered_count m));
-          Lwt.return_unit)
+      (* the session leaves the table when it ends; its connection stays
+         tracked while it closes (linger) *)
+      tracked ctx ~cli_ip flow (fun () ->
+          Lwt.finalize
+            (fun () -> session "" 0)
+            (fun () ->
+              (match Hashtbl.find_opt c.sessions sid with Some s' when s' == s -> Hashtbl.remove c.sessions sid | _ -> ());
+              until Float.infinity;
+              note ctx (fun f ->
+                  f "control %a: closed after %.0f s, %d commands, %d filtered" Ipaddr.V4.pp cli_ip (ctx.mono () -. since)
+                    (Control.commands m) (Control.filtered_count m));
+              Lwt.return_unit))
 
 let on_flow ctx flow =
   let dst_ip, dst_port = TT.src flow in

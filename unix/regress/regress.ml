@@ -1377,6 +1377,10 @@ let socks_resolve () =
   let conn_circ = if List.length r.begin_data > begins then Some (fst (List.hd r.begin_data)) else None in
   let same_circuit = match iso_cells, conn_circ with [ (c, _) ], Some c' -> c = c' | _ -> false in
   run_wait 3.;
+  (* the client acknowledges the FIN that followed: its connection is then
+     gone (a closing one stays tracked until it is: Term.linger) *)
+  Raw.close_peer ~fin:false t ~sport:(41000 + !n);
+  run_wait 3.;
   (* the ENDs we sent since, all for the CONNECT the client closed *)
   let conn_ends = List.filteri (fun i _ -> i < List.length r.end_reasons - ends0) r.end_reasons in
   let rules =
@@ -1517,6 +1521,9 @@ let socks_error_fin () =
   let ptr_name = via [ hello_no_auth; (socks_req 0xF1 3 "example.com", 1) ] in
   let not_ready = via [ hello_no_auth; (socks_req 0xF0 3 "example.com", 1) ] in
   Raw.settle 0.3;
+  (* each client acknowledged our FIN and sent its own: the connections
+     are in TIME_WAIT (2 s), tracked until they are gone (Term.linger) *)
+  run_wait 3.;
   let rules =
     [ "BIND: 05 07, then a FIN", replied_then_fin ("\005\000" ^ c_error 7) bind;
       "UDP ASSOCIATE: 05 07, then a FIN", replied_then_fin ("\005\000" ^ c_error 7) udp;
@@ -2805,6 +2812,8 @@ let socks_gone () =
   Raw.seg t ~sport:b ~seq:after ~ack:(Int32.add (Raw.isn t b) 3l) ~flags:(Raw.ack lor Raw.fin) "";
   run_wait 2.;
   let after_fin = (job.waiters, replied b || closed b, Lwt.is_sleeping job.abandoned) in
+  (* the client acknowledges our FIN, as TCP does: a closing connection stays tracked until it is gone (Term.linger) *)
+  Raw.close_peer ~fin:false t ~sport:b;
   (* a resets *)
   Raw.seg t ~sport:a ~seq:after ~ack:0l ~flags:Raw.rst "";
   run_wait 2.;
@@ -3989,6 +3998,9 @@ let resolve_gone () =
   let t = Raw.create ~tor:(Lwt.return tor) () in
   r.on_resolve <- (fun ~circ:_ ~name:_ -> `Silent);
   let fin_side = socks_raw ~secs:0. ~close:true t ~sport:47000 [ hello_no_auth; (socks_req 0xF0 3 "slow.example", 0) ] in
+  Raw.settle 0.2;
+  (* the client acknowledges our FIN, as TCP does: a closing connection stays tracked until it is gone (Term.linger) *)
+  Raw.close_peer ~fin:false t ~sport:47000;
   run_wait 2.;
   let after_fin = (T.Client.n_streams tor, t.ctx.n_flows) in
   let sport = 47001 in
@@ -4761,6 +4773,10 @@ let retire_inflight () =
   let cells_held = List.length r.resolves in
   Lwt_mutex.unlock tx;
   run_wait 2.;
+  (* the client acknowledges our FIN, as TCP does: a closing connection stays tracked until it is gone (Term.linger) *)
+  Raw.close_peer t ~sport:47099;
+  Raw.close_peer ~fin:false t ~sport:47100;
+  run_wait 3.;
   let open_b = chan.T.Channel.closed = None in
   (* and the lookup gave up when its client went: the cell it was writing
      went whole, nothing more, its slot and its connection are free *)
@@ -5630,6 +5646,166 @@ let hs_room () =
     "a client holding its %d joined circuits, all idle, asks for a new onion key: %s; the oldest closed: %b; held %d. All carrying streams: %s (%d still open). All joined 0.5 s ago: %s. Four clients at their share, a fifth asks: %s; held %d. Nine keys a minute apart: %s; at most %d held. Nine at once with its share held idle: %s; held %d (here the joins fail at once, without a descriptor). Two clients hold %d idle, a third with %d joins under way asks: %s; the two still hold %d"
     cap r1 gone1 h1 r2 alive2 r3 r4 h4 (tally r5) !peak (tally r6) h6 (2 * cap) (T.Client.max_hs_circuits - (2 * cap)) r7 h7
 
+(* Clients that connect again as soon as they are refused, as clients.ml
+   wires them (Term.admit_syn on every SYN): [honest] qubes, 16 connections
+   at a time each, half SOCKS RESOLVE (Tor not ready: a reply and a FIN),
+   half transparent (a reset), for [secs]; [silent] qubes send their SOCKS
+   request and then nothing (no ACK of the reply or the FIN, no reset).
+   Returns: connections admitted, peak connections in the stack, peak live
+   MB over the start, connections and live MB over the start [after] s
+   after the flood. *)
+let flood ~honest ~silent ~secs ~after =
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(fst (Lwt.wait ())) ~now:Mock.now ~sleep:Mock.sleep () in
+  let srv_ip = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
+  let srv = Lwt_main.run (Term.connect_stack srv_ip) in
+  let listening = Hashtbl.create 4 in
+  let ip k = Ipaddr.V4.of_string_exn (Printf.sprintf "10.137.0.%d" (50 + k)) in
+  let ips = List.init (honest + silent) ip in
+  List.iter (Term.new_client ctx) ips;
+  let input ~src ~dst seg =
+    Term.tcp_input ~admit:(fun () -> Term.admit_syn ~tcp:srv ctx ~cli:src) srv listening ~on_flow:(Term.on_flow ctx) ~src ~dst seg
+  in
+  let stacks =
+    List.init honest (fun k ->
+        let cli = { Term.Term_ip.gw = ip k; lookup = (fun _ -> None) } in
+        let c = Lwt_main.run (Term.TT.connect cli) in
+        cli.lookup <- (fun _ -> Some (wire input));
+        (ip k, c))
+  in
+  (* the silent qubes: the server ISN of each port, from its SYN-ACK *)
+  let isns = Hashtbl.create 64 in
+  srv_ip.lookup <-
+    (fun dst ->
+      match List.find_opt (fun (a, _) -> Term.ip_eq a dst) stacks with
+      | Some (_, c) -> Some (wire (fun ~src ~dst seg -> Term.TT.input c ~src ~dst seg))
+      | None ->
+          Some
+            (fun fill ->
+              let buf = Cstruct.create 2048 in
+              let _ = fill buf in
+              let s = Cstruct.shift buf 20 in
+              if Cstruct.get_uint8 s 13 land Raw.syn <> 0 then
+                Hashtbl.replace isns (Ipaddr.V4.to_string dst, Cstruct.BE.get_uint16 s 2) (Cstruct.BE.get_uint32 s 4);
+              Lwt.return_unit));
+  let raw ~cli ~sport ~seq ~ack ~flags data =
+    let seg = Cstruct.create (20 + String.length data) in
+    Cstruct.BE.set_uint16 seg 0 sport;
+    Cstruct.BE.set_uint16 seg 2 Socks.port;
+    Cstruct.BE.set_uint32 seg 4 seq;
+    Cstruct.BE.set_uint32 seg 8 ack;
+    Cstruct.set_uint8 seg 12 (5 lsl 4);
+    Cstruct.set_uint8 seg 13 flags;
+    Cstruct.BE.set_uint16 seg 14 65535;
+    Cstruct.blit_from_string data 0 seg 20 (String.length data);
+    Lwt.async (fun () -> input ~src:cli ~dst:Raw.gw seg)
+  in
+  let stop = ref false and admitted = ref 0 in
+  let resolve = "\005\001\000\005\xf0\000\003\011example.com\000\000" in
+  let rec worker c socks =
+    if !stop then Lwt.return_unit
+    else
+      let dst = if socks then (Raw.gw, Socks.port) else (Ipaddr.V4.of_string_exn "93.184.216.34", 80) in
+      let* () =
+        Lwt.catch
+          (fun () ->
+            Lwt.pick
+              [ (let* r = Term.TT.create_connection c dst in
+                 match r with
+                 | Error _ -> Lwt.return_unit
+                 | Ok f ->
+                     incr admitted;
+                     let* _ = if socks then Term.TT.write f (Cstruct.of_string resolve) else Lwt.return (Ok ()) in
+                     let* _ = read_n f max_int 0 in
+                     Term.TT.close f);
+                (let* () = wait 30. in Lwt.return_unit) ])
+          (fun _ -> Lwt.return_unit)
+      in
+      worker c socks
+  in
+  let rec silent_loop k port =
+    if !stop then Lwt.return_unit
+    else begin
+      let cli = ip (honest + k) in
+      raw ~cli ~sport:port ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn "";
+      let* () = wait 0.02 in
+      (match Hashtbl.find_opt isns (Ipaddr.V4.to_string cli, port) with
+       | Some isn ->
+           incr admitted;
+           Hashtbl.remove isns (Ipaddr.V4.to_string cli, port);
+           raw ~cli ~sport:port ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:Raw.ack "";
+           raw ~cli ~sport:port ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) resolve
+       | None -> ());
+      silent_loop k (if port >= 60000 then 1024 else port + 1)
+    end
+  in
+  let live () = Gc.full_major (); float_of_int ((Gc.stat ()).live_words * 8) /. 1048576. in
+  let base = live () in
+  let peak = ref 0 and peak_live = ref 0. and untracked = ref 0 in
+  let rec sample n =
+    if !stop then Lwt.return_unit
+    else begin
+      peak := max !peak (Term.TT.num_open_channels srv);
+      untracked := max !untracked (Term.TT.num_open_channels srv - Term.TT.half_open srv - ctx.n_flows);
+      if n mod 20 = 0 then peak_live := Float.max !peak_live (live () -. base);
+      let* () = wait 0.25 in
+      sample (n + 1)
+    end
+  in
+  let threads =
+    List.concat_map (fun (_, c) -> List.init 16 (fun i -> worker c (i mod 2 = 0))) stacks
+    @ List.init silent (fun k -> silent_loop k 1024)
+  in
+  Lwt_main.run (Lwt.pick [ Lwt.join (sample 0 :: threads); (let* () = wait secs in stop := true; Lwt.return_unit) ]);
+  stop := true;
+  run_wait after;
+  (!admitted, !peak, !untracked, !peak_live, Term.TT.num_open_channels srv, live () -. base)
+
+(* The verifier's flood (one client reconnecting as soon as it is refused)
+   held thousands of connections only in termtest's bridge, which let
+   every SYN in; through admit_syn, as clients.ml wires it, three such
+   clients keep a few dozen, all counted. A client that never acknowledges
+   our reply and FIN left each connection in the stack about 170 s, counted
+   nowhere (3,500 and 26 MB at the SYN rate); now the flow is tracked until
+   the connection is gone, so the table (max_flows) bounds them. *)
+let refuse_flood () =
+  (* closed connections' keep-alive sleeps stay queued up to 300 s (the
+     tcpip patch's keepalive.ml): live memory is back after that *)
+  let a, peak, ut, pl, left, l = flood ~honest:3 ~silent:0 ~secs:60. ~after:310. in
+  let sa, speak, sut, spl, sleft, sl = flood ~honest:0 ~silent:2 ~secs:60. ~after:300. in
+  check "refuse_flood"
+    (peak <= 100 && ut <= 4 && left = 0 && l < 1. && speak <= Term.max_flows + 4 && sut <= 4 && spl < 12. && sleft = 0 && sl < 1.)
+    "three clients reconnecting at once when refused: %d admitted in 60 s, at most %d connections in the stack (%d not tracked), live +%.1f MB at most; 310 s later %d connections, live +%.2f MB. Two that never acknowledge our reply or FIN: %d admitted, at most %d connections (%d not tracked; the table holds %d), live +%.1f MB; 300 s later %d, live +%.2f MB"
+    a peak ut pl left l sa speak sut Term.max_flows spl sleft sl
+
+(* A stream's end to a client that acknowledges nothing more: the exit
+   sends 498 bytes and END, the client took its handshake and sent its request
+   and then is silent. The flow was untracked as soon as the FIN was
+   queued, and the connection stayed in the stack, its data unacknowledged
+   and counted nowhere (not in the stack budget either), while it was sent
+   again for about 170 s. Now it is tracked until it is gone, and reset
+   once nothing has been acknowledged for drain_timeout. *)
+let linger_end () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 1;
+  r.fill_end <- true;
+  let t = Raw.create ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  let p = 42000 in
+  Raw.seg t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180" "";
+  Raw.settle 0.05;
+  let isn = Raw.isn t p in
+  Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) "GET / HTTP/1.0\r\n\r\n";
+  run_wait 5.;
+  let fin = Raw.any t p (fun o -> o.flags land Raw.fin <> 0) in
+  let flows5, held5 = (t.ctx.n_flows, Term.stack_held t.ctx) in
+  let chans5 = Raw.channels t in
+  run_wait (Term.drain_timeout +. Term.drain_check +. 10.);
+  let flows_end, chans_end = (t.ctx.n_flows, Raw.channels t) in
+  check "linger_end"
+    (fin && flows5 = 1 && held5 > 0 && chans5 = 1 && flows_end = 0 && chans_end = 0)
+    "498 bytes and END from the exit, the client silent after its request: FIN sent %b; 5 s later %d flow, %d bytes charged to the stack budget, %d connection in the stack; %.0f s later %d flows, %d connections"
+    fin flows5 held5 chans5 (Term.drain_timeout +. Term.drain_check +. 15.) flows_end chans_end
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -5704,7 +5880,8 @@ let tests =
     (* the guard's own microdescriptor at bootstrap (2026-12-17) *)
     ("guard_md_sources", 100., guard_md_sources); ("guard_dir_link", 1., guard_dir_link);
     (* the release candidate's review (2026-12-18) *)
-    ("hs_room", 100., hs_room) ]
+    ("hs_room", 100., hs_room); ("refuse_flood", 10., refuse_flood);
+    ("linger_end", 10., linger_end) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
