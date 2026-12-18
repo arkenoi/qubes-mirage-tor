@@ -241,6 +241,81 @@ let download ?(cli = Raw.cli_ip) ?(until = max_int) (t : Raw.t) sport =
   done;
   (isn, Int32.to_int (Int32.sub (top ()) (Int32.succ isn)))
 
+(* [download] for several ports of one client at once *)
+let download_many ?(cli = Raw.cli_ip) ?(until = max_int) (t : Raw.t) ports =
+  List.iter (fun sport -> Raw.seg ~cli t ~sport ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180\001\003\003\006" "") ports;
+  Raw.settle 0.05;
+  let cseq = Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length req80)) in
+  let st =
+    List.map
+      (fun sport ->
+        let isn = Raw.isn t sport in
+        Raw.seg ~cli t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req80;
+        (sport, isn, ref (Int32.succ isn), ref 0, ref 0))
+      ports
+  in
+  let acked (_, isn, last, _, _) = Int32.to_int (Int32.sub !last (Int32.succ isn)) in
+  let fin_acked (sport, _, last, _, _) =
+    Raw.any t sport (fun o -> o.flags land Raw.fin <> 0 && Int32.compare (Int32.add o.seq (Int32.of_int (String.length o.data + 1))) !last = 0)
+  in
+  let live c = let _, _, _, idle, _ = c in acked c < until && !idle < 200 && not (fin_acked c) in
+  let step ((sport, _, last, idle, sent) as c) =
+    let ends =
+      List.sort_uniq compare
+        (List.filter_map
+           (fun (o : Raw.out) ->
+             let e = Int32.add o.seq (Int32.of_int (String.length o.data + if o.flags land Raw.fin <> 0 then 1 else 0)) in
+             let d = Int32.to_int (Int32.sub e !last) in
+             if o.flags land Raw.syn = 0 && d > 0 then Some d else None)
+           (Raw.outs t sport))
+    in
+    if ends = [] then incr idle else idle := 0;
+    let base = !last in
+    List.iter
+      (fun d ->
+        if acked c < until then begin
+          incr sent;
+          last := Int32.add base (Int32.of_int d);
+          Raw.seg ~cli t ~sport ~seq:cseq ~ack:!last ~flags:Raw.ack ~win:(65535 - (!sent land 1)) ""
+        end)
+      ends
+  in
+  let rec go () = match List.filter live st with [] -> () | l -> List.iter step l; Raw.settle 0.002; go () in
+  go ();
+  List.map (fun c -> acked c) st
+
+(* LB14's bytes within the grace: four batches of 8 downloads of a client
+   that stop being acknowledged half way and then end, one batch after the
+   other within a few seconds (so none is past the grace), with a stack
+   budget of 768 KB; then another client's whole download; then
+   Term.shed_stack once. What the stack holds then, tracked flows and
+   lingering connections together, against the budget; whether the other
+   download was reset or came whole. *)
+let closing_bytes () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 240;
+  r.fill_end <- true;
+  let budget = 768 * 1024 in
+  let t = Raw.create ~stack_budget:budget ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  Raw.settle 0.1;
+  let t0 = Mock.now () in
+  List.iter (fun b -> ignore (download_many ~until:(60 * 1024) t (List.init 8 (fun i -> 43000 + (10 * b) + i)))) [ 0; 1; 2; 3 ];
+  Raw.settle 0.3;
+  let lingering0 = snd (t.ctx.lingering None `Count) in
+  let other = Ipaddr.V4.of_string_exn "10.137.0.54" in
+  let got = download_many ~cli:other t [ 43100 ] in
+  Term.shed_stack t.ctx;
+  let elapsed = Mock.now () -. t0 in
+  let held = Term.stack_held t.ctx + snd (t.ctx.lingering None `Count) in
+  let b_reset = Raw.any t 43100 (fun o -> o.flags land Raw.rst <> 0) in
+  let whole = got = [ 240 * 498 + 1 ] in
+  let ok = elapsed < Int64.to_float Term.lingering_grace /. 1e9 && lingering0 > budget && held <= budget && (not b_reset) && whole in
+  ( ok,
+    Printf.sprintf
+      "32 downloads that stopped being acknowledged half way and ended, within %.1f s (the grace: %.0f s): %d KB lingering; another client's download, then shed_stack: tracked and lingering %d KB (budget %d KB); the other download reset %b, whole %b"
+      elapsed (Int64.to_float Term.lingering_grace /. 1e9) (lingering0 / 1024) (held / 1024) (budget / 1024) b_reset whole )
+
 (* Downloads of a client that stop being acknowledged half way (60 KB of
    120) and then end (the exit's END): Term closes each with the rest
    unacknowledged, which stays. Their bytes come down to
