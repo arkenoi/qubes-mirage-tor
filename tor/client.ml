@@ -2409,20 +2409,26 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
                 Hashtbl.fold (fun _ l acc -> acc + List.length (List.filter (fun (_, _, o') -> o' = o) l)) t.hs_circs 0
               in
               let inflight_by o = Hashtbl.fold (fun _ (_, j) n -> if j.j_owner = o then n + 1 else n) t.hs_inflight 0 in
-              (* Room for one more: at a cap (the joins under way counted
-                 too, as they will be held), the oldest held circuit that
-                 carries no stream goes, the owner's own first, as the
-                 pool makes room (make_room). Before, an idle one stayed
-                 for max_dirtiness (10 minutes) and every new onion key
-                 was refused meanwhile. A refusal is only for circuits
+              (* Room for one more: at a cap, the oldest held circuit that
+                 carries no stream goes, as the pool makes room
+                 (make_room). Before, an idle one stayed for max_dirtiness
+                 (10 minutes) and every new onion key was refused
+                 meanwhile. The owner's own go when its joins under way
+                 would fill its share or the total (they will be held);
+                 another owner's only when the circuits held fill the
+                 total, so that joins under way (which may never be held)
+                 close nobody else's. A refusal is only for circuits
                  actually held, as before. *)
               let own_full () = owner <> "" && held_by owner >= max_hs_circuits_per_client in
               let all_full () = total () >= max_hs_circuits in
               let room () =
+                let mine o = o = owner in
                 if owner <> "" && held_by owner + inflight_by owner >= max_hs_circuits_per_client then
-                  ignore (drop_oldest_idle_hs t (fun o -> o = owner));
-                if (not (own_full ())) && total () + Hashtbl.length t.hs_inflight >= max_hs_circuits then
-                  ignore (drop_oldest_idle_hs t (fun o -> o = owner) || drop_oldest_idle_hs t (fun _ -> true))
+                  ignore (drop_oldest_idle_hs t mine);
+                if not (own_full ()) then begin
+                  if total () + Hashtbl.length t.hs_inflight >= max_hs_circuits then ignore (drop_oldest_idle_hs t mine);
+                  if all_full () then ignore (drop_oldest_idle_hs t (fun _ -> true))
+                end
               in
               if t.waiting >= max_waiting then Lwt.fail_with "too many circuits waiting to be built"
               else if owner <> "" && count t.client_waiting owner >= max_waiting_per_client then

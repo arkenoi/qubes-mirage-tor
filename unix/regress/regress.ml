@@ -5607,11 +5607,28 @@ let hs_room () =
         run_wait 60.;
         r)
   in
+  (* nine keys at once, its share held idle: none refused *)
+  let t6 = fresh () in
+  let _ = List.init cap (fun i -> hold t6 "a" i ~age:60.) in
+  let ps6 = List.init (cap + 1) (fun i -> outcome (T.Client.hs_circuit_for ~owner:"a" t6 ~isolation:(Printf.sprintf "a/%d" (100 + i)) ~pubkey)) in
+  run_wait 0.5;
+  let r6 = List.map (fun p -> match Lwt.state p with Lwt.Return s when contains s "too many onion-service circuits" -> s | _ -> "admitted") ps6 in
+  let h6 = held t6 "a" in
+  (* joins under way of one client (that may never be held) close no
+     other client's circuit while those held are under the total *)
+  let t7 = fresh () in
+  List.iter (fun o -> List.iter (fun i -> ignore (hold t7 o i ~age:60.)) (List.init cap Fun.id)) [ "o0"; "o1" ];
+  List.iter
+    (fun i -> let pending, _ = Lwt.wait () in Hashtbl.replace t7.hs_inflight (Printf.sprintf "z%d" i) (pending, T.Client.new_job "z"))
+    (List.init (T.Client.max_hs_circuits - (2 * cap)) Fun.id);
+  let r7 = ask t7 "z" 0 in
+  let h7 = held t7 "o0" + held t7 "o1" in
   check "hs_room"
     (r1 = "admitted" && gone1 && h1 = cap - 1 && contains r2 "for this client" && alive2 = cap && contains r3 "for this client"
-     && r4 = "admitted" && h4 = T.Client.max_hs_circuits - 1 && List.for_all (( = ) "admitted") r5 && !peak <= cap)
-    "a client holding its %d joined circuits, all idle, asks for a new onion key: %s; the oldest closed: %b; held %d. All carrying streams: %s (%d still open). All joined 0.5 s ago: %s. Four clients at their share, a fifth asks: %s; held %d. Nine keys a minute apart: %s; at most %d held"
-    cap r1 gone1 h1 r2 alive2 r3 r4 h4 (tally r5) !peak
+     && r4 = "admitted" && h4 = T.Client.max_hs_circuits - 1 && List.for_all (( = ) "admitted") r5 && !peak <= cap
+     && List.for_all (( = ) "admitted") r6 && h6 <= cap && r7 = "admitted" && h7 = 2 * cap)
+    "a client holding its %d joined circuits, all idle, asks for a new onion key: %s; the oldest closed: %b; held %d. All carrying streams: %s (%d still open). All joined 0.5 s ago: %s. Four clients at their share, a fifth asks: %s; held %d. Nine keys a minute apart: %s; at most %d held. Nine at once with its share held idle: %s; held %d (here the joins fail at once, without a descriptor). Two clients hold %d idle, a third with %d joins under way asks: %s; the two still hold %d"
+    cap r1 gone1 h1 r2 alive2 r3 r4 h4 (tally r5) !peak (tally r6) h6 (2 * cap) (T.Client.max_hs_circuits - (2 * cap)) r7 h7
 
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
