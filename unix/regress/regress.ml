@@ -5115,15 +5115,43 @@ let client_bounds () =
         ("names", (Memshim.automap_cap arena * (name_b + 200)) + cooling);
         ("listeners", Term.max_listeners * 100);
         ("client frames in flight", Memshim.client_inflight_budget arena);
-        ("queued stream data", Memshim.queued_budget arena * 108 / 100);
+        (* the budget counts each cell's overhead itself (len + 48 a cell,
+           Circuit.cell_overhead; regress queue_tiny_cells) *)
+        ("queued stream data", Memshim.queued_budget arena);
         ("Tor streams and circuits", 1 lsl 20);
-        ("directory, and a refresh's second copy", (5 lsl 20) + (19 lsl 19));
+        (* what waits for a channel's write lock: per circuit and per stream
+           at most 10 SENDMEs (pending only while owed), one END, one
+           DESTROY, one cell per writer: about 3,000 for 130 circuits and
+           128 streams, each a closure and its message, about 256 bytes
+           (74 at most measured behind a drip-reading guard: drip_guard) *)
+        ("cells waiting for a channel", 3000 * 256);
+        (* today's directory (5 MB: consensus 2.0, microdescriptors 3.0,
+           measured; no family lines are served today, and the families'
+           table is at most Netdoc.max_families_bytes, 2 MB) and, while a
+           refresh finds a newer one, its text in one buffer (an eighth more
+           than the last, 4.1 MB) and the second consensus parsed (2.0 MB):
+           the pieces it came in and their join are gone (regress
+           refresh_peak) *)
+        ("directory, and a refresh's second copy", (5 lsl 20) + (61 lsl 20) / 10);
+        (* connections Term has closed whose FIN is unacknowledged: at most
+           max_lingering (a quarter of max_half_open) once their 5 s grace
+           is over, and the SYN admissions of those 6 s (a burst of 100 and
+           20 a second) younger; about 9.5 KB each beside their data, which
+           is in the stack's budget (regress closing_cap) *)
+        ("connections closed, not yet let go", ((Memshim.max_half_open arena / 4) + 220) * 9728);
         ("rings and onion caches", 3 lsl 20);
         ("uplink frames in flight", Memshim.inflight_budget arena);
         ("uplink out-of-order data", Memshim.uplink_window arena * 5 / 4);
         (* one TLS record a cell, so a segment of about 543 bytes each:
            its bookkeeping taken as the client side's (not measured here) *)
         ("uplink sent and unacknowledged", int_of_float (float_of_int (Memshim.uplink_window arena) *. (1. +. stack_heap_per_byte)));
+        (* the relay connections' TLS state while they handshake: the Tor
+           client opens them from three threads, one at a time each (the
+           guard's channel under chan_lock, the janitor, the refresher);
+           each at most a 64 KB handshake message in pieces and joined, 4
+           certificates of 8 KB, and a read of linger (64 KB): the tls
+           patch's caps. Relink's 32 connections are the bound behind it *)
+        ("relay connections' TLS handshakes", 3 * 224 * 1024);
         ("control sessions' lines", Control.max_sessions * control_b) ]
     in
     (List.fold_left (fun a (_, b) -> a + b) 0 parts, parts)
@@ -5941,7 +5969,7 @@ let md_batch_bytes () =
     "%d microdescriptors of about 4.7 KB to fetch (%d KB in all, max_md_batch %d KB): %d held after one round (%d requests)"
     (want - 1) ((want - 1) * 4700 / 1024) (T.Client.max_md_batch / 1024) held (List.length r.dir_requests)
 
-(* Verdict #1: over the directory's budget, microdescriptors are still
+(* Over the directory's budget, microdescriptors are still
    all taken (refusing new ones would bias paths toward the relays whose
    came first): an alarm, a log line and a count for the memory line *)
 let dir_alarm () =
