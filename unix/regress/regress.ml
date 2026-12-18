@@ -5745,7 +5745,8 @@ let flood ~honest ~silent ~secs ~after =
     if !stop then Lwt.return_unit
     else begin
       peak := max !peak (Term.TT.num_open_channels srv);
-      untracked := max !untracked (Term.TT.num_open_channels srv - Term.TT.half_open srv - ctx.n_flows);
+      (* num_open_channels counts established and closing connections, not half-open ones *)
+      untracked := max !untracked (Term.TT.num_open_channels srv - ctx.n_flows);
       if n mod 20 = 0 then peak_live := Float.max !peak_live (live () -. base);
       let* () = wait 0.25 in
       sample (n + 1)
@@ -5760,7 +5761,7 @@ let flood ~honest ~silent ~secs ~after =
   run_wait after;
   (!admitted, !peak, !untracked, !peak_live, Term.TT.num_open_channels srv, live () -. base)
 
-(* The verifier's flood (one client reconnecting as soon as it is refused)
+(* The reported flood (one client reconnecting as soon as it is refused)
    held thousands of connections only in termtest's bridge, which let
    every SYN in; through admit_syn, as clients.ml wires it, three such
    clients keep a few dozen, all counted. A client that never acknowledges
