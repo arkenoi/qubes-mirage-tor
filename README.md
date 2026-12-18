@@ -37,7 +37,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the four together (2026-12-17, branch `feat/integrated`: `feat/mem-bound` with `feat/socks-resolve`, `feat/onion-pow` and `feat/control-port` merged) | every unix suite passes (`unix/regress` 139, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); what the merged branches hold or wait for put under the memory budget, 3 new checks each failing before its fix (see [The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated)); throughput as `feat/mem-bound`'s; the Xen image builds and links (15.2 MB); **never booted** |
 | the memory budget's open issues, on the four together (2026-12-17, branch `feat/integrated`) | 7 new `unix/regress` checks: `gate_latch`, `retire_inflight`, `half_open_three`, `ack_flood` and `cwnd_rule` each failing on the commit before its fix, `tcp_keepalive` showing keep-alive unchanged and `stall_note` a debug line; `mem_latch` rewritten, failing before its fix; every unix suite passes (`unix/regress` 146, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before, uploads ramp faster; the Xen image builds and links (15.2 MB); **never booted** (see [The memory budget's open issues](#the-memory-budgets-open-issues-fixed-2026-12-17-branch-featintegrated)) |
 | the review of those fixes (2026-12-17, branch `feat/integrated`) | segments of at least 536 bytes whatever MSS a client gives, a reserve of Tor streams, circuit waits and pooled circuits for each attached client, a real fast-recovery case in `ack_flood`, comments and counts made true; 2 new `unix/regress` checks (`small_mss`, `stream_reserve`), each failing before its fix, and `ack_flood`'s new case failing with the patch's guard taken out; every unix suite passes (`unix/regress` 148, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before; the Xen image builds and links (15.2 MB); **never booted** (see [The review of the fixes](#the-review-of-the-fixes-2026-12-17-branch-featintegrated)) |
-| the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 180, twice; new `unix/libregress/xen`, 15, and `unix/libregress/tls`, 8, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; the 96 MB worst case recomputed (62.2 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
+| the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 181, twice; new `unix/libregress/xen`, 19, and `unix/libregress/tls`, 9, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; then no finite-field DHE to relays, netfronts that say they closed, uplink rebuilds with a deadline and a bounded backlog for client frames; the 96 MB worst case recomputed (62.5 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -1587,11 +1587,28 @@ design, so 28 fail before:
     left 100,001 entries; now at most 1,028.
 - **Netback never waits for its client** (mirage-net-xen patch).
   - *Change.* A write takes only the receive requests already posted.
-    With too few, the frame is dropped and counted
-    (`client-frames-starved`). Netback never waits on the event channel
-    while holding `tx_mutex`, which a client that stopped posting held
-    for every later writer.
-  - *Check:* `netback_norx`.
+    Netback never waits on the event channel while holding `tx_mutex`,
+    which a client that stopped posting held for every later writer.
+  - *A frame with too few requests posted* waits in the vif's backlog,
+    in order, and goes out as requests come (each write, and the listen
+    loop on each event), as Linux's netback queues them
+    (`xenvif_rx_queue_tail`). The first version of this fix dropped it
+    at once, which lost any burst longer than a client's posted ring
+    while its vCPU was not running: 270 frames of 1,514 bytes to a full
+    ring of 256 lost 14. At most 256 frames and 128 KB a vif, and
+    256 KB for all vifs (Linux keeps 512 KB a queue, and its stack
+    more); past a vif's bound its oldest frame is dropped, past the
+    total the oldest frame of the vif that holds most, so a paused client
+    never keeps another's from being queued. Each frame is charged 64
+    bytes beside its own for its string and queue cell. Nothing expires
+    on a timer. `client-frames-queued` and `client-frames-starved` (those
+    dropped) in the `[mem]` line.
+  - *Checks:* `netback_norx` (two frames before any request posted:
+    queued, then delivered in order), `netback_burst` (270 frames to a
+    stalled full ring: 14 dropped before, none now, in order),
+    `netback_backlog_bound` (three stalled clients, 1,000 frames each:
+    128 KB a vif, 256 KB in all; the third still queues, and gets its
+    newest 56 frames once it runs).
 - **A netfront gives everything back** (mirage-net-xen and mirage-xen
   patches).
   - *Before.* Each netvm restart kept about 258 grant references, 1 MB
@@ -1622,6 +1639,33 @@ design, so 28 fail before:
     refused, and a netfront is made once the netvm unmaps; and the netvm
     keeping only the page of one receive request it answered: 1,024 KB
     held and the next netfront refused).
+  - *Telling the netvm.* A disconnected netfront never told its backend
+    that it closed, so a backend that stayed up (a rebuild on the same
+    netvm, or a vif the toolstack left in place) kept at least the two
+    rings mapped: 8 KB a rebuild, and from the 34th every new netfront
+    was refused, the uplink down for good. By Linux's source (not run on
+    Xen), it also kept using the old rings after such a rebuild: its
+    netback ignores a `Connected` while it is `Connected`.
+    Now disconnect writes `Closed` to the frontend's state, through a new
+    `CONFIGURATION.close_frontend`, only while the vif still names the
+    backend that netfront was made for (a vif the toolstack removed, or
+    gave to another netvm, is left alone), and the next netfront for the
+    vif first waits until that backend has left `Connected`. Linux's
+    netback then unmaps everything (`frontend_changed`, `Closed`, then
+    `Connected` again through `InitWait`), and so does the fw-net build's
+    (its switch turns off on `Closing` or `Closed`, it unmaps the rings,
+    and serves the vif again once the frontend is back). The gate's
+    refusal names the domains that keep the pages.
+  - *A netfront that never connects.* The wait for the backend to be
+    `Connected` has no end of its own. A netfront that fails to connect,
+    or whose caller gives up (the uplink's rebuild has a deadline, see
+    the glue), gives back its grants and event channel and tells the
+    backend it closed; before, both stayed taken.
+  - *Checks:* `netfront_close` (40 rebuilds, the netvm unmapping the
+    rings once told: 33 netfronts made before, 40 now; one that keeps
+    them anyway is refused from the 34th, the refusal naming it),
+    `netfront_cancel` (a cancelled connect kept 2 grants and an event
+    channel before, none now; the same for a wait that fails).
 - **qrexec calls close their vchan** (new `patches/mirage-qubes-2.1.0.patch`).
   - *Change.* `RExec.Client_flow.close` is new. `signal_tor` closes its
     call's vchan without waiting: dom0 unmaps on its own time.
@@ -1652,6 +1696,16 @@ design, so 28 fail before:
 - **Uplink rebuilds.** An uplink that lasted under 60 s is followed by a
   wait that starts at 10 s and doubles to 5 minutes. The log gives the
   rebuild count. Check: `uplink_backoff`.
+- **A rebuild's attempts end** (`Relink.rebuild`). An attempt that
+  waited for a backend that never became `Connected` (right after a
+  netvm went, the vif may still name its backend) waited for good, the
+  uplink down with nothing in the log. Each attempt now has 60 s, and
+  ends sooner once the vif names another backend; it is cancelled (the
+  netfront gives back what it made), a line says why, and the next
+  attempt reads the vif again after 5 s, 10 s, ... up to 60 s. One that
+  could not be cancelled and makes an uplink late is taken down. Check:
+  `uplink_rebuild_deadline` (with no deadline, the rebuild waits for
+  good).
 - **Relay connections** (`unikernel/relink.ml`, Xen-free, linked into
   `unix/regress`). A TLS handshake that raises now aborts and forgets its
   TCP connection; before, it left the connection in the table. At most
@@ -1769,6 +1823,24 @@ design, so 28 fail before:
     (`tls_records_fold`). This took the record path from 27-30 MB/s to
     326-534 MB/s.
   - *RSA keys.* A peer key over 4,096 bits is refused (`tls_rsa_big`).
+- **Finite-field DHE** (`unikernel/relay_tls.ml`, the tls patch).
+  - *Before.* The client offered ocaml-tls's default suites, DHE among
+    them. A TLS 1.2 server that picks one chooses the group's modulus,
+    and ocaml-tls checked it (a primality test) before the server's
+    signature, in one `handle_tls` on the one event loop: 2.4 to 2.6 s
+    of CPU for a 2.7 KB modulus, 18 s for 5.6 KB, and a handshake
+    message may be 64 KB. Any relay, or the netvm in the middle, could
+    freeze the unikernel so.
+  - *Now.* The uplink's configuration is in `unikernel/relay_tls.ml`,
+    which the unix harness links too: the default suites without DHE
+    (TLS 1.3, and TLS 1.2 with ECDHE, which C tor relays speak; a live
+    fetch still works). The tls patch refuses a modulus over 8,192 bits
+    (`Config.max_dh_size`) before checking it, for any client that
+    offers DHE.
+  - *Check:* `tls_dhe`: no FFDHE suite in the uplink's ClientHello; the
+    hostile flight refused at its ServerHello by the uplink's client, and
+    for its size within 10 ms by one that offers DHE; an honest 2,048-bit
+    DHE server and TLS 1.3 and TLS 1.2 ECDHE servers still connect.
 - **A reset in SYN-RECEIVED** (tcpip patch).
   - *Before.* It skipped the close hook, so keep-alive held the
     connection for 5 minutes.
@@ -1789,6 +1861,8 @@ design, so 28 fail before:
 
 **The `[mem]` line** gains:
 - `client-frames-starved`;
+- `client-frames-queued`, frames waiting for a client to post receive
+  requests;
 - `channel-sends`;
 - `timers=N (M cancelled)`;
 - `grants-free`: under 512, the line is a warning;
@@ -1924,14 +1998,15 @@ once:
 | **new:** connections closed, not yet let go | 2.6 MB | 64, and the 220 SYN admissions of their grace, at 9.5 KB each (0.6 MB outside such a burst) |
 | rings and onion caches | 3.0 MB | estimated, never broken down; taken to include the live netfront's pages (1 MB of receive pages, at most 512 KB of transmit pages, two rings) |
 | **new:** netfronts' pages the netvm keeps | 0.25 MB | `Netif.connect` makes no new netfront past 256 KB of them; while more are held, they stand in for the next netfront's pages |
+| **new:** frames queued for client qubes | 0.25 MB | the net-xen patch's backlog: 128 KB a vif, 256 KB for all, its bookkeeping charged in it |
 | uplink frames in flight | 5.5 MB | the gate |
 | uplink out-of-order data | 3.4 MB | the window |
 | uplink sent and unacknowledged | 4.0 MB | the window and its bookkeeping |
 | **new:** relay connections' TLS handshakes | 0.7 MB | three at once, 224 KB each at the tls patch's caps |
 | control sessions' lines | 0.3 MB | the caps |
-| **all** | **62.2 MB, 71%** (65.6 MB, 74.5%, with the proof-of-work solver, which the high level at 75% drops) | the check asserts 72% and 75% |
+| **all** | **62.5 MB, 71%** (65.8 MB, 74.8%, with the proof-of-work solver, which the high level at 75% drops) | the check asserts 72% and 75% |
 
-At 64 MB (56 MB arena) the same sum is 47.7 MB, 85%, or 51.0 MB, 91%, with
+At 64 MB (56 MB arena) the same sum is 47.9 MB, 86%, or 51.3 MB, 92%, with
 the solver. There, as before, the levels are part of the bound.
 
 **Notes on the rows.**
@@ -1955,14 +2030,38 @@ the solver. There, as before, the levels are part of the bound.
   `Netif.connect`'s refusal. Before it, a netvm that kept every page left
   about 1.5 MB per uplink rebuild, up to about 8 MB once the grant table
   (2,040) ran out; Relink's backoff only slowed that down. The bound
-  holds with a hostile netvm, which can then keep the uplink down, as it
-  can anyway.
+  holds with a hostile netvm, which can then keep the uplink down: while
+  it is our netvm it could anyway, by dropping frames, but the bound is
+  over all backends, so it also keeps the uplink down after the netvm is
+  switched to another one, until it is shut down or lets go (the
+  refusal, logged at every retry, names its domain). An honest netvm
+  never holds pages past our `Closed`. Counting the pages per backend
+  would let a switch go through, but only by keeping the old netvm's
+  pages beside a new netfront's: about 1.3 MB more in this table, which
+  has 0.2 MB left under the high level.
 
 ### Tests, throughput and the Xen link
 
-These were run at `8abf53c`, the last commit that changes code, one at a
-time; the commits after it change only this file. (The merge's own run,
-before the fixes below, was at `f6b577e`.)
+These were run at `f7e317b`, the last commit that changes code, one at a
+time; the commits after it change only this file. (The run before the
+last fixes was at `8abf53c`, the merge's own at `f6b577e`.)
+
+**Fixes after the run at `8abf53c`** (each above, with its check):
+- a TLS 1.2 relay, or the netvm, could freeze the event loop for tens of
+  seconds with a DHE modulus of its choosing (`tls_dhe`);
+- a disconnected netfront never told its backend that it closed, so 33
+  rebuilds against a netvm that stayed up refused every later one
+  (`netfront_close`);
+- a netfront whose backend never became `Connected` kept the uplink's
+  rebuild waiting for good, and its grants and event channel
+  (`uplink_rebuild_deadline`, `netfront_cancel`);
+- netback dropped any burst longer than a client's posted ring
+  (`netback_burst`, `netback_norx`, `netback_backlog_bound`).
+
+Kept as it was: the netvm-pages gate counts every backend's pages
+together, so a netvm that keeps pages also holds the uplink down after a
+switch to another one (see the worst case's notes): a gate per backend
+needs about 1.3 MB the worst case does not have.
 
 **Fixes after the merge.** A review of the merged branch found:
 - the ring patch did not refuse a request producer moved back behind the
@@ -1978,45 +2077,48 @@ before the fixes below, was at `f6b577e`.)
 - the patch scripts pointed at `make depend` for a pristine tree.
 
 **The suites.** All pass:
-- `unix/regress`: 180 of 180, twice (148 at `416bf59`; 3 new from
+- `unix/regress`: 181 of 181, twice (148 at `416bf59`; 3 new from
   `feat/hyg-a`, 24 from `feat/hyg-b` and 5 from `feat/hyg-c`; of the 32,
-  28 fail before their fix, see above).
-- `unix/libregress/xen`: 15 of 15. Against the libraries as `416bf59`
-  patches them, 15 of 15 fail. Against the patches as merged (before the
-  fixes above), `ring_index`, `netback_rx_rewind` and `netfront_held`
-  fail.
-- `unix/libregress/tls`: 8 of 8. Against the pristine tls and
-  asn1-combinators, 8 of 8 fail.
+  28 fail before their fix, see above; and `uplink_rebuild_deadline`,
+  which fails with its deadline taken out). The worst case: 62.5 MB, 71%,
+  and 65.8 MB with the solver, in both runs.
+- `unix/libregress/xen`: 19 of 19. Against the libraries as `416bf59`
+  patches them, 19 of 19 fail; as `0059294` patches them, the 5 new ones
+  fail (`netback_norx`, `netback_burst`, `netback_backlog_bound`,
+  `netfront_close`, `netfront_cancel`). Against the patches as merged
+  (before the fixes above), `ring_index`, `netback_rx_rewind` and
+  `netfront_held` failed.
+- `unix/libregress/tls`: 9 of 9. Against the pristine tls and
+  asn1-combinators, 9 of 9 fail; `tls_dhe` also fails with `0059294`'s
+  patch and configuration (2.6 s for the modulus, and DHE offered).
 - `hstest` (388), `powtest` (265), `controltest` (114), `timetest`,
   `doctest`, and `termtest` offline and live (`IsTor:true`, through the
   transparent path and through SOCKS RESOLVE then CONNECT).
 - A live `torcat fetch example.com 80 /` from a cold start (an empty
-  HOME): 9,410 microdescriptors held, fetched in batches sized by bytes,
-  over the patched TLS; HTTP 200.
+  HOME), over the patched TLS with no DHE offered: HTTP 200.
 - `dune runtest`: the growth-site check and its self-test.
 
-**Throughput,** interleaved against `416bf59` with the order
-alternating (the micro-benches also against the patches as merged,
-`55048cf`'s, the order rotating):
+**Throughput,** interleaved against `0059294` (the run before these
+fixes) with the order alternating:
 
-| run | `416bf59` | as merged | `feat/hygiene` |
-|---|---|---|---|
-| `regress bulk term 16 policy`, 6 each | 26.1-29.7 MB/s (mean 28.3), 0.033-0.038 CPU s/MB | | 27.0-29.1 MB/s (mean 28.1), 0.034-0.036 CPU s/MB |
-| `regress bulk uplink 100 100 0 5`, 5 each | 11.37-11.38 MB/s | | 11.34-11.41 MB/s |
-| `regress bulk upload 100 100 8`, 8 each | 85.2-90.0 Mbit/s (mean 87.9) | | 83.3-93.0 Mbit/s (mean 88.2) |
-| `regress bulk upload 100 20 5`, 4 each | 97.2 Mbit/s; 8.13-8.47 MB acknowledged at 1 s | | 97.2 Mbit/s; 7.98-8.48 MB at 1 s |
-| `xenregress bench ring 200000000`, pinned, 9 each | 93.2-103.9 M slots/s (mean 99.6) | 83.2-98.4 (mean 91.1) | 82.1-96.9 (mean 89.9) |
-| `xenregress bench netback 2000000`, pinned, 9 each | 1.61-1.94 M frames/s (mean 1.81) | 1.72-1.98 (mean 1.85) | 1.74-2.01 (mean 1.87) |
-| `tlsregress bench 64`, pinned, 5 each, pristine tls against patched | 30.8-35.6 MB/s | | 388-568 MB/s |
+| run | `0059294` | `f7e317b` |
+|---|---|---|
+| `regress bulk term 16 policy`, 6 and then 10 more each | 25.1-33.5 MB/s (mean of the 10: 29.1) | 25.8-31.7 MB/s (mean of the 10: 29.6) |
+| `regress bulk uplink 100 100 0 5`, 5 each | 11.37-11.39 MB/s | 11.36-11.39 MB/s |
+| `regress bulk upload 100 100 8`, 8 each | 85.1-89.3 Mbit/s (mean 87.6) | 84.4-90.2 Mbit/s (mean 87.6) |
+| `regress bulk upload 100 20 5`, 4 each | 97.2 Mbit/s; 8.06-8.97 MB acknowledged at 1 s | 97.2 Mbit/s; 7.99-8.76 MB at 1 s |
+| `xenregress bench ring 200000000`, pinned, 8 each | 68.8-89.1 M slots/s (mean 80.0) | 78.6-92.0 (mean 86.5) |
+| `xenregress bench netback 2000000`, pinned, 8 each | 1.69-2.14 M frames/s (mean 1.87) | 1.73-1.90 (mean 1.85) |
+| `tlsregress bench 64`, pinned, 5 each (pristine tls: 34.0-39.4 MB/s) | 415-621 MB/s | 502-639 MB/s |
 
-The `regress` runs do not reach the code changed after the merge (the
-uplink's netfront and the rings are Xen's), and they show no regression
-beyond the runs' spread. The ring itself, with both ends of one ring in
-one process: about 10% slower than `416bf59` here (5% in the merge's
-run), which is the masked indices and the overflow checks, about 1 ns a
-slot; the check added after the merge costs about 1% (89.9 against
-91.1, within the spread; an earlier round gave 85.7 against 86.2).
-Netback, which does real work per frame, is not slower.
+No regression beyond the runs' spread. The ring is unchanged since
+`0059294`; netback's write to a client that has posted its requests
+looks at the empty backlog once more, which does not show.
+
+(The run at `8abf53c`, against `416bf59`: `term` 27.0-29.1 MB/s against
+26.1-29.7; the ring about 10% slower than `416bf59` with both ends in one
+process, the masked indices and overflow checks, about 1 ns a slot;
+netback not slower; tls 388-568 MB/s against 30.8-35.6.)
 
 **The Xen link.** This ran in a copy of the `feat/mem-bound` build tree,
 `~/devel/qubes-mirage-tor-xenbuild-hyg`.
@@ -2029,23 +2131,30 @@ Netback, which does real work per frame, is not slower.
   For the fixes, the ring and net-xen patches as merged were reversed,
   their stamps deleted, and both libraries compared equal to the
   release again (and once more the net-xen patch's intermediate version,
-  `9e1f7098`).
-- *Then,* at `8abf53c`:
+  `9e1f7098`). For the last fixes, `0059294`'s tls and net-xen patches
+  were reversed (and the net-xen patch's intermediate version,
+  `fb571cf8`), the libraries compared equal to the release and the
+  stamps deleted.
+- *Then,* at `f7e317b`:
   - the tree's files were copied in;
   - the nine patch scripts were run (net-xen patched, the others
     already); a second run says "already patched" for each;
   - `check-bounds.sh -libs duniverse` found no unannotated site;
   - `scripts/pack-tor.sh` passed its gate;
   - `dune build --profile release --root . dist` built.
-- *The image.* `dist/qubes-tor.xen` is 16,106,088 bytes, sha256
-  `9b804cfc77769bac2f469f29ab80f84d5d3c226fa3d7463f4e7ef5db1c653eda`.
+- *The image.* `dist/qubes-tor.xen` is 16,147,720 bytes, sha256
+  `951ef10c0ce30474d57a4ec58b5da2feebb4d9818141d1089a78957d739338c7`.
   The build is deterministic, but the image holds its build directory's
   path and the source positions of the code, so the hash holds only for
   this code built in that directory: another path gives another size and
   hash, and so does a changed comment. It holds the new code: the ring's
   (both refusals), vchan's, the tls patch's and certs.ml's messages, the
-  net-xen patch's refusal to make a netfront, and the memory line's new
-  fields (`netfront-held` among them).
+  net-xen patch's refusal to make a netfront, `Relay_tls`, and the memory
+  line's new fields (`netfront-held` and `client-frames-queued` among
+  them).
+- *unikernel-virtio,* which links `relay_tls.ml` too, builds in the same
+  tree's configured `unikernel-virtio` (`dune build --profile release
+  --root . dist`); not run.
 - *Not booted.* It goes with the build and is not a release.
 - *The patches' sha256 stamps:*
 
@@ -2053,12 +2162,12 @@ Netback, which does real work per frame, is not slower.
 |---|---|
 | tcpip | `a2c58f5c` (was `f7420f10` at `416bf59`) |
 | shared-memory-ring | `d6b3fef8` (`b0573f50` as merged) |
-| mirage-net-xen | `0c6f0ae9` (`80df37f5` as merged, `9b5ac554` at `416bf59`) |
+| mirage-net-xen | `3102976f` (`0c6f0ae9` at `0059294`, `80df37f5` as merged, `9b5ac554` at `416bf59`) |
 | mirage-xen | `39f66cbb` (was `7340aed7`) |
 | xenstore | `41ee92b4` |
 | vchan | `0514026c` |
 | mirage-qubes | `e8a8b92c` |
-| tls | `c372316d` |
+| tls | `f8f8ecee` (`c372316d` at `0059294`) |
 | asn1-combinators | `831dd7e7` |
 
 A duniverse patched by an older version of a patch is refused: reverse
@@ -2073,13 +2182,23 @@ the old version, delete the stamp, and run the script again.
     (`netback_norx` on a stub);
   - the `[mem]` line's formatting and the grants alarm (compiled only);
   - the toolstack removing a vif whose switch netback turned off on
-    `Ring_overflow`.
+    `Ring_overflow`;
+  - a netfront's `Closed` and the backend's answer, from Linux's netback
+    and from the fw-net build's, on a rebuild on the same netvm and on a
+    switch to another (read from their sources; `netfront_close` plays
+    the netvm on a stub);
+  - an uplink attempt given up at its deadline, or when the vif names
+    another backend (`uplink_rebuild_deadline` and `netfront_cancel` on
+    stubs);
+  - the client backlog under a real client that refills on events
+    (`netback_burst` on a stub).
 
   A disconnected netfront's listen thread sleeps on its event channel
   until the uplink's `Lwt.pick` cancels it.
 - **Not measured:**
-  - netback drops under a real burst, from a client that refills on
-    events;
+  - how often a real client's burst outruns its posted ring, and what
+    the backlog's 128 KB a vif (83 full frames; Linux keeps 512 KB)
+    leaves dropped then;
   - 32 relay connections' TLS and TCP state.
 
   A connect abandoned at its deadline keeps its relay-connection slot
@@ -2090,11 +2209,16 @@ the old version, delete the stamp, and run the script again.
   difference.
 - **Pages a netvm keeps.** `Netif.connect`'s refusal past 256 KB was
   checked on a stub only. A netvm that keeps a netfront's pages mapped
-  keeps the uplink down until it lets go (as it could by dropping
-  frames); an honest one that takes more than a rebuild's wait to unmap
-  delays the rebuild by up to a retry (5 to 60 s). The live netfront's
-  own pages are taken to be in the 3 MB "rings and onion caches"
-  estimate.
+  despite our `Closed` keeps the uplink down until it lets go or is shut
+  down, also after the uplink is switched to another netvm (the bound is
+  over all backends; see the worst case's notes); the refusal, logged at
+  every retry, names its domain. An honest one that takes more than a
+  rebuild's wait to unmap delays the rebuild by up to a retry (5 to
+  60 s). The live netfront's own pages are taken to be in the 3 MB
+  "rings and onion caches" estimate.
+- **`feat/integrated`** (the image built from `e127245`) has none of
+  this branch's fixes; its uplink still offers DHE (the same
+  `Tls.Config.client` call).
 - **`refresh_peak` judges what the refresh adds above the harness's own
   per-cell garbage** (4.6 MB, measured apart): at most 1.75 times the
   text. The 2.5 times the text in all that the audit proposed cannot be
