@@ -15,7 +15,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 > (see [Fingerprinting](#what-it-does-not-do--fingerprinting)). It is fit for
 > testing the integration, not for protecting anyone.
 
-## Status (2026-12-17: the memory budget, SOCKS RESOLVE, onion-service proof of work and the control port, together on branch `feat/integrated`)
+## Status (2026-12-18: the growth audit's fixes and its enforcement, branch `feat/hygiene`, on the memory budget, SOCKS RESOLVE, onion-service proof of work and the control port of branch `feat/integrated`)
 
 | what | state |
 |---|---|
@@ -37,6 +37,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the four together (2026-12-17, branch `feat/integrated`: `feat/mem-bound` with `feat/socks-resolve`, `feat/onion-pow` and `feat/control-port` merged) | every unix suite passes (`unix/regress` 139, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); what the merged branches hold or wait for put under the memory budget, 3 new checks each failing before its fix (see [The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated)); throughput as `feat/mem-bound`'s; the Xen image builds and links (15.2 MB); **never booted** |
 | the memory budget's open issues, on the four together (2026-12-17, branch `feat/integrated`) | 7 new `unix/regress` checks: `gate_latch`, `retire_inflight`, `half_open_three`, `ack_flood` and `cwnd_rule` each failing on the commit before its fix, `tcp_keepalive` showing keep-alive unchanged and `stall_note` a debug line; `mem_latch` rewritten, failing before its fix; every unix suite passes (`unix/regress` 146, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before, uploads ramp faster; the Xen image builds and links (15.2 MB); **never booted** (see [The memory budget's open issues](#the-memory-budgets-open-issues-fixed-2026-12-17-branch-featintegrated)) |
 | the review of those fixes (2026-12-17, branch `feat/integrated`) | segments of at least 536 bytes whatever MSS a client gives, a reserve of Tor streams, circuit waits and pooled circuits for each attached client, a real fast-recovery case in `ack_flood`, comments and counts made true; 2 new `unix/regress` checks (`small_mss`, `stream_reserve`), each failing before its fix, and `ack_flood`'s new case failing with the patch's guard taken out; every unix suite passes (`unix/regress` 148, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before; the Xen image builds and links (15.2 MB); **never booted** (see [The review of the fixes](#the-review-of-the-fixes-2026-12-17-branch-featintegrated)) |
+| the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 180, twice; new `unix/libregress/xen`, 13, and `unix/libregress/tls`, 8, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; the 96 MB worst case recomputed (62.0 MB, 70%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -1054,7 +1055,9 @@ were accepted while the level was high; only critical refuses them, and it
 ends below 85%. Critical was never reached, not even at 30 MB: refusing
 connections and leaving that level are untested on a real allocator.
 
-**The worst case under the bounds** (96 MB VM, 88 MB arena), checked
+**The worst case under the bounds** (as of this branch; recomputed on
+2026-12-18 with the growth audit's changes, 62.0 MB, 70%: see
+[Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) (96 MB VM, 88 MB arena), checked
 by `regress client_bounds` from measured costs (`regress bulk costs`: a
 client connection 10.4 KB of OCaml heap with no data, a half-open one
 6.9 KB, a name 322 bytes with a 60-character name). What a hostile client
@@ -1088,14 +1091,15 @@ peaked at 32 MB in use at 96 MB.
   about ten times (tls-mirage to a string, the TLS fragment buffer, the
   record, the plaintext, back to a Cstruct, to a string, the cell buffer);
   that is the churn the pacing pays for in CPU;
-- a consensus fetch into one buffer instead of pieces joined (3.9 MB less
+- (done 2026-12-18, see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene))
+  a consensus fetch into one buffer instead of pieces joined (3.9 MB less
   at the switch), and a parser that does not hold the whole text;
-- family lines (none on today's network; June's would hold 25 MB here,
+- (done 2026-12-18) family lines (none on today's network; June's would hold 25 MB here,
   58 MB before): each family as one shared array or set, as C tor's
   `nodefamily` does;
-- an onion-service setup abandoned at its deadline goes on to the next
+- (done 2026-12-18) an onion-service setup abandoned at its deadline goes on to the next
   directory or introduction point (kilobytes each);
-- a client frame's declared size is allocated before it is checked (up to
+- (dropped 2026-12-18: at most 64 KB, one frame at a time) a client frame's declared size is allocated before it is checked (up to
   64 KB, transient; a netback change in mirage-net-xen);
 - the virtio test image's main loop has mirage-xen's timer problem too
   (mirage-solo5);
@@ -1158,8 +1162,10 @@ it sleeps one second at a time while it solves, at most 10 s at a time
 otherwise. A control session has one watchdog tick a second, only while a
 line is partial or a reply unacknowledged, and polls its client's
 acknowledgements every 50 ms only while the client is behind. Each such
-site carries a `bound:` note (`check-bounds.sh`, with a baseline taken at
-the merge, finds no site without one).
+site carries a `bound:` note. (This said that `check-bounds.sh`, with a
+baseline taken at the merge, found no site without one; neither was in
+the tree then. Since 2026-12-18 both are, and `dune runtest` and
+`scripts/pack-tor.sh` run them: see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene).)
 
 **Fixed limits.** The counts of streams (128), pooled circuits (64),
 builds (4 at once, 32 waiting), connections waiting for the solver (8)
@@ -1479,6 +1485,553 @@ every QEMU test, refresh included, but in one run it went down to 20%
 arena free with a single client.
 
 Compare: `core-tor` today gets `TOR_VM_MEMORY=256`, and the mirage firewalls get 64.
+
+## Bounded growth (2026-12-18, branch `feat/hygiene`)
+
+The out-of-memory crash on Xen led to the memory budget (see
+[Memory](#memory)). This section covers the audit that followed it, which
+was about growth itself. It took in every structure, thread, waiter and
+timer whose number or size depends on input, time or load, in `tor/`,
+`unikernel/` and the libraries the Xen image links. It was written
+against `96c8196`.
+
+**What it found.** There are 166 growth sites. 73 needed a change, and 19
+of those were high. Six causes account for almost every high one:
+- **Timers.** A cancelled timer stayed in mirage-xen's heap until its own
+  deadline: one for every received segment's keep-alive, and one for
+  every cell written.
+- **Ring indices.** The shared rings took the peer's indices unchecked.
+  One write by root in any client qube exhausted memory.
+- **Untrusted input.** Untrusted documents and certificates were split or
+  decoded before any check of size or depth. This covered the
+  consensus's unsigned signature section, X.509 DER, and the TLS
+  certificate list and handshake fragments.
+- **Frames.** Each frame had a thread of its own and a blocking write,
+  and nothing limited the frames in flight.
+- **Client transmit queue.** The client side's TCP transmit queue had no
+  cap.
+- **Teardown leaks.** A netfront kept its grants and pages, a notice to
+  dom0 kept its vchan, and each xenstore watch event kept a pending bind.
+
+**Already done on `feat/integrated` (`416bf59`)** by the memory budget and
+its reviews:
+- the mirage-xen patch's timer handling: keep-alive without a timer per
+  segment, and timers moved into the heap on every turn of the loop;
+- one watchdog per channel, and one idle guard per directory reply;
+- the frame gates, and the tcpip patch's ACK coalescing;
+- the client side's transmit cap and cwnd rule;
+- fragments dropped on the uplink;
+- caps on half-open connections, listeners and names;
+- `RESOLVE` ending its stream.
+
+**Fixed here.** The remaining fixes were made on three branches from
+`416bf59`, merged into `feat/hygiene`:
+- `feat/hyg-a`: the Xen-side libraries and the glue;
+- `feat/hyg-b`: `tor/`;
+- `feat/hyg-c`: the TCP and TLS stacks and the client side.
+
+Every fix comes with a check that fails before it and passes after:
+`unix/regress`, or a new harness for library code that `unix/regress`
+does not link:
+- `unix/libregress/xen`: the Xen-side libraries patched as the image has
+  them, with Xen stubbed (`glue/`);
+- `unix/libregress/tls`: tls and asn1-combinators, pristine or patched.
+
+### The Xen-side libraries
+
+- **Ring indices** (new `patches/shared-memory-ring-3.2.1.patch`).
+  - *Before.* The peer's 32-bit producer indices were compared with `!=`
+    against counters that grew past 2^32. An index behind ours looped
+    forever; one far ahead handed netif up to 2^32 slots, each of which
+    it keeps.
+  - *Now.* Counters are kept modulo 2^32 and distances are compared
+    masked. More requests unanswered than the ring has slots, or more
+    responses than requests, raise `Ring_overflow`, and nothing is
+    consumed. Linux has the same check (`RING_*_PROD_OVERFLOW`).
+  - *What happens then.* Netback closes that vif. The uplink's listen
+    ends, and the uplink is rebuilt.
+  - *Logging.* lwt_ring's printf on a response with an unknown id
+    becomes a warning at the 1st, 10th, 100th and so on.
+  - *Checks:* `ring_index`, `ring_wrap` (Back and Front),
+    `netback_overflow`, `netfront_overflow`.
+- **The timer heap** (mirage-xen patch).
+  - *Change.* Past twice the sleepers live at the last rebuild plus
+    1024, the heap is rebuilt without the cancelled ones.
+    `Xen_os.Time.stats` gives the counts.
+  - *Check:* `heap_compact`: 100,000 timeouts cancelled once in the heap
+    left 100,001 entries; now at most 1,028.
+- **Netback never waits for its client** (mirage-net-xen patch).
+  - *Change.* A write takes only the receive requests already posted.
+    With too few, the frame is dropped and counted
+    (`client-frames-starved`). Netback never waits on the event channel
+    while holding `tx_mutex`, which a client that stopped posting held
+    for every later writer.
+  - *Check:* `netback_norx`.
+- **A netfront gives everything back** (mirage-net-xen and mirage-xen
+  patches).
+  - *Before.* Each netvm restart kept about 258 grant references, 1 MB
+    and an event channel. The grant table has 2,040.
+  - *Disconnect now:* sets `closed`; shuts both rings, so writers get
+    `Disconnected`; ends every grant (one the netvm still maps is retried
+    every 10 s, never awaited); shuts the pool; unbinds the event
+    channel.
+  - *Export.get.* It fails instead of waiting without limit.
+  - *Checks:* `netfront_teardown`, `export_exhausted`.
+- **qrexec calls close their vchan** (new `patches/mirage-qubes-2.1.0.patch`).
+  - *Change.* `RExec.Client_flow.close` is new. `signal_tor` closes its
+    call's vchan without waiting: dom0 unmaps on its own time.
+  - *Check:* `rexec_close`: 3 calls left 4 vchans open, now 1, the agent's
+    own. `rexec_close_slow`: calls are still answered while closes wait.
+- **Message bodies** (the same patch).
+  - *Before.* A peer's header could declare up to 2 GB.
+  - *Now.* At most 64 KB and the exec parameters for qrexec, 64 KB for
+    the GUI, 3 KB for QubesDB. A longer one closes that vchan.
+  - *Check:* `msg_chan_body`.
+- **xenstore's dispatcher** (new `patches/xenstore-2.4.0.patch`).
+  - *Before.* Each watch event left a pending bind for the connection's
+    life.
+  - *Now.* One loop per message.
+  - *Check:* `xs_watch_leak`: 46.4 MB kept before, 32 bytes now.
+- **vchan ring orders** (new `patches/vchan-6.0.2.patch`).
+  - *Before.* A server's order of 33 to 40 made a client allocate
+    16 MB to 2 GB before any check.
+  - *Now.* An order above 20 is refused before anything is allocated,
+    and the page is unmapped.
+  - *Check:* `vchan_order`.
+
+### The glue (`unikernel/`)
+
+- **Notices to dom0.** One call is in flight at a time, and the latest
+  state waits behind it (`Torsignal.send`). Check: `signal_single_flight`,
+  100 calls in flight before, 1 now.
+- **Uplink rebuilds.** An uplink that lasted under 60 s is followed by a
+  wait that starts at 10 s and doubles to 5 minutes. The log gives the
+  rebuild count. Check: `uplink_backoff`.
+- **Relay connections** (`unikernel/relink.ml`, Xen-free, linked into
+  `unix/regress`). A TLS handshake that raises now aborts and forgets its
+  TCP connection; before, it left the connection in the table. At most
+  32 connections are open at once. Check: `uplink_flows_raise`.
+
+### `tor/`
+
+- **Directory input sized before it is split.** The signature section is
+  read before anything in it is authenticated.
+  - *Fields.* A line is split in one scan, into at most 512 fields.
+  - *Line length.* At most 64 KB, and 1 KB in the signature section,
+    checked before the line is copied.
+  - *Signature buffer.* Its limit is checked before a line is added.
+  - *VERSIONS.* The cell is read in place.
+  - *Checks:*
+    - `dir_sig_spaces`: heap +82.2 MB before, +4.8 MB now;
+    - `dir_sig_longobj`: 16 MB allocated before, none now;
+    - `versions_big`: 1,032 KB before, 264 KB now.
+- **SENDMEs counted.**
+  - *Before.* The window was credited back as each SENDME was spawned,
+    so it never ran out. An exit flooding a circuit whose guard read at a
+    drip piled up SENDMEs without end.
+  - *Spawning.* A SENDME is spawned only while one is owed: at each
+    100th cell of a circuit and each 50th of a stream.
+  - *Credit.* The window is credited when the SENDME is encoded. At most
+    10 are pending per circuit and per stream.
+  - *What kills the circuit:* an exit sending past the window; DATA on
+    stream 0; DATA to streams that are not open beyond one window plus
+    what the streams we ended were still owed.
+  - *Not done.* There is no "kill beyond 10 pending" rule: an honest
+    circuit's SENDMEs pile up during a write stall.
+  - *Checks:* `sendme_unknown_flood`, `sendme_window`, and
+    `sendme_honest` (8 MB through a 5 s write stall).
+- **The channel's write queue, measured.** `Channel.sends_pending`
+  counts cells waiting to be written. At most 74 waited behind a guard
+  that took one cell a second (`drip_guard`), so no cap was added.
+- **No work after its waiter's deadline.**
+  - *Before.* Cancelling a build reached a handshake step, which made it
+    look like a failure, and the retries went on. A circuit was built for
+    no one, after its slot had been given back.
+  - *Exit builds now.* An absolute deadline is checked before each
+    attempt. The build is not cancelled and keeps its slot until it ends.
+    A circuit it finishes late is destroyed.
+  - *Onion joins now.* Lateness is checked before each HSDir, the
+    rendezvous circuit, each introduction point, each round and each
+    fresh descriptor.
+  - *Cancels.* `wait_or_die` keeps a cancel a cancel.
+  - *Checks:* `late_build`, `late_onion`.
+- **Exit connections end within 120 s,** and the client going ends them
+  at once. Check: `connect_deadline`.
+- **Microdescriptor families.**
+  - *Storage.* Each distinct family is one interned string of sorted
+    20-byte ids. Nicknames are dropped.
+  - *Large families.* More than 512 ids makes the relay unusable. Its
+    microdescriptor is kept so that it is not fetched again.
+  - *The table.* At most 2 MB (`Netdoc.max_families_bytes`).
+  - *Replies.* A reply's wanted digest is parsed once, and batches are
+    sized by bytes (1.5 MiB).
+  - *The directory's size.* It is estimated after each round. Past
+    `Membudget.dir_budget` that raises an alarm (`dir`, `dir-alarms`),
+    never a refusal: refusing new microdescriptors would bias paths.
+  - *Checks:*
+    - `md_family_heavy`: 500 microdescriptors of one 370-relay family,
+      4,508 KB before, 132 KB now;
+    - `md_repeat`, `md_batch_bytes`, `dir_alarm`, `md_crowded`,
+      `md_families_table`.
+- **The consensus refresh.**
+  - *Buffer.* A reply is read into one buffer: Content-Length, or an
+    eighth more than the last consensus. The consensus is parsed in
+    place.
+  - *Limits.* `max_consensus` is now 6 MiB, and `Netdoc.max_relays`
+    20,000.
+  - *Check:* `refresh_peak`: the refresh's own cost went from 2.06 to
+    1.39 times the text.
+- **Smaller fixes.**
+  - Each queued cell is charged its 48 bytes of overhead
+    (`queue_tiny_cells`).
+  - A circuit is registered by its first handshake step (`make_raises`).
+  - An exit's refused ports are kept once each, at most 8
+    (`refused_cap`).
+  - At most 2 retired guard channels are kept, none past 2 hours
+    (`retired_cap`).
+  - An onion-service descriptor is kept to at most 128 KB
+    (`hsdesc_param_clamp`).
+  - Authority certificates: each signing key once, at most 2 per
+    authority (`certs_dedupe`).
+  - The caps on joined onion-service circuits are checked again on
+    insertion (`hs_circs_insert`).
+
+### The TCP and TLS stacks and the client side
+
+- **TLS and DER input** (new `patches/tls-2.0.3.patch` and
+  `patches/asn1-combinators-0.3.2.patch`). The relay, or the netvm in the
+  middle, chooses this input before Tor authenticates anything.
+  - *Handshake messages.* One announced over 64 KB is a fatal alert.
+    Fragments are kept in pieces and joined once.
+  - *Certificate lists.* A list is walked by offset and refused before
+    parsing past 4 entries, an entry over 8 KB, or 64 KB in all.
+  - *KeyUpdate.* It replaces the head of the session list, and the client
+    stays a client. More than 10 in a minute fails the connection.
+  - *DER.* Nesting deeper than 16 is refused.
+  - *Tor's CERTS cell.* `tor/certs.ml` checks the size and depth of the
+    RSA identity certificate before decoding it.
+  - *Checks:* `tls_hs_len`, `tls_hs_pieces`, `tls_certlist`,
+    `tls_keyupdate`, `der_depth`, and `certs_der` in regress.
+- **TLS, the rest** (the same patch).
+  - *Linger.* At most 64 KB (`tls_linger`).
+  - *Records.* Split by offset, with the data joined once
+    (`tls_records_fold`). This took the record path from 27-30 MB/s to
+    326-534 MB/s.
+  - *RSA keys.* A peer key over 4,096 bits is refused (`tls_rsa_big`).
+- **A reset in SYN-RECEIVED** (tcpip patch).
+  - *Before.* It skipped the close hook, so keep-alive held the
+    connection for 5 minutes.
+  - *Now.* The reset runs `on_close`, and keep-alive starts only once the
+    connection is established.
+  - *Check:* `synrcvd_rst`.
+- **Connections closed but not let go** (tcpip patch, `Term`).
+  - *Before.* A client that never acknowledged our FIN left about 1,400
+    connections, 7.6 KB each, after 2 minutes, counted nowhere.
+  - *Counting.* The tcpip patch counts closed connections whose FIN is
+    unacknowledged, and their bytes.
+  - *Limit.* After a 5 s grace, Term keeps them to a quarter of
+    `max_half_open` (64 at 96 MB) and an eighth of the stack budget, each
+    client its share. It resets the oldest, before each close and every
+    second.
+  - *Checks:* `closing_cap` (now at most 72), `closing_bytes`.
+- **DNS rate buckets** go with their client (`buckets_forget`).
+
+**The `[mem]` line** gains:
+- `client-frames-starved`;
+- `channel-sends`;
+- `timers=N (M cancelled)`;
+- `grants-free`: under 512, the line is a warning;
+- `dir`, the directory held, estimated;
+- `dir-alarms`.
+
+### Enforcement
+
+**The rules.**
+- **Every growth site has a bound:** bytes where it holds data, a count
+  otherwise, and time where something waits. A time bound counts only
+  together with a count or a rate.
+- **Past the bound, the outcome has a name:** drop and count, refuse,
+  evict, close, or backpressure. Never a crash, a wait without end, or a
+  silent bias.
+- **It is removed on every exit path.** That includes completion after
+  the waiter left, a peer that vanishes, teardown, and a state change
+  that skips the close hook.
+- **Untrusted input is sized before it is parsed:** length, count and
+  depth.
+- **What a client can fill is shared out.** Each client gets at most its
+  share.
+- **No timer or thread per event** on a hot path.
+- **Every fix lands with a check that fails without it.**
+
+**The notes.** Every growth site in the image's code carries a
+`(* bound: ... *)` note, on its line or within the 3 lines above. A note
+names the bound, what happens past it, and where the thing is removed. A
+`bounds:` note over a top-level definition covers all of it. `bound: none`
+and `bound: TODO` do not count. For example:
+- `(* bound: max_listeners (256): past it every port is unlistened and the table reset (above) *)`
+- `(* bound: one waiter per writer, each with its own cell: ... (Channel.sends_pending; 74 measured behind a drip-reading guard) *)`
+
+**`scripts/check-bounds.sh`** finds growth sites with nine patterns,
+matched on code with comments and strings removed: tables, queues,
+conses, buffers, allocations of a non-literal size, splits, spawned
+threads, waits and timers.
+
+`-default` builds its own file list, so the list cannot drift:
+- every `tor/` module `scripts/pack-tor.sh` packs, except `dirs_data`;
+- `unikernel/*.ml`, except `config.ml` and the generated `tor.ml`.
+
+**Counts.**
+- *Before this branch* (`416bf59`, the same list): 243 sites, 204 of
+  them unannotated.
+- *Package A, B and C:* the 43 sites the growth audit's baseline did not
+  know, and every site they touched, were annotated by the packages.
+- *Merge:* the 139 sites left were annotated, each after reading it.
+- *Now:* 255 sites, all annotated.
+
+**`scripts/bounds-baseline.tsv`** lists the sites tolerated without a
+note.
+- *Now:* 0 lines.
+- *It may only shrink.* Each line needs a reason. A line that tolerates
+  nothing fails the check. It is a multiset, so a new copy of a tolerated
+  line still fails.
+
+**Where it runs.**
+- **`dune runtest`** (rules in `unix/dune`) runs `check-bounds.sh -default`
+  against the baseline. It also runs the checker's self-test
+  (`scripts/check-bounds-selftest/run.sh`, diffed against `expected.txt`).
+- **`scripts/pack-tor.sh`** runs the same check and writes no `tor.ml`
+  while a site lacks its note. Every Xen build packs `tor.ml` through
+  `unikernel/Makefile.user`.
+- **Checked:** with a `Hashtbl.replace` and no note appended to
+  `unikernel/uplink.ml`, both `dune build @unix/runtest` and
+  `pack-tor.sh` (run from the root and from `unikernel/`) fail, and no
+  `tor.ml` is written.
+
+**Libraries.** `check-bounds.sh -lib NAME DIR` checks a patched library
+against its own baseline, `scripts/bounds-baseline-NAME.tsv`. The
+baseline holds upstream's sites as released; any site a patch adds must
+carry a PATCH note with `bound:`. Lines per library:
+
+| library | lines |
+|---|---|
+| tcpip | 49 |
+| tls | 15 |
+| asn1 | 7 |
+| ring | 6 |
+| xenstore | 28 |
+| vchan | 9 |
+| qubes | 38 |
+| xen | 12 |
+| netxen | 20 |
+
+Where it runs:
+- `scripts/vendor-tcpip.sh` and `vendor-tls.sh` run it on `vendor/`.
+- `Makefile.user` runs `-libs duniverse` after the nine patch scripts.
+
+Three sites the tcpip patch had added without a note now have one.
+
+**What the checker cannot see,** for a review to ask on every change to
+`tor/`, `unikernel/`, `patches/` or the duniverse lock:
+- recursion driven by input, with no depth checked before it starts;
+- a recursive Lwt loop whose bind leaves a pending promise each turn (as
+  xenstore's dispatcher did);
+- functional folds that copy the rest of a buffer per element (as TLS
+  record splitting did);
+- a timeout around work whose catch-alls retry;
+- closures in long-lived tables that keep large objects alive;
+- one-off allocations on a count the peer chose (as vchan's ring order
+  was);
+- state changes that skip a close hook (as the reset in SYN-RECEIVED
+  did).
+
+The 3-line window is also loose: a new site right below an existing note
+passes.
+
+### The worst case under the bounds
+
+This is checked by `regress client_bounds`, everything at its bound at
+once:
+
+| what | 96 MB VM (88 MB arena) | basis |
+|---|---|---|
+| client connections (512) | 5.0 MB | measured, 10.3 KB each |
+| half-open connections (256) | 1.5 MB | measured, 6.2 KB each |
+| their data in the TCP stack | 8.3 MB | the budget and its bookkeeping (`small_mss`) |
+| names and cooling addresses | 4.6 MB | measured |
+| client frames in flight | 2.8 MB | the gate |
+| queued stream data | 7.3 MB | the budget, which now counts each cell's 48 bytes of overhead (7.9 MB before, with the overhead added by hand) |
+| Tor streams and circuits | 1.0 MB | estimated |
+| **new:** cells waiting for a channel | 0.7 MB | about 3,000 at 256 bytes; 74 at most measured |
+| directory, and a refresh's second copy | 11.1 MB | today's directory, 5 MB measured; the refresh's text in one buffer, 4.1 MB, and the consensus parsed, 2.0 MB (9.5 MB before, with the pieces and their join) |
+| **new:** connections closed, not yet let go | 2.6 MB | 64, and the 220 SYN admissions of their grace, at 9.5 KB each (0.6 MB outside such a burst) |
+| rings and onion caches | 3.0 MB | estimated |
+| uplink frames in flight | 5.5 MB | the gate |
+| uplink out-of-order data | 3.4 MB | the window |
+| uplink sent and unacknowledged | 4.0 MB | the window and its bookkeeping |
+| **new:** relay connections' TLS handshakes | 0.7 MB | three at once, 224 KB each at the tls patch's caps |
+| control sessions' lines | 0.3 MB | the caps |
+| **all** | **62.0 MB, 70%** (65.3 MB, 74%, with the proof-of-work solver, which the high level at 75% drops) | the check asserts 72% and 75% |
+
+At 64 MB (56 MB arena) the same sum is 47.4 MB, 85%, or 50.8 MB, 91%, with
+the solver. There, as before, the levels are part of the bound.
+
+**Notes on the rows.**
+- **TLS handshakes.** The Tor client opens relay connections from three
+  threads, each one at a time: the guard's channel (under `chan_lock`),
+  the janitor and the refresher. Relink's cap of 32 is the hard bound
+  behind that: 7 MB if every one were handshaking at the patch's caps at
+  once.
+- **The directory row is today's network, not a cap**, as it was before.
+  - *The bound.* `max_relays` (20,000) bounds a signed consensus at about
+    4.2 MB parsed.
+  - *Families.* No family lines are served today. The families' table
+    has a bound of 2 MB; June's family lines would come to about that.
+  - *A hostile directory's reply.* It is never parsed, but it holds up
+    to 10 MiB for a moment while its buffer grows from 4 MB to 6 MiB.
+    Before, it held 16.5 MiB. This is outside the table, as before.
+- **Not in the table.** Grant references are not memory: a netfront takes
+  386 when the uplink is rebuilt.
+
+### Tests, throughput and the Xen link
+
+These were run on the merged tree (`f6b577e`, the code as it is here),
+one at a time.
+
+**The suites.** All pass:
+- `unix/regress`: 180 of 180, twice (148 at `416bf59`; 3 new from
+  `feat/hyg-a`, 24 from `feat/hyg-b` and 5 from `feat/hyg-c`).
+- `unix/libregress/xen`: 13 of 13. Against the libraries as `416bf59`
+  patches them, 13 of 13 fail.
+- `unix/libregress/tls`: 8 of 8. Against the pristine tls and
+  asn1-combinators, 8 of 8 fail.
+- `hstest` (388), `powtest` (265), `controltest` (114), `timetest`,
+  `doctest`, and `termtest` offline.
+- `dune runtest`: the growth-site check and its self-test.
+
+**Throughput,** interleaved against `416bf59` with the order
+alternating:
+
+| run | `416bf59` | `feat/hygiene` |
+|---|---|---|
+| `regress bulk term 16 policy`, 6 each | 28.1-30.6 MB/s (mean 29.2), 0.032-0.035 CPU s/MB | 26.0-32.6 MB/s (mean 29.2), 0.030-0.038 CPU s/MB |
+| `regress bulk uplink 100 100 0 5`, 5 each | 11.36-11.41 MB/s | 11.36-11.39 MB/s |
+| `regress bulk upload 100 100 8`, 8 each | 84.7-90.4 Mbit/s (mean 88.0) | 86.1-91.6 Mbit/s (mean 88.4) |
+| `regress bulk upload 100 20 5`, 8 each | 97.2 Mbit/s; 8.0-8.6 MB acknowledged at 1 s | 97.2 Mbit/s; 8.2-8.9 MB at 1 s |
+| `xenregress bench ring 200000000`, pinned, 8 each | 87.8-108.3 M slots/s (mean 96.6) | 80.8-102.8 M slots/s (mean 92.2) |
+| `xenregress bench netback 2000000`, pinned, 8 each | 1.61-1.80 M frames/s (mean 1.73) | 1.78-1.94 M frames/s (mean 1.86) |
+| `tlsregress bench 64`, pinned, 5 each, pristine tls against patched | 32.8-35.9 MB/s | 406-565 MB/s |
+
+There is no regression beyond the runs' spread, except the ring itself:
+about 5% slower with both ends of one ring in one process, which is the
+masked indices and the overflow checks. Netback, which does real work per
+frame, is not slower.
+
+**The Xen link.** This ran in a copy of the `feat/mem-bound` build tree.
+- *Pristine libraries first.* Its patched libraries were made pristine:
+  - tcpip: `1272e04`'s patch reversed;
+  - net-xen and xen: `416bf59`'s patches reversed;
+  - each compared with its release, then the stamps deleted.
+- *Then:*
+  - the merged tree's files were copied in;
+  - the nine patch scripts were run; a second run says "already patched"
+    for each;
+  - `check-bounds.sh -libs duniverse` found no unannotated site;
+  - `scripts/pack-tor.sh` passed its gate;
+  - `dune build --profile release --root . dist` built.
+- *The image.* `dist/qubes-tor.xen` is 16,102,344 bytes, sha256
+  `f80e4020cbd4771ef3e664f342007295e55c85e6a4d3e71982d689766fa7023f`.
+  It holds the new code: the ring's, vchan's, the tls patch's and
+  certs.ml's messages, and the memory line's new fields.
+- *Not booted.* It goes with the build and is not a release.
+- *The patches' sha256 stamps:*
+
+| patch | stamp |
+|---|---|
+| tcpip | `a2c58f5c` (was `f7420f10` at `416bf59`) |
+| shared-memory-ring | `b0573f50` |
+| mirage-net-xen | `80df37f5` (was `9b5ac554`) |
+| mirage-xen | `39f66cbb` (was `7340aed7`) |
+| xenstore | `41ee92b4` |
+| vchan | `0514026c` |
+| mirage-qubes | `e8a8b92c` |
+| tls | `c372316d` |
+| asn1-combinators | `831dd7e7` |
+
+A duniverse patched by an older version of a patch is refused: reverse
+the old version, delete the stamp, and run the script again.
+
+### What remains
+
+- **Xen-only checks, not run** (nothing here can boot Xen):
+  - free grants back where they started after 7 netvm restarts
+    (`netfront_teardown` checks the same on a stub);
+  - a client vif that stops posting receive requests under load
+    (`netback_norx` on a stub);
+  - the `[mem]` line's formatting and the grants alarm (compiled only);
+  - the toolstack removing a vif whose switch netback turned off on
+    `Ring_overflow`.
+
+  A disconnected netfront's listen thread sleeps on its event channel
+  until the uplink's `Lwt.pick` cancels it.
+- **Not measured:**
+  - netback drops under a real burst, from a client that refills on
+    events;
+  - 32 relay connections' TLS and TCP state.
+
+  A connect abandoned at its deadline keeps its relay-connection slot
+  until tcpip gives up (about 93 s), so during an outage the cap of 32
+  may bind.
+- **Ring micro-bench.** It is about 5% slower (about 0.5 ns a slot) with
+  both ends of a ring in one process. The netback path shows no
+  difference.
+- **`refresh_peak` judges what the refresh adds above the harness's own
+  per-cell garbage** (4.6 MB, measured apart): at most 1.75 times the
+  text. The policy's 2.5 times the text in all cannot be reached in the
+  harness (2.84 times now, 3.51 before).
+- **Exit connections.** TC18's 120 s does not cover a write waiting for
+  the channel's lock; the channel's own 60 s write deadline does. With
+  BEGINs waiting 60 s each, two silent exits now end a connect, where C
+  tor retries after 10 and 15 s.
+- **Directory replies.**
+  - A microdescriptor with a line over 64 KB, or a non-family line of
+    more than 512 fields, fails to parse and is asked for again each
+    round.
+  - A directory that lies in Content-Length fails the reply. For a
+    microdescriptor batch, that splits the batch down to single requests.
+- **KeyUpdate.** The minute is a fixed window in Tls_mirage, so up to 20
+  can pass across a window's edge.
+- **TLS linger.** The 64 KB cap is latent in the image: one read is at
+  most a segment.
+- **Connections closed and not let go, in a burst.** Young ones are not
+  counted at admission (`admit_syn`); the worst case counts the 220 a
+  grace allows.
+- **The relay-connection cap is new** where there was no limit. TLS and
+  TCP state for 32 connections was not measured.
+- **`unikernel/Makefile.user` was not run** (nothing here runs `make`).
+  Its steps were run by hand for the Xen link check above.
+- **June's family files are not on this machine.** The 28.2 MB figure
+  above was not measured again; by the audit's count it is now about
+  2 MB.
+- **Dropped, with reasons:**
+  - **Out of the threat model** (dom0 is trusted): `command.ml`'s qrexec
+    handler, rExec clients, netback setup threads (one per vif).
+  - **Bounded already:**
+    - the netfront's receive chain: one page a slot, dropped past
+      65,549 bytes;
+    - a client frame's declared size: at most 64 KB, transient;
+    - variable-length cells: 64 KB, transient;
+    - the cooling quarantine: time times a rate;
+    - tcpip's pending connects: about 93 s each, and few;
+    - retransmit sends: throttled by the one ACK at a time;
+    - streams per circuit: the 128 stream slots;
+    - introduction-point sections: the 128 KB descriptor cap.
+  - **Already done:** tried guards; the 600 s microdescriptor round.
+  - **Other:**
+    - `end_access` retries: a denial of service, not growth;
+    - a backlog orphan: refuted;
+    - a flags bitmask: the interned flag sets already give the memory;
+    - a cap of 1,024 on the channel's queue: measured unneeded;
+    - optional rows the audit rated OK.
 
 ## What it does not do / fingerprinting
 
@@ -2089,8 +2642,15 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     scripts/build-libseccomp.sh      # gperf + libseccomp into ~/.local (solo5 needs them; GCC 16 needs -std=gnu17)
     . scripts/env.sh
     scripts/vendor-tcpip.sh          # vendor/mirage-tcpip: tcpip 9.0.1 + patches/, used instead of the installed one
+    scripts/vendor-tls.sh            # vendor/ocaml-tls (tls, tls-lwt, tls-mirage 2.0.3), vendor/ocaml-x509 (1.0.6),
+                                     #   vendor/ocaml-asn1-combinators (0.3.2): tls and asn1 patched, used instead of
+                                     #   the installed ones (--pristine: unpatched, what libregress/tls's checks fail on)
+    scripts/vendor-xenlibs.sh DUNIVERSE  # unix/libregress/xen/{src,gen}: the Xen-side libraries the image links,
+                                     #   copied from a pristine duniverse (unikernel/duniverse after `make pull`, or a
+                                     #   copy of one) and patched; without it xenregress.exe is a stub that says so
 
-    dune build ./unix/torcat.exe ./unix/termtest.exe ./unix/timetest.exe ./unix/doctest.exe ./unix/hstest.exe ./unix/powtest.exe ./unix/controltest.exe ./unix/regress/regress.exe
+    dune build ./unix/torcat.exe ./unix/termtest.exe ./unix/timetest.exe ./unix/doctest.exe ./unix/hstest.exe ./unix/powtest.exe ./unix/controltest.exe ./unix/regress/regress.exe ./unix/libregress/tls/tlsregress.exe ./unix/libregress/xen/xenregress.exe
+    dune runtest                                # every growth site has its bound note (scripts/check-bounds.sh), and its self-test
     ./_build/default/unix/termtest.exe          # offline tests
     ./_build/default/unix/termtest.exe live     # + live Tor network
     ./_build/default/unix/termtest.exe bridge 19050  # 127.0.0.1:19050 -> the SOCKS code, for curl and the like
@@ -2105,7 +2665,12 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (148; about 14 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (180; about 16 minutes)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (13; about a minute)
+    ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
+    ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
+    ./_build/default/unix/libregress/tls/tlsregress.exe   # checks of the tls and asn1 patches (8)
+    ./_build/default/unix/libregress/tls/tlsregress.exe bench 64   # the TLS record path: 64 MB of cells as records
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
     ./_build/default/unix/regress/regress.exe bulk upload 100 100 8      # upload: our stack to a relay, the slow-start ramp
     ./_build/default/unix/regress/regress.exe bulk term 8 policy        # throughput: 8 MB through Term, the VM's GC pacing
@@ -2117,9 +2682,9 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     git checkout mirage/qubes-tor-xen.opam.locked   # the committed lock (configure leaves it as it is)
     opam install --no-depexts -y ./mirage/qubes-tor-xen.opam --deps-only
     env OPAMVAR_monorepo=opam-monorepo opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r .
-    make                                        # -> dist/qubes-tor.xen (Makefile.user repacks tor/*.ml into tor.ml
-                                                #    and patches duniverse/mirage-tcpip, duniverse/mirage-net-xen
-                                                #    and duniverse/mirage-xen first)
+    make                                        # -> dist/qubes-tor.xen (Makefile.user repacks tor/*.ml into tor.ml,
+                                                #    refusing while a growth site lacks its bound note, patches the
+                                                #    nine libraries below and checks them, first)
 
 `config.ml` pins mirage-qubes 2.1.0 to a commit, since the pinned
 opam-repository stops at 2.0.0, and mirage-net-xen 2.1.9 and mirage-xen
@@ -2133,10 +2698,21 @@ pull: the GSO build tree was the v0.2.0 one with mirage-net-xen and
 mirage-xen replaced by hand from their release tarballs (hashes checked
 against opam-repository) and the lock edited to match. A pull brings both
 patched libraries back pristine; `make` (`Makefile.user`) patches them again,
-or run `scripts/patch-tcpip.sh duniverse/mirage-tcpip`,
-`scripts/patch-netxen.sh duniverse/mirage-net-xen` and
-`scripts/patch-xen.sh duniverse/mirage-xen` from `unikernel/`
-before `dune build --profile release --root . dist`. Each script refuses
+or run these from `unikernel/` before `dune build --profile release --root . dist`:
+
+    ../scripts/pack-tor.sh tor.ml                                 # fails while a growth site has no bound note
+    ../scripts/patch-tcpip.sh duniverse/mirage-tcpip
+    ../scripts/patch-ring.sh duniverse/shared-memory-ring          # before mirage-net-xen builds (Ring.Ring_overflow)
+    ../scripts/patch-netxen.sh duniverse/mirage-net-xen
+    ../scripts/patch-xen.sh duniverse/mirage-xen
+    ../scripts/patch-xenstore.sh duniverse/ocaml-xenstore
+    ../scripts/patch-vchan.sh duniverse/ocaml-vchan
+    ../scripts/patch-qubes.sh duniverse/mirage-qubes              # a git pin: known by the sha256 of lib/rExec.ml
+    ../scripts/patch-tls.sh duniverse/ocaml-tls
+    ../scripts/patch-asn1.sh duniverse/ocaml-asn1-combinators
+    sh ../scripts/check-bounds.sh -libs duniverse                 # each patched library against its baseline
+
+Each script refuses
 a tree stamped with another version of its patch: reverse the old
 version (`patch -R -p1`), delete the tree's `.qubes-mirage-tor-patch` and
 run the script again. 2.0.0's calls from
@@ -2154,9 +2730,12 @@ incremental build was not affected.
 Never run `make depend` and never omit `--no-depexts`: opam's depext step runs
 `sudo dnf/yum`. (A bare `make` only builds.) `unikernel-virtio/` builds the
 same way with `-t virtio`, except that nothing repacks or patches for it:
-run `scripts/pack-tor.sh unikernel-virtio/tor.ml` and
-`scripts/patch-tcpip.sh unikernel-virtio/duniverse/mirage-tcpip` before
-building.
+run `scripts/pack-tor.sh unikernel-virtio/tor.ml`,
+`scripts/patch-tcpip.sh unikernel-virtio/duniverse/mirage-tcpip`,
+`scripts/patch-tls.sh unikernel-virtio/duniverse/ocaml-tls` and
+`scripts/patch-asn1.sh unikernel-virtio/duniverse/ocaml-asn1-combinators`
+before building (the other patched libraries are Xen's only; the virtio
+image with the tls and asn1 patches has not been built).
 
     scripts/qemu-run.sh 96 9196      # boot it under QEMU, SOCKS5 on 127.0.0.1:9196 (no KVM needed)
     scripts/memfloor.sh 48           # boot with 48 MB, download 8 MB through it, report heap and OOM
@@ -2320,16 +2899,33 @@ Nothing here has run on Xen yet.
                          regress.ml, mock.ml and raw.ml of 195610c); regress bulk (throughput;
                          bulkup.ml: uploads)
     patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it),
+                         shared-memory-ring-3.2.1.patch (scripts/patch-ring.sh),
                          mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh),
-                         mirage-xen-9.0.1.patch (scripts/patch-xen.sh)
+                         mirage-xen-9.0.1.patch (scripts/patch-xen.sh),
+                         xenstore-2.4.0.patch (scripts/patch-xenstore.sh),
+                         vchan-6.0.2.patch (scripts/patch-vchan.sh),
+                         mirage-qubes-2.1.0.patch (scripts/patch-qubes.sh),
+                         tls-2.0.3.patch (scripts/patch-tls.sh),
+                         asn1-combinators-0.3.2.patch (scripts/patch-asn1.sh)
     vendor/mirage-tcpip  patched tcpip for the unix harness (scripts/vendor-tcpip.sh; not in git)
-    unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, frames (uplink frame checks), clients, term, socks,
+    vendor/ocaml-tls, vendor/ocaml-x509, vendor/ocaml-asn1-combinators
+                         tls and asn1 patched, x509 with them, for the unix harness (scripts/vendor-tls.sh; not in git)
+    unix/libregress/xen  checks of the Xen-side libraries' patches on unix: glue/ stands in for Xen (Xen_os,
+                         Vchan_xen, the grant-table and clock externals); src/ and gen/ are made by
+                         scripts/vendor-xenlibs.sh (not in git)
+    unix/libregress/tls  checks of the tls and asn1 patches, and the TLS record path's bench
+    unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, relink (the uplink's rebuild backoff and relay
+                         connections; no Xen, linked into unix/regress), torsignal (notices to dom0, one at a time),
+                         frames (uplink frame checks), clients, term, socks,
                          control (the control port's lines, caps and NEWNYM rate limit; pure), command;
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
     unikernel-virtio/    test unikernel: Tor + SOCKS over a solo5 virtio stack (QEMU); logs [mem] every 15 s
                          and forces a consensus refresh 25 s after bootstrap (test hook)
     liteqube/            lq-mirage-tor.sh (dom0 install/switch/status/pin-guard/rollback)
-    scripts/             toolchain bootstrap, env, pack-tor.sh, gen-dirs.py (authorities + fallbacks from tor's source)
+    scripts/             toolchain bootstrap, env, pack-tor.sh, gen-dirs.py (authorities + fallbacks from tor's source),
+                         patch-*.sh and vendor-*.sh (above); check-bounds.sh (every growth site's bound note),
+                         bounds-baseline.tsv (the image's code: empty), bounds-baseline-<lib>.tsv (the patched
+                         libraries), check-bounds-selftest/ (its self-test and expected output)
     vendor/tor           C tor source checkout, only read by gen-dirs.py
 
 ## License
