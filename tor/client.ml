@@ -3116,14 +3116,14 @@ let emergency_reset t ~drop_dir =
   t.offline <- false;
   let dir =
     if drop_dir then begin
-      let kb = dir_bytes t / 1024 in
+      let kb = dir_bytes_quick t / 1024 in
       t.dir_dropped <- true;
       t.consensus <- { t.consensus with Netdoc.relays = [||]; weights = []; signatures = []; valid_after = 0.; fresh_until = 0.; valid_until = 0. };
       Hashtbl.reset t.mds;
       t.paths <- 0.;
       Printf.sprintf "the directory (about %d KB) dropped" kb
     end
-    else Printf.sprintf "the directory (about %d KB) kept" (dir_bytes t / 1024)
+    else Printf.sprintf "the directory (about %d KB) kept" (dir_bytes_quick t / 1024)
   in
   Printf.sprintf
     "%d channels and their circuits closed (%d pooled, %d onion-service), %d onion descriptors and %d onion setups dropped, the proof-of-work solver's context %s, %d KB of queued stream data dropped; %s"

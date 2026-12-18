@@ -6830,7 +6830,7 @@ let emergency_trigger () =
 
 (* a Tor client on the mock network whose guard can be dialled again:
    each dial is a new link (its relay in [links], newest first) *)
-let em_mock ?(stall_first = false) () =
+let em_mock ?(stall_first = false) ?(dir_delay = 0.) () =
   let relays = Mock.relays () in
   let g = relays.(0) in
   let ed = (Mock.md_of_relay g).ed_id in
@@ -6841,6 +6841,7 @@ let em_mock ?(stall_first = false) () =
     first := false;
     let flow, r = Mock.mk_link ~stall () in
     r.fill <- 500;
+    r.dir_delay <- dir_delay;
     links := r :: !links;
     Compat.mk_chan ~rsa_id:g.rsa_id ?ed_id:ed flow
   in
@@ -6864,7 +6865,7 @@ type em_rig = {
   before_compact : (int * float) ref; (* the most OCaml heap (bytes) and resident memory (MB) seen from the trigger to the compaction *)
 }
 
-let em_rig ?stall_first () =
+let em_rig ?stall_first ?(left = 0.4) () =
   let used = ref (at 0.4) and clock = ref 0. in
   let mem = B.create ~heap:(fun () -> (10 lsl 20, 10 lsl 20)) ~now:(fun () -> !clock) ~arena:em_arena ~used:(fun () -> !used) () in
   let em = E.create ~now:(fun () -> !clock) ~arena:em_arena () in
@@ -6882,7 +6883,7 @@ let em_rig ?stall_first () =
   let reinit =
     Reinit.create ~mem ~em ~hog ~tor:(fun () -> Some tor)
       (* what was dropped is memory back: the reading falls to 40% *)
-      ~clients:(fun () -> let s = Term.reset_all rt.ctx in used := at 0.4; s)
+      ~clients:(fun () -> let s = Term.reset_all rt.ctx in used := at left; s)
       ~busy:(fun () ->
         if !at_drop = None then at_drop := Some (!T.Circuit.queued_total, rt.ctx.n_flows);
         let h, mb = !before_compact in
@@ -7370,10 +7371,13 @@ let emergency_raise () =
   Lwt.async (fun () -> Reinit.loop reinit);
   let fire () = used := at 0.97; ignore (B.check mem); run_wait 1.; used := at 0.4; ignore (B.check mem); run_wait 1. in
   fire ();
+  (* past the first reinit's notice (12 s), so that what follows is the second's *)
+  run_wait 20.;
+  let first_notice_over = not (Reinit.restarting reinit) in
   clock := 120.;
   raise_now := true;
   fire ();
-  let degraded = E.degraded em and notice = Reinit.restarting reinit in
+  let degraded = E.degraded em and notice = first_notice_over && Reinit.restarting reinit in
   let flags = (em.E.running, mem.B.emergency_running) in
   check "emergency_raise"
     (em.E.reinits = 2 && reinit.Reinit.rebootstraps = 1 && degraded && notice && flags = (false, false))
@@ -7492,8 +7496,8 @@ let emergency_primary () =
     "the first guard, with the directory kept: %s -> %s; with it dropped: %s -> %s" (tl k0) (tl k1) (tl d0) (tl d1)
 
 (* The hold: after a reinit that left memory critical (87%: the
-   directory kept, live data it cannot drop) no trigger for 10 minutes,
-   however high, then the next at 99% *)
+   directory kept, live data it cannot drop) no trigger for hold_max (8
+   minutes), however high, then the next at 99% *)
 let emergency_hold () =
   let used = ref (at 0.5) and now = ref 0. and fired = ref 0 and times = ref [] in
   let b = B.create ~heap:(fun () -> (10 lsl 20, 10 lsl 20)) ~now:(fun () -> !now) ~arena:em_arena ~used:(fun () -> !used) () in
@@ -7504,7 +7508,7 @@ let emergency_hold () =
   b.emergency_running <- true; used := at 0.87; look (); b.emergency_running <- false;
   for _ = 1 to 300 do now := !now +. 1.; look () done;
   used := at 0.99;
-  for _ = 1 to 290 do now := !now +. 1.; look () done;
+  for _ = 1 to int_of_float B.hold_max - 310 do now := !now +. 1.; look () done;
   let within = !fired in
   for _ = 1 to 3000 do now := !now +. 1.; look () done;
   let later = !fired in
@@ -7513,7 +7517,7 @@ let emergency_hold () =
   let ts = List.rev !times in
   let gaps = List.map2 (fun a b -> b -. a) (List.filteri (fun i _ -> i < List.length ts - 1) ts) (List.tl ts) in
   check "emergency_hold" (within = 1 && later >= 2 && List.for_all (fun g -> g >= B.hold_max) gaps)
-    "fired at 97%%; the reinit left 87%% (critical): at 99%% within 10 minutes of the first %d in all; in the hour after, %d, at %s s"
+    "fired at 97%%; the reinit left 87%% (critical): at 99%% until 10 s before hold_max %d in all; in the hour after, %d, at %s s"
     within later (String.concat ", " (List.map (Printf.sprintf "%.0f") ts))
 
 (* The rebootstrap waits while memory is critical, 10 minutes at most *)
@@ -7634,6 +7638,63 @@ let emergency_hog_again () =
     (String.concat "," (List.map (fun (s, _) -> Option.value ~default:"" s) good_bad @ junk_bad))
     (rounds = 2) n gap E.window h.B.Hog.rounds
 
+(* A reinit that leaves memory critical (87%: what it cannot drop): the
+   trigger, held until hold_max, fires again then, and that reinit is a
+   repeat: the directory dropped too, a degraded spell. With the hold as
+   long as the window it was a first again, every 10 minutes for good *)
+let emergency_hold_repeat () =
+  let r = em_rig ~left:0.87 () in
+  r.used := at 0.97;
+  ignore (B.check r.mem);
+  Raw.settle 0.5;
+  let first = r.reinit.Reinit.plan in
+  (* critical for good after it; the clock past the hold *)
+  r.clock := B.hold_max +. 1.;
+  ignore (B.check r.mem);
+  r.used := at 0.97;
+  ignore (B.check r.mem);
+  Raw.settle 0.5;
+  let second = r.reinit.Reinit.plan in
+  let show = function
+    | Some p -> Printf.sprintf "#%d repeat %b, directory dropped %b, degraded %.0f s" p.E.nth p.E.repeat p.E.drop_dir p.E.degraded_for
+    | None -> "none"
+  in
+  check "emergency_hold_repeat"
+    ((match first with Some p -> p.E.nth = 1 && not p.E.repeat | None -> false)
+     && match second with Some p -> p.E.nth = 2 && p.E.repeat && p.E.drop_dir && p.E.degraded_for = 60. | None -> false)
+    "the first: %s; memory left at 87%% (critical), %.0f s later at 97%%: %s" (show first) (B.hold_max +. 1.) (show second)
+
+(* A directory drop while a rebootstrap is in its tail (it has cleared
+   dir_dropped, its microdescriptor round under way): the next starts as
+   it ends (it was skipped, and nothing fetched the directory again) *)
+let emergency_rebootstrap_tail () =
+  let tor, _, _ = em_mock ~dir_delay:50. () in
+  T.Client.memory_critical := (fun () -> false);
+  let saved = tor.consensus in
+  let mem = B.create ~arena:em_arena ~used:(fun () -> at 0.4) () in
+  let em = E.create ~parachute:false ~now:Mock.now ~arena:em_arena () in
+  let r =
+    Reinit.create ~mem ~em ~hog:(B.Hog.create 0) ~tor:(fun () -> Some tor) ~clients:(fun () -> "") ~busy:(fun () -> 0)
+      ~sleep:Mock.sleep ~mono:Mock.now
+  in
+  ignore (T.Client.emergency_reset tor ~drop_dir:true);
+  Reinit.start_rebootstrap r tor;
+  (* its consensus request is out (an answer in 50 s): a consensus held
+     when it comes back (the mock cannot sign one), so it goes on to its
+     microdescriptors (50 s more) *)
+  run_wait 5.;
+  tor.consensus <- saved;
+  run_wait 70.;
+  let in_tail = (not tor.dir_dropped) && r.Reinit.rebooting in
+  (* a repeat's drop now, and its reinit's start (skipped: one runs) *)
+  ignore (T.Client.emergency_reset tor ~drop_dir:true);
+  Reinit.start_rebootstrap r tor;
+  let skipped = r.Reinit.rebootstraps = 1 in
+  run_wait 900.;
+  check "emergency_rebootstrap_tail" (in_tail && skipped && r.Reinit.rebootstraps >= 2)
+    "the first in its tail (dir_dropped cleared, running) %b; a drop then, its start skipped %b; 15 minutes later rebootstraps started %d, the directory dropped %b"
+    in_tail skipped r.Reinit.rebootstraps tor.dir_dropped
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -7736,7 +7797,8 @@ let tests =
     ("emergency_primary", 1., emergency_primary); ("emergency_hold", 1., emergency_hold);
     ("emergency_rebootstrap_wait", 100., emergency_rebootstrap_wait); ("emergency_side", 1., emergency_side);
     ("emergency_bootopts", 1., emergency_bootopts); ("emergency_parachute_kept", 1., emergency_parachute_kept);
-    ("emergency_hog_again", 1., emergency_hog_again) ]
+    ("emergency_hog_again", 1., emergency_hog_again); ("emergency_hold_repeat", 1., emergency_hold_repeat);
+    ("emergency_rebootstrap_tail", 100., emergency_rebootstrap_tail) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

@@ -74,13 +74,19 @@ let restarting r = r.mono () < r.notice_until
 let mb n = float_of_int n /. 1048576.
 let pct r u = 100. *. float_of_int u /. float_of_int r.mem.B.arena
 
-(* the directory fetched again, one fetch at a time *)
-let start_rebootstrap r c =
+(* the directory fetched again, one fetch at a time; a drop while one
+   runs (after it has cleared dir_dropped: in its microdescriptor round)
+   starts the next as it ends *)
+let rec start_rebootstrap r c =
   if not r.rebooting then begin
     r.rebooting <- true;
     r.rebootstraps <- r.rebootstraps + 1;
     (* bound: one at a time (rebooting), ending when a consensus is held again *)
-    Lwt.async (fun () -> Lwt.finalize (fun () -> Tor.Client.rebootstrap c) (fun () -> r.rebooting <- false; Lwt.return_unit))
+    Lwt.async (fun () ->
+        Lwt.finalize (fun () -> Tor.Client.rebootstrap c) (fun () ->
+            r.rebooting <- false;
+            if c.Tor.Client.dir_dropped then start_rebootstrap r c;
+            Lwt.return_unit))
   end
 
 let run_once r why =

@@ -74,9 +74,7 @@ module Main (S : Tcpip.Stack.V4V6) = struct
 
   (* testing only, as the Xen unikernel's: N seconds after Tor is ready,
      take memory until the emergency reinit fires (Tor.Membudget.Hog) *)
-  let test_mem_hog =
-    let doc = Cmdliner.Arg.info ~docv:"N" ~doc:"Testing only: take memory N seconds after Tor is ready until the emergency reinit fires." [ "test-mem-hog" ] in
-    Mirage_runtime.register_arg Cmdliner.Arg.(value & opt (some string) None doc)
+  let test_mem_hog = Mirage_runtime.register_arg Bootopts.test_mem_hog
 
   (* the SOCKS connections open (the reinit closes them: this target's
      stack has no abort)

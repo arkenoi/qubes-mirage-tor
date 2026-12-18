@@ -123,8 +123,11 @@ let emergency_at = 0.92
 let emergency_now = 0.96
 let emergency_dwell = 3.
 
-(* the trigger is held after it fired at most this long (see check) *)
-let hold_max = 600.
+(* the trigger is held after it fired at most this long (see check):
+   shorter than the loop protection's window (Emergency.window, 600 s), so
+   that a reinit released by it is a repeat: the directory dropped too, a
+   degraded spell *)
+let hold_max = 480.
 
 type t = {
   arena : int; (* bytes the allocator can hand out *)
