@@ -169,6 +169,102 @@ let send_get ?cli t sport =
       Raw.seg ?cli t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ o.seq) ~flags:(Raw.ack lor Raw.psh) get;
       true
 
+(* one second of the stack's time at a time, Term.shed_stack after each
+   (as the unikernel calls it every second) *)
+let seconds_with_shed (t : Raw.t) n =
+  for _ = 1 to n do
+    let until = Mock.now () +. 1. in
+    while Mock.now () < until do Raw.settle 0.005 done;
+    Term.shed_stack t.ctx
+  done
+
+(* Connections closed at the same instant: none is old enough to be reset
+   when it closes, and nothing else may close afterwards; the periodic
+   pass (shed_stack) brings them down once the grace is over. [n] closed
+   together, those left [grace + 3] s later. *)
+let mass_close () =
+  let t = Raw.create () in
+  let cli = Ipaddr.V4.of_string_exn "10.137.0.52" in
+  let ports = List.init 220 (fun i -> 41000 + i) in
+  List.iter (fun sport -> Raw.seg ~cli ~admit:(fun () -> true) t ~sport ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "") ports;
+  Raw.settle 0.1;
+  let n = List.length (List.filter (fun sport -> send_get ~cli t sport) ports) in
+  Raw.settle 0.2;
+  let grace = Int64.to_int (Int64.div Term.lingering_grace 1_000_000_000L) in
+  seconds_with_shed t (grace + 3);
+  (n, fst (t.ctx.lingering None `Count))
+
+(* a client's download on port 80 through the mock Tor network: SYN, the
+   request, and then an ACK of all that came each time something comes,
+   until the FIN (acknowledged too), or until [until] bytes have been
+   acknowledged: then nothing more *)
+let req80 = "GET / HTTP/1.0\r\n\r\n"
+
+let download ?(cli = Raw.cli_ip) ?(until = max_int) (t : Raw.t) sport =
+  Raw.seg ~cli t ~sport ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:"\002\004\005\180\001\003\003\006" "";
+  Raw.settle 0.05;
+  let isn = Raw.isn t sport in
+  let cseq = Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length req80)) in
+  Raw.seg ~cli t ~sport ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req80;
+  let sent = ref 0 and last = ref (Int32.succ isn) and idle = ref 0 in
+  let top () =
+    List.fold_left
+      (fun a (o : Raw.out) ->
+        let e = Int32.add o.seq (Int32.of_int (String.length o.data + if o.flags land Raw.fin <> 0 then 1 else 0)) in
+        if Int32.compare (Int32.sub e a) 0l > 0 then e else a)
+      (Int32.succ isn) (List.filter (fun (o : Raw.out) -> o.flags land Raw.syn = 0) (Raw.outs t sport))
+  in
+  let acked () = Int32.to_int (Int32.sub !last (Int32.succ isn)) in
+  while acked () < until && !idle < 200 && not (Raw.any t sport (fun o -> o.flags land (Raw.fin lor Raw.rst) <> 0 && Int32.compare (top ()) !last = 0)) do
+    (* each new segment acknowledged on its own (each grows the window by
+       a segment) *)
+    let ends =
+      List.sort_uniq compare
+        (List.filter_map
+           (fun (o : Raw.out) ->
+             let e = Int32.add o.seq (Int32.of_int (String.length o.data + if o.flags land Raw.fin <> 0 then 1 else 0)) in
+             let d = Int32.to_int (Int32.sub e !last) in
+             if o.flags land Raw.syn = 0 && d > 0 then Some d else None)
+           (Raw.outs t sport))
+    in
+    if ends = [] then incr idle else idle := 0;
+    let base = !last in
+    List.iter
+      (fun d ->
+        if acked () < until then begin
+          incr sent;
+          last := Int32.add base (Int32.of_int d);
+          Raw.seg ~cli t ~sport ~seq:cseq ~ack:!last ~flags:Raw.ack ~win:(65535 - (!sent land 1)) ""
+        end)
+      ends;
+    Raw.settle 0.002
+  done;
+  (isn, Int32.to_int (Int32.sub (top ()) (Int32.succ isn)))
+
+(* Downloads of a client that stop being acknowledged half way (60 KB of
+   120) and then end (the exit's END): Term closes each with the rest
+   unacknowledged, which stays. Their bytes come down to
+   [Term.lingering_budget] once the grace is over (the periodic pass),
+   while another client's download meanwhile is never reset. The bytes
+   lingering just after, after [grace + 3] s, the budget, and whether the
+   other download was reset, and came whole. *)
+let lingering_bytes () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  r.fill <- 240;
+  r.fill_end <- true;
+  let t = Raw.create ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
+  Raw.settle 0.1;
+  List.iter (fun i -> ignore (download ~until:(60 * 1024) t (42000 + i))) (List.init 16 Fun.id);
+  Raw.settle 0.5;
+  let held0 = snd (t.ctx.lingering None `Count) in
+  let other = Ipaddr.V4.of_string_exn "10.137.0.53" in
+  let _, got = download ~cli:other t 42100 in
+  let grace = Int64.to_int (Int64.div Term.lingering_grace 1_000_000_000L) in
+  seconds_with_shed t (grace + 3);
+  let b_reset = Raw.any t 42100 (fun o -> o.flags land Raw.rst <> 0) in
+  (held0, snd (t.ctx.lingering None `Count), Term.lingering_budget t.ctx, b_reset, got >= 240 * 498)
+
 let closing_cap () =
   let t = Raw.create () in
   let secs = 120 in
@@ -186,7 +282,9 @@ let closing_cap () =
     let until = t0 +. float_of_int s in
     while Mock.now () < until do Raw.settle 0.005 done;
     let l = lingering () in
-    peak_held := max !peak_held (t.ctx.lingering_now ());
+    (* as the unikernel does every second *)
+    Term.shed_stack t.ctx;
+    peak_held := max !peak_held (snd (t.ctx.lingering None `Count));
     if l > !peak then begin
       peak := l;
       (* what Raw recorded is not the stack's *)
@@ -245,14 +343,19 @@ let closing_cap () =
   done;
   Raw.settle 0.2;
   for p = 50001 to !hport do if Raw.any h p (fun o -> o.flags land Raw.rst <> 0) then incr hreset done;
+  let mass_n, mass_left = mass_close () in
+  let held0, held_left, budget, b_reset, b_got = lingering_bytes () in
   let ok =
     !peak <= Term.max_lingering t.ctx + (12 * grace) && !opened >= 600 && fin = "FIN" && resets > 0
-    && !peak_held <= Term.lingering_budget t.ctx && !hopened >= 300 && !hreset = 0 && !hbad = 0
+    && !hopened >= 300 && !hreset = 0 && !hbad = 0
+    && mass_n >= 200 && mass_left <= 64
+    && held0 > budget && held_left <= budget && (not b_reset) && b_got
   in
   ( ok,
     Printf.sprintf
-      "%d connections over %d s from one client, each answered with the 501 page and a FIN it never acknowledges: at most %d lingering after Term let go of them (at most %d, and those closed in the last %d s), holding at most %d bytes (budget %d), about %d bytes of heap each at the peak; %d of them reset (its oldest); another client's then: %s; an honest client among 12 attached, %d connections at its full rate, each acknowledged, half of them half-closed: %d reset, %d without the whole page and a FIN"
-      !opened secs !peak (Term.max_lingering t.ctx) grace !peak_held (Term.lingering_budget t.ctx) per resets fin !hopened !hreset !hbad )
+      "%d connections over %d s from one client, each answered with the 501 page and a FIN it never acknowledges: at most %d lingering after Term let go of them (at most %d, and those closed in the last %d s), holding at most %d bytes, about %d bytes of heap each at the peak; %d of them reset (its oldest); another client's then: %s; an honest client among 12 attached, %d connections at its full rate, each acknowledged, half of them half-closed: %d reset, %d without the whole page and a FIN; %d closed at the same instant, never acknowledged: %d left after %d s (at most 64); downloads that stopped acknowledging, then ended: %d KB lingering, %d KB after %d s (budget %d KB), another client's download meanwhile: reset %b, whole %b"
+      !opened secs !peak (Term.max_lingering t.ctx) grace !peak_held per resets fin !hopened !hreset !hbad mass_n mass_left (grace + 3)
+      (held0 / 1024) (held_left / 1024) (grace + 3) (budget / 1024) b_reset b_got )
 
 (* ---- F15 UK11: the DNS rate bucket of a client that went ---- *)
 
