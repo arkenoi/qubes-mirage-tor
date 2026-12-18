@@ -46,42 +46,78 @@ let printable why =
 (* ---- liteqube's Tor status notices to dom0 (see torsignal.ml) ---- *)
 
 (* One qrexec call to dom0's liteqube.SignalTor+N. The handler takes no
-   input: our side ends its stdin and waits for the exit, 30 s at most. *)
+   input: our side ends its stdin and waits for the exit, 30 s at most.
+   The call's vchan is closed when it ends (RExec.Client_flow.read does on
+   the exit code) and at the 30 s, whether dom0 connected the call before
+   or connects it later: mirage-qubes 2.1.0 never closed it, and each call
+   kept a grant reference, a page and an event channel. The close is never
+   waited for: it waits for dom0 to unmap the page (Export.unshare tries
+   every 10 s), and the next notice must not. One call at a time
+   (Torsignal.send). *)
 let signal_tor qrexec n =
   let service = Torsignal.service n in
+  let flow = ref None and abandoned = ref false in
+  let close f =
+    (* bound: one per call, ends once dom0 has unmapped the call's page *)
+    Lwt.dont_wait (fun () -> RExec.Client_flow.close f) (fun e -> Log.warn (fun m -> m "%s: closing: %s" service (Printexc.to_string e)))
+  in
+  let close_flow () =
+    match !flow with
+    | Some f ->
+        flow := None;
+        close f
+    | None -> ()
+  in
   let call =
     let finished, u = Lwt.wait () in
+    let over () = if Lwt.is_sleeping finished then Lwt.wakeup_later u () in
     let client = function
-      | `Ok flow ->
-          let* _ = RExec.Client_flow.write flow "" in
-          let rec drain () =
-            let* r = RExec.Client_flow.read flow in
-            match r with `Stdout _ | `Stderr _ -> drain () | `Eof | `Exit_code _ -> Lwt.return_unit
-          in
-          let* () = drain () in
-          Lwt.wakeup_later u ();
-          Lwt.return_unit
+      | `Ok f when !abandoned -> close f; Lwt.return_unit (* connected after the 30 s *)
+      | `Ok f ->
+          flow := Some f;
+          Lwt.finalize
+            (fun () ->
+              Lwt.catch
+                (fun () ->
+                  let* _ = RExec.Client_flow.write f "" in
+                  let rec drain () =
+                    let* r = RExec.Client_flow.read f in
+                    match r with `Stdout _ | `Stderr _ -> drain () | `Eof | `Exit_code _ -> Lwt.return_unit
+                  in
+                  drain ())
+                (fun e -> Log.warn (fun m -> m "%s: %s" service (Printexc.to_string e)); Lwt.return_unit))
+            (fun () -> over (); close_flow (); Lwt.return_unit)
       | `Permission_denied ->
           Log.warn (fun f -> f "dom0 refused %s: no qrexec policy for this qube? (lq-mirage-tor.sh install adds one)" service);
-          Lwt.wakeup_later u ();
+          over ();
           Lwt.return_unit
-      | `Closed | `Error _ -> Lwt.wakeup_later u (); Lwt.return_unit
+      | `Closed | `Error _ -> over (); Lwt.return_unit
     in
     let* r = RExec.qrexec qrexec ~vm:"dom0" ~service client in
     match r with `Ok -> finished | `Closed -> Lwt.return_unit
   in
-  Lwt.catch
-    (fun () -> Lwt.pick [ call; Mirage_sleep.ns (Duration.of_sec 30) ])
-    (fun e -> Log.warn (fun f -> f "%s: %s" service (Printexc.to_string e)); Lwt.return_unit)
+  Lwt.finalize
+    (fun () ->
+      Lwt.catch
+        (fun () ->
+          (* bound: one call at a time (Torsignal.send), 30 s each; the timer
+             is cancelled with the pick *)
+          Lwt.pick [ call; Mirage_sleep.ns (Duration.of_sec 30) ])
+        (fun e -> Log.warn (fun f -> f "%s: %s" service (Printexc.to_string e)); Lwt.return_unit))
+    (fun () ->
+      abandoned := true;
+      close_flow ();
+      Lwt.return_unit)
 
 (* Every 5 s: the state now, and a notice when core-tor's rule says so. *)
-let rec watch_tor qrexec ~current ~last =
+let rec watch_tor signals ~current ~last =
+  (* bound: one 5 s timer at a time, re-armed after it fires *)
   let* () = Mirage_sleep.ns (Duration.of_sec 5) in
   let now = current () in
   (match Torsignal.to_send ~last ~now with
-   | Some n -> Lwt.async (fun () -> signal_tor qrexec n)
+   | Some n -> Torsignal.send signals n
    | None -> ());
-  watch_tor qrexec ~current ~last:now
+  watch_tor signals ~current ~last:now
 
 (* ---- memory: the budget (Tor.Membudget, Memory_pressure) ---- *)
 
@@ -103,11 +139,21 @@ let mem_line mem holder clients tor =
           (Tor.Client.n_streams c) descs hcircs (if solver then "held" else "none") parked
     | _ -> "circuits=- streams=- onion-descs=- onion-circs=- pow-solver=- pow-parked=-"
   in
+  (* the timer heap (mirage-xen's Time.stats: entries, cancelled ones not
+     yet dropped) and the grant table's free references (each netfront,
+     netback page and vchan holds some; under 512 is an alarm, see start) *)
+  let timers, cancelled = Xen_os.Time.stats () in
   Printf.sprintf
-    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d flows=%d/%d control-sessions=%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-resets=%d"
+    "[mem] %s malloc=%dKB uplink-frames-inflight=%dKB (%d, peak %dKB, budget %dKB) uplink-frames-dropped=%d client-frames-inflight=%dKB client-frames-dropped=%d client-frames-starved=%d flows=%d/%d control-sessions=%d %s queued-for-clients=%dKB/%dKB client-stack=%dKB/%dKB client-stack-resets=%d timers=%d (%d cancelled) grants-free=%d"
     (B.line mem) (kb (Memory_pressure.malloc_used ())) (kb g.held) g.frames (kb g.peak) (kb g.limit) g.dropped (kb cheld)
-    cdropped (Uplink.n_flows holder) (Clients.n_flows clients) (Clients.control_sessions clients) tor_part
-    (kb !Tor.Circuit.queued_total) (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) sshed
+    cdropped (Netif.rx_starved ()) (Uplink.n_flows holder) (Clients.n_flows clients) (Clients.control_sessions clients) tor_part
+    (kb !Tor.Circuit.queued_total) (kb !Tor.Circuit.max_queued) (kb sheld) (kb sbudget) sshed timers cancelled
+    (Xen_os.Xen.Export.num_free_grants ())
+
+(* Under this many free grant references, the memory line is a warning:
+   the uplink (386 when it is rebuilt), a client vif or a qrexec call may
+   soon find none (Export.get fails instead of waiting) *)
+let grants_alarm = 512
 
 (* For liteqube.TorStatus, after everything else on the line *)
 let mem_status mem clients =
@@ -187,20 +233,32 @@ let start () =
     | Lwt.Return client -> ( match Tor.Client.ready client with Ok () -> Torsignal.Connected | Error _ -> Torsignal.Disconnected)
     | Lwt.Sleep | Lwt.Fail _ -> Torsignal.Bootstrapping 0
   in
+  (* notices to dom0, one call at a time (Torsignal.send) *)
+  let signals = Torsignal.flight (signal_tor qrexec) in
   (* as core-tor's monitor starts: nothing logged yet counts as 200 *)
-  Lwt.async (fun () -> watch_tor qrexec ~current:current_tor ~last:Torsignal.Disconnected);
+  (* bound: one watch loop for the VM's life *)
+  Lwt.async (fun () -> watch_tor signals ~current:current_tor ~last:Torsignal.Disconnected);
   Command.tor_monitor :=
-    (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Lwt.async (fun () -> signal_tor qrexec n) | None -> ());
+    (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Torsignal.send signals n | None -> ());
   let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~tor in
   clients_ref := Some clients;
   let* () = Dao.set_iptables_error qubesDB "" in
+  (* bound: one closure, replaced (never appended) *)
   Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients ^ " " ^ mem_status mem clients);
   (* the budget looked at every second (and on the data path, every 256 KB
      of frames), and a line of figures every minute *)
+  (* bound: one timer per loop at a time, re-armed after it fires; two loops for the VM's life *)
   let rec every n k f = let* () = Mirage_sleep.ns (Duration.of_sec n) in f k; every n (k + 1) f in
+  (* bound: one loop for the VM's life *)
   Lwt.async (fun () -> every 1 0 (fun _ -> ignore (B.check mem); Term_.shed_stack clients.ctx));
   Log.info (fun f -> f "%s" (mem_line mem holder clients tor));
-  Lwt.async (fun () -> every 60 0 (fun _ -> Log.info (fun f -> f "%s" (mem_line mem holder clients tor))));
+  (* bound: one loop for the VM's life *)
+  Lwt.async (fun () ->
+      every 60 0 (fun _ ->
+          let line = mem_line mem holder clients tor in
+          if Xen_os.Xen.Export.num_free_grants () < grants_alarm then
+            Log.warn (fun f -> f "%s (fewer than %d grant references free)" line grants_alarm)
+          else Log.info (fun f -> f "%s" line)));
   (* Retries back off from 30 s to 30 minutes: a wrong clock or a dead
      uplink should not mean a full consensus download every minute. *)
   let rec boot n =
@@ -219,6 +277,7 @@ let start () =
       Log.info (fun f -> f "Tor ready: %s" (Tor.Client.status client));
       (* the memory fields go last: lq-mirage-tor.sh pin-guard reads
          "ready guard=FP " at the start *)
+      (* bound: one closure, replaced (never appended) *)
       Command.status := (fun () -> Tor.Client.status client ^ " " ^ Clients.status clients ^ " " ^ mem_status mem clients);
       Lwt.wakeup tor_ready client;
       Lwt.async (fun () -> Tor.Client.janitor client);

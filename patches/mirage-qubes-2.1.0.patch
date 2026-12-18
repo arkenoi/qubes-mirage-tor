@@ -1,0 +1,160 @@
+diff -ruN a/lib/formats.ml b/lib/formats.ml
+--- a/lib/formats.ml
++++ b/lib/formats.ml
+@@ -9,6 +9,11 @@
+ module type FRAMING = sig
+   val header_size : int
+   val body_size_from_header : string -> int
++
++  val max_body_size : int
++  (** PATCH (qubes-mirage-tor): the largest body the protocol has; a header
++      announcing more (or less than nothing) is refused before anything is
++      read or allocated for the body. *)
+ end
+ 
+ module Qrexec = struct
+@@ -141,6 +146,9 @@
+   module Framing = struct
+     let header_size = sizeof_msg_header
+     let body_size_from_header h = get_msg_header_len h |> Int32.to_int
++    (* MAX_DATA_CHUNK (V3+: 64 KB); a command line (MSG_EXEC_CMDLINE, at most
++       MAX_QREXEC_CMD_LEN 65535 bytes) comes after its exec_params *)
++    let max_body_size = 65536 + sizeof_exec_params
+   end
+ end
+ 
+@@ -783,6 +791,9 @@
+     let header_size = sizeof_msg_header
+     let body_size_from_header _h =
+       get_msg_header_untrusted_len _h |> Int32.to_int
++    (* the largest message guid sends is clipboard data (MAX_CLIPBOARD_SIZE
++       65000) *)
++    let max_body_size = 65536
+   end
+ end
+ 
+@@ -881,6 +892,8 @@
+   module Framing = struct
+     let header_size = sizeof_msg_header
+     let body_size_from_header h = get_msg_header_data_len h |> Int32.to_int
++    (* QDB_MAX_DATA *)
++    let max_body_size = 3072
+   end
+ end
+ 
+diff -ruN a/lib/msg_chan.ml b/lib/msg_chan.ml
+--- a/lib/msg_chan.ml
++++ b/lib/msg_chan.ml
+@@ -3,6 +3,9 @@
+ 
+ open Lwt
+ 
++let src = Logs.Src.create "qubes.msg_chan" ~doc:"Qubes vchan messages"
++module Log = (val Logs.src_log src : Logs.LOG)
++
+ let unwrap_read = function
+   | Error e -> `Error (Format.asprintf "%a" Vchan_xen.pp_error e)
+   | Ok `Eof -> `Eof
+@@ -37,10 +40,26 @@
+       read_exactly t size
+     )
+ 
++  (* PATCH (qubes-mirage-tor): the body's length is the peer's word, and
++     read_exactly kept appending what came (each time copying all it held)
++     until it had that much: up to 2 GB for one header. A length outside
++     what the protocol has (F.max_body_size: 64 KB and the exec parameters
++     for qrexec, 3 KB for QubesDB) closes this vchan, and the reader sees
++     [`Eof]: only this connection ends, with no exception for anyone to
++     catch. *)
+   let recv t =
+     Lwt_mutex.with_lock t.read_lock (fun () ->
+       read_exactly t F.header_size >>!= fun hdr ->
+-      read_exactly t (F.body_size_from_header hdr) >>!= fun body ->
++      let size = F.body_size_from_header hdr in
++      if size < 0 || size > F.max_body_size then begin
++        Log.err (fun f -> f "domain %d announced a %d-byte message, more than the protocol's %d: closing the vchan"
++          t.domid size F.max_body_size);
++        t.buffer <- "";
++        Vchan_xen.close t.vchan >>= fun () ->
++        return `Eof
++      end else
++      (* bound: F.max_body_size per message, checked above *)
++      read_exactly t size >>!= fun body ->
+       return (`Ok (hdr, body))
+     )
+ 
+diff -ruN a/lib/rExec.ml b/lib/rExec.ml
+--- a/lib/rExec.ml
++++ b/lib/rExec.ml
+@@ -140,11 +140,33 @@
+     mutable stdout_buf : string;
+     mutable stderr_buf : string;
+     version : Formats.Qrexec.version;
++    mutable closed : bool;
+   }
+ 
+   let create ~version dstream =
+     { dstream; stdout_buf = "";
+-      stderr_buf = ""; version }
++      stderr_buf = ""; version; closed = false }
++
++  (* PATCH (qubes-mirage-tor): a call's vchan (a shared page, its grant and
++     an event channel, server side) is ours to close. 2.1.0 had no way to:
++     every call the unikernel made kept one for good, on the grant table the
++     uplink needs too. [read] closes it once the call has ended (exit code,
++     or end of file); [close] is for a caller that stops early. Closing
++     twice does nothing. *)
++  let close t =
++    if t.closed then Lwt.return_unit
++    else begin
++      t.closed <- true;
++      QV.disconnect t.dstream
++    end
++
++  (* [read]'s close is not waited for: closing our server end waits for the
++     peer to unmap the shared page (Export.unshare tries again every 10 s),
++     and the caller has its answer already *)
++  let close_soon t =
++    (* bound: one per call, ends once the peer has unmapped its pages *)
++    Lwt.dont_wait (fun () -> close t)
++      (fun ex -> Log.warn (fun f -> f "closing a qrexec call's vchan: %s" (Printexc.to_string ex)))
+ 
+   let write t data = send ~version:t.version ~ty:`Data_stdin t.dstream data
+ 
+@@ -165,13 +187,13 @@
+     | `Ok (ty, _) ->
+       Log.err Formats.Qrexec.(fun f -> f "unexpected message of type %ld (%s) received; \
+                                           closing connection" (int_of_type ty) (string_of_type ty));
+-      QV.disconnect t.dstream >>= fun () ->
++      close_soon t;
+       Lwt.return `Eof
+     | `Eof -> Lwt.return `Eof
+ 
+   let read t =
+     let rec aux = function
+-      | `Eof | `Exit_code _ as s -> Lwt.return s
++      | `Eof | `Exit_code _ as s -> close_soon t; Lwt.return s
+       | `Ok t ->
+         let drain_stdout () =
+           let output = t.stdout_buf in
+diff -ruN a/lib/rExec.mli b/lib/rExec.mli
+--- a/lib/rExec.mli
++++ b/lib/rExec.mli
+@@ -19,7 +19,16 @@
+ 
+   val read : t -> [`Stdout of string | `Stderr of string
+                   | `Eof | `Exit_code of int32] Lwt.t
+-  (** Read from stdout and stderr *)
++  (** Read from stdout and stderr. PATCH (qubes-mirage-tor): once it has
++      returned [`Exit_code] or [`Eof], the flow is being closed, in the
++      background (the close waits for the peer to unmap its pages). *)
++
++  val close : t -> unit Lwt.t
++  (** PATCH (qubes-mirage-tor): close the call's vchan (shared page, grant,
++      event channel). [read] does once the call has ended; a caller that
++      gives up before then must. Closing twice does nothing. Our end being
++      the server, this waits until the peer has unmapped the page (retried
++      every 10 s): a caller that must not wait should not wait for it. *)
+ end
+ 
+ type handler = user:string -> string -> Flow.t -> int Lwt.t

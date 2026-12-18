@@ -1,0 +1,241 @@
+diff -ruN a/lib/ring.ml b/lib/ring.ml
+--- a/lib/ring.ml
++++ b/lib/ring.ml
+@@ -31,6 +31,26 @@
+    [byte_offset] using a single store instruction. *)
+ external unsafe_save_uint32: Cstruct.t -> int -> int -> unit = "caml_cstruct_unsafe_save_uint32"
+ 
++(* PATCH (qubes-mirage-tor): the shared indices are 32-bit counters
++   (RING_IDX) that the peer writes. 3.2.1 kept its private counters as
++   OCaml ints that grew past 2^32 and compared them with [!=] against the
++   32-bit value read from the ring: after 2^32 slots, or at once with a
++   producer index the peer set behind ours, the loop in [ack_requests] /
++   [ack_responses] never ended, and one far ahead made it run up to 2^32
++   callbacks, each of which the caller keeps (netif's rx_grants, the
++   assembler's message list). Counters are now kept modulo 2^32 and
++   compared by masked distance, as the C macros do with unsigned
++   arithmetic, and a distance the protocol cannot produce (more requests
++   outstanding than the ring has slots; more responses than requests) is
++   refused before anything is consumed (Linux: RING_REQUEST_PROD_OVERFLOW,
++   RING_RESPONSE_PROD_OVERFLOW, XSA-391). *)
++exception Ring_overflow of string
++
++let idx_mask = 0xFFFF_FFFF
++
++(* [a - b] modulo 2^32 *)
++let dist a b = (a - b) land idx_mask
++
+ module Rpc = struct
+ 
+ (*
+@@ -143,13 +163,13 @@
+     let nr_ents t = t.sring.nr_ents
+ 
+     let get_free_requests t =
+-      t.sring.nr_ents - (t.req_prod_pvt - t.rsp_cons)
++      t.sring.nr_ents - dist t.req_prod_pvt t.rsp_cons
+ 
+     let _is_ring_full t =
+       get_free_requests t = 0
+ 
+     let has_unconsumed_responses t =
+-      ((sring_rsp_prod t.sring) - t.rsp_cons) > 0
++      dist (sring_rsp_prod t.sring) t.rsp_cons > 0
+ 
+     let push_requests t =
+       sring_push_requests t.sring t.req_prod_pvt
+@@ -158,33 +178,40 @@
+       let old_idx = sring_req_prod t.sring in
+       let new_idx = t.req_prod_pvt in
+       push_requests t;
+-      (new_idx - (sring_req_event t.sring)) < (new_idx - old_idx)
++      dist new_idx (sring_req_event t.sring) < dist new_idx old_idx
+ 
+     let check_for_responses t =
+       if has_unconsumed_responses t then
+         true
+       else begin
+-        sring_set_rsp_event t.sring (t.rsp_cons + 1);
++        sring_set_rsp_event t.sring ((t.rsp_cons + 1) land idx_mask);
+         has_unconsumed_responses t
+       end
+ 
+     let next_req_id t =
+       let s = t.req_prod_pvt in
+-      t.req_prod_pvt <- t.req_prod_pvt + 1;
++      t.req_prod_pvt <- (t.req_prod_pvt + 1) land idx_mask;
+       s
+ 
++    (* bound: at most the requests outstanding (<= nr_ents) per round,
++       else Ring_overflow with nothing consumed; the caller closes the ring *)
+     let rec ack_responses t fn =
+       let rsp_prod = sring_rsp_prod t.sring in
+-      while t.rsp_cons != rsp_prod do
++      let n = dist rsp_prod t.rsp_cons in
++      if n > dist t.req_prod_pvt t.rsp_cons then
++        raise (Ring_overflow (Printf.sprintf
++          "%s: %d responses where %d requests are outstanding (rsp_prod %d, rsp_cons %d)"
++          t.sring.name n (dist t.req_prod_pvt t.rsp_cons) rsp_prod t.rsp_cons));
++      for _ = 1 to n do
+         let slot_id = t.rsp_cons in
+         let slot = slot t slot_id in
+         fn slot;
+-        t.rsp_cons <- t.rsp_cons + 1;
++        t.rsp_cons <- (t.rsp_cons + 1) land idx_mask;
+       done;
+       if check_for_responses t then ack_responses t fn
+ 
+     let to_string t =
+-      let nr_unconsumed_responses = (sring_rsp_prod t.sring) - t.rsp_cons in
++      let nr_unconsumed_responses = dist (sring_rsp_prod t.sring) t.rsp_cons in
+       let nr_free_requests = get_free_requests t in
+       Printf.sprintf "Front { req_prod = %d; rsp_prod = %d; req_event = %d; rsp_event = %d; rsp_cons = %d; req_prod_pvt = %d; %s; %s }"
+         (sring_req_prod t.sring)
+@@ -219,8 +246,8 @@
+     let nr_ents t = t.sring.nr_ents
+ 
+     let has_unconsumed_requests t =
+-      let req = (sring_req_prod t.sring) - t.req_cons in
+-      let rsp = t.sring.nr_ents - (t.req_cons - t.rsp_prod_pvt) in
++      let req = dist (sring_req_prod t.sring) t.req_cons in
++      let rsp = t.sring.nr_ents - dist t.req_cons t.rsp_prod_pvt in
+       if req < rsp then (req > 0) else (rsp > 0)
+ 
+     let push_responses t =
+@@ -230,19 +257,19 @@
+       let old_idx = sring_rsp_prod t.sring in
+       let new_idx = t.rsp_prod_pvt in
+       push_responses t;
+-      (new_idx - (sring_rsp_event t.sring)) < (new_idx - old_idx)
++      dist new_idx (sring_rsp_event t.sring) < dist new_idx old_idx
+ 
+     let check_for_requests t =
+       if has_unconsumed_requests t then
+         true
+       else begin
+-        sring_set_req_event t.sring (t.req_cons + 1);
++        sring_set_req_event t.sring ((t.req_cons + 1) land idx_mask);
+         has_unconsumed_requests t
+       end
+ 
+     let next_res_id t =
+       let s = t.rsp_prod_pvt in
+-      t.rsp_prod_pvt <- t.rsp_prod_pvt + 1;
++      t.rsp_prod_pvt <- (t.rsp_prod_pvt + 1) land idx_mask;
+       s
+ 
+     let _next_slot t =
+@@ -251,7 +278,7 @@
+     let final_check_for_requests t =
+       has_unconsumed_requests t ||
+       begin
+-        sring_set_req_event t.sring (t.req_cons + 1);
++        sring_set_req_event t.sring ((t.req_cons + 1) land idx_mask);
+         has_unconsumed_requests t
+       end
+ 
+@@ -268,12 +295,20 @@
+       let rsp_event = sring_rsp_event t.sring in
+       Printf.sprintf "{ req_prod=%d rsp_prod=%d req_event=%d rsp_event=%d rsp_prod_pvt=%d req_cons=%d }" req_prod rsp_prod req_event rsp_event t.rsp_prod_pvt t.req_cons
+ 
++    (* bound: requests unanswered (consumed or not) <= nr_ents, else
++       Ring_overflow with nothing consumed; the caller closes the ring. So
++       what a caller keeps per consumed request is at most nr_ents. *)
+     let rec ack_requests t fn =
+       let req_prod = sring_req_prod t.sring in
+-      while t.req_cons != req_prod do
++      let n = dist req_prod t.req_cons in
++      if dist req_prod t.rsp_prod_pvt > t.sring.nr_ents then
++        raise (Ring_overflow (Printf.sprintf
++          "%s: %d requests unanswered, the ring has %d slots (req_prod %d, req_cons %d, rsp_prod_pvt %d)"
++          t.sring.name (dist req_prod t.rsp_prod_pvt) t.sring.nr_ents req_prod t.req_cons t.rsp_prod_pvt));
++      for _ = 1 to n do
+         let slot_id = t.req_cons in
+         let slot = slot t slot_id in
+-        t.req_cons <- t.req_cons + 1;
++        t.req_cons <- (t.req_cons + 1) land idx_mask;
+         fn slot;
+       done;
+       if check_for_requests t then ack_requests t fn
+diff -ruN a/lib/ring.mli b/lib/ring.mli
+--- a/lib/ring.mli
++++ b/lib/ring.mli
+@@ -19,6 +19,13 @@
+ 
+ type buf = Cstruct.t
+ 
++exception Ring_overflow of string
++(** PATCH (qubes-mirage-tor): raised by [Front.ack_responses] and
++    [Back.ack_requests], before anything is consumed, when the peer's
++    producer index is further ahead than the protocol allows: more
++    responses than requests outstanding, or more requests unanswered than
++    the ring has slots. The ring is unusable from then on; close it. *)
++
+ module Rpc : sig
+ 
+   type sring
+diff -ruN a/lwt/dune b/lwt/dune
+--- a/lwt/dune
++++ b/lwt/dune
+@@ -1,5 +1,5 @@
+ (library
+  (name lwt_shared_memory_ring)
+  (public_name shared-memory-ring-lwt)
+- (libraries shared-memory-ring lwt lwt-dllist)
++ (libraries shared-memory-ring lwt lwt-dllist logs)
+  (wrapped false))
+diff -ruN a/lwt/lwt_ring.ml b/lwt/lwt_ring.ml
+--- a/lwt/lwt_ring.ml
++++ b/lwt/lwt_ring.ml
+@@ -15,10 +15,12 @@
+  *)
+ 
+ open Lwt
+-open Printf
+ 
+ exception Shutdown
+ 
++let src = Logs.Src.create "lwt_ring" ~doc:"Lwt shared memory rings"
++module Log = (val Logs.src_log src : Logs.LOG)
++
+ module Front = struct
+ 
+   type ('a, 'b) t = {
+@@ -26,12 +28,13 @@
+     wakers: ('b, 'a Lwt.u) Hashtbl.t; (* id * wakener *)
+     waiters: unit Lwt.u Lwt_dllist.t;
+     string_of_id: 'b -> string;
++    mutable unknown_ids: int; (* responses with no waker, see [poll] *)
+   }
+ 
+   let init string_of_id ring =
+     let wakers = Hashtbl.create 7 in
+     let waiters = Lwt_dllist.create () in
+-    { ring; wakers; waiters; string_of_id }
++    { ring; wakers; waiters; string_of_id; unknown_ids = 0 }
+ 
+   let rec get_free_slot t =
+     if Ring.Rpc.Front.get_free_requests t.ring > 0 then
+@@ -64,11 +67,17 @@
+           Hashtbl.remove t.wakers id;
+           Lwt.wakeup u resp
+         with Not_found ->
+-          printf "RX: ack (id = %s) wakener not found\n" (t.string_of_id id);
+-          printf "    valid ids = [ %s ]\n%!"
+-            (String.concat "; " 
+-               (List.map t.string_of_id 
+-                  (Hashtbl.fold (fun k _ acc -> k :: acc) t.wakers [])));
++          (* PATCH (qubes-mirage-tor): the peer chooses these ids; a
++             printf of every valid id, for every response, let it fill the
++             console (which blocks the domain) as fast as it wrote
++             responses. One warning per ring, then one at each power of
++             ten. *)
++          t.unknown_ids <- t.unknown_ids + 1;
++          let n = t.unknown_ids in
++          let rec power_of_ten n = n = 1 || (n mod 10 = 0 && power_of_ten (n / 10)) in
++          if power_of_ten n then
++            Log.warn (fun f -> f "a response for id %s, which no request is waiting for (%d such responses on this ring so far)"
++              (t.string_of_id id) n)
+       );
+     (* Check for any sleepers waiting for free space *)
+     match Lwt_dllist.take_opt_l t.waiters with

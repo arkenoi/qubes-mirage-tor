@@ -13,8 +13,25 @@
 # pages (up to 18 with GSO) never went back to the ring, which then ran
 # dry with nothing noticing. The patch reads the status signed, rejects a
 # slot whose data leaves its page (as xen-netfront does), and gives back
-# every page and descriptor slot of a frame it drops. See the patch's
-# PATCH comments and README "GSO".
+# every page and descriptor slot of a frame it drops.
+#
+# It also closes a vif, or ends the uplink's listen, when the peer breaks
+# the ring protocol (Ring.Ring_overflow: it needs the shared-memory-ring
+# patch, scripts/patch-ring.sh).
+#
+# A backend no longer waits, holding tx_mutex, for its client to post
+# receive requests: with too few posted, the frame is dropped and counted
+# (Netif.rx_starved), as Linux's netback does; a client that stopped
+# posting held every later writer, and their frames, for good.
+#
+# And a frontend's disconnect gives back what it holds: every receive
+# page's grant and both rings' (a grant the netvm still maps is retried in
+# the background), the transmit pool and the event channel; both rings are
+# shut down, so a writer waiting for a slot ends with Disconnected. Each
+# netvm restart kept about 258 grant references and 1 MB, and the grant
+# table has 2040. A grant that cannot be had (Export.get fails with the
+# mirage-xen patch) drops a frame or fails the connect, never waits. See
+# the patch's PATCH comments and README "GSO".
 set -euo pipefail
 dir=${1:?usage: patch-netxen.sh MIRAGE_NET_XEN_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-net-xen-2.1.9.patch")

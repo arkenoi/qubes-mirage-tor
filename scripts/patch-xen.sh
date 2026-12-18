@@ -12,8 +12,18 @@
 # thread, no event channel pending). Under sustained traffic it rarely is:
 # no timer started meanwhile fired (timeouts, the memory budget's checks),
 # and every such sleep, cancelled or not, waited in a list until the loop
-# idled. The patch moves them on every iteration. See the patch's PATCH
-# comment and README "Memory".
+# idled. The patch moves them on every iteration.
+#
+# Then a cancelled sleeper (the timeout of every Lwt.pick that finished
+# first) stayed in the timer heap until its own deadline, about 100 bytes
+# for every timeout started: the patch rebuilds the heap without them once
+# it has grown past twice what was live at the last rebuild plus 1024, and
+# Xen_os.Time.stats gives its size for the memory line.
+#
+# And Export.get waited with no limit for a free grant reference, so once
+# grants had leaked the next uplink hung with nothing logged: it now fails
+# (Failure "Grant table full"). See the patch's PATCH comments and README
+# "Memory".
 set -euo pipefail
 dir=${1:?usage: patch-xen.sh MIRAGE_XEN_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-xen-9.0.1.patch")

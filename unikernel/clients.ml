@@ -57,12 +57,16 @@ type client = {
   gone : unit Lwt.t; (* resolved when the client's vif goes *)
 }
 
-(* A write waits for the client to post receive requests; a client that
-   is gone never will (nothing signals the ring's event channel again), so
-   the write ends when the client goes. *)
+(* A write used to wait for the client to post receive requests (the
+   mirage-net-xen patch now drops the frame instead, counted in the memory
+   line's client-frames-starved); a client that is gone never would, so the
+   write also ends when the client goes. *)
 let send_ipv4 client fill =
   Lwt.catch
     (fun () ->
+      (* the write no longer waits for the client (mirage-net-xen patch: a
+         frame with no receive request posted is dropped) *)
+      (* bound: one wait per gated frame or DNS reply, no timer; ends with the write or the client *)
       Lwt.pick
         [ (let* r = ClientEth.write client.eth client.mac `IPv4 ~size:link_mtu fill in
            match r with
@@ -162,6 +166,7 @@ let arp_input client payload =
    it removes only this client, never a newer one with the same address. *)
 let add_client t (vif : Dao.ClientVif.t) ip cleanup =
   let gone = ref false and added = ref None and listener = ref None in
+  (* bound: one per client vif, woken by its cleanup *)
   let gone_p, gone_u = Lwt.wait () in
   Cleanup.on_cleanup cleanup (fun () ->
       gone := true;

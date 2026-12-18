@@ -1,0 +1,7 @@
+; The monotonic clock of mirage-xen's time.ml and mirage-sleep's solo5
+; implementation (external caml_get_monotonic_time), set by the checks.
+(library
+ (name xr_fakeclock)
+ (foreign_stubs
+  (language c)
+  (names fakeclock_stubs)))

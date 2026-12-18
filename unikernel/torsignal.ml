@@ -23,3 +23,34 @@ let to_send ~last ~now =
 let resend now = if code now = 200 then None else Some (code now)
 
 let service n = Printf.sprintf "liteqube.SignalTor+%d" n
+
+(* One notice in flight at a time. The unikernel started a qrexec call per
+   change (Lwt.async), with nothing to limit how many were in progress: a
+   Tor state that flapped, or a dom0 slow to answer, piled them up, each
+   with its vchan (a grant reference) for up to 30 s. Now a change while a
+   call is in progress replaces the one waiting, if any, and the latest
+   state is sent when the call ends: at most one call in progress and one
+   state waiting. [call] must not raise (its failures are dropped here). *)
+type 'a flight = { call : 'a -> unit Lwt.t; mutable busy : bool; mutable next : 'a option }
+
+let flight call = { call; busy = false; next = None }
+let in_flight f = f.busy
+
+(* bounds: one call in progress (busy), one value waiting (next, replaced);
+   the call's thread ends with the call *)
+let rec send f n =
+  if f.busy then f.next <- Some n
+  else begin
+    f.busy <- true;
+    Lwt.async (fun () ->
+        Lwt.finalize
+          (fun () -> Lwt.catch (fun () -> f.call n) (fun _ -> Lwt.return_unit))
+          (fun () ->
+            f.busy <- false;
+            (match f.next with
+             | Some m ->
+                 f.next <- None;
+                 send f m
+             | None -> ());
+            Lwt.return_unit))
+  end
