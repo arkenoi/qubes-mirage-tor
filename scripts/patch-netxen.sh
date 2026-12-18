@@ -29,7 +29,10 @@
 # the background), the transmit pool and the event channel; both rings are
 # shut down, so a writer waiting for a slot ends with Disconnected. Each
 # netvm restart kept about 258 grant references and 1 MB, and the grant
-# table has 2040. A grant that cannot be had (Export.get fails with the
+# table has 2040. The pages behind grants the netvm still maps are counted
+# (Netif.held_after_disconnect), and connect makes no new netfront while
+# more than 256 KB are: a netvm that kept every page pinned about 1.5 MB
+# per uplink rebuild. A grant that cannot be had (Export.get fails with the
 # mirage-xen patch) drops a frame or fails the connect, never waits. See
 # the patch's PATCH comments and README "GSO".
 set -euo pipefail

@@ -5139,7 +5139,14 @@ let client_bounds () =
            20 a second) younger; about 9.5 KB each beside their data, which
            is in the stack's budget (regress closing_cap) *)
         ("connections closed, not yet let go", ((Memshim.max_half_open arena / 4) + 220) * 9728);
+        (* with the live netfront's own pages (its 1 MB receive block, at
+           most 512 KB of transmit pages, two rings) *)
         ("rings and onion caches", 3 lsl 20);
+        (* pages of torn-down netfronts the netvm still maps, which stay
+           ours until it lets go: the net-xen patch's Netif.connect makes no
+           new netfront past 256 KB of them (libregress/xen netfront_held),
+           so a netvm that keeps them all holds the next netfront's place *)
+        ("netfronts' pages the netvm keeps", 256 lsl 10);
         ("uplink frames in flight", Memshim.inflight_budget arena);
         ("uplink out-of-order data", Memshim.uplink_window arena * 5 / 4);
         (* one TLS record a cell, so a segment of about 543 bytes each:

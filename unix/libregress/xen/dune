@@ -30,4 +30,9 @@
    api_netif.ml
    from
    (xr_rx_starved mirage_net_xen -> api_netif.patched.ml)
-   (-> api_netif.pristine.ml))))
+   (-> api_netif.pristine.ml))
+  (select
+   api_held.ml
+   from
+   (xr_netif_held mirage_net_xen -> api_held.patched.ml)
+   (-> api_held.pristine.ml))))

@@ -37,7 +37,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the four together (2026-12-17, branch `feat/integrated`: `feat/mem-bound` with `feat/socks-resolve`, `feat/onion-pow` and `feat/control-port` merged) | every unix suite passes (`unix/regress` 139, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); what the merged branches hold or wait for put under the memory budget, 3 new checks each failing before its fix (see [The merged branches under the budget](#the-merged-branches-under-the-budget-2026-12-17-branch-featintegrated)); throughput as `feat/mem-bound`'s; the Xen image builds and links (15.2 MB); **never booted** |
 | the memory budget's open issues, on the four together (2026-12-17, branch `feat/integrated`) | 7 new `unix/regress` checks: `gate_latch`, `retire_inflight`, `half_open_three`, `ack_flood` and `cwnd_rule` each failing on the commit before its fix, `tcp_keepalive` showing keep-alive unchanged and `stall_note` a debug line; `mem_latch` rewritten, failing before its fix; every unix suite passes (`unix/regress` 146, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before, uploads ramp faster; the Xen image builds and links (15.2 MB); **never booted** (see [The memory budget's open issues](#the-memory-budgets-open-issues-fixed-2026-12-17-branch-featintegrated)) |
 | the review of those fixes (2026-12-17, branch `feat/integrated`) | segments of at least 536 bytes whatever MSS a client gives, a reserve of Tor streams, circuit waits and pooled circuits for each attached client, a real fast-recovery case in `ack_flood`, comments and counts made true; 2 new `unix/regress` checks (`small_mss`, `stream_reserve`), each failing before its fix, and `ack_flood`'s new case failing with the patch's guard taken out; every unix suite passes (`unix/regress` 148, twice, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline and live, `timetest`, `doctest`); throughput as before; the Xen image builds and links (15.2 MB); **never booted** (see [The review of the fixes](#the-review-of-the-fixes-2026-12-17-branch-featintegrated)) |
-| the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 180, twice; new `unix/libregress/xen`, 13, and `unix/libregress/tls`, 8, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; the 96 MB worst case recomputed (62.0 MB, 70%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
+| the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 180, twice; new `unix/libregress/xen`, 13, and `unix/libregress/tls`, 8, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; the 96 MB worst case recomputed (62.2 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -1056,7 +1056,7 @@ ends below 85%. Critical was never reached, not even at 30 MB: refusing
 connections and leaving that level are untested on a real allocator.
 
 **The worst case under the bounds** (as of this branch; recomputed on
-2026-12-18 with the growth audit's changes, 62.0 MB, 70%: see
+2026-12-18 with the growth audit's changes, 62.2 MB, 71%: see
 [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) (96 MB VM, 88 MB arena), checked
 by `regress client_bounds` from measured costs (`regress bulk costs`: a
 client connection 10.4 KB of OCaml heap with no data, a half-open one
@@ -1589,7 +1589,21 @@ does not link:
     every 10 s, never awaited); shuts the pool; unbinds the event
     channel.
   - *Export.get.* It fails instead of waiting without limit.
-  - *Checks:* `netfront_teardown`, `export_exhausted`.
+  - *Pages the netvm keeps.* A grant the netvm still maps keeps its page
+    ours (mirage-xen's `Export` holds it), and one receive page keeps the
+    whole 1 MB block the receive pages are cut from. A netvm that kept
+    every page of each netfront pinned about 1.5 MB per uplink rebuild,
+    until the grant table ran out after 5 (about 8 MB). Now
+    `Netif.held_after_disconnect` counts those pages, and `Netif.connect`
+    makes no new netfront while more than 256 KB are held: the uplink's
+    rebuild loop tries again (every 5 to 60 s) and goes on once the netvm
+    lets go. An honest netvm that still maps the two rings for a moment
+    (8 KB) does not hold the rebuild up. `netfront-held` in the `[mem]`
+    line.
+  - *Checks:* `netfront_teardown`, `export_exhausted`, `netfront_held`
+    (the netvm keeps every page of a netfront: before, 5 rebuilds made 5
+    netfronts and left 1,552 grants mapped; now 1,048 KB held, all 5
+    refused, and a netfront is made once the netvm unmaps).
 - **qrexec calls close their vchan** (new `patches/mirage-qubes-2.1.0.patch`).
   - *Change.* `RExec.Client_flow.close` is new. `signal_tor` closes its
     call's vchan without waiting: dom0 unmaps on its own time.
@@ -1754,6 +1768,7 @@ does not link:
 - `channel-sends`;
 - `timers=N (M cancelled)`;
 - `grants-free`: under 512, the line is a warning;
+- `netfront-held`, the pages of torn-down netfronts the netvm still maps;
 - `dir`, the directory held, estimated;
 - `dir-alarms`.
 
@@ -1879,15 +1894,16 @@ once:
 | **new:** cells waiting for a channel | 0.7 MB | about 3,000 at 256 bytes; 74 at most measured |
 | directory, and a refresh's second copy | 11.1 MB | today's directory, 5 MB measured; the refresh's text in one buffer, 4.1 MB, and the consensus parsed, 2.0 MB (9.5 MB before, with the pieces and their join) |
 | **new:** connections closed, not yet let go | 2.6 MB | 64, and the 220 SYN admissions of their grace, at 9.5 KB each (0.6 MB outside such a burst) |
-| rings and onion caches | 3.0 MB | estimated |
+| rings and onion caches | 3.0 MB | estimated; it includes the live netfront's pages (1 MB of receive pages, at most 512 KB of transmit pages, two rings) |
+| **new:** netfronts' pages the netvm keeps | 0.25 MB | `Netif.connect` makes no new netfront past 256 KB of them; while more are held, they stand in for the next netfront's pages |
 | uplink frames in flight | 5.5 MB | the gate |
 | uplink out-of-order data | 3.4 MB | the window |
 | uplink sent and unacknowledged | 4.0 MB | the window and its bookkeeping |
 | **new:** relay connections' TLS handshakes | 0.7 MB | three at once, 224 KB each at the tls patch's caps |
 | control sessions' lines | 0.3 MB | the caps |
-| **all** | **62.0 MB, 70%** (65.3 MB, 74%, with the proof-of-work solver, which the high level at 75% drops) | the check asserts 72% and 75% |
+| **all** | **62.2 MB, 71%** (65.6 MB, 74.5%, with the proof-of-work solver, which the high level at 75% drops) | the check asserts 72% and 75% |
 
-At 64 MB (56 MB arena) the same sum is 47.4 MB, 85%, or 50.8 MB, 91%, with
+At 64 MB (56 MB arena) the same sum is 47.7 MB, 85%, or 51.0 MB, 91%, with
 the solver. There, as before, the levels are part of the bound.
 
 **Notes on the rows.**
@@ -1904,8 +1920,15 @@ the solver. There, as before, the levels are part of the bound.
   - *A hostile directory's reply.* It is never parsed, but it holds up
     to 10 MiB for a moment while its buffer grows from 4 MB to 6 MiB.
     Before, it held 16.5 MiB. This is outside the table, as before.
-- **Not in the table.** Grant references are not memory: a netfront takes
-  386 when the uplink is rebuilt.
+- **Grants and their pages.** A netfront takes 386 grant references
+  (256 receive pages, up to 128 transmit pages, two rings). A reference
+  is not memory, but the page behind it is while the netvm maps it, even
+  after we disconnect: that is the row above, bounded by
+  `Netif.connect`'s refusal. Before it, a netvm that kept every page left
+  about 1.5 MB per uplink rebuild, up to about 8 MB once the grant table
+  (2,040) ran out; Relink's backoff only slowed that down. The bound
+  holds with a hostile netvm, which can then keep the uplink down, as it
+  can anyway.
 
 ### Tests, throughput and the Xen link
 

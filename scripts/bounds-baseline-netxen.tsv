@@ -20,6 +20,5 @@ lib/netif.ml	alloc	| Front _ -> (Cstruct.create size, None)	# upstream mirage-ne
 lib/netif.ml	alloc	let page = Io_page.get pages in	# upstream mirage-net-xen 2.1.9 as released, not annotated there
 lib/netif.ml	spawn	Lwt.join (List.map snd fragments))	# upstream mirage-net-xen 2.1.9 as released, not annotated there
 lib/netif.ml	alloc	let data = Cstruct.create packet.total_size in	# upstream mirage-net-xen 2.1.9 as released, not annotated there
-lib/shared_page_pool.ml	spawn	Lwt.async (fun () -> Export.end_access ~release_ref:true gref)	# upstream mirage-net-xen 2.1.9 as released, not annotated there
 lib/shared_page_pool.ml	cons	t.blocks <- block :: t.blocks;	# upstream mirage-net-xen 2.1.9 as released, not annotated there
 lib/shared_page_pool.ml	wait	Lwt_condition.wait t.avail >>= fun () -> use t fn	# upstream mirage-net-xen 2.1.9 as released, not annotated there

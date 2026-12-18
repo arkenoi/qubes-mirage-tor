@@ -504,6 +504,70 @@ let netfront_teardown () =
 
 let () = add [ ("netfront_teardown", netfront_teardown) ]
 
+(* The netvm maps every page of each netfront we give it and keeps them
+   mapped after we disconnect: each such page stays ours (Export holds it
+   until its access ends), and the receive pages' 1 MB block with any of
+   them. The uplink is rebuilt (Uplink.serve tries again and again) 5
+   times meanwhile, each new netfront posting its receive pages. *)
+let netfront_held () =
+  let held () = match Api_held.held with Some f -> f () | None -> -1 in
+  let map_all () = Hashtbl.iter (fun r _ -> Hashtbl.replace Xg.Export.busy r ()) Xg.Export.granted in
+  let dev, _listener, _conf = frontend () in
+  let ws = List.init 8 (fun _ -> N.write dev ~size:60 (frame 60)) in
+  settle ();
+  ignore ws;
+  map_all ();
+  ignore (N.disconnect dev);
+  settle ();
+  let held1 = held () in
+  let made = ref 0 and refused = ref 0 and why = ref "-" in
+  for _ = 1 to 5 do
+    let p = N.connect "0" in
+    settle ();
+    match Lwt.state p with
+    | Lwt.Return d ->
+        incr made;
+        ignore (N.listen d ~header_size:14 (fun _ -> Lwt.return_unit));
+        settle ();
+        map_all ();
+        ignore (N.disconnect d);
+        settle ()
+    | Lwt.Fail e -> incr refused; why := Printexc.to_string e
+    | Lwt.Sleep -> ()
+  done;
+  let mapped = Hashtbl.length Xg.Export.busy and held5 = held () in
+  (* the netvm lets go: the pages are ours to free, and a netfront is made *)
+  Xg.Export.unmap_all ();
+  settle ();
+  let held0 = held () in
+  let p = N.connect "0" in
+  settle ();
+  let made_after = match Lwt.state p with Lwt.Return _ -> true | _ -> false in
+  (* an honest netvm still mapping the two rings for a moment: 8 KB, a new
+     netfront is made at once *)
+  let rings_only =
+    match Lwt.state p with
+    | Lwt.Return d ->
+        let c = Option.get !frontend_conf in
+        Hashtbl.replace Xg.Export.busy (Int32.to_int c.Nx.S.tx_ring_ref) ();
+        Hashtbl.replace Xg.Export.busy (Int32.to_int c.Nx.S.rx_ring_ref) ();
+        ignore (N.disconnect d);
+        settle ();
+        let h = held () in
+        let q = N.connect "0" in
+        settle ();
+        Printf.sprintf "%d KB held, a new netfront %s" (h / 1024) (state q)
+    | _ -> "-"
+  in
+  let expected = (256 * 4096) + (4 * 4096) + (2 * 4096) in
+  check "netfront_held"
+    (held1 = expected && !made = 0 && !refused = 5 && held5 = expected && held0 = 0 && made_after
+     && rings_only = "8 KB held, a new netfront resolved")
+    "the netvm keeps every page of a netfront mapped after we disconnect: %d KB held (the receive block, 4 transmit pages, 2 rings); 5 rebuilds meanwhile: %d netfronts made, %d refused (%s); grants still mapped %d, %d KB held; the netvm unmaps them: %d KB held, a netfront made %b; only the two rings still mapped: %s"
+    (held1 / 1024) !made !refused !why mapped (held5 / 1024) (held0 / 1024) made_after rings_only
+
+let () = add [ ("netfront_held", netfront_held) ]
+
 (* ==== qubes ==== *)
 
 (* ---------- mirage-qubes over glue/vchan_xen (F7 LB17, F16 LB18) ---------- *)

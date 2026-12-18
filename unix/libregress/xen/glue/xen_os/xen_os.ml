@@ -133,10 +133,17 @@ module Xen = struct
         Ok ()
       end
 
+    (* the peer stops mapping [r], or every page *)
+    let unmapped = Lwt_condition.create ()
+    let unmap r = Hashtbl.remove busy r; Lwt_condition.broadcast unmapped ()
+    let unmap_all () = Hashtbl.reset busy; Lwt_condition.broadcast unmapped ()
+
     (* the real one retries every 10 s while the peer maps the page; here
-       a busy reference never ends *)
-    let end_access ~release_ref r =
-      match try_end_access ~release_ref r with Ok () -> Lwt.return_unit | Error `Busy -> fst (Lwt.wait ())
+       it tries again when the peer unmaps something *)
+    let rec end_access ~release_ref r =
+      match try_end_access ~release_ref r with
+      | Ok () -> Lwt.return_unit
+      | Error `Busy -> Lwt.bind (Lwt_condition.wait unmapped) (fun () -> end_access ~release_ref r)
   end
 
   module Import = struct
