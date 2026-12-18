@@ -596,7 +596,11 @@ type ctx = {
   mutable log_count : int;
   mutable suppressed : int;
   control : control; (* the control port (control_flow) *)
+  mutable lingering_now : unit -> int; (* bytes held by connections closed and not let go (close_with_room) *)
 }
+
+(* until the first close (close_with_room) *)
+let no_lingering () = 0
 
 (* Defaults for a 96 MB VM; the unikernel derives them from its arena
    (Tor.Membudget). *)
@@ -616,7 +620,8 @@ let make_ctx ?(max_flows = max_flows) ?(max_half_open = max_half_open) ?(stack_b
     syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = mono () }; client_syn = Hashtbl.create 7;
     client_gen = Hashtbl.create 7; next_gen = 1;
     log_window = mono (); log_count = 0; suppressed = 0;
-    control = { sessions = Hashtbl.create 8; next_sid = 0; epochs = Hashtbl.create 4; timers = 0 } }
+    control = { sessions = Hashtbl.create 8; next_sid = 0; epochs = Hashtbl.create 4; timers = 0 };
+    lingering_now = no_lingering }
   in
   (* Tor.Client keeps a reserve of its streams and circuit waits for each
      client attached (Tor.Client.reserved) *)
@@ -744,7 +749,9 @@ let stack_held ctx = Hashtbl.fold (fun _ r n -> n + holds r) ctx.flows 0
 
 let shed_stack ctx =
   ctx.stack_written <- 0;
-  let total = stack_held ctx in
+  (* what connections closed and not yet let go hold counts too; only the
+     tracked ones are shed (close_with_room keeps the others' share) *)
+  let total = stack_held ctx + ctx.lingering_now () in
   if total > ctx.stack_budget then begin
     let per = Hashtbl.create 7 in
     let held = Hashtbl.fold (fun _ r acc -> (r, holds r) :: acc) ctx.flows [] in
@@ -834,30 +841,52 @@ let drop_client ctx ip =
   |> List.iter (fun r -> r.abort ());
   Lwt.return_unit
 
-(* Connections closed here that the client has not let go of yet (its FIN
-   unacknowledged) stay in the stack, out of [flows]: about 3 minutes and
-   7.6 KB each for a client that acknowledges nothing, which at a client's
-   SYN rate was 1,300 connections and 10 MB from one client in 2 minutes
-   (regress closing_cap). At most [max_lingering] of them, and a client
-   [lingering_share] (as half-open connections: [max_half_open] scales with
-   the arena alike); past either, the connection is reset instead of
-   closed. An honest client acknowledges a FIN at once, so it keeps none.
-   bound: max_lingering, a client its lingering_share; ended by the stack
-   (the FIN acknowledged, the retransmissions run out) *)
-let max_lingering ctx = ctx.max_half_open
-let lingering_share ctx = half_open_share ctx
+(* Connections closed here whose FIN the client has not acknowledged stay
+   in the stack, out of [flows], holding what they sent: about 3 minutes
+   and 7.6 KB each for a client that acknowledges nothing, and up to the
+   tx window (128 KB) for one that stopped acknowledging a download, which
+   at a client's SYN rate was 1,300 connections and 10 MB from one client
+   in 2 minutes (regress closing_cap). Before each close, room is made: at
+   most [max_lingering] of them in all and [lingering_budget] bytes, a
+   client [lingering_share] of each (as half-open connections: limit /
+   (clients + 1)); past one, the client's own connection closed first is
+   reset (past the total, anyone's), never the one being closed, and only
+   one closed more than [lingering_grace] ago: an honest client
+   acknowledges a FIN at once (a retransmission or two if one is lost),
+   so it keeps none past that, even when it has many closed at once; only
+   one that stops acknowledging loses its oldest. What they hold counts
+   in the stack's budget too ([shed_stack], through [lingering_now]).
+   bound: max_lingering (a quarter of max_half_open: 64 at 96 MB) and
+   lingering_budget (an eighth of stack_budget) of those older than
+   lingering_grace, a client its share of each, and those closed within
+   lingering_grace (they were tracked flows then); ended by the client's
+   ACK, the retransmissions running out or the reset here *)
+let max_lingering ctx = max 1 (ctx.max_half_open / 4)
+let lingering_budget ctx = ctx.stack_budget / 8
+let lingering_share ctx n = max 1 (n / (max 1 (Hashtbl.length ctx.client_gen) + 1))
+let lingering_grace = 5_000_000_000L (* ns *)
 
-let close_or_reset ctx flow =
+let close_with_room ctx flow =
+  if ctx.lingering_now == no_lingering then begin
+    let probe = TT.lingering_probe flow in
+    ctx.lingering_now <- (fun () -> snd (probe ()))
+  end;
   let cli, _ = TT.dst flow in
-  if TT.lingering flow >= max_lingering ctx || TT.lingering ~from:(ip_eq cli) flow >= lingering_share ctx then begin
-    TT.abort flow;
-    Lwt.return_unit
-  end
-  else TT.close flow
+  let mine = ip_eq cli in
+  let rec room () =
+    let n, held = TT.lingering flow and n_c, held_c = TT.lingering ~from:mine flow in
+    if (n_c >= lingering_share ctx (max_lingering ctx) || held_c >= lingering_share ctx (lingering_budget ctx))
+       && TT.reset_oldest_lingering ~from:mine ~older_than:lingering_grace flow
+    then room ()
+    else if (n >= max_lingering ctx || held >= lingering_budget ctx) && TT.reset_oldest_lingering ~older_than:lingering_grace flow
+    then room ()
+  in
+  room ();
+  TT.close flow
 
 (* A graceful close if the client lets us within [secs], else a reset. *)
 let close_within ctx secs flow =
-  Lwt.catch (fun () -> with_deadline ctx secs (close_or_reset ctx flow)) (fun _ -> TT.abort flow; Lwt.return_unit)
+  Lwt.catch (fun () -> with_deadline ctx secs (close_with_room ctx flow)) (fun _ -> TT.abort flow; Lwt.return_unit)
 
 (* One debug line for a stream with no data from Tor for [stall_after]
    seconds (splice's watchdog calls it once per quiet spell), at most
@@ -937,8 +966,8 @@ let splice ?(leftover = "") ?next ctx flow s =
         (fun () ->
           let* () = down () in
           (* over and handed to TCP: a FIN once it is flushed (the watchdog
-             bounds the wait), or a reset past the lingering caps *)
-          close_or_reset ctx flow)
+             bounds the wait), room made among the lingering ones *)
+          close_with_room ctx flow)
         (fun _ -> TT.abort flow; Lwt.return_unit))
     (fun () ->
       finished := true;

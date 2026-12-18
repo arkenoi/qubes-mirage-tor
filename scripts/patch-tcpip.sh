@@ -28,7 +28,8 @@
 # connection is established); and a connection the application closed
 # was counted nowhere while it waited for the peer to acknowledge its FIN
 # (about 3 minutes for a peer that acknowledges nothing), so the patch
-# counts those (Flow.lingering) for Term to cap. See the patch's PATCH
+# counts those and the bytes they hold (Flow.lingering) and resets the
+# oldest on request (Flow.reset_oldest_lingering), for Term to cap. See the patch's PATCH
 # comments, README "Audit", README "GSO" and README "Memory".
 set -euo pipefail
 dir=${1:?usage: patch-tcpip.sh MIRAGE_TCPIP_DIR}
