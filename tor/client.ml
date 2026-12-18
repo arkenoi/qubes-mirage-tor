@@ -1148,7 +1148,7 @@ let max_retired = 2
 let retired_for = 7200.
 
 let switch_guard ?(retire = false) t (g : Netdoc.relay) ~chan =
-  (* bound: one waiter per guard switch: switches come from the guard checks, one at a time *)
+  (* bound: one waiter per guard switch: from the janitor's guard checks (one at a time) and a consensus update (the refresher, one at a time), so two at most; none waits on the network under the lock *)
   Lwt_mutex.with_lock t.chan_lock (fun () ->
       (match t.guard_chan with
        | Some c when Channel.alive c ->

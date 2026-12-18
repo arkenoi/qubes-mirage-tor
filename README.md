@@ -1783,9 +1783,11 @@ threads, waits and timers.
 **Counts.**
 - *Before this branch* (`416bf59`, the same list): 243 sites, 204 of
   them unannotated.
-- *Package A, B and C:* the 43 sites the growth audit's baseline did not
-  know, and every site they touched, were annotated by the packages.
-- *Merge:* the 139 sites left were annotated, each after reading it.
+- *The three branches:* the 43 sites the growth audit's baseline did not
+  know, and every site they touched, were annotated there.
+- *Merge:* the 139 sites left were annotated, each from reading the
+  site and its surroundings; a few notes rest on what the callers do,
+  checked by reading them.
 - *Now:* 255 sites, all annotated.
 
 **`scripts/bounds-baseline.tsv`** lists the sites tolerated without a
@@ -1894,8 +1896,8 @@ the solver. There, as before, the levels are part of the bound.
 
 ### Tests, throughput and the Xen link
 
-These were run on the merged tree (`f6b577e`, the code as it is here),
-one at a time.
+These were run on the merged tree at `f6b577e`, one at a time. Since then
+only this file and one comment in `tor/client.ml` have changed.
 
 **The suites.** All pass:
 - `unix/regress`: 180 of 180, twice (148 at `416bf59`; 3 new from
@@ -1905,7 +1907,11 @@ one at a time.
 - `unix/libregress/tls`: 8 of 8. Against the pristine tls and
   asn1-combinators, 8 of 8 fail.
 - `hstest` (388), `powtest` (265), `controltest` (114), `timetest`,
-  `doctest`, and `termtest` offline.
+  `doctest`, and `termtest` offline and live (`IsTor:true`, through the
+  transparent path and SOCKS).
+- A live `torcat fetch example.com 80 /` from a cold start: 9,423
+  microdescriptors held, fetched in batches sized by bytes, over the
+  patched TLS; HTTP 200.
 - `dune runtest`: the growth-site check and its self-test.
 
 **Throughput,** interleaved against `416bf59` with the order
@@ -1986,9 +1992,10 @@ the old version, delete the stamp, and run the script again.
   difference.
 - **`refresh_peak` judges what the refresh adds above the harness's own
   per-cell garbage** (4.6 MB, measured apart): at most 1.75 times the
-  text. The policy's 2.5 times the text in all cannot be reached in the
-  harness (2.84 times now, 3.51 before).
-- **Exit connections.** TC18's 120 s does not cover a write waiting for
+  text. The 2.5 times the text in all that the audit proposed cannot be
+  reached in the harness (2.84 times now, 3.51 before).
+- **Exit connections.** The 120 s deadline of a connection through an
+  exit does not cover a write waiting for
   the channel's lock; the channel's own 60 s write deadline does. With
   BEGINs waiting 60 s each, two silent exits now end a connect, where C
   tor retries after 10 and 15 s.
