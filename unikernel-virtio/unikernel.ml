@@ -169,6 +169,10 @@ module Main (N : Mirage_net.S) (S : Tcpip.Stack.V4V6) = struct
     mem_line "boot";
     let* client = Tor.Client.create net in
     client_ref := Some client;
+    (* as the Xen unikernel: the janitor and the refresher (the hourly
+       consensus refresh is the peak measured here) *)
+    Lwt.async (fun () -> Tor.Client.janitor client);
+    Lwt.async (fun () -> Tor.Client.refresher client);
     mem_line "bootstrapped";
     (* test hook: force a consensus refresh 25 s in, to measure its peak *)
     Lwt.async (fun () ->
