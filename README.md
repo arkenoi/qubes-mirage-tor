@@ -42,7 +42,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 181, twice; new `unix/libregress/xen`, 19, and `unix/libregress/tls`, 9, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; then no finite-field DHE to relays, netfronts that say they closed, uplink rebuilds with a deadline and a bounded backlog for client frames; the 96 MB worst case recomputed (62.5 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
 | the release candidate with the growth audit (2026-12-18, branch `feat/integrated2`: `feat/hygiene` merged into `feat/integrated` at `e127245`) | the two sides joined where they meet: the guard's microdescriptor rounds with the byte-sized directory batches, one eviction for joined onion circuits (the 5 s grace now also when a join completes), and closing flows tracked until gone with their unacknowledged bytes counted once (at the merge they were counted twice and the stack budget was reached at half of it: `closing_bytes` failed, fixed in `9cc4316`); a `client-stack-lingering` field in the `[mem]` line; every unix suite passes (`unix/regress` 186, twice, `libregress/xen` 19, `libregress/tls` 9, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8 and live, `timetest` 20, `doctest` 12, `dune runtest`); live bootstraps ready, cold and warm; the 96 MB worst case 62.6 MB, 71% (65.9 MB with the solver, 0.1 MB under the high level); throughput as `e127245`'s; the Xen image builds and links (16.2 MB); **never booted** (see [The release candidate with the growth audit](#the-release-candidate-with-the-growth-audit-2026-12-18-branch-featintegrated2)) |
 | proof-of-work diagnostics and the test option `--pow-min-effort` (2026-12-18, branch `feat/pow-diag`, from `feat/integrated2`) | the HSDir line says whether a descriptor asks for proof of work (suggested effort, seed expiry), each onion connection says once what it solved at and why; `--pow-min-effort=N` (kernelopts, testing only) makes the unikernel solve for services with v1 parameters, and a value that is not a number is ignored with a warning; `lq-mirage-tor.sh pin-guard` keeps it, and now passes its value to qvm-prefs after `--` (before, qvm-prefs refused `--guard=FP`); 4 new `unix/regress` checks and 1 `hstest` check, each failing with the change taken out; every unix suite passes; live against the Whonix forum and securedrop.org at efforts 20 to 800, all HTTP 200; **never booted** (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) |
-| memory peaks, kept pools, notices (2026-12-20, branch `feat/mem-peaks`, from `feat/pow-diag`) | the consensus parsed as it arrives (the refresh's large blocks 12.1 -> 6.8 MB under the unix heavy load, the heap's high-water mark 26.2 -> 19.5 MB); the proof-of-work context 3.4 -> 2.2 MB, dropped after a solve, kept apart from directory work; a compaction when OCaml's kept pools (the runtime's counts) pass 8 MB, at most every 30 minutes; malloc's footprint and the kept pools in the `[mem]` line; a `[net]` line; dom0 notices for memory trouble and for the compaction (`liteqube.MirageTorMemory`); the netvm rebuild's EACCES lines at info; dom0's dnf proxy moved by `switch` and `rollback`; `--pow-min-effort` bare or twice no longer stops the boot; every unix suite passes (`unix/regress` 200, twice, `libregress/xen` 19, `libregress/tls` 9, `hstest` 389, `powtest` 266, `controltest` 114, `termtest` offline 8 and live (one run of two failing at a TLS step to check.torproject.org, as on earlier commits), `timetest` 20, `doctest` 14, `dune runtest`; torcat cold and warm); throughput as `c1fb1a3`'s; the Xen image builds and links (@@IMG@@); **never booted** (see [Memory peaks](#memory-peaks-2026-12-20-branch-featmem-peaks)) |
+| memory peaks, kept pools, notices (2026-12-20, branch `feat/mem-peaks`, from `feat/pow-diag`) | the consensus parsed as it arrives (the refresh's large blocks 12.1 -> 6.8 MB under the unix heavy load, the heap's high-water mark 26.2 -> 19.5 MB); the proof-of-work context 3.4 -> 2.2 MB, dropped after a solve, kept apart from directory work; a compaction when OCaml's kept pools (the runtime's counts) pass 8 MB, at most every 30 minutes; malloc's footprint and the kept pools in the `[mem]` line; a `[net]` line; dom0 notices for memory trouble and for the compaction (`liteqube.MirageTorMemory`); the netvm rebuild's EACCES lines at info; dom0's dnf proxy moved by `switch` and `rollback`; `--pow-min-effort` bare or twice no longer stops the boot; every unix suite passes (`unix/regress` 201, twice on the final code (seven passes in all: on a loaded machine three each had one timing check fail, `pow_dir` (since made to wait for the solve), `tcp_keepalive`, `closing_bytes`, the last two passing alone, here and at `c1fb1a3`), `libregress/xen` 20, `libregress/tls` 9, `hstest` 389, `powtest` 266, `controltest` 114, `termtest` offline 8 and live (one run of two failing at a TLS step to check.torproject.org, as on earlier commits), `timetest` 20, `doctest` 14, `dune runtest`; torcat cold and warm); throughput as `c1fb1a3`'s; the Xen image builds and links (see below); **never booted** (see [Memory peaks](#memory-peaks-2026-12-20-branch-featmem-peaks)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -793,8 +793,13 @@ signature) the consensus held stays as it was, the very value
 (`refresh_keeps_old`). The rule was "verified before parsed"; it is now
 "never used before verified": an unsigned document costs its parse,
 bounded by the reply's cap (6 MB) and 20,000 relays, and a line by 64 KB
-(1 KB among the signatures), as before. The text is kept only for a cache
-(torcat). The HTTP status is checked once the head is in.
+(1 KB among the signatures), as before, and what the parse keeps by
+6 MB (each relay's record and strings, each distinct flag list, charged
+as they are kept: a genuine consensus about 2 MB). Without that bound,
+flag lines of 400 one-letter flags kept 76 MB for 3.8 MB of unsigned
+reply; now that document fails with 11.2 MB of heap at most (`regress
+dir_flags`). The text is kept only for a cache (torcat). The HTTP
+status is checked once the head is in.
 - `regress refresh_peak`, the same method as before (high-water mark
   above the cell traffic's own floor): 1.37 times the text at `c1fb1a3`,
   0.87 now; its bound goes from 1.75 to 1.1.
@@ -805,18 +810,21 @@ bounded by the reply's cap (6 MB) and 20,000 relays, and a line by 64 KB
 - Under load, on unix (the Tor side with the unikernel's budget and
   pacing, a Tor-Browser-like heavy load through SOCKS, no disk cache as
   the unikernel has none), `c1fb1a3` and this branch side by side, each across a new
-  consensus: in use 24.3 MB on average (after the first 10 minutes) and
-  28.3 MB at the refresh before, 24.0 and 25.9 MB after (10 s samples);
-  large blocks at most 12.1 MB before, 6.8 MB after; the OCaml heap's
-  high-water mark 26.2 MB before, 19.5 MB after. With torcat's disk cache
+  consensus: large blocks at most 12.1 MB before, 6.8 MB after; the
+  OCaml heap's high-water mark 26.2 MB before, 19.5 MB after; in use
+  24.3 MB on average (after the first 10 minutes) and 28.3 MB at the
+  refresh before, 24.0 MB on average and between 25.9 and 28.0 MB at
+  most after (the harness prints every 10 s and at each 4 MB step). With torcat's disk cache
   the text is still gathered for it (29.7 MB at the refresh, large blocks
   10.2): that path is the unix tools' only.
 - Under QEMU (96 MB, the same heavy load,
   across a new consensus): the budget's own peak (sampled
   every second) went from 24.57 to 24.62 MB across the refresh, the
-  heap's high-water mark from 19.1 to 19.3 MB; in use 21.6 MB on average
-  and 23.7 MB at most in 100 minutes. Before (`6862068`, whose fetch path
-  is `c1fb1a3`'s, the same load): 24.3 MB in use, 30.4 MB at the refresh.
+  heap's high-water mark from 19.1 to 19.3 MB: no bump at the refresh;
+  in 100 minutes, in use 22.4 MB on average, the budget's peak 25.4 MB. An earlier
+  run of the same load on a tree with `c1fb1a3`'s fetch path went from
+  about 24 MB to 30.4 MB at its refresh (other changes there make it a
+  rough comparison; the unix pair above is the controlled one).
 - The 96 MB worst case (`client_bounds`: everything at its bound at
   once) goes from 62.6 MB (71%) to 58.5 MB (66%), 60.7 MB (69%) with the
   solver (its context measured at 2,248 KB); at 64 MB from 48.0 MB (86%)
@@ -832,8 +840,9 @@ bounded by the reply's cap (6 MB) and 20,000 relays, and a line by 64 KB
   for its turn (before: kept until 5 idle minutes);
 - directory work (a consensus refresh with its microdescriptor round, a
   round of missing microdescriptors) and solves keep apart: a solve
-  waits for directory work to end, at most 30 s or half its budget, then
-  solves anyway; a refresh starts once no solve is under way (at most
+  waits for directory work to end (a consensus fetch counts whole: it is
+  parsed as it arrives), at most 30 s or half its budget, then solves
+  anyway; a refresh starts once no solve is under way (at most
   130 s: a solve ends within its 120 s budget) and drops the idle
   context. Neither waits holding what the other waits for.
 - checks: `powtest` (the context's size), `pow_ctx`, `pow_dir`,
@@ -867,7 +876,13 @@ the pause.
 - `mem_heap_compacted`: after a spike and a compaction the runtime's
   mark less the heap reads 22.9 MB, the budget's 0.0.
 - Under QEMU heavy load: never due: kept pools at most 2.5 MB in two runs
-  (80 and 100 minutes), no compaction.
+  (80 and 100 minutes), no compaction. With the mark lowered to 0.5 MB and
+  the interval to 2 minutes (a test build only): 7
+  compactions in 15 minutes of the heavy load, each 0.8-2.0 MB of kept
+  pools: the heap 11.4-13.7 -> 6.8-7.6 MB, the arena in use 18.8-20.6 ->
+  12.1-12.9 MB, pauses 97-163 ms (QEMU without KVM); the arena at most
+  20.7 MB in all (no growth after a compaction: the credit paid back),
+  one notice (the rest within its 30 minutes).
 
 **The `[mem]` line** gains `malloc-footprint` (dlmalloc's own counter:
 what it has taken from the arena), `footprint-unused` (that less
@@ -880,15 +895,24 @@ average frame, received and sent, on the uplink and with the clients
 (summed), from the drivers' own per-vif counters, those of uplinks and
 clients gone added in: for the three mirage forwarders' CPU, where Xen's
 cost is per frame. `net_line`. Under QEMU (the virtio target's one link):
-uplink in 2,163 frames/s, 1,178 KB/s, 557 bytes on average; out
-1,482 frames/s, 1,113 KB/s, 767 bytes (100 minutes, heavy load): Tor's
+uplink in 2,104 frames/s, 1,144 KB/s, 556 bytes on average; out
+1,446 frames/s, 1,083 KB/s, 765 bytes (100 minutes, heavy load): Tor's
 cells in TLS records over TCP, frames far under the MTU.
+
+The virtio test target (`unikernel-virtio/`) takes its network device
+too now (`config.ml`: `network @-> stackv4v6 @-> job`), and its build's
+dune needs `(foreign_stubs (language c) (names manifest memstat_stubs))`
+(`memstat_stubs.c`: the same readers as the mirage-xen patch); its
+`mirage/main.ml` must be generated again from that `config.ml`. It runs
+the janitor and the refresher, as the Xen unikernel does (before, it met
+no hourly refresh).
 
 **The netvm rebuild's warnings.** At a netvm's restart the old netfront's
 close and a connect to the old backend fail with `Xs_protocol.Error
 "EACCES"`: xenstored drops a dead domain's permission entries (XSA-322).
 Those two lines are now at info; every other failure stays a warning
-(the mirage-net-xen patch; compiled, not run on Xen).
+(the mirage-net-xen patch; `libregress/xen netfront_gone` plays it on a
+stub, failing before the change; not run on Xen).
 
 **`--pow-min-effort`** without a value, or given twice, no longer stops
 the boot (Cmdliner refused it: exit 64); the last one counts
