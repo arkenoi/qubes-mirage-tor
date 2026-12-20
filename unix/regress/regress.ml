@@ -5392,11 +5392,9 @@ let client_bounds () =
         (* today's directory (5 MB: consensus 2.0, microdescriptors 3.0,
            measured; no family lines are served today, and the families'
            table is at most Netdoc.max_families_bytes, 2 MB) and, while a
-           refresh finds a newer one, its text in one buffer (an eighth more
-           than the last, 4.1 MB) and the second consensus parsed (2.0 MB):
-           the pieces it came in and their join are gone (regress
-           refresh_peak) *)
-        ("directory, and a refresh's second copy", (5 lsl 20) + (61 lsl 20) / 10);
+           refresh finds a newer one, the second consensus parsed as it
+           arrives (2.0 MB): its text is not held (regress refresh_peak) *)
+        ("directory, and a refresh's second copy", (5 lsl 20) + (2 lsl 20));
         (* connections Term has closed whose FIN is unacknowledged: at most
            max_lingering (a quarter of max_half_open) once their 5 s grace
            is over, and the SYN admissions of those 6 s (a burst of 100 and
@@ -5652,7 +5650,7 @@ let bulk args =
          serves them *)
       let read f = In_channel.with_open_bin f In_channel.input_all in
       let mb w = float_of_int (w * 8) /. 1048576. in
-      let c = T.Netdoc.parse_body (T.Netdoc.split_consensus (read consensus)) in
+      let c = T.Netdoc.parse_consensus (read consensus) in
       let cw = Obj.reachable_words (Obj.repr c) in
       let text = read mds in
       let text =
@@ -6011,13 +6009,13 @@ let dir_sig_longobj () =
     "network-status-version 3 microdesc\nvalid-after 2026-12-18 10:00:00\ndirectory-signature sha256 " ^ String.make 40 'A' ^ " "
     ^ String.make 40 'B' ^ "\n-----BEGIN SIGNATURE-----\n" ^ String.make (8 lsl 20) 'Q' ^ "\n-----END SIGNATURE-----\n"
   in
-  (* the text is made before: what splitting it allocates *)
+  (* the text is made before: what reading it allocates *)
   Gc.full_major ();
   let a0 = Gc.allocated_bytes () in
-  let res = try ignore (T.Netdoc.split_consensus text); "accepted" with Failure m -> m | e -> Printexc.to_string e in
+  let res = try ignore (T.Netdoc.parse_consensus text); "accepted" with Failure m -> m | e -> Printexc.to_string e in
   let alloc = (Gc.allocated_bytes () -. a0) /. 1048576. in
   check "dir_sig_longobj" (alloc < 12. && res <> "accepted")
-    "a signature object of one 8 MiB line: %.1f MB allocated while it was split (%s)" alloc res
+    "a signature object of one 8 MiB line: %.1f MB allocated while it was read (%s)" alloc res
 
 (* F2: a VERSIONS cell's body (up to 65,535 bytes, before the relay is
    authenticated) was made into a list of every version it offers (24
@@ -6618,20 +6616,48 @@ let consensus_text n =
 
 (* F13: the consensus refresh is the largest burst of allocation: the
    reply was kept as a list of cell-sized pieces and then joined (two
-   copies of the text at once), then parsed beside the consensus held.
-   What a refresh takes beyond what was held before it, by the process's
-   high-water mark: the reply fetched (as get_consensus_from does, the
-   last consensus as large) from an exit that keeps to the stream window,
-   then split and parsed, with the old consensus held (the signatures
-   are not checked: no authority signs a mock), under the unikernel's GC
-   pacing (Membudget at 96 MB: space_overhead 40). Moving 6,600 cells
-   through the mock network (its encryption, the cells, the decryption)
-   costs about as much again in garbage whatever is done with them: that
-   floor is measured in a process of its own, the same reply read and
-   dropped, and what the refresh takes above it is compared with the
-   text: its buffer (an eighth more than the last one, for the next to
-   fit) and the new parse, 1.4 times the text measured; the pieces and
-   their join made it 2.1 (3.5 times in all, against 2.8) *)
+   copies of the text at once), then parsed beside the consensus held;
+   later read into one buffer and parsed in place once verified (the
+   buffer, an eighth more than the text, held through the parse). Now it
+   is parsed as it arrives: the text is never held. What a refresh takes
+   beyond what was held before it, by the process's high-water mark: the
+   reply fetched (as get_consensus_from does) from an exit that keeps to
+   the stream window, parsed, with the old consensus held (the
+   signatures are not checked: no authority signs a mock), under the
+   unikernel's GC pacing (Membudget at 96 MB: space_overhead 40). Moving
+   6,600 cells through the mock network (its encryption, the cells, the
+   decryption) costs about as much again in garbage whatever is done
+   with them: that floor is measured in a process of its own, the same
+   reply read and dropped, and what the refresh takes above it is
+   compared with the text: the new parse alone (the buffer and the parse
+   measured 1.4 times the text; the pieces and their join made it 2.1) *)
+(* The consensus is parsed as it arrives, before its signatures are
+   checked: a refresh that fails anywhere (the reply cut short, a
+   malformed relay line, no good signature) leaves the consensus held as
+   it was, the very value, and its certificates *)
+let refresh_keeps_old () =
+  let text = consensus_text 2000 in
+  let cut = String.sub text 0 (String.length text / 2) in
+  let bad_ip =
+    let k = " 1.0.0.1 9001" in
+    match T.Netdoc.find_after text ~from:0 k with
+    | Some e -> String.sub text 0 (e - String.length k) ^ " 1.0.0.999 9001" ^ String.sub text e (String.length text - e)
+    | None -> text
+  in
+  let try_with doc =
+    let flow, r = Mock.mk_link () in
+    let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+    let held = t.consensus and certs = t.certs in
+    r.serve <- (fun ~hop:_ p -> if contains p "consensus" then Some doc else Mock.serve_mds p);
+    let res = Lwt_main.run (T.Client.refresh_result t) in
+    (res = `Failed && t.consensus == held && t.certs == certs, match res with `Failed -> "failed" | `Same -> "same" | `Newer -> "newer")
+  in
+  let cases = [ ("cut in half", cut); ("a relay's address malformed", bad_ip); ("whole but unsigned", text) ] in
+  let rs = List.map (fun (n, d) -> (n, try_with d)) cases in
+  check "refresh_keeps_old" (bad_ip <> text && List.for_all (fun (_, (ok, _)) -> ok) rs)
+    "refreshes served a consensus %s: the one held kept"
+    (String.concat ", " (List.map (fun (n, (ok, r)) -> Printf.sprintf "%s (%s%s)" n r (if ok then "" else ", REPLACED")) rs))
+
 let refresh_floor = "REFRESH_FLOOR"
 
 let refresh_peak () =
@@ -6645,7 +6671,6 @@ let refresh_peak () =
   r.serve <- (fun ~hop:_ _ -> Some text);
   let old = T.Netdoc.parse_consensus text in
   let c = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
-  T.Client.consensus_len := len;
   Gc.compact ();
   vm_reset ();
   let base = vm_status "VmRSS:" in
@@ -6660,9 +6685,8 @@ let refresh_peak () =
          Lwt.return (n, 0)
        end
        else
-         let* sg, (_, n) = T.Client.fetch_consensus c in
-         let cons = T.Netdoc.parse_body sg in
-         Lwt.return (n, Array.length cons.relays))
+         let* cons, _ = T.Client.fetch_consensus c in
+         Lwt.return (len, Array.length cons.relays))
   in
   let peak = vm_status "VmHWM:" -. base in
   ignore (Sys.opaque_identity old);
@@ -6674,7 +6698,7 @@ let refresh_peak () =
     let floor = try Scanf.sscanf (input_line ic) "floor %f %d" (fun f _ -> f) with _ -> nan in
     ignore (Unix.close_process_in ic);
     let above = (peak -. floor) /. mb in
-    check "refresh_peak" (fst got = len && snd got = 10_000 && above <= 1.75)
+    check "refresh_peak" (fst got = len && snd got = 10_000 && above <= 1.1)
       "a consensus of %d relays (%.1f MB of text) fetched and parsed beside the one held: %.1f MB above what was held (%.2f times the text); moving its cells alone %.1f MB: the refresh %.2f times the text above that"
       (snd got) mb peak (peak /. mb) floor above
   end
@@ -6731,7 +6755,7 @@ let tests =
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
     ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
     ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
-    ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
+    ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);

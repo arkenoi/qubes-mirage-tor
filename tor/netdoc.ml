@@ -154,80 +154,24 @@ let param_list ws =
       | None -> None)
     ws
 
-(* What a consensus is before its signatures are checked: where the signed
-   span ends, its digests, and the signatures (the only content allowed
-   after the span). Nothing of the body is parsed until the signatures are
-   good (parse_body), so an unsigned document costs no more than its bytes. *)
-type signed = {
-  text : string;
-  body_end : int; (* the body is text[0, body_end) *)
-  s_digest_sha256 : string; (* of the signed span, text[0, body_end + "directory-signature "] *)
-  s_digest_sha1 : string;
-  s_signatures : signature list;
-}
+(* A consensus is read as it arrives, line by line, in pieces of any size
+   (Client.fetch_consensus feeds it the reply cell by cell): its text is
+   never held. The signed span ends with the keyword of the first
+   signature line, so the content is every line before that one; after
+   it, nothing but signatures may follow. The digests of the span are
+   taken as it goes, the body parsed into a consensus that nothing uses
+   until its signatures and times are checked (Client.get_consensus_from):
+   an unsigned document costs its parse, bounded by the reply's size
+   (Client.max_consensus) and max_relays, and is dropped on the first
+   error or bad signature. Reading the text first and parsing it once
+   verified kept the whole text (and its reply buffer, an eighth more)
+   beside the consensus held and the new parse: 4.7 MB of a refresh's
+   peak, the largest there was (regress refresh_peak). *)
 
 let max_signatures = 32 (* 9 authorities, two algorithms each, and room *)
 let max_pem = 8192 (* characters in one signature object *)
 let max_sig_line = 1024 (* a line of the signature section: 64 base64 characters, or a directory-signature line of about 110 *)
 let max_relays = 20_000 (* about 10,000 today *)
-
-(* [len]: the document is the first [len] bytes of [text] (a reply read
-   into a buffer larger than it, see Client.http_get_buf); nothing past it
-   is read *)
-let split_consensus ?len text =
-  let len = match len with Some l -> min l (String.length text) | None -> String.length text in
-  let prefix = "network-status-version 3 microdesc" in
-  if len < String.length prefix || not (Wire.starts_with ~prefix text) then
-    failwith "not a microdesc consensus";
-  let signed_end =
-    match find_after ~upto:len text ~from:0 "\ndirectory-signature " with
-    | Some i -> i
-    | None -> failwith "no signatures"
-  in
-  (* Only the signed span is consensus content. It ends with the keyword of
-     the first signature line, so the content is everything before that line;
-     after it, nothing but signatures may follow. *)
-  let body_end = signed_end - String.length "directory-signature " in
-  let sigs = ref [] and n = ref 0 in
-  (* state: expecting a signature line, a BEGIN line, or object lines *)
-  let st = ref `Sig and pending = ref None and obj = Buffer.create 512 in
-  iter_lines ~from:body_end ~upto:len ~max_line:max_sig_line text (fun l ->
-      match !st with
-      | `Sig -> (
-          match words l with
-          | [] -> ()
-          | "directory-signature" :: args ->
-              let alg, identity, skd =
-                match args with
-                | [ a; i; k ] -> (a, i, k)
-                | [ i; k ] -> ("sha1", i, k)
-                | _ -> failwith "bad directory-signature"
-              in
-              incr n;
-              if !n > max_signatures then failwith "consensus: too many signatures";
-              pending := Some (alg, String.uppercase_ascii identity, String.uppercase_ascii skd);
-              st := `Begin
-          | _ -> failwith "consensus: unsigned content after the signatures")
-      | `Begin ->
-          if Wire.starts_with ~prefix:"-----BEGIN" l then (Buffer.clear obj; st := `Obj) else failwith "expected object"
-      | `Obj ->
-          if Wire.starts_with ~prefix:"-----END" l then begin
-            let sig_ = match Base64.decode (Buffer.contents obj) with Ok v -> v | Error (`Msg m) -> failwith m in
-            (match !pending with
-             | Some (alg, identity, signing_key_digest) -> sigs := { alg; identity; signing_key_digest; sig_ } :: !sigs
-             | None -> ());
-            pending := None;
-            st := `Sig
-          end
-          else begin
-            let l = String.trim l in
-            (* bound: max_pem characters, checked before they are added; the document fails past it *)
-            if Buffer.length obj + String.length l > max_pem then failwith "consensus: signature object too long";
-            Buffer.add_string obj l
-          end);
-  (match !st with `Sig -> () | `Begin -> failwith "expected object" | `Obj -> failwith "unterminated object");
-  { text; body_end; s_digest_sha256 = sha256_sub text 0 signed_end; s_digest_sha1 = sha1_sub text 0 signed_end;
-    s_signatures = List.rev !sigs }
 
 (* Values that many records repeat are kept once and shared (interned):
    the consensus has about 40 distinct flag sets for 10,000 relays, and
@@ -248,8 +192,17 @@ let interned tbl key make =
       Hashtbl.add tbl key v;
       v
 
-(* The body, parsed: only for a signed span whose signatures are good. *)
-let parse_body sg =
+
+type consensus_reader = { feed : string -> int -> int -> unit; finish : unit -> consensus }
+
+let consensus_reader () =
+  let prefix = "network-status-version 3 microdesc" and sig_kw = "directory-signature " in
+  let sha256 = ref Digestif.SHA256.empty and sha1 = ref Digestif.SHA1.empty in
+  let hash s off len =
+    sha256 := Digestif.SHA256.feed_string !sha256 ~off ~len s;
+    sha1 := Digestif.SHA1.feed_string !sha1 ~off ~len s
+  in
+  (* the body *)
   let va = ref 0. and fu = ref 0. and vu = ref 0. in
   let relays = ref [] and n = ref 0 and weights = ref [] and params = ref [] in
   let flag_sets = Hashtbl.create 64 in
@@ -266,39 +219,148 @@ let parse_body sg =
         cur := None
     | None -> ()
   in
-  iter_lines ~upto:sg.body_end sg.text (fun l ->
-      match words l with
-      | "valid-after" :: d :: t :: _ -> va := parse_time d t
-      | "fresh-until" :: d :: t :: _ -> fu := parse_time d t
-      | "valid-until" :: d :: t :: _ -> vu := parse_time d t
-      | "params" :: ws -> params := param_list ws
-      | [ "shared-rand-previous-value"; _; v ] -> srv_prev := srv v
-      | [ "shared-rand-current-value"; _; v ] -> srv_cur := srv v
-      | "bandwidth-weights" :: ws -> weights := kv_list ws
-      | [ "r"; nick; id; _date; _time; ip; orp; dirp ] ->
-          push ();
-          cur :=
-            Some
-              { nickname = nick; rsa_id = Wire.b64_decode id; ip = Ipaddr.V4.of_string_exn ip;
-                or_port = int_of_string orp; dir_port = int_of_string dirp; flags = []; bw = 0; md_digest = "" }
-      | "s" :: fl -> (match !cur with Some r -> cur := Some { r with flags = interned flag_sets l (fun () -> fl) } | None -> ())
-      | "w" :: ws -> (
-          match !cur, List.assoc_opt "Bandwidth" (kv_list ws) with
-          | Some r, Some bw -> cur := Some { r with bw }
-          | _ -> ())
-      | [ "m"; d ] -> (match !cur with Some r -> cur := Some { r with md_digest = Wire.b64_decode d } | None -> ())
-      | "directory-footer" :: _ -> push ()
-      | _ -> ());
-  push ();
-  { valid_after = !va; fresh_until = !fu; valid_until = !vu; relays = Array.of_list (List.rev !relays);
-    weights = !weights; params = !params; srv_previous = !srv_prev; srv_current = !srv_cur;
-    digest_sha256 = sg.s_digest_sha256; digest_sha1 = sg.s_digest_sha1;
-    signatures = sg.s_signatures }
+  let body_line l =
+    match words l with
+    | "valid-after" :: d :: t :: _ -> va := parse_time d t
+    | "fresh-until" :: d :: t :: _ -> fu := parse_time d t
+    | "valid-until" :: d :: t :: _ -> vu := parse_time d t
+    | "params" :: ws -> params := param_list ws
+    | [ "shared-rand-previous-value"; _; v ] -> srv_prev := srv v
+    | [ "shared-rand-current-value"; _; v ] -> srv_cur := srv v
+    | "bandwidth-weights" :: ws -> weights := kv_list ws
+    | [ "r"; nick; id; _date; _time; ip; orp; dirp ] ->
+        push ();
+        cur :=
+          Some
+            { nickname = nick; rsa_id = Wire.b64_decode id; ip = Ipaddr.V4.of_string_exn ip;
+              or_port = int_of_string orp; dir_port = int_of_string dirp; flags = []; bw = 0; md_digest = "" }
+    | "s" :: fl -> (match !cur with Some r -> cur := Some { r with flags = interned flag_sets l (fun () -> fl) } | None -> ())
+    | "w" :: ws -> (
+        match !cur, List.assoc_opt "Bandwidth" (kv_list ws) with
+        | Some r, Some bw -> cur := Some { r with bw }
+        | _ -> ())
+    | [ "m"; d ] -> (match !cur with Some r -> cur := Some { r with md_digest = Wire.b64_decode d } | None -> ())
+    | "directory-footer" :: _ -> push ()
+    | _ -> ()
+  in
+  (* the signatures; state: expecting a signature line, a BEGIN line, or object lines *)
+  let sigs = ref [] and nsig = ref 0 in
+  let st = ref `Sig and pending = ref None and obj = Buffer.create 512 in
+  let sig_line l =
+    if String.length l > max_sig_line then failwith "directory document: line too long";
+    match !st with
+    | `Sig -> (
+        match words l with
+        | [] -> ()
+        | "directory-signature" :: args ->
+            let alg, identity, skd =
+              match args with
+              | [ a; i; k ] -> (a, i, k)
+              | [ i; k ] -> ("sha1", i, k)
+              | _ -> failwith "bad directory-signature"
+            in
+            incr nsig;
+            if !nsig > max_signatures then failwith "consensus: too many signatures";
+            pending := Some (alg, String.uppercase_ascii identity, String.uppercase_ascii skd);
+            st := `Begin
+        | _ -> failwith "consensus: unsigned content after the signatures")
+    | `Begin ->
+        if Wire.starts_with ~prefix:"-----BEGIN" l then (Buffer.clear obj; st := `Obj) else failwith "expected object"
+    | `Obj ->
+        if Wire.starts_with ~prefix:"-----END" l then begin
+          let sig_ = match Base64.decode (Buffer.contents obj) with Ok v -> v | Error (`Msg m) -> failwith m in
+          (match !pending with
+           (* bound: max_signatures, checked above *)
+           | Some (alg, identity, signing_key_digest) -> sigs := { alg; identity; signing_key_digest; sig_ } :: !sigs
+           | None -> ());
+          pending := None;
+          st := `Sig
+        end
+        else begin
+          let l = String.trim l in
+          (* bound: max_pem characters, checked before they are added; the document fails past it *)
+          if Buffer.length obj + String.length l > max_pem then failwith "consensus: signature object too long";
+          Buffer.add_string obj l
+        end
+  in
+  let phase = ref `First in
+  (* a whole line, without its newline *)
+  let line l =
+    match !phase with
+    | `First ->
+        if not (Wire.starts_with ~prefix l) then failwith "not a microdesc consensus";
+        phase := `Body;
+        hash l 0 (String.length l);
+        hash "\n" 0 1;
+        body_line l
+    | `Body ->
+        if Wire.starts_with ~prefix:sig_kw l then begin
+          hash sig_kw 0 (String.length sig_kw);
+          phase := `Sigs;
+          sig_line l
+        end
+        else begin
+          hash l 0 (String.length l);
+          hash "\n" 0 1;
+          body_line l
+        end
+    | `Sigs -> sig_line l
+  in
+  (* the line not ended yet: at most max_line bytes (max_sig_line among the signatures), then the document fails *)
+  let carry = Buffer.create 256 in
+  let limit () = match !phase with `Sigs -> max_sig_line | `First | `Body -> max_line in
+  let too_long () = failwith "directory document: line too long" in
+  let feed s off len =
+    let stop = off + len in
+    let rec go i =
+      if i < stop then
+        match String.index_from_opt s i '\n' with
+        | Some j when j < stop ->
+            if Buffer.length carry = 0 then begin
+              if j - i > limit () then too_long ();
+              line (String.sub s i (j - i))
+            end
+            else begin
+              if Buffer.length carry + (j - i) > limit () then too_long ();
+              (* bound: limit (), checked above *)
+              Buffer.add_substring carry s i (j - i);
+              let l = Buffer.contents carry in
+              Buffer.clear carry;
+              line l
+            end;
+            go (j + 1)
+        | _ ->
+            if Buffer.length carry + (stop - i) > limit () then too_long ();
+            (* bound: limit (), checked above *)
+            Buffer.add_substring carry s i (stop - i)
+    in
+    go off
+  in
+  let finish () =
+    if Buffer.length carry > 0 then begin
+      let l = Buffer.contents carry in
+      Buffer.reset carry;
+      line l
+    end;
+    (match !phase with
+     | `First -> failwith "not a microdesc consensus"
+     | `Body -> failwith "no signatures"
+     | `Sigs -> ());
+    (match !st with `Sig -> () | `Begin -> failwith "expected object" | `Obj -> failwith "unterminated object");
+    push ();
+    { valid_after = !va; fresh_until = !fu; valid_until = !vu; relays = Array.of_list (List.rev !relays);
+      weights = !weights; params = !params; srv_previous = !srv_prev; srv_current = !srv_cur;
+      digest_sha256 = Digestif.SHA256.(to_raw_string (get !sha256)); digest_sha1 = Digestif.SHA1.(to_raw_string (get !sha1));
+      signatures = List.rev !sigs }
+  in
+  { feed; finish }
 
-(* Everything, without checking anything: for tests and for a consensus
-   whose signatures the caller checks next (verify_consensus). The client
-   checks before it parses (Client.get_consensus_from). *)
-let parse_consensus text = parse_body (split_consensus text)
+(* A whole text at once: for tests and the cached consensus. Nothing in it
+   is used before verify_consensus. *)
+let parse_consensus text =
+  let r = consensus_reader () in
+  r.feed text 0 (String.length text);
+  r.finish ()
 
 (* ---------------- Authority key certificates ---------------- *)
 
@@ -415,9 +477,6 @@ let check_times ~now c =
   if now > c.valid_until +. 3600. then Error "consensus: expired"
   else if now < c.valid_after -. 3600. then Error "consensus: not yet valid (clock?)"
   else Ok ()
-
-let verify_signed ~now ~trusted ~certs sg =
-  check_signatures ~now ~trusted ~certs ~digest_sha256:sg.s_digest_sha256 ~digest_sha1:sg.s_digest_sha1 sg.s_signatures
 
 let verify_consensus ~now ~trusted ~certs c =
   match

@@ -149,13 +149,34 @@ let differential text certs_text =
   (* the kept certificate texts parse back to the same certificates *)
   let again = N.parse_authority_certs (String.concat "" (List.map (fun (c : N.authority_cert) -> c.text) cb)) in
   check "stored certificate texts parse back to the same set" (List.length again = List.length cb && List.for_all2 (fun (x : N.authority_cert) (y : N.authority_cert) -> x.fingerprint = y.fingerprint && x.expires = y.expires) cb again);
-  (* staged: signatures checked before the body is parsed *)
-  let sg = N.split_consensus text in
+  (* read as it arrives: in pieces of any size, cut anywhere (around the
+     end of the signed span too), the same consensus *)
   let now = b.valid_after +. 60. in
-  check "split, verify, then parse gives the same consensus"
-    (match N.verify_signed ~now ~trusted:Tor.Client.trusted ~certs:cb sg with
-     | Ok _ -> let c = N.parse_body sg in Array.length c.relays = Array.length b.relays && c.digest_sha256 = b.digest_sha256
-     | Error _ -> false)
+  let fed pieces =
+    let r = N.consensus_reader () in
+    List.iter (fun (o, l) -> r.feed text o l) pieces;
+    r.finish ()
+  in
+  let chunks size =
+    let n = String.length text in
+    List.init ((n + size - 1) / size) (fun i -> (i * size, min size (n - (i * size))))
+  in
+  let same (c : N.consensus) =
+    Array.length c.relays = Array.length b.relays
+    && Array.for_all2 (fun (x : N.relay) (y : N.relay) -> x = y) c.relays b.relays
+    && c.digest_sha256 = b.digest_sha256 && c.digest_sha1 = b.digest_sha1 && c.signatures = b.signatures
+    && c.valid_after = b.valid_after && c.weights = b.weights && c.params = b.params && c.srv_current = b.srv_current
+  in
+  let sizes = [ 1; 7; 498; 509; 65536 ] in
+  check (Printf.sprintf "the consensus read in pieces of %s bytes is the same" (String.concat ", " (List.map string_of_int sizes)))
+    (List.for_all (fun z -> same (fed (chunks z))) sizes);
+  let k = match N.find_after text ~from:0 "\ndirectory-signature " with Some k -> k | None -> 0 in
+  let cuts = List.init 61 (fun i -> k - 40 + i) in
+  check "cut in two at each of 61 offsets around the end of the signed span: the same digests and signatures"
+    (k > 0 && List.for_all (fun o -> let c = fed [ (0, o); (o, String.length text - o) ] in
+                              c.digest_sha256 = b.digest_sha256 && c.digest_sha1 = b.digest_sha1 && c.signatures = b.signatures) cuts);
+  check "read in cell-sized pieces, it verifies"
+    (match N.verify_consensus ~now ~trusted:Tor.Client.trusted ~certs:cb (fed (chunks 498)) with Ok _ -> true | Error _ -> false)
 
 let microdesc_differential () =
   let module N = Tor.Netdoc in

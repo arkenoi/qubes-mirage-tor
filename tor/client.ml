@@ -144,7 +144,8 @@ let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
 (* Directory replies are capped near the real documents' size (a
    microdesc consensus is about 3.6 MB, a batch of 500 microdescriptors
    well under 1 MB, nine authority certificates about 36 KB), and nothing
-   in them is parsed before it is authenticated (get_consensus_from,
+   in them is used before it is authenticated (get_consensus_from: the
+   consensus parsed as it arrives, its signatures checked at the end;
    fetch_mds_into). *)
 let max_consensus = 6 lsl 20 (* 1.7 times today's, 3.6 MB *)
 let max_md_batch = 2 lsl 20
@@ -179,17 +180,12 @@ let http_date t =
       Printf.sprintf "%s, %02d %s %04d %02d:%02d:%02d GMT" wd d mon y h mi s
 
 (* [ims]: send If-Modified-Since with this time; a 304 reply raises
-   Not_modified (nothing newer: no body is sent).
-   The body is read into one buffer: of its Content-Length if the reply
-   says (more than [max]: refused at once), else of [size_hint] (the
-   caller's guess: a consensus about the size of the last one), else 64 KB,
-   grown by half as needed, never past [max]. Returned with its length:
-   the buffer may be longer than the body, and is not copied to fit (a
-   consensus is parsed in place, Netdoc.split_consensus ~len). The pieces
-   kept and then joined before held two copies of a reply at once (with
-   the parse, 4.2 times the text above what was held: regress
-   refresh_peak). *)
-let http_get_buf ?(max = 1 lsl 20) ?(deadline = 120.) ?ims ?size_hint circ path =
+   Not_modified (nothing newer: no body is sent). The status is checked
+   once the head is in: anything but 200 fails before the body is read.
+   The body goes to [on_body] as it arrives, piece by piece (each piece
+   valid only during the call), after [on_head] with its Content-Length
+   if the reply says one (more than [max]: refused at once). *)
+let http_get_stream ?(max = 1 lsl 20) ?(deadline = 120.) ?ims ?(on_head = fun _ -> ()) circ path ~on_body =
   let net = circ.Circuit.net in
   let* s = Circuit.begin_dir circ in
   let guard, stop = Io.idle_guard net 30. in
@@ -199,22 +195,9 @@ let http_get_buf ?(max = 1 lsl 20) ?(deadline = 120.) ?ims ?size_hint circ path 
       Io.with_timeout net deadline
         (let ims = match ims with Some t -> "If-Modified-Since: " ^ http_date t ^ "\r\n" | None -> "" in
          let* () = Circuit.write s (Printf.sprintf "GET %s HTTP/1.0\r\n%s\r\n" path ims) in
-         (* the head until the blank line, then the body into [buf] *)
+         (* the head until the blank line, then the body to [on_body] *)
          let head = Buffer.create 1024 and total = ref 0 in
          let in_body = ref false in
-         let buf = ref Bytes.empty and len = ref 0 and first = ref 65536 in
-         let add d off n =
-           if !len + n > Bytes.length !buf then begin
-             let grown = if Bytes.length !buf = 0 then !first else Bytes.length !buf + (Bytes.length !buf / 2) in
-             let cap = Stdlib.min max (Stdlib.max (!len + n) grown) in
-             (* bound: [max] bytes (the reply fails past it), grown by half: the old buffer and the new one at most 2.5 times the body for a moment *)
-             let b = Bytes.create cap in
-             Bytes.blit !buf 0 b 0 !len;
-             buf := b
-           end;
-           Bytes.blit_string d off !buf !len n;
-           len := !len + n
-         in
          let rec loop () =
            let* d = guard (Circuit.read s) in
            match d with
@@ -223,7 +206,7 @@ let http_get_buf ?(max = 1 lsl 20) ?(deadline = 120.) ?ims ?size_hint circ path 
                total := !total + String.length d;
                if !total > max then Lwt.fail (Too_large max)
                else begin
-                 if !in_body then add d 0 (String.length d)
+                 if !in_body then on_body d 0 (String.length d)
                  else begin
                    (* bound: 16 KB of head, then the reply fails *)
                    Buffer.add_string head d;
@@ -231,7 +214,14 @@ let http_get_buf ?(max = 1 lsl 20) ?(deadline = 120.) ?ims ?size_hint circ path 
                    match Netdoc.find_after h ~from:0 "\r\n\r\n" with
                    | Some i ->
                        in_body := true;
-                       Buffer.truncate head i;
+                       let code =
+                         (* bound: the first 16 bytes of the head; transient *)
+                         match String.split_on_char ' ' (String.sub h 0 (min 16 i)) with
+                         | ("HTTP/1.0" | "HTTP/1.1") :: c :: _ when String.length c = 3 && String.for_all (fun ch -> ch >= '0' && ch <= '9') c -> c
+                         | _ -> "unreadable"
+                       in
+                       if code = "304" && ims <> "" then raise Not_modified
+                       else if code <> "200" then failwith (Printf.sprintf "%s: HTTP status %s" path code);
                        let clen =
                          match Netdoc.find_after h ~from:0 "\r\nContent-Length: " with
                          | Some p when p < i -> (
@@ -241,30 +231,44 @@ let http_get_buf ?(max = 1 lsl 20) ?(deadline = 120.) ?ims ?size_hint circ path 
                          | _ -> None
                        in
                        (match clen with Some c when c > max -> raise (Too_large max) | _ -> ());
-                       (* the buffer is made with the first byte of the body (none for a 304) *)
-                       first := (match clen, size_hint with Some c, _ -> c | None, Some g -> g | None, None -> 65536);
-                       if String.length h > i then add h i (String.length h - i)
+                       on_head clen;
+                       Buffer.reset head;
+                       if String.length h > i then on_body h i (String.length h - i)
                    | None -> if Buffer.length head > 16384 then failwith ("bad HTTP response for " ^ path)
                  end;
                  loop ()
                end
          in
          let* () = loop () in
-         if not !in_body then Lwt.fail_with ("bad HTTP response for " ^ path)
-         else
-           let h = Buffer.contents head in
-           let code =
-             (* bound: the first 16 bytes of the head; transient *)
-             match String.split_on_char ' ' (String.sub h 0 (min 16 (String.length h))) with
-             | ("HTTP/1.0" | "HTTP/1.1") :: c :: _ when String.length c = 3 && String.for_all (fun ch -> ch >= '0' && ch <= '9') c -> c
-             | _ -> "unreadable"
-           in
-           if code = "304" && ims <> "" then Lwt.fail Not_modified
-           else if code <> "200" then Lwt.fail_with (Printf.sprintf "%s: HTTP status %s" path code)
-           else Lwt.return (Bytes.unsafe_to_string !buf, !len)))
+         if not !in_body then Lwt.fail_with ("bad HTTP response for " ^ path) else Lwt.return_unit))
     (* whatever the exit sent and we did not read goes too (a reply too
-       large, a bad head, the deadline) *)
+       large, a bad status or head, the deadline) *)
     (fun () -> stop (); Circuit.finish s)
+
+(* The body read into one buffer: of its Content-Length if the reply says,
+   else of [size_hint] (the caller's guess), else 64 KB, grown by half as
+   needed, never past [max]. Returned with its length: the buffer may be
+   longer than the body, and is not copied to fit. *)
+let http_get_buf ?(max = 1 lsl 20) ?deadline ?ims ?size_hint circ path =
+  let buf = ref Bytes.empty and len = ref 0 and first = ref 65536 in
+  let on_head clen =
+    (* the buffer is made with the first byte of the body (none for a 304) *)
+    first := (match clen, size_hint with Some c, _ -> c | None, Some g -> g | None, None -> 65536)
+  in
+  let on_body d off n =
+    if !len + n > Bytes.length !buf then begin
+      let grown = if Bytes.length !buf = 0 then !first else Bytes.length !buf + (Bytes.length !buf / 2) in
+      let cap = Stdlib.min max (Stdlib.max (!len + n) grown) in
+      (* bound: [max] bytes (the reply fails past it), grown by half: the old buffer and the new one at most 2.5 times the body for a moment *)
+      let b = Bytes.create cap in
+      Bytes.blit !buf 0 b 0 !len;
+      buf := b
+    end;
+    Bytes.blit_string d off !buf !len n;
+    len := !len + n
+  in
+  let* () = http_get_stream ~max ?deadline ?ims ~on_head circ path ~on_body in
+  Lwt.return (Bytes.unsafe_to_string !buf, !len)
 
 (* The same, the body as a string of its own length (a copy only when the
    buffer is longer) *)
@@ -788,36 +792,35 @@ let merge_certs ~fresh old =
       n < certs_per_authority)
     firsts
 
-(* Fetch and verify the current consensus: its signatures are checked
-   before its body is parsed. Authority certificates are kept only for the
-   trusted authorities, matched by signing key, and fetched (by identity
-   and signing key) for every signature whose key we lack, so a
-   signing-key rotation is followed. Returns the text too, for the cache:
-   the caller stores it once it has taken the consensus (the reply's
-   buffer and the text's length in it: see store_cache). The text is
-   held while the body is parsed, which reads it in place. *)
-let consensus_len = ref 0 (* the last consensus taken: the next one's buffer is sized from it *)
-
-(* The consensus as served, split (nothing of it checked yet), and its
-   reply's buffer with the text's length in it *)
-let fetch_consensus ?ims circ =
-  let size_hint = if !consensus_len > 0 then !consensus_len + (!consensus_len / 8) else 4 lsl 20 in
-  let* text, len =
-    http_get_buf ?ims ~size_hint ~max:max_consensus ~deadline:300. circ "/tor/status-vote/current/consensus-microdesc"
+(* Fetch and verify the current consensus: read as it arrives
+   (Netdoc.consensus_reader), its signatures and times checked before
+   anything uses it; on any failure the caller keeps the one it holds.
+   Authority certificates are kept only for the trusted authorities,
+   matched by signing key, and fetched (by identity and signing key) for
+   every signature whose key we lack, so a signing-key rotation is
+   followed. [keep_text]: the text too, for a cache (the caller stores
+   it once it has taken the consensus); otherwise it is never held. *)
+let fetch_consensus ?ims ?(keep_text = false) circ =
+  let r = Netdoc.consensus_reader () in
+  (* bound: max_consensus bytes (the reply fails past it); only with a cache (torcat) *)
+  let text = if keep_text then Some (Buffer.create 65536) else None in
+  let on_body d off n = r.feed d off n; Option.iter (fun b -> Buffer.add_substring b d off n) text in
+  let* () =
+    http_get_stream ?ims ~max:max_consensus ~deadline:300. circ "/tor/status-vote/current/consensus-microdesc" ~on_body
   in
-  Lwt.return (Netdoc.split_consensus ~len text, (text, len))
+  Lwt.return (r.finish (), Option.map Buffer.contents text)
 
-let get_consensus_from ?ims circ ~certs =
+let get_consensus_from ?ims ?keep_text circ ~certs =
   let net = circ.Circuit.net in
   let now = net.Io.now () in
-  let* sg, (text, len) = fetch_consensus ?ims circ in
+  let* c, text = fetch_consensus ?ims ?keep_text circ in
   let certs = List.filter (fun (ac : Netdoc.authority_cert) -> is_trusted ac && ac.expires > now) certs in
   let lacking =
     List.filter
       (fun (s : Netdoc.signature) ->
         List.mem s.identity trusted
         && not (List.exists (fun ac -> ac.Netdoc.fingerprint = s.identity && signing_digest ac = s.signing_key_digest) certs))
-      sg.s_signatures
+      c.Netdoc.signatures
   in
   let* certs =
     if lacking = [] then Lwt.return certs
@@ -831,26 +834,22 @@ let get_consensus_from ?ims circ ~certs =
       Log.info (fun m -> m "fetched %d authority certificates" (List.length fresh));
       Lwt.return (merge_certs ~fresh certs)
   in
-  match Netdoc.verify_signed ~now ~trusted ~certs sg with
+  match Netdoc.verify_consensus ~now ~trusted ~certs c with
   | Error e -> Lwt.fail_with e
-  | Ok n -> (
-      let c = Netdoc.parse_body sg in
-      match Netdoc.check_times ~now c with
-      | Error e -> Lwt.fail_with e
-      | Ok () ->
-          Log.info (fun m -> m "consensus verified: %d relays, %d authority signatures" (Array.length c.relays) n);
-          consensus_len := len;
-          Lwt.return (c, certs, (text, len)))
+  | Ok n ->
+      Log.info (fun m -> m "consensus verified: %d relays, %d authority signatures" (Array.length c.relays) n);
+      Lwt.return (c, certs, text)
 
 (* only a consensus we took goes to the cache, with the certificates it
    was verified with (all of them, not just the ones fetched last) *)
-let store_cache cache (text, len) certs =
-  if cache == no_cache then Lwt.return_unit
-  else
+let store_cache cache text certs =
+  match text with
+  | None -> Lwt.return_unit
+  | Some text ->
   Lwt.catch
     (fun () ->
       let* () = cache.store "certs" (String.concat "" (List.map (fun (ac : Netdoc.authority_cert) -> ac.text) certs)) in
-      cache.store "consensus" (if len = String.length text then text else String.sub text 0 len))
+      cache.store "consensus" text)
     (fun e -> Log.warn (fun m -> m "cache not written: %s" (Printexc.to_string e)); Lwt.return_unit)
 
 let load_cached net cache =
@@ -863,15 +862,12 @@ let load_cached net cache =
   | None -> Lwt.return (None, certs)
   | Some text -> (
       try
-        let sg = Netdoc.split_consensus text in
-        match Netdoc.verify_signed ~now:(net.Io.now ()) ~trusted ~certs sg with
-        | Ok _ ->
-            let c = Netdoc.parse_body sg in
-            let now = net.now () in
-            (* as a fetched one: not past its validity, not from the future *)
-            if c.valid_until > now && Netdoc.check_times ~now c = Ok () then Lwt.return (Some c, certs)
-            else Lwt.return (None, certs)
-        | Error _ -> Lwt.return (None, certs)
+        let c = Netdoc.parse_consensus text in
+        let now = net.Io.now () in
+        match Netdoc.verify_consensus ~now ~trusted ~certs c with
+        (* as a fetched one: not past its validity, not from the future *)
+        | Ok _ when c.valid_until > now -> Lwt.return (Some c, certs)
+        | _ -> Lwt.return (None, certs)
       with _ -> Lwt.return (None, certs))
 
 (* A consensus outside the validity window means our clock is wrong; other
@@ -887,7 +883,7 @@ let rec bootstrap_dir ?(clock = 0) ?connect net ~cache ~certs ~extra tries =
   Lwt.catch
     (fun () ->
       with_fallback_circ ?connect net (fun circ ->
-          let* c, certs, text = get_consensus_from circ ~certs in
+          let* c, certs, text = get_consensus_from ~keep_text:(cache != no_cache) circ ~certs in
           let* () = store_cache cache text certs in
           let* x = extra c circ in
           Lwt.return (c, certs, x)))
@@ -1449,7 +1445,7 @@ let refresh_once t =
   let ims = ims_of t.consensus in
   let fetch circ =
     Lwt.catch
-      (fun () -> Lwt.map Option.some (get_consensus_from ~ims circ ~certs:t.certs))
+      (fun () -> Lwt.map Option.some (get_consensus_from ~ims ~keep_text:(t.cache != no_cache) circ ~certs:t.certs))
       (function Not_modified -> Lwt.return_none | e -> Lwt.fail e)
   in
   let stale = t.net.now () > t.consensus.valid_until in
@@ -1493,8 +1489,8 @@ let refresh t = let* _ = refresh_result t in Lwt.return_unit
 
 (* Set by the unikernel (Membudget): true while memory is short. A refresh
    then waits, a minute at a time, while the consensus held is valid: a
-   download and parse (3.6 MB of text, a second consensus beside the
-   first) is the largest burst of allocation there is. *)
+   download and parse (a second consensus beside the first, parsed as
+   it arrives) is one of the largest bursts of allocation there is. *)
 let memory_short = ref (fun () -> false)
 
 let rec wait_for_memory t n =
