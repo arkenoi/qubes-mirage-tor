@@ -11,7 +11,7 @@ external footprint_words : unit -> int = "mirage_memory_get_footprint_words" [@@
 external pool_words : unit -> int = "mirage_memory_get_pool_words" [@@noalloc]
 external pool_max_words : unit -> int = "mirage_memory_get_pool_max_words" [@@noalloc]
 
-module Main (S : Tcpip.Stack.V4V6) = struct
+module Main (N : Mirage_net.S) (S : Tcpip.Stack.V4V6) = struct
   module T = S.TCP
   module Tls_t = Tls_mirage.Make (T)
 
@@ -103,7 +103,7 @@ module Main (S : Tcpip.Stack.V4V6) = struct
       (fun () -> Lwt.catch (fun () -> Lwt.join [ up; down ]) (fun _ -> Lwt.join [ Tor.Circuit.close s; T.close flow ]))
       (fun () -> Tor.Circuit.finish s)
 
-  let start stack =
+  let start net stack =
     let mem = Lazy.force budget in
     let full_queued = B.queued_budget mem.B.arena in
     Tor.Circuit.max_queued := full_queued;
@@ -145,6 +145,20 @@ module Main (S : Tcpip.Stack.V4V6) = struct
           go (k + 1)
         in
         go 0);
+    (* the [net] line (Netstat), the one link only: SOCKS clients come over it too *)
+    let count () =
+      let s = N.get_stats_counters net in
+      Netstat.of_driver ~rx_pkts:s.Mirage_net.rx_pkts ~rx_bytes:s.rx_bytes ~tx_pkts:s.tx_pkts ~tx_bytes:s.tx_bytes
+    in
+    let none = Netstat.zero () in
+    Lwt.async (fun () ->
+        let rec go t0 c0 =
+          let* () = Mirage_sleep.ns (Duration.of_sec 60) in
+          let t = Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9 and c = count () in
+          Log.info (fun m -> m "%s" (Netstat.line ~secs:(t -. t0) ~uplink:(c0, c) ~clients:(none, none)));
+          go t c
+        in
+        go (Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9) (count ()));
     Log.info (fun m -> m "memory: arena %d KB, GC space_overhead %d" (mem.B.arena / 1024) mem.B.base);
     let tcp = S.tcp stack in
     let net =

@@ -254,6 +254,19 @@ let teardown t =
 (* Rebuilds since boot, and the wait before the next (Relink.next_wait) *)
 let rebuilds = Relink.backoff ()
 
+(* frames and bytes on the uplink since boot (the [net] line): those of
+   uplinks taken down, and the current netfront's counters *)
+let gone_count = Netstat.zero ()
+
+let driver_count t =
+  let s = Netif.get_stats_counters t.net in
+  Netstat.of_driver ~rx_pkts:s.Mirage_net.rx_pkts ~rx_bytes:s.rx_bytes ~tx_pkts:s.tx_pkts ~tx_bytes:s.tx_bytes
+
+let net_count holder =
+  let c = Netstat.copy gone_count in
+  Option.iter (fun t -> Netstat.add c (driver_count t)) holder.current;
+  c
+
 (* Serve [t] until its netvm goes or changes; then take it down, wait for
    the next netvm (QubesDB config, then a Connected backend) and serve
    that. [on_change] runs when the uplink goes and when a new one is up.
@@ -280,6 +293,7 @@ let rec serve holder qubesDB ~on_change (config, t) =
         (if wait > 0. then Printf.sprintf " in %.0f s" wait else "")
         (if Hashtbl.length t.dropped = 0 then "" else " (frames dropped on it: " ^ dropped t ^ ")"));
   holder.current <- None;
+  Netstat.add gone_count (driver_count t);
   on_change ();
   let* () = teardown t in
   (* bound: one timer, 5 minutes at most, while no uplink is up *)

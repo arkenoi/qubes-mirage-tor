@@ -336,13 +336,19 @@ let start () =
           look ();
           if k mod 10 = 9 then insure ()));
   Log.info (fun f -> f "%s" (mem_line mem holder clients tor));
+  (* the [net] line's totals a minute ago, and when *)
+  let last_net = ref (mono (), Uplink.net_count holder, Clients.net_count clients) in
   (* bound: one loop for the VM's life *)
   Lwt.async (fun () ->
       every 60 0 (fun _ ->
           let line = mem_line mem holder clients tor in
           if Xen_os.Xen.Export.num_free_grants () < grants_alarm then
             Log.warn (fun f -> f "%s (fewer than %d grant references free)" line grants_alarm)
-          else Log.info (fun f -> f "%s" line)));
+          else Log.info (fun f -> f "%s" line);
+          let t0, u0, c0 = !last_net in
+          let now = mono () and u = Uplink.net_count holder and c = Clients.net_count clients in
+          last_net := (now, u, c);
+          Log.info (fun f -> f "%s" (Netstat.line ~secs:(now -. t0) ~uplink:(u0, u) ~clients:(c0, c)))));
   (* Retries back off from 30 s to 30 minutes: a wrong clock or a dead
      uplink should not mean a full consensus download every minute. *)
   let rec boot n =

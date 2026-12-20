@@ -4701,6 +4701,22 @@ let mem_gate_full () =
     "a client fills its share (%d frames), 101 more turned away: its gate full %d, the shared one dropped %d, full %d: no notice %b; the uplink's gate full: %d, a notice %b"
     !n mine.full shared.dropped shared.full quiet uplink.full told
 
+(* The [net] line (Netstat): per direction frames/s, KB/s and the average
+   frame over the minute, from totals that include uplinks and clients
+   gone; the drivers' 32-bit frame counts read unsigned *)
+let net_line () =
+  let c ~rf ~rb ~tf ~tb = { Netstat.rx_frames = rf; rx_bytes = rb; tx_frames = tf; tx_bytes = tb } in
+  let u0 = c ~rf:1000 ~rb:1_000_000 ~tf:500 ~tb:40_000 and u1 = c ~rf:7000 ~rb:7_000_000 ~tf:3500 ~tb:280_000 in
+  let gone = Netstat.zero () in
+  Netstat.add gone (c ~rf:60 ~rb:6000 ~tf:120 ~tb:180_000);
+  let c1 = Netstat.copy gone in
+  Netstat.add c1 (c ~rf:0 ~rb:0 ~tf:0 ~tb:0);
+  let line = Netstat.line ~secs:60. ~uplink:(u0, u1) ~clients:(Netstat.zero (), c1) in
+  let want = "[net] uplink-rx=100/s 97.7KB/s avg 1000B, uplink-tx=50/s 3.9KB/s avg 80B; client-rx=1/s 0.1KB/s avg 100B, client-tx=2/s 2.9KB/s avg 1500B" in
+  let wrapped = Netstat.of_driver ~rx_pkts:(-1l) ~rx_bytes:5L ~tx_pkts:0l ~tx_bytes:0L in
+  check "net_line" (line = want && wrapped.rx_frames = 0xFFFF_FFFF)
+    "%s (want %s); a 32-bit count of 0xFFFFFFFF reads %d" line want wrapped.rx_frames
+
 (* The [mem] line's new fields and the status line's tail: malloc's
    footprint and what of it is not in use, the runtime's kept pools, the
    compactions; the level, the episodes, the compactions, the arena's
@@ -7042,7 +7058,7 @@ let tests =
     ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
     ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
     ("bootopts", 1., bootopts); ("mem_alert", 1., mem_alert); ("mem_insurance_spike", 1., mem_insurance_spike); ("mem_heap_compacted", 1., mem_heap_compacted);
-    ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
+    ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);

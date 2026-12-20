@@ -55,6 +55,7 @@ type client = {
   name : string;
   gate : Tor.Membudget.Gate.t; (* its frames in flight (see add_client) *)
   gone : unit Lwt.t; (* resolved when the client's vif goes *)
+  stats : Mirage_net.stats; (* its vif's counters (the driver's, live) *)
 }
 
 (* A write used to wait for the client to post receive requests (the
@@ -89,6 +90,20 @@ type t = {
   ctx : Term.ctx;
   client_gate : Tor.Membudget.Gate.t; (* all clients' frames in flight; each client a share: limit / (clients + 1) *)
 }
+
+(* frames and bytes with the clients since boot (the [net] line): rx is
+   what they sent us; those of clients gone, and the live vifs' counters *)
+let gone_count = Netstat.zero ()
+
+let count c =
+  let s = c.stats in
+  (* the driver's rx is what the vif received from the client *)
+  Netstat.of_driver ~rx_pkts:s.Mirage_net.rx_pkts ~rx_bytes:s.rx_bytes ~tx_pkts:s.tx_pkts ~tx_bytes:s.tx_bytes
+
+let net_count t =
+  let c = Netstat.copy gone_count in
+  Ipaddr.V4.Map.iter (fun _ client -> Netstat.add c (count client)) t.clients;
+  c
 
 let status t =
   Printf.sprintf "clients=%d open-streams=%d open-flows=%d mapped-names=%d" (Ipaddr.V4.Map.cardinal t.clients)
@@ -193,6 +208,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
               cancelled (Gate.retire) *)
            if Lwt.is_sleeping gone_p then Lwt.wakeup_later gone_u ();
            Tor.Membudget.Gate.retire ~within:t.client_gate client.gate;
+           Netstat.add gone_count (count client);
            reshare t;
            Log.info (fun f -> f "client %s gone" client.name)
        | None -> ()));
@@ -209,7 +225,8 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
        see [reshare]), so no client, nor all but one, can take it all. *)
     let gate = Tor.Membudget.Gate.create 0 in
     let client =
-      { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p }
+      { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p;
+        stats = Netback.get_stats_counters backend }
     in
     (* bound: one entry per client vif; dom0 decides the vifs (trusted); removed when the vif goes *)
     t.clients <- Ipaddr.V4.Map.add ip client t.clients;
