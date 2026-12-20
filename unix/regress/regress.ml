@@ -3138,33 +3138,79 @@ let pow_intro_state () =
     "noted: %s (want - T0x T0x E0x E0x 1 1 - - - -); after 4 more failed extends: %s; 121 s later: %s, all usable %b; results: %s"
     got five later usable_later (String.concat " | " r)
 
-(* The solver's context (3.4 MB of tables and the HashX scratch) is made
-   once and shared by the solves, which take turns; the janitor drops it
-   after 5 idle minutes, never during a solve *)
+(* The solver's context (2.2 MB of tables and the HashX scratch) is made
+   for a solve and dropped right after it unless another solve waits for
+   its turn, which then uses it (before: kept until 5 idle minutes); the
+   janitor still drops one left idle, never during a solve *)
 let pow_ctx () =
   let t = Compat.mk_client () in
-  let job = T.Client.new_job "a" in
-  job.waiters <- 1;
-  let solve () = Lwt_main.run (T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1) in
-  let r1 = solve () in
-  let c1 = t.pow_ctx in
-  let r2 = solve () in
-  let same = match c1, t.pow_ctx with Some a, Some b -> a == b | _ -> false in
-  run_wait 200.;
-  T.Client.sweep_hs t;
-  let kept = t.pow_ctx <> None in
+  let job owner = let j = T.Client.new_job owner in j.waiters <- 1; j in
+  let solve j = T.Client.solve_proof t ~job:j ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1 in
+  let r1 = Lwt_main.run (solve (job "a")) in
+  let dropped_alone = t.pow_ctx = None in
+  (* two clients at once: the second waits for its turn *)
+  let seen = ref [] in
+  let p = Lwt.both (solve (job "a")) (solve (job "b")) in
+  let rec watch () =
+    (match t.pow_ctx with Some c when not (List.memq c !seen) -> seen := c :: !seen | _ -> ());
+    if Lwt.is_sleeping p then let* () = Lwt.pause () in watch () else Lwt.return_unit
+  in
+  let r2, r3 = Lwt_main.run (let* () = watch () in p) in
+  let shared = List.length !seen = 1 and dropped_after = t.pow_ctx = None in
+  (* one left idle (as a solve stopped under way may leave it): the janitor's *)
+  t.pow_ctx <- Some (T.Equix.create ());
+  t.pow_ctx_used <- Mock.now ();
   let hold = Lwt_main.run (T.Client.pow_turn t "x") in
-  run_wait 110.;
+  run_wait 310.;
   T.Client.sweep_hs t;
   let kept_busy = t.pow_ctx <> None in
   hold ();
   T.Client.sweep_hs t;
-  let dropped = t.pow_ctx = None in
-  let r3 = solve () in
+  let swept = t.pow_ctx = None in
   check "pow_ctx"
-    (r1 <> None && r2 <> None && r3 <> None && same && kept && kept_busy && dropped && t.pow_ctx <> None)
-    "two solves, one context: %b; kept 200 s later: %b; 310 s, solver busy: kept %b; free: dropped %b; the next solve makes one: %b" same
-    kept kept_busy dropped (t.pow_ctx <> None)
+    (r1 <> None && r2 <> None && r3 <> None && dropped_alone && shared && dropped_after && kept_busy && swept)
+    "a solve alone: context dropped after it %b; two at once: %d context(s) made, dropped after the second %b; one idle 310 s while the solver is busy: kept %b; free: swept %b"
+    dropped_alone (List.length !seen) dropped_after kept_busy swept
+
+(* Directory work and the solver keep out of each other's way, each wait
+   bounded: a solve waits while directory work is under way (here 5 s,
+   then it ends: the solve goes then), at most pow_dir_wait (30 s) when it
+   does not end; a consensus refresh waits for a solve under way (the
+   solver's turn held here 5 s), then goes, and drops the idle context *)
+let pow_dir () =
+  let flow, r = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let job () = let j = T.Client.new_job "a" in j.waiters <- 1; j in
+  let solve () = T.Client.solve_proof t ~job:(job ()) ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1 in
+  t.dir_busy <- 1;
+  let p = solve () in
+  run_wait 5.;
+  let waited = Lwt.is_sleeping p && t.pow_ctx = None in
+  t.dir_busy <- 0;
+  run_wait 2.;
+  let went = match Lwt.state p with Lwt.Return (Some _) -> true | _ -> false in
+  t.dir_busy <- 1;
+  let t0 = Mock.now () in
+  let p2 = solve () in
+  run_wait 20.;
+  let still = Lwt.is_sleeping p2 in
+  run_wait 18.;
+  let bounded = (match Lwt.state p2 with Lwt.Return (Some _) -> true | _ -> false) && Mock.now () -. t0 < 40. in
+  t.dir_busy <- 0;
+  (* the refresh behind a solve *)
+  r.not_modified <- true;
+  r.serve <- (fun ~hop:_ p -> if contains p "consensus" then Some "x" else Mock.serve_mds p);
+  t.pow_ctx <- Some (T.Equix.create ());
+  let hold = Lwt_main.run (T.Client.pow_turn t "x") in
+  let rf = T.Client.refresh_result t in
+  run_wait 5.;
+  let held_back = Lwt.is_sleeping rf && r.dir_heads = [] in
+  hold ();
+  run_wait 3.;
+  let refreshed = (match Lwt.state rf with Lwt.Return `Same -> true | _ -> false) && r.dir_heads <> [] && t.pow_ctx = None in
+  check "pow_dir" (waited && went && still && bounded && held_back && refreshed)
+    "a solve during directory work: waits %b, goes when it ends %b; work that does not end: still waiting at 20 s %b, a proof by 38 s %b; a refresh behind a solve: held back %b, then goes, the idle context dropped %b"
+    waited went still bounded held_back refreshed
 
 (* A SOCKS client that sends its data, then closes (FIN), while its onion
    join waits: C tor closes such a connection (connection_edge_reached_eof,
@@ -4163,7 +4209,8 @@ let pow_memory () =
       job.waiters <- 1;
       let solve effort = T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort in
       let r1 = Lwt_main.run (solve 1) in
-      let ctx_bytes = match t.pow_ctx with Some c -> Obj.reachable_words (Obj.repr c) * (Sys.word_size / 8) | None -> 0 in
+      (* a context left idle (the solve alone drops its own) *)
+      t.pow_ctx <- Some (T.Equix.create ());
       short := true;
       ignore (T.Client.shed_idle t);
       let dropped_idle = t.pow_ctx = None in
@@ -4174,6 +4221,7 @@ let pow_memory () =
       let p = solve 1_000_000 in
       run_wait 0.3;
       let busy = t.pow_ctx <> None && Lwt.is_sleeping p in
+      let ctx_bytes = match t.pow_ctx with Some c -> Obj.reachable_words (Obj.repr c) * (Sys.word_size / 8) | None -> 0 in
       ignore (T.Client.shed_idle t);
       let kept_busy = t.pow_ctx <> None in
       short := true;
@@ -4181,7 +4229,7 @@ let pow_memory () =
       let stopped = (match Lwt.state p with Lwt.Return None -> true | _ -> false) && t.pow_ctx = None in
       let free = not (Lwt_mutex.is_locked t.pow_lock) in
       check "pow_memory"
-        (r1 <> None && ctx_bytes > 3_000_000 && dropped_idle && refused && busy && kept_busy && stopped && free)
+        (r1 <> None && ctx_bytes > 2_000_000 && dropped_idle && refused && busy && kept_busy && stopped && free)
         "a proof at normal: %b, the solver's context %d KB live; memory short: shed_idle drops it %b; a new solve goes without a proof at once, no context made: %b; a solve under way: shed_idle keeps its context %b, it stops when memory turns short, without a proof, context dropped: %b; solver free: %b"
         (r1 <> None) (ctx_bytes / 1024) dropped_idle refused kept_busy stopped free)
 
@@ -6766,7 +6814,7 @@ let tests =
     ("socks_gone", 1., socks_gone); ("pow_expired", 1., pow_expired); ("pow_rejoin", 1., pow_rejoin);
     ("pow_cached_join", 1., pow_cached_join); ("pow_cancel_wait", 1., pow_cancel_wait); ("pow_cancel_solve", 1., pow_cancel_solve);
     (* the review of the proof of work (2026-12-17) *)
-    ("pow_intro_state", 100., pow_intro_state); ("pow_ctx", 100., pow_ctx);
+    ("pow_intro_state", 100., pow_intro_state); ("pow_dir", 10., pow_dir); ("pow_ctx", 100., pow_ctx);
     ("gone_after_data", 1., gone_after_data); ("gone_transparent", 1., fun () -> gone_transparent ());
     ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 10., connect_data_kept);
     ("pow_parked_share", 100., pow_parked_share); ("rendezvous_retry", 1., rendezvous_retry);

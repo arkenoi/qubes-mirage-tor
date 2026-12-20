@@ -130,11 +130,12 @@ type t = {
   pow_queue : (string, Lwt_mutex.t) Hashtbl.t;
   mutable pow_parked : int; (* onion joins off their build slot for a proof of work (waiting for the solver, or solving) *)
   pow_parked_by : (string, int) Hashtbl.t; (* the same, per named client *)
-  mutable pow_ctx : Equix.ctx option; (* the solver's tables and HashX scratch (3.4 MB), kept while in use *)
+  mutable pow_ctx : Equix.ctx option; (* the solver's tables and HashX scratch (2.2 MB), kept while solves follow one another *)
   mutable pow_ctx_used : float; (* last used at *)
   mutable pow_test_effort : int option; (* torcat's --pow-effort only: this effort whenever a descriptor has v1 parameters *)
   mutable pow_test_tamper : bool; (* torcat's --pow-tamper only: each proof sent with its last byte changed *)
   pow_min_effort : int; (* the boot option --pow-min-effort (torcat's too), testing only: the least effort while a descriptor's v1 seed is unexpired; 0: off *)
+  mutable dir_busy : int; (* directory work under way (a consensus refresh, a microdescriptor round): see dir_work *)
 }
 
 let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
@@ -732,7 +733,24 @@ let missing_mds t wanted =
   let rest = Hashtbl.fold (fun d () acc -> if Hashtbl.mem t.mds d || d = g then acc else d :: acc) wanted [] in
   if Hashtbl.mem t.mds g || not (Hashtbl.mem wanted g) then rest else g :: rest
 
-let update_mds t =
+(* Directory work and the proof-of-work solver keep out of each other's
+   way: their memory peaks (a second consensus parsed beside the first,
+   microdescriptor replies; the solver's 2.2 MB context) do not add up.
+   Directory work waits for a solve under way (pow_quiet: at most its
+   budget), then drops the solver's idle context; a solve waits for the
+   directory work to end, at most a fraction of its budget, then goes
+   anyway (solve_proof). Neither waits holding what the other waits for,
+   and both waits are bounded. *)
+let dir_work t f =
+  t.dir_busy <- t.dir_busy + 1;
+  Lwt.finalize f (fun () -> t.dir_busy <- t.dir_busy - 1; Lwt.return_unit)
+
+let pow_solving t = Lwt_mutex.is_locked t.pow_lock
+
+(* busy: no compaction now (the unikernel's insurance compaction) *)
+let busy t = pow_solving t || t.dir_busy > 0
+
+let update_mds t = dir_work t @@ fun () ->
   let wanted = wanted_mds t in
   Hashtbl.filter_map_inplace (fun d md -> if Hashtbl.mem wanted d then Some md else None) t.mds;
   let missing = missing_mds t wanted in
@@ -1091,7 +1109,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       md_failures = 0; md_retry_at = 0.; gmd_asked = 0; gmd_rounds = 0; gmd_next = 0.; gmd_pos = 0;
       hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
-      pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false;
+      pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false; dir_busy = 0;
       pow_min_effort = max 0 pow_min_effort }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
@@ -1224,7 +1242,7 @@ let with_dir_circ3 t f =
    are asked for again and again, from caches it does not choose (C tor
    keeps requesting every missing one too): the guard cannot keep relays
    out of our paths by leaving them out of its replies (RD4). *)
-let fetch_missing_elsewhere t missing =
+let fetch_missing_elsewhere t missing = dir_work t @@ fun () ->
   (* each batch from its own cache over its own circuit (a cache asked
      twice on one circuit answered the second request with END MISC, seen
      live); three failures in a row end the round; a reply too large is
@@ -1441,7 +1459,24 @@ let ims_of (c : Netdoc.consensus) =
   let delay = if c.fresh_until > c.valid_after then Float.min 180. ((c.fresh_until -. c.valid_after) /. 2.) else 180. in
   c.valid_after +. delay
 
+(* a consensus refresh starts once no solve is under way (at most
+   pow_quiet_max: a solve ends within its budget, pow_budget); the
+   solver's context, idle then, goes *)
+let pow_quiet_max = 130.
+
+let rec pow_quiet t until =
+  if pow_solving t && t.net.now () < until then
+    (* bound: one sleeper: the refresher waiting, a second at a time, until [until] *)
+    let* () = t.net.sleep 1. in
+    pow_quiet t until
+  else begin
+    if not (pow_solving t) then t.pow_ctx <- None;
+    Lwt.return_unit
+  end
+
 let refresh_once t =
+  let* () = pow_quiet t (t.net.now () +. pow_quiet_max) in
+  dir_work t @@ fun () ->
   let ims = ims_of t.consensus in
   let fetch circ =
     Lwt.catch
@@ -1556,7 +1591,8 @@ let owned t owner =
 (* Joined rendezvous circuits: the dead go, and one past max_dirtiness
    goes once its streams have; until then it stays here, so nothing is left
    open untracked. Run by the janitor every minute. *)
-(* The solver's context is dropped after this long unused *)
+(* A solve drops the solver's context when no other waits (solve_proof);
+   one left idle anyway goes after this long unused *)
 let pow_ctx_idle = 300.
 
 let sweep_hs t =
@@ -2019,6 +2055,7 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(
    average here. *)
 let pow_max_effort = 800
 let pow_budget = 120.
+let pow_dir_wait = 30. (* at most this long (half the budget left, if less) waiting for directory work *)
 
 (* Joins parked for a proof (off their build slot, waiting for the solver
    or solving) leave the build-wait counts that exit circuits share
@@ -2130,7 +2167,8 @@ let pow_turn t owner =
    memory is short (the unikernel's Membudget at its high or critical
    level, [memory_short]) no solve starts and one under way stops at its
    next yield: the request goes without a proof, as when the budget runs
-   out, and the solver's context (3.4 MB) is dropped (see shed_idle).
+   out, and the solver's context (2.2 MB) is dropped (see shed_idle).
+   It waits for directory work under way, at most pow_dir_wait (dir_work).
    bounds: one solve at a time (pow_lock), joins parked at most
    max_pow_parked; per solve one budget timer (at most pow_budget,
    cancelled at its end), two asyncs that end after one pause, one choose
@@ -2164,6 +2202,27 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
         let later f = Lwt.async (fun () -> let* () = Lwt.pause () in f (); Lwt.return_unit) in
         Lwt.finalize
           (fun () ->
+            (* directory work under way: wait for its end, at most a
+               fraction of the budget (dir_work), then solve anyway *)
+            let* () =
+              if t.dir_busy = 0 then Lwt.return_unit
+              else begin
+                let until = t0 +. Float.min pow_dir_wait (job.pow_left /. 2.) in
+                let rec quiet () =
+                  if t.dir_busy > 0 && t.net.now () < until && job.waiters > 0 then
+                    (* bound: one sleeper per parked join (max_pow_parked), half a second at a time, until [until] *)
+                    let* () = t.net.sleep 0.5 in
+                    quiet ()
+                  else Lwt.return_unit
+                in
+                let* () = quiet () in
+                Log.info (fun m ->
+                    m "proof of work: %s (%.1f s waited)"
+                      (if t.dir_busy > 0 then "directory work still under way; solving anyway" else "directory work over; solving")
+                      (t.net.now () -. t0));
+                Lwt.return_unit
+              end
+            in
             (* the turn, unless the budget runs out or the clients go first;
                a turn granted as the wait is given up is released at once *)
             let wait = pow_turn t job.j_owner in
@@ -2245,7 +2304,11 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
                         | e -> Lwt.fail e))
                   (fun () ->
                     t.pow_ctx_used <- t.net.now ();
-                    if !memory_short () then t.pow_ctx <- None;
+                    (* the context stays only for a solve that waits for
+                       its turn (another client's at the solver, or this
+                       client's next) *)
+                    let next = (not (Lwt_mutex.is_empty t.pow_lock)) || Hashtbl.fold (fun _ m acc -> acc || not (Lwt_mutex.is_empty m)) t.pow_queue false in
+                    if !memory_short () || not next then t.pow_ctx <- None;
                     release ();
                     Lwt.return_unit))
           (fun () ->
