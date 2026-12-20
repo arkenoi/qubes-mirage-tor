@@ -45,6 +45,36 @@ install_policy() {
     rm -f -- "${tmp}"
 }
 
+# dom0's own updates go through the Tor qube's SOCKS port (liteqube's
+# installer writes the line): switch points it at ${VM}, rollback back at
+# ${OLD}. Every proxy=socks5h:// line is rewritten where it stands (none:
+# one is added at the end, as the installer adds it); nothing else in the
+# file changes.
+DNF_CONF=${LQ_DNF_CONF:-/etc/dnf/dnf.conf}
+
+set_dnf_proxy() {
+    local want="proxy=socks5h://${1}:9050" old tmp
+    if [ ! -f "${DNF_CONF}" ]; then
+        echo "${DNF_CONF}: not found; dom0 updates not changed"
+        return 0
+    fi
+    old=$(grep -E '^proxy=socks5h://' "${DNF_CONF}" | tr '\n' ' ' || true)
+    if [ "${old}" = "${want} " ]; then
+        echo "${DNF_CONF}: ${want} (unchanged)"
+        return 0
+    fi
+    tmp=$(mktemp)
+    if [ -n "${old}" ]; then
+        sed -E "s|^proxy=socks5h://.*\$|${want}|" "${DNF_CONF}" > "${tmp}"
+    else
+        { cat "${DNF_CONF}"; echo "${want}"; } > "${tmp}"
+    fi
+    # the file keeps its owner and mode (written through, not replaced)
+    sudo tee "${DNF_CONF}" < "${tmp}" > /dev/null
+    rm -f -- "${tmp}"
+    echo "${DNF_CONF}: ${old:-no proxy=socks5h:// line }-> ${want}"
+}
+
 MAX_IMAGE=$((64 * 1024 * 1024))
 
 cmd_install() {
@@ -105,12 +135,11 @@ cmd_switch() {
     local ip old_state; ip=$(qvm-prefs "${VM}" ip)
     # qubes attached to ${OLD} directly (Whonix workstations) keep it running
     if qvm-check --quiet --running "${OLD}" 2>/dev/null; then old_state="still runs: qubes attached to it directly need it"; else old_state="is shut down"; fi
+    set_dnf_proxy "${ip}"
     cat <<EOT
 fw-tor now uses ${VM} (${ip}). ${OLD} ${old_state}; it is kept for rollback.
 Watch it boot:    sudo xl console ${VM}    (or /var/log/xen/console/guest-${VM}.log)
-Still pointing at ${OLD}'s SOCKS port -- update by hand if you rely on them:
-  dom0 /etc/dnf/dnf.conf        proxy=socks5h://<${OLD} ip>:9050  ->  ${ip}:9050
-  clockvm (qubes-prefs clockvm) is ${OLD}; a unikernel cannot be clockvm.
+clockvm (qubes-prefs clockvm) is still ${OLD}; a unikernel cannot be clockvm.
 EOT
 }
 
@@ -142,6 +171,7 @@ cmd_rollback() {
     qvm-prefs --quiet --set "${FW_TOR}" netvm "${OLD}"
     qvm-start --quiet --skip-if-running "${FW_TOR}"
     qvm-shutdown --quiet --wait "${VM}" || true
+    set_dnf_proxy "$(qvm-prefs "${OLD}" ip)"
     echo "fw-tor is back on ${OLD}"
 }
 
