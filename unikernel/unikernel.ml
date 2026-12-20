@@ -24,16 +24,10 @@ let guard =
    pow_decision; capped at Tor.Client.pow_max_effort). Taken as a string,
    as --guard is, and parsed in start: a value that is not a decimal number
    is ignored with a warning (Tor.Client.pow_min_effort_of_arg), where a
-   Cmdliner converter's error would stop the unikernel at boot. *)
-let pow_min_effort =
-  let doc =
-    Arg.info ~docv:"N"
-      ~doc:
-        "Testing only: solve proofs of work at effort N at least (capped) for onion services whose descriptor has \
-         v1 proof-of-work parameters with an unexpired seed; 0 (the default) is off. Set via qvm-prefs kernelopts."
-      [ "pow-min-effort" ]
-  in
-  Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
+   Cmdliner converter's error would stop the unikernel at boot; the
+   option without a value, or given twice (the last counts), does not stop
+   it either (Bootopts). *)
+let pow_min_effort = Mirage_runtime.register_arg Bootopts.pow_min_effort
 
 (* A failing detached thread is logged; only a burst of them (a loop that
    keeps failing) stops the VM, which fails closed. *)

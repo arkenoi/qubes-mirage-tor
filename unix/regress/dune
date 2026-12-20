@@ -2,5 +2,5 @@
 ; term.ml and socks.ml are symlinks to ../../unikernel/ (like ../term.ml).
 (executable
  (name regress)
- (libraries tor fastsleep fastmtime lwt lwt.unix logs ipaddr cstruct tcpip tcpip.ipv4 tcpip.tcp tcpip.udp tcpip.checksum
+ (libraries tor cmdliner fastsleep fastmtime lwt lwt.unix logs ipaddr cstruct tcpip tcpip.ipv4 tcpip.tcp tcpip.udp tcpip.checksum
   dns domain-name mirage-crypto mirage-crypto-ec mirage-crypto-rng.unix base64 unix))

@@ -6706,6 +6706,34 @@ let refresh_keeps_old () =
     "refreshes served a consensus %s: the one held kept"
     (String.concat ", " (List.map (fun (n, (ok, r)) -> Printf.sprintf "%s (%s%s)" n r (if ok then "" else ", REPLACED")) rs))
 
+(* The boot options as the unikernel's terms parse them: --pow-min-effort
+   without a value and twice never an error (exit 64 at boot: before, a
+   bare one stopped the unikernel) *)
+let bootopts () =
+  let quiet = Format.make_formatter (fun _ _ _ -> ()) ignore in
+  let parse term argv =
+    match Cmdliner.Cmd.eval_value ~help:quiet ~err:quiet ~argv:(Array.of_list ("unikernel" :: argv)) (Cmdliner.Cmd.v (Cmdliner.Cmd.info "unikernel") term) with
+    | Ok (`Ok v) -> Ok v
+    | _ -> Error "refused"
+  in
+  let guard = Cmdliner.Arg.(value & opt (some string) None (info [ "guard" ])) in
+  let both = Cmdliner.Term.(const (fun g p -> (g, p)) $ guard $ Bootopts.pow_min_effort) in
+  let cases =
+    [ ([], Ok (None, None)); ([ "--pow-min-effort=20" ], Ok (None, Some "20")); ([ "--pow-min-effort" ], Ok (None, Some ""));
+      ([ "--pow-min-effort=1"; "--pow-min-effort=20" ], Ok (None, Some "20")); ([ "--pow-min-effort"; "20" ], Ok (None, Some "20"));
+      ([ "--pow-min"; "20" ], Ok (None, Some "20")); ([ "--guard=A"; "--pow-min-effort=junk" ], Ok (Some "A", Some "junk")) ]
+  in
+  (* what Cmdliner still refuses at boot: a stray word, a misspelled option, --guard twice, --help *)
+  let refused = [ [ "--pow-min-effort"; "20"; "stray" ]; [ "--pow-min-efort=5" ]; [ "--guard=A"; "--guard=B" ]; [ "--help=plain" ] ] in
+  let bad = List.filter (fun (argv, want) -> parse both argv <> want) cases in
+  let taken = List.filter (fun argv -> parse both argv <> Error "refused") refused in
+  let bare = T.Client.pow_min_effort_of_arg (Some "") in
+  check "bootopts" (bad = [] && taken = [] && fst bare = 0 && snd bare <> None)
+    "%d argument vectors parsed as expected (bare, twice: the last counts; a space before the value; a prefix of the name)%s; %d refused as at boot%s; --pow-min-effort bare: %d, %s"
+    (List.length cases - List.length bad) (if bad = [] then "" else "; wrong: " ^ String.concat " | " (List.map (fun (a, _) -> String.concat " " a) bad))
+    (List.length refused - List.length taken) (if taken = [] then "" else "; taken: " ^ String.concat " | " (List.map (String.concat " ") taken))
+    (fst bare) (Option.value ~default:"no warning" (snd bare))
+
 let refresh_floor = "REFRESH_FLOOR"
 
 let refresh_peak () =
@@ -6803,7 +6831,7 @@ let tests =
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
     ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
     ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
-    ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
+    ("bootopts", 1., bootopts); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
