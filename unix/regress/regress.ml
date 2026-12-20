@@ -4814,6 +4814,32 @@ let mem_alert () =
   check "mem_alert" (got = want && a.episodes = 5)
     "notices %s (want %s); %d episodes" got want a.episodes
 
+(* the dom0 calls for the notices: liteqube's own Error and Message
+   services, only the characters qrexec passes unchanged, at most 63
+   bytes, the cause (our words, but free text) never in it, numbers
+   clamped *)
+let mem_alert_service () =
+  let ok = function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '.' | '+' | '-' -> true | _ -> false in
+  let cases =
+    [ B.Alert.Critical { cause = "x y \"z\"\n;rm"; percent = 87 };
+      B.Alert.Critical { cause = ""; percent = max_int };
+      B.Alert.Back_to_normal;
+      B.Alert.Reclaimed { before = 30; after = 18; peak = 34 };
+      B.Alert.Reclaimed { before = max_int; after = -5; peak = 123456 } ]
+  in
+  let svc = List.map B.Alert.service cases in
+  let good s =
+    String.length s <= 63 && String.for_all ok s
+    && (String.starts_with ~prefix:"liteqube.Error+" s || String.starts_with ~prefix:"liteqube.Message+" s)
+  in
+  let all = String.concat " " svc in
+  check "mem_alert_service"
+    (List.for_all good svc
+    && List.nth svc 0 = "liteqube.Error+memory_critical_87pct_send_console_log"
+    && List.nth svc 2 = "liteqube.Message+memory_back_to_normal"
+    && List.nth svc 3 = "liteqube.Message+memory_reclaimed_30to18MB_peak_34MB")
+    "calls %s" all
+
 (* ---------- the client side's bounds (2026-12-17, second round) ---------- *)
 
 (* What the client side's countable things cost, measured: live words
@@ -7092,7 +7118,7 @@ let tests =
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
     ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
     ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
-    ("bootopts", 1., bootopts); ("mem_alert", 1., mem_alert); ("mem_insurance_spike", 1., mem_insurance_spike); ("mem_heap_compacted", 1., mem_heap_compacted);
+    ("bootopts", 1., bootopts); ("mem_alert", 1., mem_alert); ("mem_alert_service", 1., mem_alert_service); ("mem_insurance_spike", 1., mem_insurance_spike); ("mem_heap_compacted", 1., mem_heap_compacted);
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)

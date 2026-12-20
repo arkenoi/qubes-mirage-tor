@@ -58,7 +58,7 @@ let printable why =
 (* ---- liteqube's Tor status notices to dom0 (see torsignal.ml) ---- *)
 
 (* One qrexec call to dom0's [service] (liteqube.SignalTor+N, or
-   liteqube.MirageTorMemory+CODE). The handler takes no input: our side
+   liteqube.Error+TEXT / liteqube.Message+TEXT). The handler takes no input: our side
    ends its stdin and waits for the exit, 30 s at most.
    The call's vchan is closed when it ends (RExec.Client_flow.read does on
    the exit code) and at the 30 s, whether dom0 connected the call before
@@ -140,12 +140,12 @@ module B = Tor.Membudget
 
 let kb n = n / 1024
 
-(* Memory notices (Membudget.Alert): dom0's liteqube.MirageTorMemory+CODE,
-   which lq-mirage-tor.sh install adds with its policy line; liteqube's
-   SignalTor handler would show any other code as "Tor connecting" and
-   hand it to its Tor widget. One call at a time, a flight of its own: a
-   memory notice never replaces a Tor status one. *)
-let signal_memory qrexec notice = call_dom0 qrexec ("liteqube.MirageTorMemory+" ^ B.Alert.code notice)
+(* Memory notices (Membudget.Alert): liteqube's own dom0 notice services,
+   liteqube.Error and liteqube.Message (Alert.service), allowed for this
+   qube by lq-mirage-tor.sh install's policy lines; nothing of ours runs
+   in dom0. One call at a time, a flight of its own: a memory notice never
+   replaces a Tor status one. *)
+let signal_memory qrexec notice = call_dom0 qrexec (B.Alert.service notice)
 
 let describe_notice = function
   | B.Alert.Critical { cause; percent } ->

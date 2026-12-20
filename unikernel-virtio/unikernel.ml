@@ -123,7 +123,7 @@ module Main (N : Mirage_net.S) (S : Tcpip.Stack.V4V6) = struct
     let alert = B.Alert.create () in
     B.oom_hook := (fun () -> alert.B.Alert.oom <- true);
     let mono () = Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9 in
-    let tell n = Log.warn (fun m -> m "memory notice (dom0 would be told): %s" (B.Alert.code n)) in
+    let tell n = Log.warn (fun m -> m "memory notice (dom0 would be told): %s" (B.Alert.service n)) in
     let insure () =
       let busy = match !client_ref with Some c -> Tor.Client.busy c | None -> true in
       if B.Insurance.due mem ~busy then begin

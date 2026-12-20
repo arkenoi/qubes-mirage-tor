@@ -32,69 +32,21 @@ need_fw_tor() {
 
 # The unikernel sends dom0 the Tor status notices core-tor sends
 # (liteqube.SignalTor+N, shown by liteqube's dom0 handler and widget), and
-# notices of its own about memory (liteqube.MirageTorMemory+CODE, shown by
-# the handler below: liteqube's SignalTor handler would show any other
-# code as "Tor connecting" and hand it to its Tor widget). Its own policy
-# file, before liteqube's 40-config-liteqube.policy. LQ_POLICY_DIR and
-# LQ_QUBES_RPC_DIR name other directories (for tests).
+# its memory notices through liteqube's own notice services:
+# liteqube.Error+TEXT (critical) and liteqube.Message+TEXT (informational),
+# which liteqube's 1.Base installs in dom0 and allows only for the qubes it
+# creates. Here: the policy lines for this qube, nothing else in dom0. Its
+# own policy file, before liteqube's 40-config-liteqube.policy.
+# LQ_POLICY_DIR names another directory (for tests).
 POLICY=${LQ_POLICY_DIR:-/etc/qubes/policy.d}/39-liteqube-mirage-tor.policy
-MEMORY_HANDLER=${LQ_QUBES_RPC_DIR:-/etc/qubes-rpc}/liteqube.MirageTorMemory
 
 install_policy() {
     local tmp; tmp=$(mktemp --suffix=.policy)
-    printf '# lq-mirage-tor.sh: Tor status notices from %s, as from core-tor, and its memory notices\nliteqube.SignalTor\t*\t%s\tdom0\tallow\nliteqube.MirageTorMemory\t*\t%s\tdom0\tallow\n' "${VM}" "${VM}" "${VM}" > "${tmp}"
+    printf '# lq-mirage-tor.sh: Tor status notices from %s, as from core-tor, and its memory notices\nliteqube.SignalTor\t*\t%s\tdom0\tallow\nliteqube.Error\t*\t%s\tdom0\tallow\nliteqube.Message\t*\t%s\tdom0\tallow\n' "${VM}" "${VM}" "${VM}" "${VM}" > "${tmp}"
     if command -v qubes-policy-lint >/dev/null 2>&1; then
         qubes-policy-lint "${tmp}" || { rm -f -- "${tmp}"; die "qubes-policy-lint refused the policy line"; }
     fi
     sudo install -m 0644 "${tmp}" "${POLICY}"
-    rm -f -- "${tmp}"
-    install_memory_handler
-}
-
-# dom0's handler for the memory notices: the argument is the unikernel's,
-# untrusted: only the codes below, with numbers of at most 6 digits, are
-# shown; anything else is ignored. The calling qube's name comes from
-# qrexec. The notice is shown as liteqube's handler shows its own.
-install_memory_handler() {
-    local tmp; tmp=$(mktemp)
-    cat > "${tmp}" <<'EOH'
-#!/bin/sh
-# lq-mirage-tor.sh: memory notices from the qubes-mirage-tor unikernel
-#   critical-P        memory is short (P% of its arena in use), an
-#                     Out_of_memory was caught, or frames were dropped for
-#                     memory: send the qube's console log
-#   normal            the episode is over
-#   reclaimed-B-A-K   a rare compaction gave memory back (B -> A MB in use,
-#                     K MB the peak since boot): informational; if it
-#                     repeats under normal use, send the log (sizing)
-VM=$(printf '%s' "${QREXEC_REMOTE_DOMAIN:-}" | tr -cd 'A-Za-z0-9_.-')
-[ -n "${VM}" ] || VM="the Tor qube"
-LOG="/var/log/xen/console/guest-${VM}.log"
-num() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 6 ]; }
-show() {
-    sudo -u "#1000" /bin/sh -c 'DISPLAY=:0 notify-send -u "$1" -t "$2" -i dialog-warning "$3"' sh "$1" "$2" "$3" >/dev/null 2>&1
-}
-ARG=${1:-}
-case "${ARG}" in
-    critical-*)
-        p=${ARG#critical-}
-        num "${p}" || exit 0
-        show critical 0 "${VM}: memory critical (${p}% in use). Please send its console log: ${LOG}"
-        ;;
-    normal)
-        show normal 5000 "${VM}: memory back to normal"
-        ;;
-    reclaimed-*-*-*)
-        rest=${ARG#reclaimed-}
-        b=${rest%%-*}; rest=${rest#*-}
-        a=${rest%%-*}; k=${rest#*-}
-        num "${b}" && num "${a}" && num "${k}" || exit 0
-        show normal 10000 "${VM}: memory reclaimed (${b} -> ${a} MB in use; peak ${k} MB since boot). Informational: if it repeats under normal use, send the console log (${LOG}) for sizing"
-        ;;
-esac
-exit 0
-EOH
-    sudo install -m 0755 "${tmp}" "${MEMORY_HANDLER}"
     rm -f -- "${tmp}"
 }
 
@@ -173,7 +125,7 @@ cmd_install() {
     # Not a qvm-firewall enforcer: do NOT set the qubes-firewall feature.
     qvm-prefs --quiet --set "${VM}" autostart False
     install_policy
-    echo "installed ${KDIR}/vmlinuz; qube ${VM} (netvm ${UPLINK}, ${MEM} MB); dom0 policy ${POLICY}, memory notices ${MEMORY_HANDLER}"
+    echo "installed ${KDIR}/vmlinuz; qube ${VM} (netvm ${UPLINK}, ${MEM} MB); dom0 policy ${POLICY}"
     echo "next: $0 switch"
 }
 

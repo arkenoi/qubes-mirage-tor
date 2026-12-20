@@ -472,8 +472,8 @@ let saw_exn e = if e == Out_of_memory then !oom_hook ()
 
 (* ---- Notices for dom0 ----
 
-   Something went wrong with memory: dom0 is told (the unikernel's
-   liteqube.MirageTorMemory call, shown as a desktop notice), once per
+   Something went wrong with memory: dom0 is told (liteqube's own
+   liteqube.Error and liteqube.Message services, see [service]), once per
    episode. An episode starts when the level reaches critical, when it has
    been high for [high_hold], when an Out_of_memory is caught, or when the
    memory gates turn frames away (the uplink's, or all clients' together:
@@ -518,6 +518,22 @@ module Alert = struct
     | Critical { percent; _ } -> Printf.sprintf "critical-%d" percent
     | Back_to_normal -> "normal"
     | Reclaimed { before; after; peak } -> Printf.sprintf "reclaimed-%d-%d-%d" before after peak
+
+  (* The dom0 call for a notice: liteqube's own notice services, which
+     show the argument as a desktop notification titled with the calling
+     qube's name: liteqube.Error (critical) for an episode,
+     liteqube.Message (normal) for its end and for a compaction. The
+     argument is our own words and numbers only, in the characters qrexec
+     passes unchanged (letters, digits, "_.+-"; liteqube shows "_" as a
+     space), and the whole call stays within 63 bytes, as qrexec limits a
+     service name with its argument. *)
+  let service n =
+    let clamp x = max 0 (min x 9999) in
+    match n with
+    | Critical { percent; _ } -> Printf.sprintf "liteqube.Error+memory_critical_%dpct_send_console_log" (clamp percent)
+    | Back_to_normal -> "liteqube.Message+memory_back_to_normal"
+    | Reclaimed { before; after; peak } ->
+        Printf.sprintf "liteqube.Message+memory_reclaimed_%dto%dMB_peak_%dMB" (clamp before) (clamp after) (clamp peak)
 
   (* [now]: seconds; [percent]: the arena in use; [gate_dropped]: frames the
      memory gates have turned away since boot *)
