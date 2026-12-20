@@ -6,7 +6,9 @@
    - pressure levels, and what the unikernel sheds at each;
    - a gate on work in flight (frames from a netvm or a client);
    - one line of figures for the console, and a line when the arena in use
-     crosses 75% and 90%.
+     crosses 75% and 90%;
+   - a rare compaction, when OCaml keeps many pools it does not use
+     (Insurance), and the notices for dom0 (Alert).
    The unix tools do not use it; the regression checks do.
 
    Why the pacing. OCaml's major heap and every Cstruct (bigarray) share the
@@ -20,13 +22,15 @@
    So the pacing is set at boot and tightened before the arena fills, not
    after.
 
-   Never a forced collection at run time: Gc.full_major, Gc.compact and
-   Gc.stat (which runs a full major cycle in OCaml 5.3). After a forced
+   No forced collection at run time but one: Gc.full_major and Gc.stat
+   (which runs a full major cycle in OCaml 5.3) never. After a forced
    cycle 5.3's pacing counts the work as done ahead of the allocation, and
    no automatic major slice runs for tens of MB: under QEMU the heap went
    from 19 to 66 MB in 3 s and the VM died with "allocation failure during
-   minor GC", the message of the crash on Xen. Only Gc.quick_stat is read
-   here, and Gc.set changes the pacing without such a credit. *)
+   minor GC", the message of the crash on Xen. Gc.quick_stat is read here,
+   Gc.set changes the pacing without such a credit, and the one forced
+   collection, a compaction at most every 30 minutes ([compact],
+   Insurance), pays that credit back at once. *)
 
 let src = Logs.Src.create "memory" ~doc:"Memory budget"
 
@@ -121,6 +125,14 @@ type t = {
   nonheap0 : int; (* [used] less the OCaml heap at boot: not pools *)
   mutable quiet_ref : int; (* [used] when it last grew by 1% of the arena *)
   mutable quiet_since : float; (* and when *)
+  pools : (unit -> int * int) option; (* OCaml's pools in use and the runtime's high-water mark of them, bytes (see kept_pools) *)
+  footprint : (unit -> int * int) option; (* what malloc has taken from the arena (in use, and free chunks it keeps) and of it what is in use, bytes *)
+  mutable compacted_top : int; (* the runtime's top_heap_words at the last compaction (bytes); 0: none yet *)
+  mutable peak_since : int; (* the heap's peak since that compaction, as sampled here *)
+  mutable pool_base : int; (* the runtime's pool high-water mark at the last compaction; 0: none yet *)
+  mutable pool_since : int; (* the pools in use since that compaction, the most sampled here *)
+  mutable compactions : int;
+  mutable last_compaction : float; (* when (t.now); neg_infinity: none yet *)
 }
 
 (* space_overhead for a share [f] of the arena in use: the base while less
@@ -151,7 +163,7 @@ let describe t u =
 let ocaml_default_o = 120
 let custom_major_ratio = 20 (* OCaml's default 44: dead bigarrays (frames, TLS buffers) go sooner *)
 
-let create ?(heap = gc_heap) ?(now = fun () -> 0.) ~arena ~used () =
+let create ?(heap = gc_heap) ?(now = fun () -> 0.) ?pools ?footprint ~arena ~used () =
   let g = Gc.get () in
   let base =
     if g.Gc.space_overhead <> ocaml_default_o then g.Gc.space_overhead
@@ -161,7 +173,8 @@ let create ?(heap = gc_heap) ?(now = fun () -> 0.) ~arena ~used () =
   Gc.set { g with Gc.space_overhead = base; custom_major_ratio = min g.Gc.custom_major_ratio custom_major_ratio };
   let nonheap0 = max 0 (used () - fst (heap ())) in
   { arena; used; heap; now; base; o = base; level = Normal; peak = 0; on_level = ignore; sheds = 0; bytes_seen = 0;
-    credit = 0; credit_until = 0; nonheap0; quiet_ref = 0; quiet_since = now () }
+    credit = 0; credit_until = 0; nonheap0; quiet_ref = 0; quiet_since = now (); pools; footprint; compacted_top = 0;
+    peak_since = 0; pool_base = 0; pool_since = 0; compactions = 0; last_compaction = neg_infinity }
 
 let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
 
@@ -212,6 +225,62 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
 let quiet = 30.
 let reanchor = 600.
 
+(* The heap's high-water mark for the credit's estimate of the kept pools
+   (above). OCaml's top_heap_words does not fall at a compaction: after
+   one, the heap is a fraction of it, and the estimate (top - heap, at most
+   what is in use less the heap) would count live malloc data, Cstructs,
+   as OCaml's free pools, and grant the credit for them. So after a
+   compaction ([heap_compacted]) the peak is the one sampled here since,
+   unless the runtime's top has passed what it was then (a peak above the
+   old one: the runtime's figure is right again). *)
+let heap_top t h top =
+  if t.compacted_top = 0 || top > t.compacted_top then top
+  else begin
+    if h > t.peak_since then t.peak_since <- h;
+    t.peak_since
+  end
+
+(* OCaml's kept pools, as the runtime counts them (when the unikernel can
+   read its pool figures, [pools]): OCaml 5.3 takes a pool from malloc
+   only when none is free (runtime/shared_heap.c, pool_acquire), gives an
+   emptied one to its free list (pool_release), and back to malloc only
+   at a compaction, which frees the whole list. So the pools malloc holds
+   for OCaml are the most ever in use since the last compaction, and the
+   kept ones (free for OCaml, not for malloc) are that less those in use
+   now. The runtime keeps that high-water mark (pool_max_words) but not
+   from a compaction on: after one, the mark sampled here, until the
+   runtime's passes what it was then (as heap_top). Sampled each check
+   (at least every second): a peak between two samples is missed, so the
+   figure can be low, never high. The credit's estimate (top_heap - heap)
+   counts large blocks malloc did take back: under heavy load it read
+   about 9 MB where the pools were 2.6 (unix, measured). None: no pool
+   figures; [kept_estimate] then. *)
+let kept_pools t =
+  match t.pools with
+  | None -> None
+  | Some f ->
+      let p, pmax = f () in
+      let peak =
+        if t.pool_base = 0 || pmax > t.pool_base then pmax
+        else begin
+          if p > t.pool_since then t.pool_since <- p;
+          t.pool_since
+        end
+      in
+      Some (max 0 (peak - p))
+
+(* after Gc.compact: the heap and the pools now are the peaks from here *)
+let heap_compacted t =
+  let h, top = t.heap () in
+  t.compacted_top <- max 1 top;
+  t.peak_since <- h;
+  match t.pools with
+  | Some f ->
+      let p, pmax = f () in
+      t.pool_base <- max 1 pmax;
+      t.pool_since <- p
+  | None -> ()
+
 (* Read the arena, adjust the pacing, change level (with a line, once per
    crossing). Cheap: one read of the allocator's counter; Gc.set only when
    the pacing changes. *)
@@ -222,7 +291,9 @@ let check t =
   if u > t.quiet_ref + (t.arena / 100) then (t.quiet_ref <- u; t.quiet_since <- now)
   else if u < t.quiet_ref then t.quiet_ref <- u;
   let h, top = t.heap () in
-  let kept = max 0 (min (top - h) (u - h - t.nonheap0)) in
+  let kept = max 0 (min (heap_top t h top - h) (u - h - t.nonheap0)) in
+  (* sampled here too, so that its high-water mark misses less *)
+  ignore (kept_pools t);
   let quiet_for = now -. t.quiet_since in
   if float_of_int u < high_until *. float_of_int t.arena then t.credit_until <- 0;
   (* no growth for [reanchor] seconds: a new mark, where use is now *)
@@ -282,17 +353,230 @@ let tick t n =
   end
 
 (* The generic part of the periodic line: KB, as the task's figures go *)
+(* footprint: what dlmalloc has taken from the arena (malloc_footprint,
+   its own counter: nolibc's mallinfo walks off the segment and is not
+   used), and of it what is not in use (free chunks it keeps for the next
+   requests: footprint less malloc's count of what it handed out);
+   kept-pools: the runtime's (kept_pools) *)
 let line t =
   let u = t.used () in
   let h, top = t.heap () in
-  Printf.sprintf "heap=%dKB top-heap=%dKB arena-used=%dKB/%dKB (%.0f%%) peak=%dKB kept-pools-credit=%dKB gc-o=%d level=%s" (h / kib) (top / kib)
-    (u / kib) (t.arena / kib) (100. *. float_of_int u /. float_of_int t.arena) (t.peak / kib) (t.credit / kib) t.o (level_name t.level)
+  let opt f = match f with Some v -> Printf.sprintf "%dKB" (v / kib) | None -> "-" in
+  let fp = Option.map (fun f -> f ()) t.footprint in
+  Printf.sprintf
+    "heap=%dKB top-heap=%dKB arena-used=%dKB/%dKB (%.0f%%) peak=%dKB malloc-footprint=%s footprint-unused=%s kept-pools=%s kept-pools-credit=%dKB compactions=%d gc-o=%d level=%s"
+    (h / kib) (top / kib) (u / kib) (t.arena / kib) (100. *. float_of_int u /. float_of_int t.arena) (t.peak / kib) (opt (Option.map fst fp))
+    (opt (Option.map (fun (f, m) -> max 0 (f - m)) fp)) (opt (kept_pools t)) (t.credit / kib) t.compactions t.o (level_name t.level)
 
 (* for the status line: short *)
 let status t =
   let u = t.used () in
   let h, _ = t.heap () in
   Printf.sprintf "mem=%.0f%% heap=%dMB peak=%dMB" (100. *. float_of_int u /. float_of_int t.arena) (h / mib) (t.peak / mib)
+
+(* ---- The compaction ----
+
+   Gc.compact, and the credit it leaves paid back at once.
+
+   The compaction (OCaml 5.3: three forced major cycles, then the pools
+   left empty given back to malloc) is the only way the kept pools go
+   back. But it counts its work as the GC's, ahead of the allocation
+   (runtime/major_gc.c: work_counter), and no automatic major slice runs
+   until the allocation has caught up: measured on unix, a heap that had
+   held 60 MB of live data, compacted with 10 MB live, then went to 39.7
+   MB under a steady churn whose heap is 17.5 MB otherwise (on solo5 such
+   an overshoot killed a VM: memory_pressure.ml). The credit is paid back
+   by counting allocation that is not there: a custom block declaring as
+   much memory as the major GC's custom budget (custom_major_ratio, 1 for
+   the moment, of the heap; a Bigarray of that size, freed at the next
+   sweep) counts as a whole cycle of work (runtime/custom.c, memory.c:
+   caml_adjust_gc_speed). The credit is at most three cycles of the heap
+   before the compaction, a cycle afterwards is about 1.7 times the heap
+   after: so 6 x before / (1.7 x after) such blocks, 128 at most, overpay
+   it (overpaying costs GC time, never memory: the GC then catches up in
+   its next slices). Measured on unix: with them the heap after stays at
+   the churn's 17.5 MB (half as many already do; a quarter leaves a 20 MB
+   peak); in all they are about the heap before / 42 (2 MB for a heap of
+   85 MB), for a moment. The cap binds only when the heap before is more
+   than about 36 times the heap after (128 x 1.7 / 6); a payback cut short
+   leaves the GC late, not stopped. The GC's settings are put back whatever
+   happens; malloc failing ends the payback there.
+   bounds: at most max_blocks buffers of heap/150 bytes (4 KB at least),
+   each garbage at once, freed at the GC's next sweep *)
+let max_blocks = 128
+
+type compaction = { heap_before : int; heap_after : int; used_before : int; used_after : int; paid : int; pause : float }
+
+let compact t =
+  let words w = w * (Sys.word_size / 8) in
+  let t0 = t.now () in
+  let used_before = t.used () in
+  let before = words (Gc.quick_stat ()).Gc.heap_words in
+  Gc.compact ();
+  let after = words (Gc.quick_stat ()).Gc.heap_words in
+  let n = min max_blocks (int_of_float (Float.ceil (6. *. float_of_int before /. (1.7 *. float_of_int (max (64 * kib) after))))) in
+  let g = Gc.get () in
+  let size = max (4 * kib) ((after / 150) + 1) in
+  let paid = ref 0 in
+  Fun.protect
+    ~finally:(fun () ->
+      Gc.set { (Gc.get ()) with Gc.custom_major_ratio = g.Gc.custom_major_ratio; custom_minor_max_size = g.Gc.custom_minor_max_size })
+    (fun () ->
+      Gc.set { g with Gc.custom_major_ratio = 1; custom_minor_max_size = 0 };
+      try
+        while !paid < n do
+          (* bound: max_blocks at most, of heap/150 bytes each, garbage at once (above) *)
+          ignore (Sys.opaque_identity (Bigarray.Array1.create Bigarray.char Bigarray.c_layout size));
+          incr paid
+        done
+      with Out_of_memory -> ());
+  heap_compacted t;
+  t.compactions <- t.compactions + 1;
+  let now = t.now () in
+  t.last_compaction <- now;
+  { heap_before = before; heap_after = after; used_before; used_after = t.used (); paid = !paid; pause = now -. t0 }
+
+(* ---- Insurance: a compaction when OCaml keeps many pools ----
+
+   The heap's peak is held for good in OCaml's kept pools (above): a burst
+   that took 20 MB of heap once leaves 20 MB of the arena to OCaml alone
+   for the VM's life (measured on unix: a 20 MB spike, then 43-46 MB in use
+   where 19-22 was before). So when the kept pools pass [kept_mark], the
+   pools are given back with a compaction ([compact]), at most once per
+   [every], only at the normal level (under pressure the compaction's own
+   cycles would come at the worst moment), and never while the unikernel
+   says it is busy (a proof-of-work solve, directory work: their peaks are
+   not to be met by three forced cycles). Under the measured loads the
+   kept pools stay at 1-3 MB: it is for the rare spike. Only with the
+   runtime's pool figures (kept_pools): the credit's estimate counts
+   large blocks too and would fire for them. The pause measured on unix:
+   20-29 ms at an 11-16 MB heap, 50 ms at 44 MB. *)
+module Insurance = struct
+  let kept_mark = 8 * mib
+  let every = 1800.
+
+  let due t ~busy =
+    t.level = Normal && (not busy)
+    && t.now () -. t.last_compaction >= every
+    && match kept_pools t with Some k -> k >= kept_mark | None -> false
+end
+
+(* Out_of_memory caught somewhere (a Cstruct that malloc could not give:
+   Bigarray.create raises it; the OCaml heap failing is fatal and cannot be
+   caught): told to the unikernel ([oom_hook]: it notes it for dom0's
+   notice, Alert). Called from the catch-alls that could see it (the async
+   exception hook, the frame handlers, a flow's body); the libraries' own
+   (the netfront's) are not routed. *)
+let oom_hook : (unit -> unit) ref = ref ignore
+let saw_exn e = if e == Out_of_memory then !oom_hook ()
+
+(* ---- Notices for dom0 ----
+
+   Something went wrong with memory: dom0 is told (the unikernel's
+   liteqube.MirageTorMemory call, shown as a desktop notice), once per
+   episode. An episode starts when the level reaches critical, when it has
+   been high for [high_hold], when an Out_of_memory is caught, or when the
+   memory gates turn frames away (the uplink's, or all clients' together:
+   one client past its own share is that client, not memory); it ends
+   once the level has been normal for [calm] with none of these. A notice
+   at most every [rate] (episodes past it are counted, not told); the end
+   of an episode that was told is told too (back to normal). The
+   insurance compaction is told as well ([reclaimed]: lower severity, at
+   most every [reclaim_rate], the compaction's own limit), with the arena
+   in use before and after it (what it gave back: the heap itself hardly
+   changes, its free pools are what goes) and the peak in use since boot,
+   for sizing the VM. *)
+module Alert = struct
+  type notice =
+    | Critical of { cause : string; percent : int }
+    | Back_to_normal
+    | Reclaimed of { before : int; after : int; peak : int } (* the arena in use before and after, its peak since boot; MB *)
+
+  type t = {
+    mutable episode : bool;
+    mutable episodes : int;
+    mutable told : bool; (* this episode's notice was sent *)
+    mutable last_told : float;
+    mutable last_reclaimed : float;
+    mutable high_since : float option;
+    mutable calm_since : float option;
+    mutable gate_seen : int; (* frames the memory gates had turned away at the last look *)
+    mutable oom : bool; (* an Out_of_memory caught since the last look *)
+    mutable sent : int; (* notices sent, for the status line and the checks *)
+  }
+
+  let rate = 600.
+  let reclaim_rate = 1800.
+  let high_hold = 300.
+  let calm = 60.
+
+  let create () =
+    { episode = false; episodes = 0; told = false; last_told = neg_infinity; last_reclaimed = neg_infinity; high_since = None;
+      calm_since = None; gate_seen = 0; oom = false; sent = 0 }
+
+  let code = function
+    | Critical { percent; _ } -> Printf.sprintf "critical-%d" percent
+    | Back_to_normal -> "normal"
+    | Reclaimed { before; after; peak } -> Printf.sprintf "reclaimed-%d-%d-%d" before after peak
+
+  (* [now]: seconds; [percent]: the arena in use; [gate_dropped]: frames the
+     memory gates have turned away since boot *)
+  let look a ~now ~level ~percent ~gate_dropped =
+    (match level with
+     | High | Critical -> if a.high_since = None then a.high_since <- Some now
+     | Normal -> a.high_since <- None);
+    let dropped = gate_dropped > a.gate_seen in
+    a.gate_seen <- gate_dropped;
+    let oom = a.oom in
+    a.oom <- false;
+    let cause =
+      if level = Critical then Some "the memory level is critical"
+      else if oom then Some "an Out_of_memory was caught"
+      else if dropped then Some "the memory gates turned frames away"
+      else
+        match a.high_since with
+        | Some t0 when level = High && now -. t0 >= high_hold -> Some (Printf.sprintf "the memory level has been high for %.0f s" (now -. t0))
+        | _ -> None
+    in
+    match cause with
+    | Some cause ->
+        a.calm_since <- None;
+        if not a.episode then begin
+          a.episode <- true;
+          a.episodes <- a.episodes + 1;
+          a.told <- false
+        end;
+        if (not a.told) && now -. a.last_told >= rate then begin
+          a.told <- true;
+          a.last_told <- now;
+          a.sent <- a.sent + 1;
+          Some (Critical { cause; percent })
+        end
+        else None
+    | None when a.episode && level = Normal -> (
+        match a.calm_since with
+        | None -> a.calm_since <- Some now; None
+        | Some t0 when now -. t0 >= calm ->
+            a.episode <- false;
+            a.calm_since <- None;
+            if a.told then (a.sent <- a.sent + 1; Some Back_to_normal) else None
+        | Some _ -> None)
+    | None -> a.calm_since <- None; None
+
+  let reclaimed a ~now ~before ~after ~peak =
+    if now -. a.last_reclaimed >= reclaim_rate then begin
+      a.last_reclaimed <- now;
+      a.sent <- a.sent + 1;
+      Some (Reclaimed { before = before / mib; after = after / mib; peak = peak / mib })
+    end
+    else None
+end
+
+(* the status line's last fields: the level, the episodes dom0 was or would
+   have been told of (Alert), the compactions, the arena's peak in use *)
+let status_tail t (a : Alert.t) =
+  Printf.sprintf "mem-level=%s mem-episodes=%d compactions=%d arena-peak=%dMB" (level_name t.level) a.Alert.episodes t.compactions
+    (t.peak / mib)
 
 (* ---- A gate on work in flight ----
 
@@ -312,12 +596,13 @@ module Gate = struct
     mutable peak : int;
     mutable dropped : int; (* frames turned away (for a shared gate: also those its shares turned away, ever) *)
     mutable dropped_bytes : int;
+    mutable full : int; (* of those, the frames turned away because this gate itself was full (not one of its shares) *)
     mutable dead : bool; (* retired: its owner is gone *)
   }
 
   let overhead = 1024
   let create limit =
-    { limit; held = 0; frames = 0; peak = 0; dropped = 0; dropped_bytes = 0; dead = false }
+    { limit; held = 0; frames = 0; peak = 0; dropped = 0; dropped_bytes = 0; full = 0; dead = false }
   let charge n = n + overhead
 
   let take g c = g.held <- g.held + c; g.frames <- g.frames + 1; if g.held > g.peak then g.peak <- g.held
@@ -333,6 +618,10 @@ module Gate = struct
     if g.dead || not (fits g && match within with Some w -> fits w | None -> true) then begin
       drop g n;
       Option.iter (fun w -> drop w n) within;
+      (* whose limit turned it away: the shared gate's only when the share had room *)
+      (if not g.dead then
+         if not (fits g) then g.full <- g.full + 1
+         else Option.iter (fun w -> w.full <- w.full + 1) within);
       false
     end
     else begin

@@ -769,7 +769,7 @@ let tracked ?(socks = false) ctx ~cli_ip flow body =
   count_flow ctx cli_ip 1;
   Lwt.finalize
     (fun () ->
-      let* () = Lwt.catch body (fun _ -> TT.abort flow; Lwt.return_unit) in
+      let* () = Lwt.catch body (fun e -> Tor.Membudget.saw_exn e; TT.abort flow; Lwt.return_unit) in
       r.closing <- true;
       r.socks_pending <- false;
       linger ctx flow ~unacked:(TT.unacked flow) ~since:(ctx.mono ()))

@@ -3,4 +3,5 @@
 (executable
  (name regress)
  (libraries tor cmdliner fastsleep fastmtime lwt lwt.unix logs ipaddr cstruct tcpip tcpip.ipv4 tcpip.tcp tcpip.udp tcpip.checksum
-  dns domain-name mirage-crypto mirage-crypto-ec mirage-crypto-rng.unix base64 unix))
+  dns domain-name mirage-crypto mirage-crypto-ec mirage-crypto-rng.unix base64 unix)
+ (foreign_stubs (language c) (names memstat_stubs)))

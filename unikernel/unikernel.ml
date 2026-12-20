@@ -34,6 +34,7 @@ let pow_min_effort = Mirage_runtime.register_arg Bootopts.pow_min_effort
 let async_failures = ref []
 
 let on_async_exception e =
+  Tor.Membudget.saw_exn e;
   let now = Ptime.to_float_s (Mirage_ptime.now ()) in
   (* bound: the failures of the last 60 s; past 100 the VM stops (below) *)
   async_failures := now :: List.filter (fun t -> now -. t < 60.) !async_failures;
@@ -56,8 +57,9 @@ let printable why =
 
 (* ---- liteqube's Tor status notices to dom0 (see torsignal.ml) ---- *)
 
-(* One qrexec call to dom0's liteqube.SignalTor+N. The handler takes no
-   input: our side ends its stdin and waits for the exit, 30 s at most.
+(* One qrexec call to dom0's [service] (liteqube.SignalTor+N, or
+   liteqube.MirageTorMemory+CODE). The handler takes no input: our side
+   ends its stdin and waits for the exit, 30 s at most.
    The call's vchan is closed when it ends (RExec.Client_flow.read does on
    the exit code) and at the 30 s, whether dom0 connected the call before
    or connects it later: mirage-qubes 2.1.0 never closed it, and each call
@@ -65,8 +67,7 @@ let printable why =
    waited for: it waits for dom0 to unmap the page (Export.unshare tries
    every 10 s), and the next notice must not. One call at a time
    (Torsignal.send). *)
-let signal_tor qrexec n =
-  let service = Torsignal.service n in
+let call_dom0 qrexec service =
   let flow = ref None and abandoned = ref false in
   let close f =
     (* bound: one per call, ends once dom0 has unmapped the call's page *)
@@ -121,6 +122,8 @@ let signal_tor qrexec n =
       close_flow ();
       Lwt.return_unit)
 
+let signal_tor qrexec n = call_dom0 qrexec (Torsignal.service n)
+
 (* Every 5 s: the state now, and a notice when core-tor's rule says so. *)
 let rec watch_tor signals ~current ~last =
   (* bound: one 5 s timer at a time, re-armed after it fires *)
@@ -136,6 +139,24 @@ let rec watch_tor signals ~current ~last =
 module B = Tor.Membudget
 
 let kb n = n / 1024
+
+(* Memory notices (Membudget.Alert): dom0's liteqube.MirageTorMemory+CODE,
+   which lq-mirage-tor.sh install adds with its policy line; liteqube's
+   SignalTor handler would show any other code as "Tor connecting" and
+   hand it to its Tor widget. One call at a time, a flight of its own: a
+   memory notice never replaces a Tor status one. *)
+let signal_memory qrexec notice = call_dom0 qrexec ("liteqube.MirageTorMemory+" ^ B.Alert.code notice)
+
+let describe_notice = function
+  | B.Alert.Critical { cause; percent } ->
+      Printf.sprintf "memory: %s (%d%% of the arena in use): dom0 told (please send this console log)" cause percent
+  | B.Alert.Back_to_normal -> "memory: back to normal: dom0 told"
+  | B.Alert.Reclaimed { before; after; peak } ->
+      Printf.sprintf "memory: reclaimed (arena in use %d -> %d MB; its peak since boot %d MB): dom0 told" before after peak
+
+(* the memory gates' drops that say memory is short: the uplink's, and
+   all clients' together (one client past its own share is not) *)
+let gate_full clients = Uplink.gate.B.Gate.full + clients.Clients.client_gate.B.Gate.full
 
 (* One line a minute on the console: what holds memory. *)
 let mem_line mem holder clients tor =
@@ -180,15 +201,18 @@ let mem_line mem holder clients tor =
 let grants_alarm = 512
 
 (* For liteqube.TorStatus, after everything else on the line *)
-let mem_status mem clients =
+let mem_status mem alert clients =
   let _, cdropped = Clients.inflight clients in
-  Printf.sprintf "%s frames-dropped=%d" (B.status mem) (Uplink.gate.dropped + cdropped)
+  Printf.sprintf "%s frames-dropped=%d %s" (B.status mem) (Uplink.gate.dropped + cdropped) (B.status_tail mem alert)
 
 let start () =
   Lwt.async_exception_hook := on_async_exception;
   (* first, before anything allocates much: the budget, the GC's pacing and
      the bounds that follow from the arena *)
   let mem = Memory_pressure.init () in
+  let alert = B.Alert.create () in
+  (* an Out_of_memory caught: told to dom0 at the next look *)
+  B.oom_hook := (fun () -> alert.B.Alert.oom <- true);
   let full_queued = B.queued_budget mem.arena and full_gate = B.inflight_budget mem.arena in
   Tor.Circuit.max_queued := full_queued;
   Tor.Client.dir_budget := B.dir_budget mem.arena;
@@ -263,6 +287,8 @@ let start () =
   in
   (* notices to dom0, one call at a time (Torsignal.send) *)
   let signals = Torsignal.flight (signal_tor qrexec) in
+  let memory_signals = Torsignal.flight (signal_memory qrexec) in
+  let notify n = Log.warn (fun f -> f "%s" (describe_notice n)); Torsignal.send memory_signals n in
   (* as core-tor's monitor starts: nothing logged yet counts as 200 *)
   (* bound: one watch loop for the VM's life *)
   Lwt.async (fun () -> watch_tor signals ~current:current_tor ~last:Torsignal.Disconnected);
@@ -272,13 +298,43 @@ let start () =
   clients_ref := Some clients;
   let* () = Dao.set_iptables_error qubesDB "" in
   (* bound: one closure, replaced (never appended) *)
-  Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients ^ " " ^ mem_status mem clients);
+  Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients ^ " " ^ mem_status mem alert clients);
   (* the budget looked at every second (and on the data path, every 256 KB
      of frames), and a line of figures every minute *)
-  (* bound: one timer per loop at a time, re-armed after it fires; two loops for the VM's life *)
-  let rec every n k f = let* () = Mirage_sleep.ns (Duration.of_sec n) in f k; every n (k + 1) f in
+  (* a look that raises is logged and the loop goes on (an Out_of_memory
+     noted for dom0's notice) *)
+  let rec every n k f =
+    (* bound: one timer per loop at a time, re-armed after it fires; two loops for the VM's life *)
+    let* () = Mirage_sleep.ns (Duration.of_sec n) in
+    (try f k with e -> B.saw_exn e; Log.err (fun m -> m "every %d s: %s" n (Printexc.to_string e)));
+    every n (k + 1) f
+  in
+  (* the insurance compaction (Membudget.Insurance): looked at every 10 s;
+     never while the Tor client solves a proof of work or does directory
+     work, nor before it is up (the bootstrap is directory work) *)
+  let insure () =
+    let busy = match Lwt.state tor with Lwt.Return c -> Tor.Client.busy c | _ -> true in
+    if B.Insurance.due mem ~busy then begin
+      let kept = Option.value ~default:0 (B.kept_pools mem) in
+      let r = B.compact mem in
+      Log.info (fun f ->
+          f "memory: compaction (kept pools %d KB, past %d KB): heap %d -> %d KB, arena in use %d -> %d KB, pause %.0f ms, credit paid back with %d blocks"
+            (kb kept) (kb B.Insurance.kept_mark) (kb r.B.heap_before) (kb r.heap_after) (kb r.used_before) (kb r.used_after)
+            (r.pause *. 1000.) r.paid);
+      Option.iter notify (B.Alert.reclaimed alert ~now:(mono ()) ~before:r.used_before ~after:r.used_after ~peak:mem.peak)
+    end
+  in
+  let look () =
+    let percent = int_of_float (100. *. B.fraction mem) in
+    Option.iter notify (B.Alert.look alert ~now:(mono ()) ~level:mem.level ~percent ~gate_dropped:(gate_full clients))
+  in
   (* bound: one loop for the VM's life *)
-  Lwt.async (fun () -> every 1 0 (fun _ -> ignore (B.check mem); Term_.shed_stack clients.ctx));
+  Lwt.async (fun () ->
+      every 1 0 (fun k ->
+          ignore (B.check mem);
+          Term_.shed_stack clients.ctx;
+          look ();
+          if k mod 10 = 9 then insure ()));
   Log.info (fun f -> f "%s" (mem_line mem holder clients tor));
   (* bound: one loop for the VM's life *)
   Lwt.async (fun () ->
@@ -296,7 +352,7 @@ let start () =
         let delay = min 1800 (30 * (1 lsl min 6 (n - 1))) in
         let why = printable (Printexc.to_string e) in
         Log.warn (fun f -> f "Tor bootstrap failed (%s); next try in %d s" why delay);
-        Command.status := (fun () -> Printf.sprintf "bootstrap failed (%s), retrying; %s %s" why (Clients.status clients) (mem_status mem clients));
+        Command.status := (fun () -> Printf.sprintf "bootstrap failed (%s), retrying; %s %s" why (Clients.status clients) (mem_status mem alert clients));
         (* bound: one sleeper: the bootstrap loop waits here alone, 30 minutes at most *)
         let* () = Mirage_sleep.ns (Duration.of_sec delay) in
         boot (n + 1))
@@ -308,7 +364,7 @@ let start () =
       (* the memory fields go last: lq-mirage-tor.sh pin-guard reads
          "ready guard=FP " at the start *)
       (* bound: one closure, replaced (never appended) *)
-      Command.status := (fun () -> Tor.Client.status client ^ " " ^ Clients.status clients ^ " " ^ mem_status mem clients);
+      Command.status := (fun () -> Tor.Client.status client ^ " " ^ Clients.status clients ^ " " ^ mem_status mem alert clients);
       Lwt.wakeup tor_ready client;
       Lwt.async (fun () -> Tor.Client.janitor client);
       Tor.Client.refresher client);

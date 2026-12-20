@@ -5,6 +5,12 @@ let src = Logs.Src.create "tor-socks" ~doc:"Tor SOCKS unikernel"
 
 module Log = (val Logs.src_log src : Logs.LOG)
 
+(* the readers the Xen unikernel gets from its patched mirage-xen
+   (patches/mirage-xen-9.0.1.patch): memstat_stubs.c here, the same C *)
+external footprint_words : unit -> int = "mirage_memory_get_footprint_words" [@@noalloc]
+external pool_words : unit -> int = "mirage_memory_get_pool_words" [@@noalloc]
+external pool_max_words : unit -> int = "mirage_memory_get_pool_max_words" [@@noalloc]
+
 module Main (S : Tcpip.Stack.V4V6) = struct
   module T = S.TCP
   module Tls_t = Tls_mirage.Make (T)
@@ -57,10 +63,14 @@ module Main (S : Tcpip.Stack.V4V6) = struct
          ~arena:(words (Solo5_os.Memory.quick_stat ()).heap_words)
          ~now:(fun () -> Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9)
          ~used:(fun () -> let m = Solo5_os.Memory.quick_stat () in words (m.heap_words - m.free_words))
+         ~pools:(fun () -> (words (pool_words ()), words (pool_max_words ())))
+         ~footprint:(fun () -> (words (footprint_words ()), words (Solo5_os.Memory.quick_stat ()).live_words))
          ())
 
-  (* No Gc.compact anywhere: on OCaml 5.3/solo5 one call made the heap grow
-     with every byte forwarded until the VM ran out of memory (measured). *)
+  (* Gc.compact only as the Xen unikernel has it: Membudget's insurance
+     compaction, its credit paid back (alone, on OCaml 5.3/solo5 one call
+     made the heap grow with every byte forwarded until the VM ran out of
+     memory: measured). *)
   let mem_line label =
     let st = Gc.quick_stat () in
     let mb w = float_of_int (w * 8) /. 1048576. in
@@ -107,7 +117,34 @@ module Main (S : Tcpip.Stack.V4V6) = struct
         match lvl, !client_ref with
         | (B.High | B.Critical), Some c -> ignore (Tor.Client.shed_idle c)
         | _ -> ());
-    Lwt.async (fun () -> let rec go () = let* () = Mirage_sleep.ns (Duration.of_sec 1) in ignore (B.check mem); go () in go ());
+    (* the budget every second; the insurance compaction looked at every
+       10 s, never while the client is busy or before it is up *)
+    (* dom0's notices as the Xen unikernel decides them (no dom0 here: logged) *)
+    let alert = B.Alert.create () in
+    B.oom_hook := (fun () -> alert.B.Alert.oom <- true);
+    let mono () = Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9 in
+    let tell n = Log.warn (fun m -> m "memory notice (dom0 would be told): %s" (B.Alert.code n)) in
+    let insure () =
+      let busy = match !client_ref with Some c -> Tor.Client.busy c | None -> true in
+      if B.Insurance.due mem ~busy then begin
+        let kept = Option.value ~default:0 (B.kept_pools mem) in
+        let r = B.compact mem in
+        Log.info (fun m ->
+            m "memory: compaction (kept pools %d KB): heap %d -> %d KB, arena in use %d -> %d KB, pause %.0f ms, credit paid back with %d blocks"
+              (kept / 1024) (r.B.heap_before / 1024) (r.heap_after / 1024) (r.used_before / 1024) (r.used_after / 1024) (r.pause *. 1000.) r.paid);
+        Option.iter tell (B.Alert.reclaimed alert ~now:(mono ()) ~before:r.used_before ~after:r.used_after ~peak:mem.B.peak)
+      end
+    in
+    Lwt.async (fun () ->
+        let rec go k =
+          let* () = Mirage_sleep.ns (Duration.of_sec 1) in
+          ignore (B.check mem);
+          let percent = int_of_float (100. *. B.fraction mem) in
+          Option.iter tell (B.Alert.look alert ~now:(mono ()) ~level:mem.B.level ~percent ~gate_dropped:0);
+          if k mod 10 = 9 then insure ();
+          go (k + 1)
+        in
+        go 0);
     Log.info (fun m -> m "memory: arena %d KB, GC space_overhead %d" (mem.B.arena / 1024) mem.B.base);
     let tcp = S.tcp stack in
     let net =

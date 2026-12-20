@@ -4553,6 +4553,216 @@ let mem_gc_peak () =
   check "mem_gc_peak" (top <= 30.)
     "13 MB live, 1.3 GB of 64 KB frames and their copies churned: heap peak %.1f MB (space_overhead %d)" top (Gc.get ()).space_overhead
 
+(* ---------- kept pools, the insurance compaction, dom0's notices (2026-12-20) ---------- *)
+
+module B = T.Membudget
+
+(* the OCaml runtime's pools in use and their high-water mark, bytes, as
+   the Xen unikernel reads them (memstat_stubs.c) *)
+external pool_words : unit -> int = "mirage_memory_get_pool_words" [@@noalloc]
+external pool_max_words : unit -> int = "mirage_memory_get_pool_max_words" [@@noalloc]
+let real_pools () = (pool_words () * 8, pool_max_words () * 8)
+let heap_bytes () = (Gc.quick_stat ()).heap_words * 8
+let rss_mb () =
+  let l = List.find (String.starts_with ~prefix:"VmRSS:") (String.split_on_char '\n' (In_channel.with_open_bin "/proc/self/status" In_channel.input_all)) in
+  Scanf.sscanf l "VmRSS: %d" (fun kb -> float_of_int kb /. 1024.)
+
+(* a budget on this process's heap, its pools read as the unikernel reads
+   them, a clock of the check's own; started clean (compacted) *)
+let pool_budget clock =
+  let b = B.create ~now:(fun () -> !clock) ~pools:real_pools ~arena:(88 lsl 20) ~used:heap_bytes () in
+  Gc.compact ();
+  B.heap_compacted b;
+  b
+
+(* A spike of 20 MB of small blocks (OCaml's pools), gone again: OCaml
+   keeps the pools (kept_pools, the runtime's counts); past 8 MB the
+   insurance compaction is due, gives them back, and dom0 is told once
+   (a lower-severity notice); not again within 30 minutes, not while busy
+   or under pressure *)
+let mem_insurance_spike () =
+  let clock = ref 10_000. in
+  let b = pool_budget clock in
+  let a = B.Alert.create () in
+  let k0 = Option.value ~default:(-1) (B.kept_pools b) in
+  let spike () =
+    let blocks = Array.init 200_000 (fun i -> Bytes.make 96 (Char.chr (i land 255))) in
+    ignore (B.check b);
+    ignore (Sys.opaque_identity blocks)
+  in
+  spike ();
+  Gc.full_major ();
+  Gc.full_major ();
+  ignore (B.check b);
+  let kept = Option.value ~default:0 (B.kept_pools b) in
+  let busy_due = B.Insurance.due b ~busy:true and due = B.Insurance.due b ~busy:false in
+  let rss0 = rss_mb () and t0 = Unix.gettimeofday () in
+  let r = B.compact b in
+  let pause = Unix.gettimeofday () -. t0 and rss1 = rss_mb () in
+  let kept_after = Option.value ~default:(-1) (B.kept_pools b) in
+  let n1 = B.Alert.reclaimed a ~now:!clock ~before:(int_of_float rss0 lsl 20) ~after:(int_of_float rss1 lsl 20) ~peak:b.peak in
+  (* a second spike a minute later: kept again, not due (30 minutes) *)
+  clock := !clock +. 60.;
+  spike ();
+  Gc.full_major ();
+  Gc.full_major ();
+  ignore (B.check b);
+  let kept2 = Option.value ~default:0 (B.kept_pools b) in
+  let due_soon = B.Insurance.due b ~busy:false in
+  let n2 = B.Alert.reclaimed a ~now:!clock ~before:0 ~after:0 ~peak:0 in
+  clock := !clock +. 1800.;
+  let due_later = B.Insurance.due b ~busy:false in
+  b.level <- B.High;
+  let due_high = B.Insurance.due b ~busy:false in
+  b.level <- B.Normal;
+  let mb x = float_of_int x /. 1048576. in
+  check "mem_insurance_spike"
+    (k0 < 1 lsl 20 && kept >= 16 lsl 20 && due && (not busy_due) && rss0 -. rss1 >= 15. && kept_after < 1 lsl 20
+    && r.paid > 0 && b.compactions = 1 && (match n1 with Some (B.Alert.Reclaimed _) -> true | _ -> false) && n2 = None
+    && kept2 >= 8 lsl 20 && (not due_soon) && due_later && not due_high)
+    "kept pools %.1f MB after a 20 MB spike (%.1f before): due %b (busy: %b); compaction: resident %.1f -> %.1f MB (heap %.1f -> %.1f MB) in %.0f ms, %d payback blocks, kept %.1f MB after; dom0 told: %s; a second spike a minute later: kept %.1f MB, due %b, told again %b; 30 minutes on: due %b (at high: %b)"
+    (mb kept) (mb k0) due busy_due rss0 rss1 (mb r.heap_before) (mb r.heap_after) (pause *. 1000.) r.paid (mb kept_after)
+    (match n1 with Some n -> B.Alert.code n | None -> "no") (mb kept2) due_soon (n2 <> None) due_later due_high
+
+(* After a compaction the runtime's top_heap_words stays where it was:
+   the credit's estimate (that mark less the heap, at most what is in use
+   less the heap) would count live malloc data as OCaml's free pools. The
+   budget's own peak, sampled since the compaction, takes its place
+   (heap_compacted) until the runtime's mark is passed again *)
+let mem_heap_compacted () =
+  let clock = ref 0. in
+  let b = pool_budget clock in
+  let blocks = Array.init 200_000 (fun i -> Bytes.make 96 (Char.chr (i land 255))) in
+  ignore (B.check b);
+  ignore (Sys.opaque_identity blocks);
+  Gc.full_major ();
+  let _ = B.compact b in
+  let h, top = B.gc_heap () in
+  let runtime = top - h and ours = B.heap_top b h top - h in
+  let mb x = float_of_int x /. 1048576. in
+  check "mem_heap_compacted" (runtime >= 16 lsl 20 && ours < 1 lsl 20 && b.compactions = 1)
+    "after a 20 MB spike and a compaction: the runtime's mark less the heap %.1f MB, the budget's %.1f MB" (mb runtime) (mb ours)
+
+(* Heavy load (mem_gc_peak's churn: 13 MB live, 1.3 GB of 64 KB frames
+   and their copies): the kept pools as the runtime counts them stay far
+   under the insurance mark, so it is never due, and no notice; the
+   credit's estimate (the heap's high-water mark less the heap) reads
+   more, as it counts large blocks malloc took back *)
+let mem_insurance_heavy () =
+  let clock = ref 10_000. in
+  let b = pool_budget clock in
+  let a = B.Alert.create () in
+  let live = Array.init (13 * 1024) (fun i -> String.make 1000 (Char.chr (i land 255))) in
+  let keep = ref [] and kept_max = ref 0 and est_max = ref 0 and due = ref 0 and notices = ref 0 in
+  for i = 1 to 20_000 do
+    let frame = Cstruct.create 65536 in
+    Cstruct.set_uint8 frame 0 i;
+    let s = Cstruct.to_string frame in
+    let copies = List.init 8 (fun k -> String.sub s (k * 1024) 16384) in
+    keep := List.hd copies :: (match !keep with _ :: _ :: _ :: _ :: r -> List.filteri (fun j _ -> j < 3) r | r -> r);
+    if i mod 4 = 0 then begin
+      clock := !clock +. 1.;
+      ignore (B.check b);
+      kept_max := max !kept_max (Option.value ~default:0 (B.kept_pools b));
+      let h, top = B.gc_heap () in
+      est_max := max !est_max (B.heap_top b h top - h);
+      if B.Insurance.due b ~busy:false then incr due;
+      let percent = int_of_float (100. *. B.fraction b) in
+      match B.Alert.look a ~now:!clock ~level:b.level ~percent ~gate_dropped:0 with Some _ -> incr notices | None -> ()
+    end
+  done;
+  ignore (Sys.opaque_identity live);
+  let mb x = float_of_int x /. 1048576. in
+  check "mem_insurance_heavy" (!kept_max < B.Insurance.kept_mark / 2 && !due = 0 && !notices = 0 && b.compactions = 0)
+    "13 MB live and 1.3 GB churned, 5,000 looks: kept pools at most %.1f MB (the mark %.0f MB), the credit's estimate at most %.1f MB; due %d times; %d notices"
+    (mb !kept_max) (mb B.Insurance.kept_mark) (mb !est_max) !due !notices
+
+(* The memory gates' drops that start a notice: a gate's own limit
+   reached (the uplink's; all clients' together), not one client's share:
+   a client that fills its share (a hostile one, or one that stalls) is
+   turned away by its own gate, and the shared one counts that drop
+   (dropped) but is not full (full stays 0): no notice. The uplink's gate
+   past its limit is, and starts one. *)
+let mem_gate_full () =
+  let shared = B.Gate.create (B.client_inflight_budget (88 lsl 20)) in
+  let mine = B.Gate.create (B.Gate.share shared 1) in
+  let stuck () = fst (Lwt.task ()) in
+  let n = ref 0 in
+  while B.Gate.run ~within:shared mine 1514 stuck do incr n done;
+  for _ = 1 to 100 do ignore (B.Gate.run ~within:shared mine 1514 stuck) done;
+  let a = B.Alert.create () in
+  let uplink = B.Gate.create (1 lsl 20) in
+  let look now = B.Alert.look a ~now ~level:B.Normal ~percent:20 ~gate_dropped:(uplink.full + shared.full) in
+  let quiet = look 0. = None in
+  while B.Gate.run uplink 1514 stuck do () done;
+  let told = match look 1. with Some (B.Alert.Critical _) -> true | _ -> false in
+  check "mem_gate_full"
+    (!n > 0 && mine.full = 101 && shared.dropped = 101 && shared.full = 0 && quiet && uplink.full = 1 && told)
+    "a client fills its share (%d frames), 101 more turned away: its gate full %d, the shared one dropped %d, full %d: no notice %b; the uplink's gate full: %d, a notice %b"
+    !n mine.full shared.dropped shared.full quiet uplink.full told
+
+(* The [mem] line's new fields and the status line's tail: malloc's
+   footprint and what of it is not in use, the runtime's kept pools, the
+   compactions; the level, the episodes, the compactions, the arena's
+   peak *)
+let mem_fields () =
+  let used = ref (30 lsl 20) in
+  let b =
+    B.create ~arena:(100 lsl 20) ~used:(fun () -> !used) ~pools:(fun () -> (4 lsl 20, 7 lsl 20))
+      ~footprint:(fun () -> (40 lsl 20, 31 lsl 20)) ()
+  in
+  ignore (B.check b);
+  let a = B.Alert.create () in
+  let line = B.line b and tail = B.status_tail b a in
+  let has s sub = contains s sub in
+  let bare = B.line (B.create ~arena:(100 lsl 20) ~used:(fun () -> !used) ()) in
+  check "mem_fields"
+    (has line "malloc-footprint=40960KB footprint-unused=9216KB kept-pools=3072KB" && has line "compactions=0"
+    && has bare "malloc-footprint=- footprint-unused=- kept-pools=-"
+    && tail = "mem-level=normal mem-episodes=0 compactions=0 arena-peak=30MB")
+    "[mem] %s; without the readers: %s; status tail: %s" line bare tail
+
+(* dom0's notices (Membudget.Alert): one per episode, a critical level
+   injected through a budget whose use is the check's; the end told when
+   the level has been normal for a minute; at most one every 10 minutes
+   (episodes past it counted, not told, nor their end); high held 5
+   minutes, an Out_of_memory caught, the memory gates' drops going up each
+   start one too *)
+let mem_alert () =
+  let used = ref (20 lsl 20) and clock = ref 0. in
+  let b = B.create ~now:(fun () -> !clock) ~arena:(100 lsl 20) ~used:(fun () -> !used) () in
+  let a = B.Alert.create () in
+  let drops = ref 0 in
+  let log = ref [] in
+  let look () =
+    ignore (B.check b);
+    let percent = int_of_float (100. *. B.fraction b) in
+    match B.Alert.look a ~now:!clock ~level:b.level ~percent ~gate_dropped:!drops with
+    | Some n -> log := Printf.sprintf "%.0f:%s" !clock (B.Alert.code n) :: !log
+    | None -> ()
+  in
+  let run until f = while !clock < until do f (); look (); clock := !clock +. 1. done in
+  run 10. ignore;
+  used := 93 lsl 20;
+  run 100. ignore;                       (* critical for 90 s: one notice *)
+  used := 20 lsl 20;
+  run 200. ignore;                       (* normal: told after a minute *)
+  used := 93 lsl 20;
+  run 220. ignore;                       (* a second episode within 10 minutes: counted, not told *)
+  used := 20 lsl 20;
+  run 400. ignore;                       (* its end: not told either *)
+  used := 80 lsl 20;
+  run 1000. ignore;                      (* high for 10 minutes: told once it has lasted 5 *)
+  used := 20 lsl 20;
+  run 1300. ignore;
+  a.B.Alert.oom <- true;                 (* an Out_of_memory caught *)
+  run 1500. ignore;
+  run 2300. (fun () -> if !clock = 2200. then drops := 5);  (* the gates turn frames away *)
+  let got = String.concat " " (List.rev !log) in
+  let want = "10:critical-93 160:normal 700:critical-80 1060:normal 1300:critical-20 1361:normal 2200:critical-20 2261:normal" in
+  check "mem_alert" (got = want && a.episodes = 5)
+    "notices %s (want %s); %d episodes" got want a.episodes
+
 (* ---------- the client side's bounds (2026-12-17, second round) ---------- *)
 
 (* What the client side's countable things cost, measured: live words
@@ -6831,7 +7041,8 @@ let tests =
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
     ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
     ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
-    ("bootopts", 1., bootopts); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
+    ("bootopts", 1., bootopts); ("mem_alert", 1., mem_alert); ("mem_insurance_spike", 1., mem_insurance_spike); ("mem_heap_compacted", 1., mem_heap_compacted);
+    ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);

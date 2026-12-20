@@ -23,7 +23,12 @@
 #
 # And Export.get waited with no limit for a free grant reference, so once
 # grants had leaked the next uplink hung with nothing logged: it now fails
-# (Failure "Grant table full"). See the patch's PATCH comments and README
+# (Failure "Grant table full").
+#
+# And Memory gains two readings for the memory line and budget:
+# footprint_words (dlmalloc's malloc_footprint) and ocaml_pool_words (the
+# OCaml runtime's pools in use and their high-water mark), from
+# lib/bindings/memstat.c. See the patch's PATCH comments and README
 # "Memory".
 set -euo pipefail
 dir=${1:?usage: patch-xen.sh MIRAGE_XEN_DIR}

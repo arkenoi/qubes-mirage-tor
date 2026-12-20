@@ -1,3 +1,65 @@
+diff -ruN a/lib/bindings/Makefile b/lib/bindings/Makefile
+--- a/lib/bindings/Makefile
++++ b/lib/bindings/Makefile
+@@ -3,7 +3,7 @@
+ 
+ CC=ocamlfind -toolchain solo5 ocamlopt
+ CFLAGS=-ccopt "-I ./include/ -O2 -std=c99 -Wall -D__XEN_INTERFACE_VERSION__=__XEN_LATEST_INTERFACE_VERSION__"
+-OBJS=bmap.o clock_stubs.o evtchn.o gnttab.o main.o
++OBJS=bmap.o clock_stubs.o evtchn.o gnttab.o main.o memstat.o
+ 
+ libmirage-xen_bindings.a: $(OBJS)
+ 	$(AR) r $@ $^
+diff -ruN a/lib/bindings/memstat.c b/lib/bindings/memstat.c
+--- a/lib/bindings/memstat.c
++++ b/lib/bindings/memstat.c
+@@ -0,0 +1,46 @@
++/*
++ * PATCH (qubes-mirage-tor): two figures for the unikernel's memory line
++ * and budget (Tor.Membudget), both counters read in O(1) or close to it:
++ * - dlmalloc's footprint: what it has taken from the arena, in use and in
++ *   free chunks it keeps (ocaml-solo5's nolibc mallinfo walks off the
++ *   segment and is not used; malloc_memory_usage, main.c, is what is in
++ *   use);
++ * - the OCaml 5 runtime's pools: in use, and their high-water mark
++ *   (Gc.quick_stat gives pools and large blocks summed). The runtime
++ *   takes a pool from malloc only when none is free and gives pools back
++ *   only at a compaction, so the pools malloc holds for it are that mark
++ *   (since the last compaction), and the free ones it keeps the mark less
++ *   those in use.
++ */
++#define CAML_NAME_SPACE
++#define CAML_INTERNALS
++#include <stddef.h>
++#include <caml/mlvalues.h>
++#include <caml/gc_stats.h>
++
++extern size_t malloc_footprint(void);
++
++/* Caller: OS.Memory, @@noalloc */
++CAMLprim value
++mirage_memory_get_footprint_words(value v_unit)
++{
++    return Val_long(malloc_footprint() / sizeof(value));
++}
++
++/* Caller: OS.Memory, @@noalloc (caml_compute_gc_stats sums the domains'
++   sampled figures; it allocates nothing on the OCaml heap) */
++CAMLprim value
++mirage_memory_get_pool_words(value v_unit)
++{
++    struct gc_stats s;
++    caml_compute_gc_stats(&s);
++    return Val_long(s.heap_stats.pool_words);
++}
++
++CAMLprim value
++mirage_memory_get_pool_max_words(value v_unit)
++{
++    struct gc_stats s;
++    caml_compute_gc_stats(&s);
++    return Val_long(s.heap_stats.pool_max_words);
++}
 diff -ruN a/lib/main.ml b/lib/main.ml
 --- a/lib/main.ml
 +++ b/lib/main.ml
@@ -15,6 +77,30 @@ diff -ruN a/lib/main.ml b/lib/main.ml
      Time.restart_threads Time.time;
      match Lwt.poll t with
      | Some () -> ()
+diff -ruN a/lib/memory.ml b/lib/memory.ml
+--- a/lib/memory.ml
++++ b/lib/memory.ml
+@@ -28,6 +28,20 @@
+ 
+ external trim : unit -> unit = "mirage_trim_allocation" [@@noalloc]
+ 
++(* PATCH (qubes-mirage-tor): dlmalloc's footprint, and the OCaml runtime's
++   pools in use and their high-water mark (bindings/memstat.c) *)
++external get_footprint_words : unit -> int = "mirage_memory_get_footprint_words"
++[@@noalloc]
++
++external get_pool_words : unit -> int = "mirage_memory_get_pool_words"
++[@@noalloc]
++
++external get_pool_max_words : unit -> int = "mirage_memory_get_pool_max_words"
++[@@noalloc]
++
++let footprint_words () = get_footprint_words ()
++let ocaml_pool_words () = (get_pool_words (), get_pool_max_words ())
++
+ type stat = {
+   heap_words : int;
+   live_words : int;
 diff -ruN a/lib/time.ml b/lib/time.ml
 --- a/lib/time.ml
 +++ b/lib/time.ml
@@ -168,7 +254,22 @@ diff -ruN a/lib/xen_os.mli b/lib/xen_os.mli
  module Memory : sig
    (** Memory management operations. *)
  
-@@ -362,10 +370,13 @@
+@@ -60,6 +68,14 @@
+   (** [trim ()] release free memory from the heap (may update the value returned
+       by {!quick_stat}) *)
+ 
++  val footprint_words : unit -> int
++  (** PATCH (qubes-mirage-tor): what malloc has taken from the heap, in use
++      and in free chunks it keeps (dlmalloc's malloc_footprint), words. *)
++
++  val ocaml_pool_words : unit -> int * int
++  (** PATCH (qubes-mirage-tor): the OCaml runtime's pools in use and their
++      high-water mark (not reset by a compaction), words. *)
++
+   val metrics :
+     ?quick:bool ->
+     tags:'a Metrics.Tags.t ->
+@@ -362,10 +378,13 @@
      (** {2 Low-level interface} *)
  
      val get : unit -> Gntref.t Lwt.t

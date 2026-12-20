@@ -12,9 +12,10 @@
    crash). Nothing here forces a collection; Membudget tightens the GC's
    pacing instead, and sheds load.
 
-   Never call Gc.compact either: on OCaml 5.3/solo5 one call made the heap
-   grow with every byte forwarded until the VM ran out of memory
-   (measured). *)
+   Gc.compact alone made the heap grow with every byte forwarded until the
+   VM ran out of memory (OCaml 5.3/solo5, measured): its work is credited
+   ahead of the allocation. The one compaction there is (Membudget's
+   Insurance, rare) pays that credit back (Membudget.compact). *)
 
 let src = Logs.Src.create "memory_pressure" ~doc:"Memory pressure monitor"
 
@@ -32,8 +33,13 @@ let used () =
   bytes_of_words (s.heap_words - s.free_words)
 let malloc_used () = bytes_of_words (Xen_os.Memory.quick_stat ()).live_words
 
+(* the patched mirage-xen's counters (patches/mirage-xen-9.0.1.patch):
+   dlmalloc's footprint, and the OCaml runtime's pools *)
+let footprint () = (bytes_of_words (Xen_os.Memory.footprint_words ()), malloc_used ())
+let pools () = let p, m = Xen_os.Memory.ocaml_pool_words () in (bytes_of_words p, bytes_of_words m)
+
 let mono () = Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9
-let budget = lazy (B.create ~now:mono ~arena:(arena ()) ~used ())
+let budget = lazy (B.create ~now:mono ~pools ~footprint ~arena:(arena ()) ~used ())
 let get () = Lazy.force budget
 
 let init () =

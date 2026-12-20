@@ -191,7 +191,7 @@ let listen t =
                   ~ipv4:(I.input t.ip ~tcp:(T.input t.tcp) ~udp:noop ~default:(fun ~proto:_ -> noop))
                   ~ipv6:(fun _ -> Lwt.return_unit)
                   frame)
-          (fun e -> Log.warn (fun f -> f "uplink frame: %s" (Printexc.to_string e)); Lwt.return_unit)))
+          (fun e -> Tor.Membudget.saw_exn e; Log.warn (fun f -> f "uplink frame: %s" (Printexc.to_string e)); Lwt.return_unit)))
         then drop t "frames in flight past their budget (the stack is behind)";
         Lwt.return_unit)
   in

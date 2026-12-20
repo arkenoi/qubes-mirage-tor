@@ -208,7 +208,9 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
        share of what all clients' frames may hold together (t.client_gate;
        see [reshare]), so no client, nor all but one, can take it all. *)
     let gate = Tor.Membudget.Gate.create 0 in
-    let client = { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p } in
+    let client =
+      { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p }
+    in
     (* bound: one entry per client vif; dom0 decides the vifs (trusted); removed when the vif goes *)
     t.clients <- Ipaddr.V4.Map.add ip client t.clients;
     reshare t;
@@ -241,7 +243,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
               | `IPv6 -> Lwt.return_unit))
         (function
           | Lwt.Canceled -> Lwt.return_unit
-          | e -> Log.warn (fun f -> f "%s: frame: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
+          | e -> Tor.Membudget.saw_exn e; Log.warn (fun f -> f "%s: frame: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
     in
     listener :=
       Some
