@@ -156,7 +156,10 @@ let hashx () =
   let w0 = Gc.minor_words () in
   Tor.Equix.stage0 ctx hx 0 Tor.Equix.index_space;
   let w = Gc.minor_words () -. w0 in
-  check (Printf.sprintf "Equi-X stage 0 (65,536 hashes into the buckets) allocates %.0f words" w) (w < 1000.)
+  check (Printf.sprintf "Equi-X stage 0 (65,536 hashes into the buckets) allocates %.0f words" w) (w < 1000.);
+  (* the index tables in 16 and 32 bits, as C keeps them (3.4 MB as int arrays) *)
+  let mb = float (Obj.reachable_words (Obj.repr ctx) * 8) /. 1048576. in
+  check (Printf.sprintf "a solver context holds %.2f MB" mb) (mb < 2.4)
 
 let equix () =
   let ctx = Tor.Equix.create () in

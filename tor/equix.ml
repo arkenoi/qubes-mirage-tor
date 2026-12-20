@@ -28,16 +28,19 @@ let buck_end = (num_coarse / 2) + 1 (* buckets 0..128 are paired with their comp
 
 (* All values fit an OCaml int: stage-1 data < 2^56, sums < 2^57. As in C
    the stage-1 data are dead once stage 1 is done, so the stage-3 data
-   reuse their array. *)
+   reuse their array. The index tables are kept as C keeps them: stage 1's
+   indices in 16 bits, the items of stages 2 and 3 (make_item: 26 bits) in
+   32, in bytes (the native order: never on the wire); as int arrays they
+   were 2.1 of the context's 3.4 MB. *)
 type ctx = {
   s1cnt : int array;
-  s1idx : int array;
+  s1idx : Bytes.t; (* 16 bits each *)
   s1data : int array; (* then stage-3 data *)
   s2cnt : int array;
-  s2idx : int array;
+  s2idx : Bytes.t; (* 32 bits each *)
   s2data : int array;
   s3cnt : int array;
-  s3idx : int array;
+  s3idx : Bytes.t; (* 32 bits each *)
   ftcnt : int array;
   ft : int array;
   sols : int array; (* max_sols * 8 *)
@@ -46,11 +49,19 @@ type ctx = {
   hx : Hashx.scratch; (* where each challenge's HashX program is made *)
 }
 
-(* bounds: one context, fixed sizes (num_coarse x coarse_items, num_fine x fine_items, max_sols x 8 words; 3.4 MB live in all), one at a time (Client.pow_ctx), dropped 5 minutes unused or at the high level *)
+external get16 : Bytes.t -> int -> int = "%caml_bytes_get16u"
+external set16 : Bytes.t -> int -> int -> unit = "%caml_bytes_set16u"
+external get32 : Bytes.t -> int -> int32 = "%caml_bytes_get32u"
+external set32 : Bytes.t -> int -> int32 -> unit = "%caml_bytes_set32u"
+let[@inline] idx16 b k = get16 b (2 * k)
+let[@inline] idx32 b k = Int32.to_int (get32 b (4 * k))
+
+(* bounds: one context, fixed sizes (num_coarse x coarse_items, num_fine x fine_items, max_sols x 8 words; 2.2 MB live in all), one at a time (Client.pow_ctx), dropped after a solve unless another waits, or at the high level *)
 let create () =
   let table () = Array.make (num_coarse * coarse_items) 0 in
-  { s1cnt = Array.make num_coarse 0; s1idx = table (); s1data = table (); s2cnt = Array.make num_coarse 0; s2idx = table ();
-    s2data = table (); s3cnt = Array.make num_coarse 0; s3idx = table (); ftcnt = Array.make num_fine 0;
+  let bytes w = Bytes.make (w * num_coarse * coarse_items) '\000' in
+  { s1cnt = Array.make num_coarse 0; s1idx = bytes 2; s1data = table (); s2cnt = Array.make num_coarse 0; s2idx = bytes 4;
+    s2data = table (); s3cnt = Array.make num_coarse 0; s3idx = bytes 4; ftcnt = Array.make num_fine 0;
     ft = Array.make (num_fine * fine_items) 0; sols = Array.make (max_sols * 8) 0; nsols = 0; drops = Array.make 4 0;
     hx = Hashx.scratch () }
 
@@ -75,7 +86,7 @@ let stage0 ctx (hx : Hashx.t) lo hi =
     let k = Array.unsafe_get cnt b in
     if k < coarse_items then begin
       Array.unsafe_set cnt b (k + 1);
-      Array.unsafe_set idx ((b * coarse_items) + k) i;
+      set16 idx (2 * ((b * coarse_items) + k)) i;
       Array.unsafe_set data ((b * coarse_items) + k) (Int64.to_int (Int64.shift_right_logical v 8))
     end
     else ctx.drops.(0) <- ctx.drops.(0) + 1
@@ -87,8 +98,8 @@ let[@inline] make_item bucket left right = (left lsl 17) lor (right lsl 8) lor b
 (* build_solution_stage1/2 and build_solution, with C's swaps *)
 let build_stage1 ctx out o s2item =
   let b = s2item land 0xff in
-  let l = ctx.s1idx.((b * coarse_items) + (s2item lsr 17))
-  and r = ctx.s1idx.((invert_bucket b * coarse_items) + ((s2item lsr 8) land 511)) in
+  let l = idx16 ctx.s1idx ((b * coarse_items) + (s2item lsr 17))
+  and r = idx16 ctx.s1idx ((invert_bucket b * coarse_items) + ((s2item lsr 8) land 511)) in
   if l <= r then (out.(o) <- l; out.(o + 1) <- r) else (out.(o) <- r; out.(o + 1) <- l)
 
 (* tree_cmp2: (a[1] << 16 | a[0]); tree_cmp4: the 64-bit word of four
@@ -103,8 +114,8 @@ let swap a i j = let x = a.(i) in a.(i) <- a.(j); a.(j) <- x
 
 let build_stage2 ctx out o s3item =
   let b = s3item land 0xff in
-  build_stage1 ctx out o ctx.s2idx.((b * coarse_items) + (s3item lsr 17));
-  build_stage1 ctx out (o + 2) ctx.s2idx.((invert_bucket b * coarse_items) + ((s3item lsr 8) land 511));
+  build_stage1 ctx out o (idx32 ctx.s2idx ((b * coarse_items) + (s3item lsr 17)));
+  build_stage1 ctx out (o + 2) (idx32 ctx.s2idx ((invert_bucket b * coarse_items) + ((s3item lsr 8) land 511)));
   if not (idx2 out o <= idx2 out (o + 2)) then (swap out o (o + 2); swap out (o + 1) (o + 3))
 
 let build_solution ctx left right =
@@ -141,14 +152,14 @@ let stage ctx n blo bhi =
             let k = Array.unsafe_get out_cnt b2 in
             if k < coarse_items then begin
               Array.unsafe_set out_cnt b2 (k + 1);
-              Array.unsafe_set out_idx ((b2 * coarse_items) + k) (make_item bucket item ci);
+              set32 out_idx (4 * ((b2 * coarse_items) + k)) (Int32.of_int (make_item bucket item ci));
               Array.unsafe_set out_data ((b2 * coarse_items) + k) (sum lsr 8)
             end
             else ctx.drops.(n + 1) <- ctx.drops.(n + 1) + 1
           end
           else if sum land 0x7FFF = 0 then begin
             let s =
-              build_solution ctx ctx.s3idx.((bucket * coarse_items) + item) ctx.s3idx.((cpl * coarse_items) + ci)
+              build_solution ctx (idx32 ctx.s3idx ((bucket * coarse_items) + item)) (idx32 ctx.s3idx ((cpl * coarse_items) + ci))
             in
             Array.blit s 0 ctx.sols (ctx.nsols * 8) 8;
             ctx.nsols <- ctx.nsols + 1;
