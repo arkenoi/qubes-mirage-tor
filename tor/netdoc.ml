@@ -173,6 +173,17 @@ let max_pem = 8192 (* characters in one signature object *)
 let max_sig_line = 1024 (* a line of the signature section: 64 base64 characters, or a directory-signature line of about 110 *)
 let max_relays = 20_000 (* about 10,000 today *)
 
+(* What a consensus being read may keep, in bytes as charged below (the
+   relays' records and strings, the flag lists): a genuine one of 10,000
+   relays is about 2 MB, so is charged about that (Obj.reachable_words:
+   2.0 MB). The parse runs before the signatures are checked, so this is
+   what an unauthenticated cache can make us hold, as the reply's text
+   was before it was parsed as it arrived (at most the 6 MB reply). Past
+   it the document fails. Without it, flag lines of 400 one-letter flags
+   (1.2 KB each) were kept as 20 KB a relay: 76 MB for 3.8 MB of reply
+   (regress dir_flags). *)
+let max_parsed = 6 lsl 20
+
 (* Values that many records repeat are kept once and shared (interned):
    the consensus has about 40 distinct flag sets for 10,000 relays, and
    about 200 distinct exit policies serve 9,500 microdescriptors. Kept
@@ -209,11 +220,20 @@ let consensus_reader () =
   let srv_prev = ref None and srv_cur = ref None in
   let srv v = match Base64.decode v with Ok d when String.length d = 32 -> Some d | _ -> None in
   let cur = ref None in
+  let parsed = ref 0 in
+  let charge k =
+    parsed := !parsed + k;
+    if !parsed > max_parsed then failwith "consensus: too large once parsed"
+  in
+  (* a string kept: its bytes and header, rounded to words *)
+  let str x = (String.length x + 16) land lnot 7 in
   let push () =
     match !cur with
     | Some r ->
         incr n;
         if !n > max_relays then failwith "consensus: too many relays";
+        (* the record (9 words), its address (boxed), the list cell, the array slot *)
+        charge (72 + 24 + 24 + 8 + str r.nickname + str r.rsa_id + str r.md_digest);
         (* bound: max_relays (20,000), the consensus failing past it (checked above); becomes the consensus array *)
         relays := r :: !relays;
         cur := None
@@ -234,7 +254,11 @@ let consensus_reader () =
           Some
             { nickname = nick; rsa_id = Wire.b64_decode id; ip = Ipaddr.V4.of_string_exn ip;
               or_port = int_of_string orp; dir_port = int_of_string dirp; flags = []; bw = 0; md_digest = "" }
-    | "s" :: fl -> (match !cur with Some r -> cur := Some { r with flags = interned flag_sets l (fun () -> fl) } | None -> ())
+    | "s" :: fl -> (
+        match !cur with
+        (* a flag list kept once per distinct line: its cells and strings *)
+        | Some r -> cur := Some { r with flags = interned flag_sets l (fun () -> List.iter (fun f -> charge (24 + str f)) fl; fl) }
+        | None -> ())
     | "w" :: ws -> (
         match !cur, List.assoc_opt "Bandwidth" (kv_list ws) with
         | Some r, Some bw -> cur := Some { r with bw }

@@ -506,6 +506,39 @@ let dir_newlines () =
   in
   check "dir_newlines" (grown < 16.) "2 MB of newlines served as the consensus: heap +%.0f MB (%s)" grown res
 
+(* The consensus is parsed as it arrives, before its signatures are
+   checked: what the parse keeps must stay within the reply's own size,
+   whatever an unauthenticated cache serves. Relays whose "s" lines each
+   list 400 one-character flags of their own (1.2 KB a line, 4,500 of
+   them: under the 6 MB reply cap) were kept as 400 strings and list cells
+   each, about 20 KB a relay: 90 MB before any signature was looked at
+   (the text alone, held at c1fb1a3, was 6 MB) *)
+let dir_flags () =
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let b = Buffer.create (6 lsl 20) in
+  Buffer.add_string b "network-status-version 3 microdesc\nvalid-after 2026-12-18 10:00:00\n";
+  for i = 0 to 4499 do
+    Printf.bprintf b "r n%d AAAAAAAAAAAAAAAAAAAAAAAAAAA 2026-12-18 09:00:00 1.2.3.4 9001 0\ns" i;
+    for k = 0 to 399 do Printf.bprintf b " %c" (Char.chr (97 + ((i + k) mod 26))) done;
+    Printf.bprintf b " x%d\n" i
+  done;
+  Buffer.add_string b "directory-footer\n";
+  let doc = Buffer.contents b in
+  r.serve <- (fun ~hop:_ _ -> Some doc);
+  let c = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  let res = ref "" in
+  let grown, _ =
+    heap_growth (fun () ->
+        res :=
+          Lwt_main.run
+            (Lwt.catch (fun () -> let* _ = T.Client.get_consensus_from c ~certs:[] in Lwt.return "accepted")
+               (fun e -> Lwt.return (Printexc.to_string e))))
+  in
+  check "dir_flags" (grown < 16. && !res <> "accepted")
+    "4,500 relays of 400 flags each served as the consensus (%.1f MB): heap +%.1f MB (%s)"
+    (float_of_int (String.length doc) /. 1048576.) grown !res
+
 let dir_md_newlines () =
   let flow, r = Mock.mk_link () in
   let chan = Compat.mk_chan flow in
@@ -7014,7 +7047,7 @@ let tests =
     ("tcp_outage", 20., tcp_outage); ("stall_write", 100., stall_write); ("close_hang", 100., close_hang);
     ("ended_uncounted", 1., ended_uncounted); ("cap_during_build", 1., cap_during_build); ("dead_streams", 1., dead_streams);
     ("room_before_build", 1., room_before_build); ("cancelled_writer", 1., cancelled_writer); ("end_reasons", 1., end_reasons);
-    ("dir_newlines", 1., dir_newlines); ("dir_md_newlines", 1., dir_md_newlines); ("dir_certs_time", 1., dir_certs_time);
+    ("dir_newlines", 1., dir_newlines); ("dir_flags", 1., dir_flags); ("dir_md_newlines", 1., dir_md_newlines); ("dir_certs_time", 1., dir_certs_time);
     ("dir_error_text", 1., dir_error_text); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
     ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., flow_table_full);
     ("memory_policy", 1., memory_policy); ("client_share_flows", 1., client_share_flows); ("syn_share", 1., syn_share);
