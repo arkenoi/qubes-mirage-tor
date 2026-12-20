@@ -779,6 +779,55 @@ let netfront_close () =
 
 let () = add [ ("netfront_close", netfront_close) ]
 
+(* At a netvm's restart the old backend is gone, and xenstore answers
+   EACCES for its nodes (a dead domain's permission entries are dropped):
+   telling it the netfront closed, and connecting to it, fail so. Those
+   are lines at info; any other failure stays a warning (before, both were
+   warnings on every rebuild) *)
+let netfront_gone () =
+  let lines = ref [] in
+  let saved = Logs.reporter () and level = Logs.level () in
+  Logs.set_level (Some Logs.Info);
+  Logs.set_reporter
+    { Logs.report =
+        (fun _ lvl ~over k msgf ->
+          msgf (fun ?header:_ ?tags:_ fmt ->
+              Format.kasprintf (fun m -> lines := (lvl, m) :: !lines; over (); k ()) fmt)) };
+  let level_of sub =
+    match List.find_opt (fun (_, m) -> contains m sub) !lines with
+    | Some (Logs.Warning, _) -> "warning" | Some (Logs.Info, _) -> "info" | Some _ -> "other" | None -> "none"
+  in
+  let close_with e =
+    lines := [];
+    close_wait := (fun () -> Lwt.fail e);
+    let p = N.connect "0" in
+    settle ();
+    (match Lwt.state p with Lwt.Return d -> ignore (N.disconnect d) | _ -> ());
+    settle ();
+    close_wait := (fun () -> Lwt.return_unit);
+    level_of "netfront 0"
+  in
+  let connect_with e =
+    lines := [];
+    backend_wait := (fun () -> Lwt.fail e);
+    let p = N.connect "0" in
+    settle ();
+    backend_wait := (fun () -> Lwt.return_unit);
+    ignore p;
+    level_of "[Frontend] vif 0"
+  in
+  Xg.Export.reset ~size:2040;
+  let gone = Xs_protocol.Error "EACCES" and other = Xs_protocol.Error "EIO" in
+  let c_gone = close_with gone and c_other = close_with other in
+  let n_gone = connect_with gone and n_other = connect_with other in
+  Logs.set_reporter saved;
+  Logs.set_level level;
+  check "netfront_gone" (c_gone = "info" && c_other = "warning" && n_gone = "info" && n_other = "warning")
+    "telling a gone backend it closed (EACCES): %s, another failure (EIO): %s; connecting to a gone one: %s, another failure: %s"
+    c_gone c_other n_gone n_other
+
+let () = add [ ("netfront_gone", netfront_gone) ]
+
 (* A netfront whose backend never reaches Connected (its vif is gone with
    the old netvm, and the wait has no end of its own): the uplink's rebuild
    gives up (Uplink: a deadline, which cancels Netif.connect), or the wait
