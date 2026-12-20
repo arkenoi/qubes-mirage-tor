@@ -830,7 +830,11 @@ status is checked once the head is in.
   solver (its context measured at 2,248 KB); at 64 MB from 48.0 MB (86%)
   to 43.9 MB (78%), 46.1 MB (82%) with the solver. Its directory row is
   today's directory and a second consensus parsed (7.0 MB; 11.1 with the
-  refresh's text).
+  refresh's text). That is for a genuine reply (charged 2.3 MB for 9,955
+  relays, 4.6 MB at 20,000); a hostile one is held until it fails at the
+  reader's bound, 6 MB charged plus the flag lines' text as the interning
+  table's keys, which is not charged (`dir_flags`: 11.2 MB of heap at
+  most): against such a reply the worst case is about what it was.
 
 **The proof-of-work solver** (`tor/equix.ml`, `tor/client.ml`):
 - its index tables are kept as C keeps them, 16 and 32 bits in bytes:
