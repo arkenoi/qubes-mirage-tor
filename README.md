@@ -42,6 +42,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the growth audit's fixes and its enforcement (2026-12-18, branch `feat/hygiene`: `feat/hyg-a`, `-b` and `-c` merged into `feat/integrated`) | new patches for shared-memory-ring, xenstore, vchan, mirage-qubes, tls and asn1-combinators, more in the mirage-xen, mirage-net-xen and tcpip patches, and `tor/` and `unikernel/` fixes; each fix with a check that fails before it (`unix/regress` 181, twice; new `unix/libregress/xen`, 19, and `unix/libregress/tls`, 9, each failing in full on the old libraries); every growth site in the image's code with a bound note, checked by `dune runtest` and by `scripts/pack-tor.sh` before every Xen build; then no finite-field DHE to relays, netfronts that say they closed, uplink rebuilds with a deadline and a bounded backlog for client frames; the 96 MB worst case recomputed (62.5 MB, 71%); throughput as before; the Xen image builds and links (16.1 MB); **never booted** (see [Bounded growth](#bounded-growth-2026-12-18-branch-feathygiene)) |
 | the release candidate with the growth audit (2026-12-18, branch `feat/integrated2`: `feat/hygiene` merged into `feat/integrated` at `e127245`) | the two sides joined where they meet: the guard's microdescriptor rounds with the byte-sized directory batches, one eviction for joined onion circuits (the 5 s grace now also when a join completes), and closing flows tracked until gone with their unacknowledged bytes counted once (at the merge they were counted twice and the stack budget was reached at half of it: `closing_bytes` failed, fixed in `9cc4316`); a `client-stack-lingering` field in the `[mem]` line; every unix suite passes (`unix/regress` 186, twice, `libregress/xen` 19, `libregress/tls` 9, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8 and live, `timetest` 20, `doctest` 12, `dune runtest`); live bootstraps ready, cold and warm; the 96 MB worst case 62.6 MB, 71% (65.9 MB with the solver, 0.1 MB under the high level); throughput as `e127245`'s; the Xen image builds and links (16.2 MB); **never booted** (see [The release candidate with the growth audit](#the-release-candidate-with-the-growth-audit-2026-12-18-branch-featintegrated2)) |
 | proof-of-work diagnostics and the test option `--pow-min-effort` (2026-12-18, branch `feat/pow-diag`, from `feat/integrated2`) | the HSDir line says whether a descriptor asks for proof of work (suggested effort, seed expiry), each onion connection says once what it solved at and why; `--pow-min-effort=N` (kernelopts, testing only) makes the unikernel solve for services with v1 parameters, and a value that is not a number is ignored with a warning; `lq-mirage-tor.sh pin-guard` keeps it, and now passes its value to qvm-prefs after `--` (before, qvm-prefs refused `--guard=FP`); 4 new `unix/regress` checks and 1 `hstest` check, each failing with the change taken out; every unix suite passes; live against the Whonix forum and securedrop.org at efforts 20 to 800, all HTTP 200; **never booted** (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) |
+| memory peaks, kept pools, notices (2026-12-20, branch `feat/mem-peaks`, from `feat/pow-diag`) | the consensus parsed as it arrives (the refresh's large blocks 12.1 -> 6.8 MB under the unix heavy load, the heap's high-water mark 26.2 -> 19.5 MB); the proof-of-work context 3.4 -> 2.2 MB, dropped after a solve, kept apart from directory work; a compaction when OCaml's kept pools (the runtime's counts) pass 8 MB, at most every 30 minutes; malloc's footprint and the kept pools in the `[mem]` line; a `[net]` line; dom0 notices for memory trouble and for the compaction (`liteqube.MirageTorMemory`); the netvm rebuild's EACCES lines at info; dom0's dnf proxy moved by `switch` and `rollback`; `--pow-min-effort` bare or twice no longer stops the boot; every unix suite passes (`unix/regress` 200, twice, `libregress/xen` 19, `libregress/tls` 9, `hstest` 389, `powtest` 266, `controltest` 114, `termtest` offline 8 and live (one run of two failing at a TLS step to check.torproject.org, as on earlier commits), `timetest` 20, `doctest` 14, `dune runtest`; torcat cold and warm); throughput as `c1fb1a3`'s; the Xen image builds and links (@@IMG@@); **never booted** (see [Memory peaks](#memory-peaks-2026-12-20-branch-featmem-peaks)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -768,6 +769,163 @@ Not exercised anywhere yet:
 - the liteqube install
 
 ## Memory
+
+### Memory peaks (2026-12-20, branch `feat/mem-peaks`)
+
+On `c1fb1a3` (`feat/pow-diag`). An investigation of the memory under
+heavy load (unix harness and QEMU, 96 MB) found no fragmentation and no
+creep: the peaks are set by the hourly consensus refresh (about 6 MB of
+large blocks: the reply's buffer) and the proof-of-work solver's context
+(3.4 MB, kept 5 minutes after a solve); OCaml's kept pools stay at 1-3
+MB under the measured loads, but a spike leaves them for good. This
+branch lowers the two peaks, gives kept pools back after a spike, and
+says more about memory and the network.
+
+**The consensus is parsed as it arrives** (`Netdoc.consensus_reader`).
+The reply was read into one buffer (an eighth larger than the last
+consensus) and parsed in place once its signatures were good, so a
+refresh held the old consensus, the whole text and the new parse at
+once. Now each cell's bytes go to the reader: the signed span's SHA-256
+and SHA-1 are taken as it goes, and the body is parsed into a consensus
+that nothing uses until `verify_consensus` has checked its signatures
+and times; on any failure (a reply cut short, a malformed line, a bad
+signature) the consensus held stays as it was, the very value
+(`refresh_keeps_old`). The rule was "verified before parsed"; it is now
+"never used before verified": an unsigned document costs its parse,
+bounded by the reply's cap (6 MB) and 20,000 relays, and a line by 64 KB
+(1 KB among the signatures), as before. The text is kept only for a cache
+(torcat). The HTTP status is checked once the head is in.
+- `regress refresh_peak`, the same method as before (high-water mark
+  above the cell traffic's own floor): 1.37 times the text at `c1fb1a3`,
+  0.87 now; its bound goes from 1.75 to 1.1.
+- `doctest`: the cached genuine consensus read in pieces of 1, 7, 498,
+  509 and 65,536 bytes, and cut in two at each of 61 offsets around the
+  end of its signed span, is the same (relays, digests, signatures) and
+  verifies.
+- Under load, on unix (the Tor side with the unikernel's budget and
+  pacing, a Tor-Browser-like heavy load through SOCKS, no disk cache as
+  the unikernel has none), `c1fb1a3` and this branch side by side, each across a new
+  consensus: in use 24.3 MB on average (after the first 10 minutes) and
+  28.3 MB at the refresh before, 24.0 and 25.9 MB after (10 s samples);
+  large blocks at most 12.1 MB before, 6.8 MB after; the OCaml heap's
+  high-water mark 26.2 MB before, 19.5 MB after. With torcat's disk cache
+  the text is still gathered for it (29.7 MB at the refresh, large blocks
+  10.2): that path is the unix tools' only.
+- Under QEMU (96 MB, the same heavy load,
+  across a new consensus): the budget's own peak (sampled
+  every second) went from 24.57 to 24.62 MB across the refresh, the
+  heap's high-water mark from 19.1 to 19.3 MB; in use 21.6 MB on average
+  and 23.7 MB at most in 100 minutes. Before (`6862068`, whose fetch path
+  is `c1fb1a3`'s, the same load): 24.3 MB in use, 30.4 MB at the refresh.
+- The 96 MB worst case (`client_bounds`: everything at its bound at
+  once) goes from 62.6 MB (71%) to 58.5 MB (66%), 60.7 MB (69%) with the
+  solver (its context measured at 2,248 KB); at 64 MB from 48.0 MB (86%)
+  to 43.9 MB (78%), 46.1 MB (82%) with the solver. Its directory row is
+  today's directory and a second consensus parsed (7.0 MB; 11.1 with the
+  refresh's text).
+
+**The proof-of-work solver** (`tor/equix.ml`, `tor/client.ml`):
+- its index tables are kept as C keeps them, 16 and 32 bits in bytes:
+  the context is 2.2 MB (3.4 before), as fast (0.076 s against 0.079 s
+  per challenge, `powtest bench`), the test vectors unchanged;
+- the context is dropped right after a solve unless another solve waits
+  for its turn (before: kept until 5 idle minutes);
+- directory work (a consensus refresh with its microdescriptor round, a
+  round of missing microdescriptors) and solves keep apart: a solve
+  waits for directory work to end, at most 30 s or half its budget, then
+  solves anyway; a refresh starts once no solve is under way (at most
+  130 s: a solve ends within its 120 s budget) and drops the idle
+  context. Neither waits holding what the other waits for.
+- checks: `powtest` (the context's size), `pow_ctx`, `pow_dir`,
+  `pow_memory`.
+
+**Kept pools, and the insurance compaction.** OCaml 5.3 takes a pool from
+malloc only when none is free and gives pools back only at a compaction;
+so the pools it holds are the most in use since the last compaction, and
+the kept ones (free for OCaml, not for malloc) that less the pools in use.
+The patched mirage-xen reads the runtime's pool counts (and dlmalloc's
+footprint) in `lib/bindings/memstat.c`; the virtio target and the checks
+carry the same C. The credit's old estimate, the heap's high-water mark
+less the heap, counts large blocks malloc took back (about 9 MB where
+the pools were 2.6, unix, heavy load), so it is not used for this.
+When the kept pools pass 8 MB, at the normal level, at most once every
+30 minutes, and never while the Tor client solves a proof of work or does
+directory work (nor before it is up), the pools are given back with
+`Membudget.compact`: `Gc.compact`, then its GC credit paid back at once
+(custom blocks that count the work the forced cycles credited; the GC's
+settings put back whatever happens), and the heap's and the pools' peaks
+taken from there (`top_heap_words` does not fall at a compaction). One
+line: the kept pools, the heap and the arena in use before and after,
+the pause.
+- `mem_insurance_spike`: a 20 MB spike of small blocks leaves 21.4 MB of
+  kept pools; the compaction is due, resident memory goes from 35.3 to
+  13.9 MB in 8 ms; one notice; a second spike a minute later is not due
+  (30 minutes), nor while busy or at the high level.
+- `mem_insurance_heavy`: 13 MB live and 1.3 GB churned, 5,000 looks: the
+  kept pools at most 0.0 MB, never due, no notice (the old estimate
+  read up to 2.3 MB).
+- `mem_heap_compacted`: after a spike and a compaction the runtime's
+  mark less the heap reads 22.9 MB, the budget's 0.0.
+- Under QEMU heavy load: never due: kept pools at most 2.5 MB in two runs
+  (80 and 100 minutes), no compaction.
+
+**The `[mem]` line** gains `malloc-footprint` (dlmalloc's own counter:
+what it has taken from the arena), `footprint-unused` (that less
+malloc's count of what it handed out: free chunks it keeps), `kept-pools`
+(the runtime's) and `compactions`. nolibc's `mallinfo` walks off the
+heap's segment (it read 3.8e16 bytes) and is not used. `mem_fields`.
+
+**The `[net]` line**, once a minute: frames a second, KB a second and the
+average frame, received and sent, on the uplink and with the clients
+(summed), from the drivers' own per-vif counters, those of uplinks and
+clients gone added in: for the three mirage forwarders' CPU, where Xen's
+cost is per frame. `net_line`. Under QEMU (the virtio target's one link):
+uplink in 2,163 frames/s, 1,178 KB/s, 557 bytes on average; out
+1,482 frames/s, 1,113 KB/s, 767 bytes (100 minutes, heavy load): Tor's
+cells in TLS records over TCP, frames far under the MTU.
+
+**The netvm rebuild's warnings.** At a netvm's restart the old netfront's
+close and a connect to the old backend fail with `Xs_protocol.Error
+"EACCES"`: xenstored drops a dead domain's permission entries (XSA-322).
+Those two lines are now at info; every other failure stays a warning
+(the mirage-net-xen patch; compiled, not run on Xen).
+
+**`--pow-min-effort`** without a value, or given twice, no longer stops
+the boot (Cmdliner refused it: exit 64); the last one counts
+(`unikernel/bootopts.ml`, `regress bootopts`).
+
+#### dom0's memory notices
+
+The unikernel tells dom0 when memory goes wrong, through qrexec as it
+sends the Tor status notices, to a service of its own,
+`liteqube.MirageTorMemory+CODE` (liteqube's `SignalTor` handler would
+show any other code as "Tor connecting" and pass it to its Tor widget).
+`lq-mirage-tor.sh install` adds the handler and its policy line; the
+handler shows a desktop notice, only for the codes below (numbers
+checked; anything else ignored), with the qube's name from qrexec.
+
+| notice | when | what to do |
+|---|---|---|
+| `memory critical (P% in use). Please send its console log` | the memory level reaches critical (90% of the arena), or stays high (75%) for 5 minutes, or an `Out_of_memory` is caught, or the memory gates turn frames away (the uplink's, or all clients' together; one client past its own share does not count) | send the console log (`/var/log/xen/console/guest-core-tor-u.log`): it is a bug or a VM too small |
+| `memory back to normal` | an episode that was told is over (normal for a minute) | nothing |
+| `memory reclaimed (B -> A MB in use; peak K MB since boot)` | the insurance compaction ran (kept pools past 8 MB) | informational; if it repeats under normal use, send the log: it is sizing data |
+
+Once per episode, at most one critical notice every 10 minutes (episodes
+in between are counted, not told, nor their end), and one reclaimed
+notice every 30 minutes. The status line (`lq-mirage-tor.sh status`)
+ends with `mem-level=... mem-episodes=N compactions=N arena-peak=NMB`; it
+still starts with `ready guard=<40 hex> `. Checks: `mem_alert` (a critical
+level injected through a budget: one notice per episode, the rate
+limit, the end, high held, an `Out_of_memory`, the gates), `mem_gate_full`
+(a client filling its share: no notice; the uplink's gate full: one),
+`mem_insurance_spike` and `mem_insurance_heavy`; the handler with mocks
+(every code, junk arguments, a hostile qube name). Under QEMU heavy load
+(the virtio target logs what it would tell dom0): none in 180 minutes (two
+runs), the level normal throughout, no compaction (kept pools at most
+2.5 MB, footprint-unused at most 5.0 MB).
+
+**Not done.** An in-process emergency reinit (reset Tor and the clients
+and compact, before the allocator fails) was prototyped and not adopted.
 
 ### The memory budget (2026-12-17, branch `feat/mem-bound`)
 
@@ -3069,7 +3227,8 @@ proof a request comes last.
     do not count among the circuits waiting to be built, which exit
     circuits share.
   - **One solver context**: the Equi-X tables and the HashX generator's
-    scratch (3.4 MB) are made at the first solve and kept for the next
+    scratch (3.4 MB; 2.2 MB since `feat/mem-peaks`, and dropped after a
+    solve unless another waits) are made at the first solve and kept for the next
     ones, dropped after 5 idle minutes, or at once when the memory budget's
     level goes high (see [Memory](#memory)); each challenge's program is
     generated in the scratch (as C's `hashx_ctx`), so a solve leaves next
@@ -3518,13 +3677,23 @@ it directly: `qvm-prefs <qube> netvm core-tor-u`.
 
 The `install` step needs the image's sha256 (from `sha256sum` in the build
 qube; `--no-hash` installs unchecked) and:
-- adds `/etc/qubes/policy.d/39-liteqube-mirage-tor.policy` with one line,
-  `liteqube.SignalTor * core-tor-u dom0 allow`, for the status notices;
+- adds `/etc/qubes/policy.d/39-liteqube-mirage-tor.policy` with two lines,
+  `liteqube.SignalTor * core-tor-u dom0 allow` for the Tor status notices
+  and `liteqube.MirageTorMemory * core-tor-u dom0 allow` for the memory
+  notices, and their handler `/etc/qubes-rpc/liteqube.MirageTorMemory`
+  (see [dom0's memory notices](#dom0s-memory-notices));
 - copies the image to `/var/lib/qubes/vm-kernels/mirage-tor/` (as `vmlinuz`, with an empty-gzip `initramfs` and an empty `modules.img`, as for mirage-firewall);
 - creates `core-tor-u`: PVH, 96 MB, `provides_network`, netvm `fw-net`, `no-default-kernelopts`, `skip-update`.
 
-To move dom0 `dnf` onto the unikernel by hand, change `proxy=` in
-`/etc/dnf/dnf.conf` to `core-tor-u`'s IP. liteqube's installer does this itself.
+dom0's own updates go through the Tor qube's SOCKS port
+(`proxy=socks5h://<ip>:9050` in `/etc/dnf/dnf.conf`, written by liteqube's
+installer): `switch` rewrites that line to `core-tor-u`'s address and
+`rollback` back to `core-tor`'s, in place (no such line: one is added at
+the end), and both print what they changed. Before, the line kept
+`core-tor`'s address after a switch and dom0 updates failed with curl
+error 97. Tested with mocks only (`qvm-*` and `sudo` stand-ins on `PATH`,
+`LQ_DNF_CONF` naming a copy): switch, switch again (unchanged), rollback
+(the original back byte for byte), no proxy line, no file.
 
 **Releases.** Each [release](https://github.com/arkenoi/qubes-mirage-tor/releases)
 carries the Xen image as `qubes-tor.xen`, with its sha256 in the release
