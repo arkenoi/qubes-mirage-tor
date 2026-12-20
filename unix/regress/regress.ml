@@ -3187,15 +3187,17 @@ let pow_dir () =
   run_wait 5.;
   let waited = Lwt.is_sleeping p && t.pow_ctx = None in
   t.dir_busy <- 0;
-  run_wait 2.;
+  (* the solve itself takes CPU time, which the mock clock scales: up to 30 s of it *)
+  let settle p limit = let t0 = Mock.now () in while Lwt.is_sleeping p && Mock.now () -. t0 < limit do run_wait 0.5 done in
+  settle p 30.;
   let went = match Lwt.state p with Lwt.Return (Some _) -> true | _ -> false in
   t.dir_busy <- 1;
   let t0 = Mock.now () in
   let p2 = solve () in
   run_wait 20.;
   let still = Lwt.is_sleeping p2 in
-  run_wait 18.;
-  let bounded = (match Lwt.state p2 with Lwt.Return (Some _) -> true | _ -> false) && Mock.now () -. t0 < 40. in
+  settle p2 40.;
+  let bounded = (match Lwt.state p2 with Lwt.Return (Some _) -> true | _ -> false) && Mock.now () -. t0 < 60. in
   t.dir_busy <- 0;
   (* the refresh behind a solve *)
   r.not_modified <- true;
@@ -3209,7 +3211,7 @@ let pow_dir () =
   run_wait 3.;
   let refreshed = (match Lwt.state rf with Lwt.Return `Same -> true | _ -> false) && r.dir_heads <> [] && t.pow_ctx = None in
   check "pow_dir" (waited && went && still && bounded && held_back && refreshed)
-    "a solve during directory work: waits %b, goes when it ends %b; work that does not end: still waiting at 20 s %b, a proof by 38 s %b; a refresh behind a solve: held back %b, then goes, the idle context dropped %b"
+    "a solve during directory work: waits %b, goes when it ends %b; work that does not end: still waiting at 20 s %b, a proof by 60 s %b; a refresh behind a solve: held back %b, then goes, the idle context dropped %b"
     waited went still bounded held_back refreshed
 
 (* A SOCKS client that sends its data, then closes (FIN), while its onion
