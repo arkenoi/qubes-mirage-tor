@@ -550,7 +550,8 @@ aggregated frame either), so against fw-net nothing changes: the
 netfront refuses a frame longer than the link (`Invalid_length`) and the
 stack sends one MSS a segment. A Linux netvm (`sys-net` or a Linux
 firewall as core-tor-u's netvm) writes `feature-gso-tcpv4=1`, and there
-the netfront and the stack now send aggregated TCP. This is on our side
+the netfront and the stack now send aggregated TCP (a long frame that is
+not TCPv4 is refused: only TCPv4 is segmented). This is on our side
 only, behind that negotiation; **nothing of it has run on Xen**.
 
 **The ring** (`patches/shared-memory-ring-3.2.1.patch`). The backend
@@ -608,7 +609,7 @@ counts them; `Netif.max_frame_size` is 65,535 to such a backend.
 | check | what | before |
 |---|---|---|
 | `libregress/xen netfront_tx_null` | four frames in flight answered OKAY, NULL with the second's id, OKAY, OKAY: nothing raised, no warning | **fails** (the second's write fails at the async hook) |
-| `libregress/xen netfront_tx_gso` | 1,250 TCP frames of 60 to 65,535 bytes, the netvm reading the ring as Linux's netback does (its fatal conditions and drops) and answering as it does: all intact and in order, a TCPv4 descriptor of 1,460 on those longer than the link, at most 17 slots, 33 grants in all | **fails**: the first 64 KB frame is a "malicious frontend" (20 slots) |
+| `libregress/xen netfront_tx_gso` | 1,250 TCP frames of 60 to 65,535 bytes, the netvm reading the ring as Linux's netback does (its fatal conditions and drops) and answering as it does: all intact and in order, a TCPv4 descriptor of 1,460 on those longer than the link, at most 17 slots, 33 grants in all; a 9,014-byte UDP frame refused (only TCPv4 is segmented), nothing on the ring | **fails**: the first 64 KB frame is a "malicious frontend" (20 slots) |
 | `libregress/xen netfront_tx_nogso` | to a backend without GSO: 1,515, 9,014 and 65,535 bytes refused, nothing longer than 1,514 on the ring | **fails** (a 9,014-byte chain of 5 slots) |
 | `regress tcp_partial_ack` | 700 bytes of a segment acknowledged, then nothing: the retransmission starts at 700 | **fails** (resent from 0) |
 | `regress tso_rexmit` | the second flight in one segment of a whole number of MSS (5,840), 2,000 bytes into it acknowledged: one MSS retransmitted from there; MSS 1,400: nothing over 1,400 | fails with `set_tso` compiled out (one MSS a segment) |
