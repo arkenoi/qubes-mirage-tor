@@ -968,9 +968,12 @@ never in it, numbers clamped). Under QEMU heavy load
 runs), the level normal throughout, no compaction (kept pools at most
 2.5 MB, footprint-unused at most 5.0 MB).
 
-**The image.** `dist/qubes-tor.xen` built at `076061a`: 16,275,360 bytes,
-sha256 `4348ae82438cd5b258e959ea8753ac1c5922b7793d22081426444e3b8d2aa9f3`.
-Never booted. To get the memory notices on the desktop, run
+**The image.** `dist/qubes-tor.xen` built at `f0c167d`: 16,277,592 bytes,
+sha256 `e749f5893ad0acb28eac1c7a80dbdfddbd27fd3ff93010c4beb59a71487f4332`
+(`unix/regress` 205, all passing). Never booted. The image built at
+`076061a` (`4348ae82…`) must not be booted: its consensus parse could be
+made to spend seconds of CPU and to quote a directory's text before the
+signatures were checked. To get the memory notices on the desktop, run
 `lq-mirage-tor.sh install` again (it adds the policy lines for liteqube's
 `Error` and `Message` services); the dnf proxy line moves only at `switch`
 and `rollback` (otherwise edit it by hand).
