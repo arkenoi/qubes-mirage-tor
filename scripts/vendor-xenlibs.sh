@@ -97,9 +97,10 @@ group vchan "(library (name vchan) $quiet
     ocaml-vchan/lib/{endpoint.ml,endpoint.mli,location.ml,location.mli,port.ml,port.mli,s.ml} \
     ocaml-vchan/lib/{in_memory.ml,in_memory.mli,in_memory_events.ml,in_memory_events.mli} \
     ocaml-vchan/lib/{xenstore.ml,xenstore.mli,vchan_stubs.c}
-# mirage-net-xen over glue/xen_os (a Xen_os of about 30 identifiers)
-group netxen "(library (name mirage_net_xen) $quiet
- (libraries cstruct macaddr lwt-dllist logs mirage-net xr_io_page xr_ring xr_xenstore xen_os))" \
+# mirage-net-xen over glue/xen_os (a Xen_os of about 30 identifiers), its
+# Cstruct.create counted (glue/alloc)
+group netxen "(library (name mirage_net_xen) (flags (:standard -w -a -open Xr_alloc))
+ (libraries cstruct macaddr lwt-dllist logs mirage-net xr_io_page xr_ring xr_xenstore xen_os xr_alloc))" \
     mirage-net-xen/lib/{xenstore.ml,xenstore.mli,s.ml,stats.ml,stats.mli,flags.ml,flags.mli,rX.ml,rX.mli,tX.ml,tX.mli} \
     mirage-net-xen/lib/{features.ml,features.mli,extra.ml,extra.mli,shared_page_pool.ml,shared_page_pool.mli} \
     mirage-net-xen/lib/{assemble.ml,assemble.mli,netif.ml,netif.mli}

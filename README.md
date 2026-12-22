@@ -498,7 +498,7 @@ frame is whole, as both do):
 |---|---|---|
 | `netfront_gso_rx` | 1,800 frames of 60 to 65,549 bytes, both peers' flags: each handed up intact and in order, the 256 receive requests posted again, every grant ended, no warning | passes (the behaviour was there) |
 | `netfront_gso_errors` | an error status in a data slot and in the first, a chain the netvm never ends: each dropped, every page back, the good frames between them handed up | passes |
-| `netfront_rx_oversize` | frames of 64 and 255 slots between honest ones | **fails**: both handed up, the longest 1,044,480 bytes; passes after |
+| `netfront_rx_oversize` | frames of 64 and 255 slots between honest ones: neither handed up, `Netif.rx_oversize` counts both, and no buffer the netfront makes is longer than 65,549 bytes (`glue/alloc` counts its `Cstruct.create`, so a netfront that assembles such a frame and drops it after fails too) | **fails**: both handed up, the longest 1,044,480 bytes; passes after |
 | `netfront_gso_wrap` | 14,000 frames in 147,000 slots: the 16-bit request ids pass 0xffff twice, the descriptor's page found by position | passes |
 
 **What a MB costs the netfront** (`xenregress.exe bench netfront 512`,

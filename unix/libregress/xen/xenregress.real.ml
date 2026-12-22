@@ -1315,7 +1315,7 @@ let send_when ?linux ?err ?cut v data =
 
 let grants_out () = !Xg.Export.n_granted - !Xg.Export.n_ended
 
-let oversize () = match Api_oversize.rx_oversize with Some f -> string_of_int (f ()) | None -> "-"
+let oversize_n () = match Api_oversize.rx_oversize with Some f -> Some (f ()) | None -> None
 
 (* Frames as fw-net and Linux write them, at 60 and 1514 bytes and longer
    than the link (9,014 bytes in 3 pages, and 65,549 in 17: the longest
@@ -1378,7 +1378,11 @@ let netfront_gso_errors () =
    descriptor, 1 MB). xen-netfront drops such a frame ("Too many slots");
    2.1.9 allocated a buffer of its size, copied it in and handed it up
    (the uplink's own check then dropped it). Now it is dropped before it is
-   assembled, every page back; the honest frames around it handed up. *)
+   assembled, every page back; the honest frames around it handed up. What
+   the netfront allocates is counted (glue/alloc: its Cstruct.create), so
+   a netfront that still assembled the long frames and dropped them after
+   fails too: the largest buffer it made must be an honest frame's, and
+   the counter (where the library has it) must count the two. *)
 let netfront_rx_oversize () =
   let s = seen () in
   let _dev, listener, conf = frontend ~cb:(on_frame s) () in
@@ -1386,6 +1390,8 @@ let netfront_rx_oversize () =
   let posted0 = outstanding v and out0 = grants_out () in
   let good k = let d = pattern k 65549 in Queue.push d s.expect; send_when v d in
   let ok1 = good 1 in
+  let n0 = oversize_n () in
+  Xr_alloc.Cstruct.reset ();
   let big1 = send_when v (pattern 2 (64 * 4096)) in
   let ok2 = good 3 in
   settle ();
@@ -1393,12 +1399,15 @@ let netfront_rx_oversize () =
   settle ();
   let ok3 = good 5 in
   settle ();
+  let largest = !Xr_alloc.Cstruct.largest and allocs = !Xr_alloc.Cstruct.count and abytes = !Xr_alloc.Cstruct.bytes in
+  let dropped = match n0, oversize_n () with Some a, Some b -> Some (b - a) | _ -> None in
   let posted = outstanding v and out = grants_out () in
   check "netfront_rx_oversize"
     (ok1 && ok2 && ok3 && big1 && big2 && s.longest <= 65549 && s.got = 3 && s.wrong = 0 && posted = posted0
-     && out = out0 && Lwt.state listener = Lwt.Sleep)
-    "a 262,144-byte frame in 64 slots and a 1,044,480-byte one in 255, between three honest 65,549-byte ones: %d frames handed up (%d wrong), the longest %d bytes (an IPv4 packet is at most 65,549 with its Ethernet header); %s dropped before assembly; receive requests posted %d before, %d after; grants out %d before, %d after; listen %s"
-    s.got s.wrong s.longest (oversize ()) posted0 posted out0 out (state listener)
+     && out = out0 && Lwt.state listener = Lwt.Sleep && largest <= 65549
+     && (match dropped with Some d -> d = 2 | None -> true))
+    "a 262,144-byte frame in 64 slots and a 1,044,480-byte one in 255, between three honest 65,549-byte ones: %d frames handed up (%d wrong), the longest %d bytes (an IPv4 packet is at most 65,549 with its Ethernet header); %s dropped before assembly (Netif.rx_oversize, 2 wanted); from the first long frame on, the netfront made %d buffers of %d bytes, the largest %d (at most 65,549 wanted); receive requests posted %d before, %d after; grants out %d before, %d after; listen %s"
+    s.got s.wrong s.longest (match dropped with Some d -> string_of_int d | None -> "-") allocs abytes largest posted0 posted out0 out (state listener)
 
 (* The ids a netfront gives its receive requests are 16 bits, and the
    descriptor slot's page is found by position, the id after the first
