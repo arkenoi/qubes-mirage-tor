@@ -29,6 +29,11 @@ let guard =
    it either (Bootopts). *)
 let pow_min_effort = Mirage_runtime.register_arg Bootopts.pow_min_effort
 
+(* Whether TCP to the relays goes out in aggregated frames (GSO) where the
+   netvm's backend takes them: off unless --uplink-tx-gso=on. As the one
+   above, text parsed in start (Bootopts.uplink_tx_gso_of_arg). *)
+let uplink_tx_gso = Mirage_runtime.register_arg Bootopts.uplink_tx_gso
+
 (* A failing detached thread is logged; only a burst of them (a loop that
    keeps failing) stops the VM, which fails closed. *)
 let async_failures = ref []
@@ -233,6 +238,9 @@ let start () =
   Logs.set_reporter (Term_.rate_limited ~now:mono (Logs.reporter ()));
   let pow_min_effort, pow_warning = Tor.Client.pow_min_effort_of_arg (pow_min_effort ()) in
   Option.iter (fun w -> Log.warn (fun f -> f "%s" w)) pow_warning;
+  let tx_gso, tx_gso_warning = Bootopts.uplink_tx_gso_of_arg (uplink_tx_gso ()) in
+  Option.iter (fun w -> Log.warn (fun f -> f "%s" w)) tx_gso_warning;
+  Uplink.tx_gso := tx_gso;
   let* qrexec = RExec.connect ~domid:0 () in
   let agent_listener = RExec.listen qrexec ~handler:Command.handler () in
   let* qubesDB = DB.connect ~domid:0 () in

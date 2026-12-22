@@ -159,10 +159,14 @@ cmd_pin_guard() {
     # status of a failing bootstrap carries error text (RU5)
     fp=$(cmd_status | head -c 4096 | head -n 1 | sed -n 's/^ready guard=\([0-9A-F]\{40\}\) .*/\1/p')
     [ -n "${fp}" ] || die "${VM} is not ready (lq-mirage-tor.sh status): pin only a guard in use"
-    # the test option --pow-min-effort=N stays if it is set (the last one;
-    # every other option is replaced: there is none)
-    local keep
-    keep=$(qvm-prefs "${VM}" kernelopts | tr ' ' '\n' | grep -E '^--pow-min-effort=[0-9]+$' | tail -n 1 || true)
+    # --uplink-tx-gso=on|off and the test option --pow-min-effort=N stay if
+    # they are set (the last of each; there is no other to keep)
+    local opts opt keep=""
+    opts=$(qvm-prefs "${VM}" kernelopts | tr ' ' '\n')
+    for opt in '--uplink-tx-gso=(on|off)' '--pow-min-effort=[0-9]+'; do
+        opt=$(grep -E "^${opt}\$" <<<"${opts}" | tail -n 1 || true)
+        keep="${keep}${opt:+${keep:+ }${opt}}"
+    done
     # "--": a value that starts with "--" and has no space is otherwise
     # taken by qvm-prefs for an option of its own, and refused
     qvm-prefs --quiet --set "${VM}" kernelopts -- "--guard=${fp}${keep:+ ${keep}}"

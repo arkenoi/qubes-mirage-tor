@@ -7361,8 +7361,8 @@ let refresh_keeps_old () =
     (String.concat ", " (List.map (fun (n, (ok, r)) -> Printf.sprintf "%s (%s%s)" n r (if ok then "" else ", REPLACED")) rs))
 
 (* The boot options as the unikernel's terms parse them: --pow-min-effort
-   without a value and twice never an error (exit 64 at boot: before, a
-   bare one stopped the unikernel) *)
+   and --uplink-tx-gso without a value and twice never an error (exit 64
+   at boot: before, a bare one stopped the unikernel) *)
 let bootopts () =
   let quiet = Format.make_formatter (fun _ _ _ -> ()) ignore in
   let parse term argv =
@@ -7371,22 +7371,42 @@ let bootopts () =
     | _ -> Error "refused"
   in
   let guard = Cmdliner.Arg.(value & opt (some string) None (info [ "guard" ])) in
-  let both = Cmdliner.Term.(const (fun g p -> (g, p)) $ guard $ Bootopts.pow_min_effort) in
+  let all = Cmdliner.Term.(const (fun g p u -> (g, p, u)) $ guard $ Bootopts.pow_min_effort $ Bootopts.uplink_tx_gso) in
   let cases =
-    [ ([], Ok (None, None)); ([ "--pow-min-effort=20" ], Ok (None, Some "20")); ([ "--pow-min-effort" ], Ok (None, Some ""));
-      ([ "--pow-min-effort=1"; "--pow-min-effort=20" ], Ok (None, Some "20")); ([ "--pow-min-effort"; "20" ], Ok (None, Some "20"));
-      ([ "--pow-min"; "20" ], Ok (None, Some "20")); ([ "--guard=A"; "--pow-min-effort=junk" ], Ok (Some "A", Some "junk")) ]
+    [ ([], Ok (None, None, None)); ([ "--pow-min-effort=20" ], Ok (None, Some "20", None)); ([ "--pow-min-effort" ], Ok (None, Some "", None));
+      ([ "--pow-min-effort=1"; "--pow-min-effort=20" ], Ok (None, Some "20", None)); ([ "--pow-min-effort"; "20" ], Ok (None, Some "20", None));
+      ([ "--pow-min"; "20" ], Ok (None, Some "20", None)); ([ "--guard=A"; "--pow-min-effort=junk" ], Ok (Some "A", Some "junk", None));
+      ([ "--uplink-tx-gso=on" ], Ok (None, None, Some "on")); ([ "--uplink-tx-gso" ], Ok (None, None, Some ""));
+      ([ "--uplink-tx-gso=on"; "--uplink-tx-gso=off" ], Ok (None, None, Some "off")); ([ "--uplink-tx-gso"; "on" ], Ok (None, None, Some "on"));
+      ([ "--guard=A"; "--uplink-tx-gso=on"; "--pow-min-effort=20" ], Ok (Some "A", Some "20", Some "on")) ]
   in
   (* what Cmdliner still refuses at boot: a stray word, a misspelled option, --guard twice, --help *)
-  let refused = [ [ "--pow-min-effort"; "20"; "stray" ]; [ "--pow-min-efort=5" ]; [ "--guard=A"; "--guard=B" ]; [ "--help=plain" ] ] in
-  let bad = List.filter (fun (argv, want) -> parse both argv <> want) cases in
-  let taken = List.filter (fun argv -> parse both argv <> Error "refused") refused in
+  let refused =
+    [ [ "--pow-min-effort"; "20"; "stray" ]; [ "--pow-min-efort=5" ]; [ "--uplink-tso=on" ]; [ "--guard=A"; "--guard=B" ]; [ "--help=plain" ] ]
+  in
+  let bad = List.filter (fun (argv, want) -> parse all argv <> want) cases in
+  let taken = List.filter (fun argv -> parse all argv <> Error "refused") refused in
   let bare = T.Client.pow_min_effort_of_arg (Some "") in
   check "bootopts" (bad = [] && taken = [] && fst bare = 0 && snd bare <> None)
     "%d argument vectors parsed as expected (bare, twice: the last counts; a space before the value; a prefix of the name)%s; %d refused as at boot%s; --pow-min-effort bare: %d, %s"
     (List.length cases - List.length bad) (if bad = [] then "" else "; wrong: " ^ String.concat " | " (List.map (fun (a, _) -> String.concat " " a) bad))
     (List.length refused - List.length taken) (if taken = [] then "" else "; taken: " ^ String.concat " | " (List.map (String.concat " ") taken))
     (fst bare) (Option.value ~default:"no warning" (snd bare))
+
+(* --uplink-tx-gso's values: only on (in any case, spaces around it) turns
+   aggregated sends on; unset and off say nothing; anything else is off,
+   with one warning that never repeats it *)
+let uplink_tx_gso_arg () =
+  let a o = try Ok (Bootopts.uplink_tx_gso_of_arg o) with e -> Error (Printexc.to_string e) in
+  let ignoring = "uplink: ignoring the option uplink-tx-gso, expected on or off; TCP goes out a frame for each MSS, as without it" in
+  let good = [ (None, false); (Some "off", false); (Some "OFF", false); (Some "on", true); (Some "On", true); (Some " on ", true) ] in
+  let junk = [ ""; "1"; "true"; "yes"; "onn"; "on off"; "of"; "0"; "<b>on</b>"; "1\027[31mX" ] in
+  let good_bad = List.filter (fun (o, want) -> a o <> Ok (want, None)) good in
+  let junk_bad = List.filter (fun s -> a (Some s) <> Ok (false, Some ignoring)) junk in
+  let show o = match o with None -> "unset" | Some s -> Printf.sprintf "%S" s in
+  check "uplink_tx_gso_arg" (good_bad = [] && junk_bad = [])
+    "unset and off: off, nothing said; on: on; %d other values: off, each with the same warning; wrong: %s" (List.length junk)
+    (match List.map (fun (o, _) -> show o) good_bad @ List.map (fun s -> show (Some s)) junk_bad with [] -> "none" | l -> String.concat " " l)
 
 let refresh_floor = "REFRESH_FLOOR"
 
@@ -7485,7 +7505,7 @@ let tests =
     ("retired_cap", 1000., retired_cap); ("hsdesc_param_clamp", 100., hsdesc_param_clamp);
     ("hs_circs_insert", 1., hs_circs_insert); ("certs_dedupe", 1., certs_dedupe);
     ("md_family_heavy", 1., md_family_heavy); ("md_repeat", 1., md_repeat); ("md_batch_bytes", 1., md_batch_bytes); ("dir_alarm", 1., dir_alarm);
-    ("bootopts", 1., bootopts); ("mem_alert", 1., mem_alert); ("mem_alert_service", 1., mem_alert_service); ("mem_insurance_spike", 1., mem_insurance_spike); ("mem_heap_compacted", 1., mem_heap_compacted);
+    ("bootopts", 1., bootopts); ("uplink_tx_gso_arg", 1., uplink_tx_gso_arg); ("mem_alert", 1., mem_alert); ("mem_alert_service", 1., mem_alert_service); ("mem_insurance_spike", 1., mem_insurance_spike); ("mem_heap_compacted", 1., mem_heap_compacted);
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)

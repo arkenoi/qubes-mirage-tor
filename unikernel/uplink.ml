@@ -14,11 +14,11 @@ module Log = (val Logs.src_log src : Logs.LOG)
 
 (* The ethernet package's layer, which refuses a frame longer than the
    link (Exceeds_mtu), with one difference: a frame up to what the
-   netfront carries (Netif.max_frame_size: 65,535 bytes to a backend that
-   writes feature-gso-tcpv4, the link otherwise) is written, its header
-   here, so that the IPv4 layer's aggregated TCP (Static_ipv4.set_tso)
-   reaches the netfront, which sends it with a GSO descriptor and the
-   netvm cuts it at the MSS. *)
+   netfront carries (Netif.max_frame_size: with --uplink-tx-gso=on, 65,535
+   bytes to a backend that writes feature-gso-tcpv4; the link otherwise,
+   and then nothing differs) is written, its header here, so that the IPv4
+   layer's aggregated TCP (Static_ipv4.set_tso) reaches the netfront, which
+   sends it with a GSO descriptor and the netvm cuts it at the MSS. *)
 module Eth = struct
   module E = Ethernet.Make (Netif)
 
@@ -85,11 +85,12 @@ let read_backend () =
    aggregated frames needs our feature-gso-tcpv4 (mirage-net-xen 2.1.9
    always offers it, with feature-sg); the backend's own feature-gso-tcpv4
    is about what it accepts from us: where it is 1 (a Linux netback; not
-   fw-net), the net-xen patch's netfront sends aggregated frames, and the
-   stack is told to make them (connect: Static_ipv4.set_tso,
-   Tcp.set_tso). With no feature-no-csum-offload from us, a Linux backend
-   may hand us TCP with a blank checksum (see frames.ml). *)
-let negotiated net backend =
+   fw-net) and tx_gso is on, the net-xen patch's netfront sends aggregated
+   frames, and the stack is told to make them (connect:
+   Static_ipv4.set_tso, Tcp.set_tso). With no feature-no-csum-offload from
+   us, a Linux backend may hand us TCP with a blank checksum (see
+   frames.ml). *)
+let negotiated ~tx_gso net backend =
   let* xs = Xen_os.Xs.make () in
   Xen_os.Xs.(
     immediate xs (fun h ->
@@ -105,7 +106,12 @@ let negotiated net backend =
              (Netif.mtu net) our_sg our_gso our_nocsum be_sg be_gso
              (if Netif.max_frame_size net > Netif.mtu net + Ethernet.Packet.sizeof_ethernet
               then Printf.sprintf "aggregated TCP, frames of up to %d bytes" (Netif.max_frame_size net)
-              else "one MSS a segment"))))
+              else if tx_gso then "a frame for each MSS (the backend takes no aggregated TCP)"
+              else "a frame for each MSS (--uplink-tx-gso is off)"))))
+
+(* Set at boot (Unikernel.start: --uplink-tx-gso, off by default): whether
+   an uplink sends aggregated TCP to a backend that takes it *)
+let tx_gso = ref false
 
 (* Set at boot (Unikernel.start, from Memory_pressure): the receive window
    offered to relays, and the gate on frames in flight (one for every
@@ -115,6 +121,8 @@ let gate = Tor.Membudget.Gate.create (8 lsl 20)
 let on_bytes = ref (fun (_ : int) -> ())
 
 let connect (config : Dao.network_config) =
+  let tx_gso = !tx_gso in
+  Netif.set_frontend_tx_gso tx_gso;
   let* net = Netif.connect "0" in
   let* eth = Eth.connect net in
   let* arp = A.connect eth in
@@ -129,11 +137,12 @@ let connect (config : Dao.network_config) =
      other way (uploads), while a relay that stops acknowledging keeps no
      more than that in our retransmission queue *)
   T.set_tx_window tcp !window;
-  (* aggregated TCP (TSO) where the netfront sends aggregated frames (its
-     backend writes feature-gso-tcpv4): IPv4 writes such a segment whole,
-     TCP makes segments of a whole number of MSS (only while a
-     connection's MSS is the link's: the netvm cuts at the MTU less the
-     headers), a retransmission one MSS *)
+  (* aggregated TCP (TSO) where the netfront sends aggregated frames (told
+     to, and its backend writes feature-gso-tcpv4): IPv4 writes such a
+     segment whole, TCP makes segments of a whole number of MSS (only while
+     a connection's MSS is the link's: the netvm cuts at the MTU less the
+     headers), a retransmission one MSS. Otherwise neither is told
+     anything, and no segment is longer than an MSS. *)
   let agg = Netif.max_frame_size net - Ethernet.Packet.sizeof_ethernet in
   if agg > Netif.mtu net then begin
     I.set_tso ip agg;
@@ -141,7 +150,7 @@ let connect (config : Dao.network_config) =
   end;
   let* backend = Lwt.catch read_backend (fun _ -> Lwt.return "") in
   Log.info (fun f -> f "uplink connected (backend %s)" backend);
-  let* line = Lwt.catch (fun () -> negotiated net backend) (fun e -> Lwt.return ("uplink netfront: " ^ Printexc.to_string e)) in
+  let* line = Lwt.catch (fun () -> negotiated ~tx_gso net backend) (fun e -> Lwt.return ("uplink netfront: " ^ Printexc.to_string e)) in
   Log.info (fun f -> f "%s" line);
   Lwt.return
     { net; eth; arp; ip; tcp; backend; flows = Relink.flows (); big_seen = false;
