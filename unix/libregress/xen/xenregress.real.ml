@@ -1711,14 +1711,25 @@ let netfront_tx_gso () =
       let want = if Cstruct.length f > 1514 then Some 1460 else None in
       if gso <> want then gso_ok := false)
     got;
+  (* a frame longer than the link that is not TCPv4 (an IPv4 header and
+     protocol 17): only TCPv4 is segmented, so it is refused, nothing on
+     the ring *)
+  let slots_before = l.slots_seen in
+  let udp = tcp_frame 7 9014 in
+  Cstruct.set_uint8 udp 23 17;
+  let udp_r = if l.fatal = [] && not !stuck then try_write ~service:(fun () -> linux_tx_poll l) dev udp else `Error in
+  linux_tx_poll l;
+  settle ();
+  let udp_ok = udp_r = `Invalid_length && l.slots_seen = slots_before in
   let grants = !Xg.Export.n_granted - g0 in
   check "netfront_tx_gso"
     (l.fatal = [] && l.dropped = 0 && !n = 1250 && !wrong = 0 && !gso_ok && l.most_slots <= 17 && !bad_writes = 0
-     && (not !stuck) && grants <= 128 + 32 && !async_exns = [] && !warnings = w0 && Lwt.state listener = Lwt.Sleep)
-    "1,250 TCP frames of 60 to 65,535 bytes to a netback that takes GSO: %d received as Linux's netback reads them (%d wrong, descriptors %s), %d slots, at most %d a frame (17 allowed); netback would have %s, dropped %d; %d writes not Ok%s; aggregated frames sent %s; %d grants made (pools of 128 and 32 pages); %d exceptions at Lwt's async hook, %d warnings; listen %s"
+     && (not !stuck) && udp_ok && grants <= 128 + 32 && !async_exns = [] && !warnings = w0 && Lwt.state listener = Lwt.Sleep)
+    "1,250 TCP frames of 60 to 65,535 bytes to a netback that takes GSO: %d received as Linux's netback reads them (%d wrong, descriptors %s), %d slots, at most %d a frame (17 allowed); netback would have %s, dropped %d; %d writes not Ok%s; a 9,014-byte UDP frame %s; aggregated frames sent %s; %d grants made (pools of 128 and 32 pages); %d exceptions at Lwt's async hook, %d warnings; listen %s"
     !n !wrong (if !gso_ok then "right" else "WRONG") l.slots_seen l.most_slots
     (match l.fatal with [] -> "disabled nothing" | m :: _ -> "disabled the vif (" ^ m ^ "), nothing sent after")
-    l.dropped !bad_writes (if !stuck then ", a write waiting for good" else "") (tx_aggregated ()) grants (List.length !async_exns) (!warnings - w0) (state listener)
+    l.dropped !bad_writes (if !stuck then ", a write waiting for good" else "")
+    (if udp_ok then "refused, nothing on the ring" else "NOT refused") (tx_aggregated ()) grants (List.length !async_exns) (!warnings - w0) (state listener)
 
 (* The same netfront to a netvm whose backend does not write
    feature-gso-tcpv4 (fw-net's): nothing longer than the link reaches the
