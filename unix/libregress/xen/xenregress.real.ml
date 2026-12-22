@@ -1437,10 +1437,192 @@ let netfront_gso_wrap () =
     "%d frames in %d slots (ids past 0xffff %d times): %d handed up, %d wrong, %d never sent; receive requests posted %d before, %d after; grants out %d before, %d after; %d warnings; listen %s"
     !sent v.slots (v.slots / 65536) s.got s.wrong !refused posted0 posted out0 out (!warnings - w0) (state listener)
 
+(* What fw-net's netback writes, replayed. data/fwnet-gro.cap holds the
+   receive slots qubes-mirage-firewall's netback wrote to a client that
+   takes GSO frames, in its packet-path test (test/unit/gro_replay.ml, with
+   -out FILE), the frames being those qubes-mirage-net's software GRO wrote
+   to the firewall's uplink (each slot's 8 bytes as written, the GSO
+   descriptor slots included, and the bytes each data slot's response
+   names in its page). They are written into this netfront's receive ring
+   as they are, only a data slot's id becoming the id of the request it
+   answers (the netfront chose it), frame by frame while the posted
+   requests take them, the bytes into the request pages. Each frame must be
+   handed up whole and in order, its bytes the slots', and every page and
+   grant come back; and, as mirage-tcpip checks no TCP checksum on
+   receive, each frame's IPv4 and TCP checksums and IPv4 total length are
+   checked here, and every connection's payload must run on, in sequence,
+   from the first frame of each case. *)
+
+let le16 s o = Char.code s.[o] lor (Char.code s.[o + 1] lsl 8)
+let be16 s o = (Char.code s.[o] lsl 8) lor Char.code s.[o + 1]
+
+(* the cases, each a list of frames, each frame its slots *)
+let read_capture path =
+  let ic = open_in_bin path in
+  let s = really_input_string ic (in_channel_length ic) in
+  close_in ic;
+  if String.length s < 8 || String.sub s 0 8 <> "GROCAP1\n" then failwith (path ^ ": not a GROCAP1 capture");
+  let pos = ref 8 in
+  let take n = let r = String.sub s !pos n in pos := !pos + n; r in
+  let cases = ref [] and cur = ref None in
+  let close () = match !cur with Some (n, fs) -> cases := (n, List.rev fs) :: !cases | None -> () in
+  while !pos < String.length s do
+    match take 1 with
+    | "C" -> close (); let n = Char.code (take 1).[0] in cur := Some (take n, [])
+    | "B" -> () (* the end of a batch of the netvm's uplink frames *)
+    | "F" ->
+        let ns = le16 (take 2) 0 in
+        let slots = List.init ns (fun _ ->
+            let raw = take 8 in
+            let l = take 4 in
+            let len = le16 l 0 lor (le16 l 2 lsl 16) in
+            (raw, take len)) in
+        (match !cur with Some (n, fs) -> cur := Some (n, slots :: fs) | None -> failwith "a frame before a case")
+    | k -> failwith (Printf.sprintf "%s: bad record %S" path k)
+  done;
+  close ();
+  List.rev !cases
+
+(* a frame's bytes: its data slots' (not the descriptors': the slots after
+   a first flagged extra_info, while XEN_NETIF_EXTRA_FLAG_MORE says) *)
+let raw_bytes slots =
+  let rec go extras acc = function
+    | [] -> String.concat "" (List.rev acc)
+    | (raw, data) :: rest ->
+        if extras then go (le16 raw 0 land 0x100 <> 0) acc rest
+        else go (le16 raw 4 land 8 <> 0) (data :: acc) rest
+  in
+  go false [] slots
+
+(* write [slots] as recorded; false, writing nothing, if too few requests
+   are posted *)
+let send_raw v slots =
+  take_reqs v;
+  if Queue.length v.reqs < List.length slots then false
+  else begin
+    ignore
+      (List.fold_left
+         (fun extras (raw, data) ->
+           let id, gref = Queue.pop v.reqs in
+           let slot = Ring.Rpc.Back.(slot v.back (next_res_id v.back)) in
+           Cstruct.blit_from_string raw 0 slot 0 8;
+           v.slots <- v.slots + 1;
+           if extras then le16 raw 0 land 0x100 <> 0
+           else begin
+             Cstruct.LE.set_uint16 slot 0 id;
+             let page = Hashtbl.find Xg.Export.granted gref in
+             Cstruct.blit_from_string data 0 (Io_page.to_cstruct page) (le16 raw 2) (String.length data);
+             le16 raw 4 land 8 <> 0
+           end)
+         false slots);
+    push v;
+    true
+  end
+
+let sum16 ?(init = 0) s off len =
+  let acc = ref init and i = ref off in
+  while !i + 1 < off + len do acc := !acc + be16 s !i; i := !i + 2 done;
+  if !i < off + len then acc := !acc + (Char.code s.[!i] lsl 8);
+  let a = ref !acc in
+  while !a > 0xffff do a := (!a land 0xffff) + (!a lsr 16) done;
+  !a
+
+(* the IPv4 header and the TCP segment with its pseudo-header sum to 0xffff;
+   the total length is the frame's *)
+let ipv4_tcp_ok d =
+  String.length d >= 54 && be16 d 12 = 0x0800 && Char.code d.[23] = 6
+  && be16 d 16 = String.length d - 14
+  &&
+  let ihl = (Char.code d.[14] land 0xf) * 4 in
+  let tl = be16 d 16 - ihl in
+  sum16 d 14 ihl = 0xffff && sum16 ~init:(sum16 d 26 8 + 6 + tl) d (14 + ihl) tl = 0xffff
+
+let capture_path () =
+  let here = Filename.dirname Sys.executable_name in
+  let candidates =
+    (match Sys.getenv_opt "XENREGRESS_GRO_CAPTURE" with Some p -> [ p ] | None -> [])
+    @ [ Filename.concat here "data/fwnet-gro.cap";
+        List.fold_left Filename.concat here [ ".."; ".."; ".."; ".."; ".."; "unix"; "libregress"; "xen"; "data"; "fwnet-gro.cap" ] ]
+  in
+  List.find_opt Sys.file_exists candidates
+
+let netfront_gro_replay () =
+  match capture_path () with
+  | None -> check "netfront_gro_replay" false "no capture (data/fwnet-gro.cap)"
+  | Some path ->
+      let cases = read_capture path in
+      let s = seen () in
+      let _dev, listener, conf = frontend ~cb:(on_frame s) () in
+      let v = netvm conf in
+      let posted0 = outstanding v and out0 = grants_out () in
+      let w0 = !warnings in
+      let frames = ref 0 and refused = ref 0 and bad_sums = ref 0 and gso_frames = ref 0 and nslots = ref 0 in
+      let stream_bad = ref [] in
+      List.iter
+        (fun (name, fs) ->
+          (* each connection's payload by sequence number, from the case's
+             first frame of it: the netvm's order kept (a retransmission,
+             a segment out of order), so at the end the pieces must cover
+             it without a gap and agree where they overlap *)
+          let pieces = Hashtbl.create 4 in
+          List.iter
+            (fun slots ->
+              let d = raw_bytes slots in
+              Queue.push (Cstruct.of_string d) s.expect;
+              incr frames;
+              nslots := !nslots + List.length slots;
+              (match slots with (r0, _) :: _ when le16 r0 4 land 8 <> 0 -> incr gso_frames | _ -> ());
+              if not (ipv4_tcp_ok d) then incr bad_sums
+              else begin
+                let ihl = (Char.code d.[14] land 0xf) * 4 in
+                let thl = (Char.code d.[14 + ihl + 12] lsr 4) * 4 in
+                let port = be16 d (14 + ihl + 2) in
+                let seq = (be16 d (14 + ihl + 4) lsl 16) lor be16 d (14 + ihl + 6) in
+                let p = String.sub d (14 + ihl + thl) (String.length d - 14 - ihl - thl) in
+                let base, l = match Hashtbl.find_opt pieces port with Some x -> x | None -> (seq, []) in
+                (* a segment before the first, by less than 2^31, counts from it *)
+                let off = (seq - base) land 0xffff_ffff in
+                let off = if off >= 0x8000_0000 then off - 0x1_0000_0000 else off in
+                Hashtbl.replace pieces port (base, (off, p) :: l)
+              end;
+              if not (send_raw v slots || (settle (); send_raw v slots)) then incr refused)
+            fs;
+          Hashtbl.iter
+            (fun _ (_, l) ->
+              let l = List.sort compare (List.filter (fun (_, p) -> p <> "") l) in
+              let b = Buffer.create 65536 in
+              let ok =
+                List.for_all
+                  (fun (off, p) ->
+                    let have = Buffer.length b and n = String.length p in
+                    if off < 0 then false
+                    else if off = have then (Buffer.add_string b p; true)
+                    else if off < have then
+                      let k = min n (have - off) in
+                      Buffer.sub b off k = String.sub p 0 k
+                      && (Buffer.add_string b (String.sub p k (n - k)); true)
+                    else false)
+                  l
+              in
+              if not ok then stream_bad := name :: !stream_bad)
+            pieces;
+          settle ())
+        cases;
+      settle ();
+      let posted = outstanding v and out = grants_out () in
+      check "netfront_gro_replay"
+        (!frames > 0 && !refused = 0 && s.got = !frames && s.wrong = 0 && !bad_sums = 0 && !stream_bad = []
+         && posted = posted0 && out = out0 && !warnings = w0 && Lwt.state listener = Lwt.Sleep)
+        "%d cases, %d frames (%d GSO) in %d slots as fw-net's netback wrote them: %d handed up, %d wrong, %d never sent for want of requests; %d with a wrong IPv4 or TCP checksum or length; connections whose bytes do not run on: %s; receive requests posted %d before, %d after; grants out %d before, %d after; %d warnings; listen %s"
+        (List.length cases) !frames !gso_frames !nslots s.got s.wrong !refused !bad_sums
+        (match !stream_bad with [] -> "none" | l -> String.concat ", " (List.sort_uniq compare l))
+        posted0 posted out0 out (!warnings - w0) (state listener)
+
 let () =
   add
     [ ("netfront_gso_rx", netfront_gso_rx); ("netfront_gso_errors", netfront_gso_errors);
-      ("netfront_rx_oversize", netfront_rx_oversize); ("netfront_gso_wrap", netfront_gso_wrap) ]
+      ("netfront_rx_oversize", netfront_rx_oversize); ("netfront_gso_wrap", netfront_gso_wrap);
+      ("netfront_gro_replay", netfront_gro_replay) ]
 
 (* ==== netfront-tx ==== *)
 

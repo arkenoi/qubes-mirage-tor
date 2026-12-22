@@ -4,7 +4,7 @@
 ; compiled, with its dune files); glue/ stands in for Xen. Without gen/,
 ; xenregress.exe is a stub that says so (the select below), so the rest of
 ; the workspace builds either way.
-(data_only_dirs src)
+(data_only_dirs src data)
 
 (executable
  (name xenregress)
