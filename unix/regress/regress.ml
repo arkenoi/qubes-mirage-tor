@@ -5940,8 +5940,9 @@ let ipv4_tso () =
    netvm does) and 3 s without: with them, every byte right, the loss
    recovered, segments longer than the MSS and at most 64,240 bytes, none
    on the wire longer than the MSS, retransmissions of at most one MSS; at
-   most half as many segments a MB from our stack; the rate at least 90%
-   of what it is without. *)
+   most half as many segments a MB from our stack. The rates are printed,
+   not compared: two runs one after the other on a loaded machine differ
+   by more than aggregation does (regress bulk upload compares them). *)
 let tso_upload () =
   let a = Bulkup.run ~quiet:true ~loss:1.0 ~tso:true ~rate:100. ~rtt:0.01 ~secs:3. () in
   let b = Bulkup.run ~quiet:true ~loss:1.0 ~rate:100. ~rtt:0.01 ~secs:3. () in
@@ -5949,7 +5950,7 @@ let tso_upload () =
   let mbit st = st.Bulkup.steady_bps *. 8. /. 1e6 in
   check "tso_upload"
     (a.bad_bytes = 0 && b.bad_bytes = 0 && a.recovered_s <> None && a.longest > 1460 && a.longest <= 64240
-     && a.wire_longest <= 1460 && a.longest_rexmit <= 1460 && per a <= per b /. 2. && mbit a >= 0.9 *. mbit b)
+     && a.wire_longest <= 1460 && a.longest_rexmit <= 1460 && per a <= per b /. 2.)
     "aggregated: %.1f Mbit/s, %.1f segments a MB from our stack (the longest %d bytes; %d on the wire, the longest %d), %d retransmissions (the longest %d bytes), the loss %s, %d bytes wrong; one MSS a segment: %.1f Mbit/s, %.1f segments a MB, the loss %s, %d bytes wrong"
     (mbit a) (per a) a.longest a.wire a.wire_longest a.rexmits a.longest_rexmit
     (match a.recovered_s with Some t -> Printf.sprintf "recovered in %.3f s" t | None -> "NOT recovered") a.bad_bytes

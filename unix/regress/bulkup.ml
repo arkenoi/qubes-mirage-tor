@@ -30,6 +30,7 @@ type stats = {
   mutable longest_rexmit : int;
   mutable wire : int; (* segments the relay got (after the link's cutting) *)
   mutable wire_longest : int;
+  mutable wire_bytes : int; (* their payload *)
   mutable bad_bytes : int; (* bytes the relay got wrong *)
   mutable acked : int; (* bytes the relay had in order at the end *)
   mutable steady_bps : float;
@@ -38,7 +39,7 @@ type stats = {
 
 let run ?loss ?(tso = false) ?(relay_mss = 1460) ?(quiet = false) ~rate ~rtt ~secs () =
   let st = { ours = 0; ours_bytes = 0; longest = 0; over_mss = 0; not_whole = 0; rexmits = 0; longest_rexmit = 0;
-             wire = 0; wire_longest = 0; bad_bytes = 0; acked = 0; steady_bps = 0.; recovered_s = None } in
+             wire = 0; wire_longest = 0; wire_bytes = 0; bad_bytes = 0; acked = 0; steady_bps = 0.; recovered_s = None } in
   let d = rtt /. 2. and bps = rate *. 1e6 /. 8. in
   let term = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
   let tcp = Lwt_main.run (Term.connect_stack term) in
@@ -128,7 +129,7 @@ let run ?loss ?(tso = false) ?(relay_mss = 1460) ?(quiet = false) ~rate ~rtt ~se
     else begin
       let n = Cstruct.length seg - hl in
       let seq = Int32.to_int (Int32.sub (Cstruct.BE.get_uint32 seg 4) (Int32.succ !our_isn)) in
-      if n > 0 then begin st.wire <- st.wire + 1; st.wire_longest <- max st.wire_longest n end;
+      if n > 0 then begin st.wire <- st.wire + 1; st.wire_bytes <- st.wire_bytes + n; st.wire_longest <- max st.wire_longest n end;
       if n > 0 && !lost = None && seq <= loss_at && loss_at < seq + n then lost := Some (Unix.gettimeofday ())
       else if n > 0 then begin
         check_bytes seg hl seq;
@@ -235,8 +236,8 @@ let run ?loss ?(tso = false) ?(relay_mss = 1460) ?(quiet = false) ~rate ~rtt ~se
   let mb = float_of_int (max 1 st.ours_bytes) /. 1048576. in
   Printf.printf "bulk upload%s per MB sent: CPU %.2f ms, %.0f words allocated (the simulated relay and link included)\n%!"
     (if tso then " (TSO)" else "") (cpu *. 1000. /. mb) (words /. mb);
-  Printf.printf "bulk upload%s: our segments %d (%.1f a MB), the longest %d bytes, %d longer than the MSS (%d of them not a whole number of MSS), %d retransmissions (the longest %d bytes); on the wire %d segments (%.1f a MB, the longest %d bytes); %d bytes wrong\n%!"
+  Printf.printf "bulk upload%s: our segments %d (%.1f a MB), the longest %d bytes, %d longer than the MSS (%d of them not a whole number of MSS), %d retransmissions (the longest %d bytes); the relay got %d segments (%.1f a MB of what it got, the longest %d bytes); %d bytes wrong\n%!"
     (if tso then " (TSO)" else "") st.ours (float_of_int st.ours /. (float_of_int (max 1 st.ours_bytes) /. 1048576.)) st.longest st.over_mss st.not_whole st.rexmits st.longest_rexmit
-    st.wire (float_of_int st.wire /. (float_of_int (max 1 st.ours_bytes) /. 1048576.)) st.wire_longest st.bad_bytes
+    st.wire (float_of_int st.wire /. (float_of_int (max 1 st.wire_bytes) /. 1048576.)) st.wire_longest st.bad_bytes
   end;
   st
