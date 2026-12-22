@@ -88,7 +88,7 @@ diff -ruN a/lib/assemble.mli b/lib/assemble.mli
 diff -ruN a/lib/netif.ml b/lib/netif.ml
 --- a/lib/netif.ml
 +++ b/lib/netif.ml
-@@ -31,6 +31,70 @@
+@@ -31,6 +31,86 @@
  
  exception Netback_shutdown
  
@@ -156,10 +156,26 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +let held_by () =
 +  List.sort compare (Hashtbl.fold (fun d n acc -> (d, n) :: acc) held_by_domid [])
 +
++(* PATCH (qubes-mirage-tor): the longest frame a peer may hand us, as an
++   aggregated TCP/IPv4 packet: an IPv4 total length is 16 bits, and the
++   Ethernet header comes before it. Nothing in the ring protocol caps the
++   slots of one frame, so a peer could chain the whole receive ring (256
++   pages, 1 MB) into one, and 2.1.9 allocated a buffer of the frame's size
++   and copied every slot into it before anyone looked at it. A longer frame
++   is now dropped before it is assembled, its pages and descriptor slots
++   given back, as xen-netfront drops a frame of more slots than it can
++   take ("Too many slots"). Linux's netback and mirage-net-xen's own
++   backend fill each slot to its page, so an honest 64 KB frame takes 17. *)
++let max_rx_frame = 65535 + 14
++
++(* frames dropped so, over all devices since boot (logged at 1, 10, 100, ...) *)
++let rx_oversize_count = ref 0
++let rx_oversize () = !rx_oversize_count
++
  (* NETIF_RSP_ERROR: the response slot could not be filled and the peer must
     discard the frame. *)
  let netif_rsp_error = -1
-@@ -41,10 +105,15 @@
+@@ -41,10 +121,15 @@
        rx_map: (int, Xen_os.Xen.Gntref.t * Io_page.t) Hashtbl.t ;
        tx_ring : (TX.Response.t, int) Ring.Rpc.Front.t * (TX.Response.t, int) Lwt_ring.Front.t ;
        rx_ring : (RX.Response.t, int) Ring.Rpc.Front.t * (RX.Response.t, int) Lwt_ring.Front.t ;
@@ -175,7 +191,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        tx_ring : (TX.Response.t, int) Ring.Rpc.Back.t ;
        rx_ring : (RX.Response.t, int) Ring.Rpc.Back.t ;
        (* Page aligned scratch for the transmit path. A grant copy names each
-@@ -74,6 +143,17 @@
+@@ -74,6 +159,17 @@
  
    evtchn: Xen_os.Eventchn.t;
    stats: Mirage_net.stats;
@@ -193,7 +209,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
    (* Set once the rings have been unmapped. The backend rings are the peer's
       pages and touching them after that is a use after free. *)
    mutable closed: bool;
-@@ -95,6 +175,11 @@
+@@ -95,6 +191,11 @@
    (* Only the frontend has anything to do here: it owns the pages behind the
       receive ring and grants fresh ones as the ring is refilled. *)
    get_rx_grants: transport -> int -> (Xen_os.Xen.Gntref.t * Io_page.t) list Lwt.t;
@@ -205,7 +221,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  }
  
  (* Whether this end may hand the peer a frame larger than the link, which needs
-@@ -136,9 +221,42 @@
+@@ -136,9 +237,42 @@
  
  let h = Xen_os.Eventchn.init ()
  
@@ -248,7 +264,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
    Xen_os.Xen.Export.get () >>= fun gnt ->
    Cstruct.memset x 0;
    Xen_os.Xen.Export.grant_access ~domid ~writable:true gnt page;
-@@ -159,8 +277,15 @@
+@@ -159,8 +293,15 @@
    let bring = Ring.Rpc.Back.init ~sring in
    Lwt.return (bring, mapping)
  
@@ -266,7 +282,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  let backend_get_n_grefs t rx_ring rx_grants n =
    (* Bind the head before recursing. OCaml evaluates the arguments of a
       constructor right to left, so [take_l seq :: take seq (n - 1)] drains the
-@@ -172,22 +297,21 @@
+@@ -172,22 +313,21 @@
          let head = Lwt_dllist.take_l seq in
          head :: take seq (n - 1)
    in
@@ -297,7 +313,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
  module Unified_TX_Ops = struct
    (* Frame lengths count this, mtu does not. The two are not interchangeable. *)
-@@ -319,7 +443,9 @@
+@@ -319,7 +459,9 @@
             Writing one more response than we consume requests is what puts the
             two streams permanently out of step. *)
          let slots_needed = if use_gso then pages_needed + 1 else pages_needed in
@@ -308,7 +324,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          (* The descriptor follows the first response, so the second consumed
             request is the one spent on it. *)
          let reqs =
-@@ -425,6 +551,124 @@
+@@ -425,6 +567,124 @@
  
  end
  
@@ -433,7 +449,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  module Unified_RX_Ops = struct
    let read_packets nf =
      check_open nf.t;
-@@ -458,7 +702,7 @@
+@@ -458,7 +718,7 @@
            Lwt.return_unit
          | Some (gref, page) ->
            Hashtbl.remove rx_map id;
@@ -442,7 +458,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            return_page nf page)
      | Back { tx_ring ; _ } -> (* Backend: answer so the peer can reuse its blocks *)
        List.iter (fun frag ->
-@@ -490,7 +734,7 @@
+@@ -490,7 +750,7 @@
            Lwt.return_unit
          | Some (gref, page) ->
            Hashtbl.remove rx_map id;
@@ -451,7 +467,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            return_page nf page)
      | Back { tx_ring ; _ } -> (* Backend: only the slot, answered so the peer reclaims it *)
        List.iter (fun _id ->
-@@ -512,10 +756,14 @@
+@@ -512,10 +772,14 @@
           Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
           Lwt.fail_with (Printf.sprintf "Netif: no RX page registered for id %d" id)
         | Some (gref, page) ->
@@ -469,7 +485,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
      | Back { tx_ring ; rx_scratch ; _ } -> (* Backend: the page is the peer's, reached through its grant *)
        (* Only frag.size bytes move, where the mapping cost a whole page plus the
-@@ -594,21 +842,115 @@
+@@ -594,21 +858,115 @@
    (** Set of active block devices *)
    let devices : (int, t) Hashtbl.t = Hashtbl.create 1
  
@@ -590,7 +606,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      Lwt.return {
        vif_id; peer_domid = backend_id;
        mac; mtu;
-@@ -616,7 +958,7 @@
+@@ -616,7 +974,7 @@
        rx_gnt;
        rx_id = 0;
        free_pages = Io_page.to_pages (Io_page.get 256);
@@ -599,7 +615,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        ending;
        peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
        accepts_gso_v4 = Features.supported.gso_tcpv4;
-@@ -639,6 +981,7 @@
+@@ -639,6 +997,7 @@
      Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
      Xen_os.Eventchn.unmask h channel;
      let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
@@ -607,7 +623,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
                          tx_scratch = Io_page.get 1 ; rx_scratch = Io_page.get 1 } in
      Lwt.return {
        vif_id = device_id; peer_domid = domid;
-@@ -648,7 +991,7 @@
+@@ -648,7 +1007,7 @@
        rx_gnt = Xen_os.Xen.Gntref.of_int32 rx_ring_ref;
        rx_id = 0;
        free_pages = [];
@@ -616,7 +632,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        ending;
        peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
        accepts_gso_v4;
-@@ -656,11 +999,19 @@
+@@ -656,11 +1015,19 @@
  
    let plug_frontend vif_id =
      let id = `Client vif_id in
@@ -637,7 +653,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        ~peer_accepts_gso_v4:backend_conf.S.features_available.gso_tcpv4
      >>= fun transport ->
      let front_conf = { S.
-@@ -669,9 +1020,25 @@
+@@ -669,9 +1036,25 @@
        event_channel = string_of_int (Xen_os.Eventchn.to_int transport.evtchn);
        feature_requests = Features.supported;
      } in
@@ -666,7 +682,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      (* packets are dropped until listen is called *)
      Log.info (fun f -> f "[Frontend] Connected to backend dom:%d/vif:%d"
        backend_id vif_id);
-@@ -683,17 +1050,30 @@
+@@ -683,17 +1066,30 @@
        in
        let to_grant, remaining = take [] n t.free_pages in
        t.free_pages <- remaining;
@@ -702,7 +718,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      }
  
    let connect id =
-@@ -703,6 +1083,15 @@
+@@ -703,6 +1099,15 @@
      | Some id' -> begin
          if Hashtbl.mem devices id' then
            Lwt.return (Hashtbl.find devices id')
@@ -718,7 +734,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          else begin
            Log.info (fun f -> f "connect %d" id');
            plug_frontend id' >>= fun dev ->
-@@ -740,6 +1129,10 @@
+@@ -740,6 +1145,10 @@
        ~peer_accepts_gso_v4:f.S.feature_requests.gso_tcpv4
        ~accepts_gso_v4:backend_features.Features.gso_tcpv4
      >>= fun transport ->
@@ -729,7 +745,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      C.connect id >>= fun () ->
      Log.info (fun f -> f "[Backend] Connected to frontend");
      (* The backend owns no shared pages: the peer grants them and we copy into
-@@ -749,6 +1142,11 @@
+@@ -749,6 +1158,11 @@
        l = Lwt_mutex.create ();
        c = Lwt_condition.create ();
        get_rx_grants = (fun _t _n -> Lwt.return []);
@@ -741,7 +757,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      } in
      (* Last pushed, first performed: stop anyone touching the rings before they
         are unmapped. *)
-@@ -800,12 +1198,25 @@
+@@ -800,12 +1214,25 @@
           in
           let len = fillf data in
           if len > size then failwith "length exceeds total size";
@@ -770,7 +786,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
    let rec write nf ~size fillf =
      match nf.t.ending with
      | Back _ ->
-@@ -815,30 +1226,60 @@
+@@ -815,30 +1242,60 @@
          (fun () -> write_locked nf ~size fillf >|= fun _released -> Ok ())
          (function
            | Netback_shutdown -> Lwt.return (Error `Disconnected)
@@ -842,7 +858,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
    let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
  
-@@ -847,21 +1288,37 @@
+@@ -847,21 +1304,48 @@
         data the peer controls. *)
      match Unified_RX_Ops.read_packets nf with
      | exception Netback_shutdown -> Lwt.fail Netback_shutdown
@@ -863,6 +879,17 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +        (* PATCH (qubes-mirage-tor): its descriptor slots too *)
 +        Unified_RX_Ops.discard_fragments nf frags >>= fun () ->
 +        Unified_RX_Ops.release_extra_slots nf extra_ids
++      | Ok packet when packet.Assemble.total_size > max_rx_frame ->
++        (* PATCH (qubes-mirage-tor): see [max_rx_frame] *)
++        incr rx_oversize_count;
++        let n = !rx_oversize_count in
++        let rec power p = p = n || (p < n && power (p * 10)) in
++        if power 1 then
++          Log.warn (fun f -> f "[%s-RX] dom%d vif %d: dropping a %d-byte frame in %d slots, longer than any IPv4 packet (%d so far)"
++            (direction nf) nf.t.peer_domid nf.t.vif_id packet.Assemble.total_size
++            (List.length packet.Assemble.fragments) n);
++        Unified_RX_Ops.discard_fragments nf packet.Assemble.fragments >>= fun () ->
++        Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids
        | Ok packet ->
 +        (* PATCH (qubes-mirage-tor): a packet that fails to assemble is
 +           dropped with its pages and descriptor slots given back; the
@@ -885,7 +912,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
            (* Lwt.async here would let the next frame start before this one has
               finished, and would put the callback outside the catch below. The
-@@ -877,6 +1334,14 @@
+@@ -877,6 +1361,14 @@
        rx_poll nf callback >>= fun () ->
        Unified_RX_Ops.post_receive nf >>= fun () ->
        Unified_RX_Ops.notify_if_needed nf;
@@ -900,7 +927,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        (match nf.t.ending with
         | Front { tx_ring = _fring, client ; _ } ->
             Lwt_ring.Front.poll client (fun slot ->
-@@ -889,6 +1354,11 @@
+@@ -889,6 +1381,11 @@
        (fun () -> loop Xen_os.Activations.program_start)
        (function
          | Netback_shutdown -> Lwt.return (Ok ())
@@ -912,7 +939,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          | ex -> Lwt.fail ex)
  
    let frontend_mac nf =
-@@ -913,13 +1383,18 @@
+@@ -913,13 +1410,18 @@
  
    (* Unplug shouldn't block, although the Xen one might need to due
       to Xenstore? XXX *)
@@ -938,7 +965,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 diff -ruN a/lib/netif.mli b/lib/netif.mli
 --- a/lib/netif.mli
 +++ b/lib/netif.mli
-@@ -18,6 +18,25 @@
+@@ -18,6 +18,30 @@
  
  type t
  
@@ -948,6 +975,11 @@ diff -ruN a/lib/netif.mli b/lib/netif.mli
 +    backlog), since boot. A backend never waits for its peer to post more:
 +    a frame waits in the vif's backlog, at most 256 frames and 128 KB a
 +    vif and 256 KB for all. *)
++
++val rx_oversize : unit -> int
++(** PATCH (qubes-mirage-tor): received frames longer than any IPv4 packet
++    (65,549 bytes with the Ethernet header) dropped before they were
++    assembled, their pages given back, over all devices since boot. *)
 +
 +val backlogged : unit -> int
 +(** PATCH (qubes-mirage-tor): bytes of the frames backends hold for clients

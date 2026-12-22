@@ -16,6 +16,12 @@
 # slot whose data leaves its page (as xen-netfront does), and gives back
 # every page and descriptor slot of a frame it drops.
 #
+# A received frame longer than any IPv4 packet (65,549 bytes with the
+# Ethernet header; a netvm can chain the whole ring, 1 MB, into one) is
+# dropped before it is assembled, its pages and descriptor slots given
+# back (Netif.rx_oversize), as xen-netfront drops a frame of too many
+# slots; 2.1.9 allocated and copied all of it first.
+#
 # It also closes a vif, or ends the uplink's listen, when the peer breaks
 # the ring protocol (Ring.Ring_overflow: it needs the shared-memory-ring
 # patch, scripts/patch-ring.sh).
