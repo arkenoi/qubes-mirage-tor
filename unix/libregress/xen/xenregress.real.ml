@@ -1440,6 +1440,93 @@ let () =
     [ ("netfront_gso_rx", netfront_gso_rx); ("netfront_gso_errors", netfront_gso_errors);
       ("netfront_rx_oversize", netfront_rx_oversize); ("netfront_gso_wrap", netfront_gso_wrap) ]
 
+(* ==== netfront-tx ==== *)
+
+(* ---------- the uplink's netfront transmitting ---------- *)
+
+(* The netvm on the netfront's transmit ring: it takes the requests
+   posted (each with the page behind its grant) and answers them as it
+   chooses. *)
+type txvm = {
+  tback : (unit, int) Ring.Rpc.Back.t;
+  treqs : (Nx.TX.Request.t * Cstruct.t) Queue.t; (* request, the slot's raw bytes *)
+  tev : int;
+}
+
+let txvm (conf : Nx.S.frontend_configuration) =
+  let buf = Io_page.to_cstruct (Hashtbl.find Xg.Export.granted (Int32.to_int conf.Nx.S.tx_ring_ref)) in
+  let tback = Ring.Rpc.Back.init ~sring:(Ring.Rpc.of_buf_no_init ~buf ~idx_size:Nx.TX.total_size ~name:"netvm TX") in
+  { tback; treqs = Queue.create (); tev = int_of_string conf.Nx.S.event_channel }
+
+let take_tx v =
+  Ring.Rpc.Back.ack_requests v.tback (fun slot ->
+      let raw = Cstruct.of_string (Cstruct.to_string (Cstruct.sub slot 0 12)) in
+      match Nx.TX.Request.read slot with
+      | Ok r -> Queue.push (r, raw) v.treqs
+      | Error m -> failwith m)
+
+(* answer with [status] and [id], in the next response slot *)
+let tx_answer v ~id status =
+  Nx.TX.Response.write { Nx.TX.Response.id; status } Ring.Rpc.Back.(slot v.tback (next_res_id v.tback))
+
+let tx_push v =
+  ignore (Ring.Rpc.Back.push_responses_and_check_notify v.tback);
+  Xen_os.Activations.fire v.tev
+
+(* exceptions that reached Lwt's async hook (an Lwt.async or on_failure
+   that raised), counted instead of ending the process *)
+let async_exns = ref []
+let count_async () = Lwt.async_exception_hook := (fun e -> async_exns := Printexc.to_string e :: !async_exns)
+
+(* A netvm answers the slot of an extra-info request (a GSO descriptor)
+   with NETIF_RSP_NULL, its id the descriptor's first bytes (Linux's
+   netback: 1 for a TCPv4 descriptor): no frame's answer. Four frames in
+   flight, answered OKAY, NULL with the second's id, OKAY for the second
+   and the third: the NULL wakes nobody (2.1.9 took it for the second
+   frame's answer: that write failed with "NULL response", the exception
+   reached Lwt's async hook, its block went back to the pool unanswered,
+   and the real answer then had nobody waiting). The NULL took a request
+   slot, as a descriptor's does: two more frames, the fourth and fifth
+   answered: nothing raised, no warning, the ring in step. *)
+let netfront_tx_null () =
+  count_async ();
+  let dev, listener, conf = frontend () in
+  let v = txvm conf in
+  let w0 = !warnings in
+  let wr () = Lwt_main.run (N.write dev ~size:60 (frame 60)) in
+  let r1 = List.init 4 (fun _ -> wr ()) in
+  take_tx v;
+  let ids = Queue.fold (fun acc (r, _) -> acc @ [ r.Nx.TX.Request.id ]) [] v.treqs in
+  Queue.clear v.treqs;
+  let a, b, c = match ids with [ a; b; c; _ ] -> (a, b, c) | _ -> (-1, -1, -1) in
+  tx_answer v ~id:a Nx.TX.Response.OKAY;
+  tx_answer v ~id:b Nx.TX.Response.NULL;
+  tx_answer v ~id:b Nx.TX.Response.OKAY;
+  tx_answer v ~id:c Nx.TX.Response.OKAY;
+  tx_push v;
+  settle ();
+  let exns1 = List.length !async_exns and w1 = !warnings - w0 in
+  let r2 = wr () in
+  let r3 = wr () in
+  take_tx v;
+  let ids2 = Queue.fold (fun acc (r, _) -> acc @ [ r.Nx.TX.Request.id ]) [] v.treqs in
+  Queue.clear v.treqs;
+  let d = List.nth ids 3 in
+  tx_answer v ~id:d Nx.TX.Response.OKAY;
+  tx_answer v ~id:(List.hd ids2) Nx.TX.Response.OKAY;
+  tx_push v;
+  settle ();
+  let ok = List.for_all (fun r -> r = Ok ()) (r2 :: r3 :: r1) in
+  check "netfront_tx_null"
+    (ok && List.length ids = 4 && List.length ids2 = 2 && !async_exns = [] && !warnings = w0
+     && Lwt.state listener = Lwt.Sleep)
+    "frames with ids %s answered OKAY, NULL id %d, OKAY %d, OKAY %d, then two more, the fourth and fifth answered: writes %s; after the NULL %d exceptions at Lwt's async hook and %d warnings; at the end %d exceptions%s, %d warnings; listen %s"
+    (String.concat "," (List.map string_of_int ids)) b b c
+    (if ok then "all Ok" else "not all Ok") exns1 w1 (List.length !async_exns)
+    (match !async_exns with [] -> "" | e :: _ -> " (" ^ e ^ ")") (!warnings - w0) (state listener)
+
+let () = add [ ("netfront_tx_null", netfront_tx_null) ]
+
 (* What the netfront spends on each MB received, in frames of [size] bytes
    from the netvm as above (one push and one event a frame, as fw-net's
    direct write does; Linux batches more): frames, ring slots, grants made

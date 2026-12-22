@@ -912,7 +912,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
            (* Lwt.async here would let the next frame start before this one has
               finished, and would put the callback outside the catch below. The
-@@ -877,6 +1361,14 @@
+@@ -877,11 +1361,27 @@
        rx_poll nf callback >>= fun () ->
        Unified_RX_Ops.post_receive nf >>= fun () ->
        Unified_RX_Ops.notify_if_needed nf;
@@ -926,8 +926,23 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +       | _ -> Lwt.return_unit) >>= fun () ->
        (match nf.t.ending with
         | Front { tx_ring = _fring, client ; _ } ->
-            Lwt_ring.Front.poll client (fun slot ->
-@@ -889,6 +1381,11 @@
+-           Lwt_ring.Front.poll client (fun slot ->
++           (* PATCH (qubes-mirage-tor): a NETIF_RSP_NULL answers the slot
++              of an extra-info request (a GSO descriptor), not a frame:
++              its id is the descriptor's bytes, which 2.1.9 took for the
++              id of a frame in flight, failing that frame's write (the
++              exception escaped to Lwt's async hook) and putting its block
++              back in the pool while the backend had not answered it.
++              shared-memory-ring's patch adds poll_filtered. *)
++           Lwt_ring.Front.poll_filtered client (fun slot ->
+              let resp = TX.Response.read slot in
+-             (resp.TX.Response.id, resp))
++             if resp.TX.Response.status = TX.Response.NULL then None
++             else Some (resp.TX.Response.id, resp))
+        | _ -> ());
+       Xen_os.Activations.after nf.t.evtchn after >>= loop
+     in
+@@ -889,6 +1389,11 @@
        (fun () -> loop Xen_os.Activations.program_start)
        (function
          | Netback_shutdown -> Lwt.return (Ok ())
@@ -939,7 +954,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          | ex -> Lwt.fail ex)
  
    let frontend_mac nf =
-@@ -913,13 +1410,18 @@
+@@ -913,13 +1418,18 @@
  
    (* Unplug shouldn't block, although the Xen one might need to due
       to Xenstore? XXX *)

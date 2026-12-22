@@ -230,7 +230,23 @@ diff -ruN a/lwt/lwt_ring.ml b/lwt/lwt_ring.ml
  
    let rec get_free_slot t =
      if Ring.Rpc.Front.get_free_requests t.ring > 0 then
-@@ -64,11 +67,17 @@
+@@ -56,25 +59,39 @@
+       wait_for_free t n
+     end
+ 
+-  let poll t respfn =
++  (* PATCH (qubes-mirage-tor): [respfn] answers None for a slot that
++     answers no request (a netif NETIF_RSP_NULL, see the .mli): consumed,
++     and nobody woken. 3.2.1 woke whichever request had the id the slot
++     held. *)
++  let poll_filtered t respfn =
+     Ring.Rpc.Front.ack_responses t.ring (fun slot ->
+-        let id, resp = respfn slot in
++        match respfn slot with
++        | None -> ()
++        | Some (id, resp) ->
+         try
+           let u = Hashtbl.find t.wakers id in
            Hashtbl.remove t.wakers id;
            Lwt.wakeup u resp
          with Not_found ->
@@ -253,3 +269,31 @@ diff -ruN a/lwt/lwt_ring.ml b/lwt/lwt_ring.ml
        );
      (* Check for any sleepers waiting for free space *)
      match Lwt_dllist.take_opt_l t.waiters with
+     |None -> ()
+     |Some u -> Lwt.wakeup u ()
+ 
++  let poll t respfn = poll_filtered t (fun slot -> Some (respfn slot))
++
+   let write t reqfn =
+     get_free_slot t
+     >>= fun slot_id ->
+diff -ruN a/lwt/lwt_ring.mli b/lwt/lwt_ring.mli
+--- a/lwt/lwt_ring.mli
++++ b/lwt/lwt_ring.mli
+@@ -59,6 +59,16 @@
+       triggered via some external event such as an event channel
+       signal. *)
+ 
++  val poll_filtered : ('a,'b) t -> (buf -> ('b * 'a) option) -> unit
++  (** PATCH (qubes-mirage-tor): as [poll], but [resp_fn] answers [None]
++      for a slot that answers no request: the slot is consumed and no
++      thread is woken. In a netif transmit ring the backend answers the
++      slot of each extra-info request (a GSO descriptor) with a
++      NETIF_RSP_NULL response whose id is not a request's (Linux's
++      netback leaves the descriptor's first bytes there: 1 for a TCPv4
++      GSO descriptor), which [poll] took for the answer to the request
++      with that id. *)
++
+   val shutdown : ('a, 'b) t -> unit
+ 
+   val wait_for_free : ('a, 'b) t -> int -> unit Lwt.t
