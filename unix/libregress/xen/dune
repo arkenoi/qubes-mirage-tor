@@ -43,6 +43,11 @@
    (xr_rx_oversize mirage_net_xen -> api_oversize.patched.ml)
    (-> api_oversize.pristine.ml))
   (select
+   api_txgso.ml
+   from
+   (xr_tx_gso mirage_net_xen -> api_txgso.patched.ml)
+   (-> api_txgso.pristine.ml))
+  (select
    api_backlog.ml
    from
    (xr_netif_backlog mirage_net_xen -> api_backlog.patched.ml)

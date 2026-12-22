@@ -233,6 +233,8 @@ let honest_close = ref false
 let backend_wait : (unit -> unit Lwt.t) ref = ref (fun () -> Lwt.return_unit)
 let backend_domid = ref 1
 let close_wait : (unit -> unit Lwt.t) ref = ref (fun () -> Lwt.return_unit)
+(* whether the netvm's backend writes feature-gso-tcpv4 (Linux's does) *)
+let backend_gso = ref false
 
 module Conf = struct
   open Nx.S
@@ -259,7 +261,7 @@ module Conf = struct
     !close_wait ()
   let disconnect_backend _ = incr backend_closed; Lwt.return_unit
   let wait_until_backend_connected _ = !backend_wait ()
-  let read_backend _ = Lwt.return { frontend_id = 0; backend_id = !backend_domid; backend = "backend/vif/0/0"; features_available = features }
+  let read_backend _ = Lwt.return { frontend_id = 0; backend_id = !backend_domid; backend = "backend/vif/0/0"; features_available = { features with gso_tcpv4 = !backend_gso } }
   let init_backend _ _ = read_backend ()
   let description = "the library checks"
   let wait_for_frontend_closing _ = fst (Lwt.wait ())
@@ -1526,6 +1528,301 @@ let netfront_tx_null () =
     (match !async_exns with [] -> "" | e :: _ -> " (" ^ e ^ ")") (!warnings - w0) (state listener)
 
 let () = add [ ("netfront_tx_null", netfront_tx_null) ]
+
+(* A TCP/IPv4 frame of [size] bytes (Ethernet, IPv4 and TCP headers of 20
+   bytes each, then a payload from [k]), as the uplink's stack writes one *)
+let tcp_frame k size =
+  let b = pattern k size in
+  Cstruct.BE.set_uint16 b 12 0x0800;
+  Cstruct.set_uint8 b 14 0x45;
+  Cstruct.BE.set_uint16 b 16 (size - 14);
+  Cstruct.set_uint8 b 23 6;
+  Cstruct.set_uint8 b 46 0x50;
+  b
+
+(* The netvm as Linux's netback reads the transmit ring
+   (xen-netback/netback.c, xenvif_tx_build_gops, xenvif_get_extras and
+   xenvif_count_requests), on what one push published: a request; its
+   extra-info slots while their flag says more (a type 0 or past 4 is
+   fatal, a GSO descriptor of size 0 or of a type other than TCPv4 or
+   TCPv6 fatal); then the more_data chain, fatal past fatal_skb_slots
+   (20) or past what was published, dropped from 18 slots after the first,
+   or with a slot longer than what the first's size leaves; a slot
+   crossing its page fatal, the first included (its own part: the frame's
+   size less the others'); a first part under 14 bytes dropped. It then
+   answers as netback does: the first request's response, NETIF_RSP_NULL
+   in the status of each extra-info slot after it (its id left as the
+   slot's bytes), a response a data slot. [frames] gets each frame
+   received, its bytes read through the grants, with its GSO size. *)
+type linuxtx = {
+  lv : txvm;
+  mutable frames : (Cstruct.t * int option) list; (* newest first *)
+  mutable fatal : string list;
+  mutable dropped : int;
+  mutable slots_seen : int;
+  mutable most_slots : int;
+}
+
+let linuxtx v = { lv = v; frames = []; fatal = []; dropped = 0; slots_seen = 0; most_slots = 0 }
+
+let linux_tx_poll l =
+  let v = l.lv in
+  let slots = Queue.create () in
+  Ring.Rpc.Back.ack_requests v.tback (fun slot -> Queue.push (Cstruct.of_string (Cstruct.to_string slot)) slots);
+  let all = Array.of_seq (Queue.to_seq slots) in
+  let n = Array.length all in
+  l.slots_seen <- l.slots_seen + n;
+  let req i = match Nx.TX.Request.read all.(i) with Ok r -> r | Error m -> failwith m in
+  let page_of (r : Nx.TX.Request.t) = Io_page.to_cstruct (Hashtbl.find Xg.Export.granted (Int32.to_int r.Nx.TX.Request.gref)) in
+  let answers = Queue.create () in (* `Id of id, status | `Null *)
+  let i = ref 0 in
+  (try
+     while !i < n do
+       let first = req !i in
+       incr i;
+       let fl = first.Nx.TX.Request.flags in
+       let extras = ref 0 and gso = ref None in
+       if Nx.Flags.(mem extra_info fl) then begin
+         let more = ref true in
+         while !more do
+           if !i >= n then (l.fatal <- "Missing extra info" :: l.fatal; raise Exit);
+           let e = all.(!i) in
+           incr i; incr extras;
+           let typ = Cstruct.get_uint8 e 0 and eflags = Cstruct.get_uint8 e 1 in
+           if typ = 0 || typ >= 5 then (l.fatal <- Printf.sprintf "Invalid extra type: %d" typ :: l.fatal; raise Exit);
+           if typ = 1 then begin
+             let size = Cstruct.LE.get_uint16 e 2 and gtype = Cstruct.get_uint8 e 4 in
+             if size = 0 then (l.fatal <- "GSO size must not be zero" :: l.fatal; raise Exit);
+             if gtype <> 1 && gtype <> 2 then (l.fatal <- Printf.sprintf "Bad GSO type %d" gtype :: l.fatal; raise Exit);
+             gso := Some size
+           end;
+           more := eflags land 1 <> 0
+         done
+       end;
+       (* the chain *)
+       let rest = ref [] and remaining = ref first.Nx.TX.Request.size and drop = ref false in
+       let more = ref (Nx.Flags.(mem more_data fl)) in
+       let count = ref 0 in
+       while !more do
+         if !i >= n then (l.fatal <- Printf.sprintf "Asked for %d slots but exceeds this limit" !count :: l.fatal; raise Exit);
+         if !count >= 20 then (l.fatal <- Printf.sprintf "Malicious frontend using %d slots" !count :: l.fatal; raise Exit);
+         if !count >= 18 then drop := true;
+         let r = req !i in
+         incr i;
+         if r.Nx.TX.Request.size > !remaining then drop := true;
+         remaining := !remaining - r.Nx.TX.Request.size;
+         incr count;
+         if r.Nx.TX.Request.offset + r.Nx.TX.Request.size > 4096 then (l.fatal <- "Cross page boundary" :: l.fatal; raise Exit);
+         rest := r :: !rest;
+         more := Nx.Flags.(mem more_data r.Nx.TX.Request.flags)
+       done;
+       let rest = List.rev !rest in
+       l.most_slots <- max l.most_slots (1 + !extras + !count);
+       let first_len = !remaining in
+       if (not !drop) && first_len < 14 then drop := true;
+       if (not !drop) && first.Nx.TX.Request.offset + first_len > 4096 then (l.fatal <- "Cross page boundary, the first slot" :: l.fatal; raise Exit);
+       if !drop then l.dropped <- l.dropped + 1
+       else begin
+         let parts =
+           Cstruct.sub (page_of first) first.Nx.TX.Request.offset first_len
+           :: List.map (fun (r : Nx.TX.Request.t) -> Cstruct.sub (page_of r) r.Nx.TX.Request.offset r.Nx.TX.Request.size) rest
+         in
+         (* a copy: concat of one part is that part, a view of our page *)
+         l.frames <- (Cstruct.of_string (Cstruct.copyv parts), !gso) :: l.frames
+       end;
+       let status = if !drop then Nx.TX.Response.ERROR else Nx.TX.Response.OKAY in
+       Queue.push (`Id (first.Nx.TX.Request.id, status)) answers;
+       for _ = 1 to !extras do Queue.push `Null answers done;
+       List.iter (fun (r : Nx.TX.Request.t) -> Queue.push (`Id (r.Nx.TX.Request.id, status)) answers) rest
+     done
+   with Exit -> ());
+  if l.fatal = [] then begin
+    Queue.iter
+      (fun a ->
+        let slot = Ring.Rpc.Back.(slot v.tback (next_res_id v.tback)) in
+        match a with
+        | `Id (id, status) -> Nx.TX.Response.write { Nx.TX.Response.id; status } slot
+        | `Null -> Cstruct.LE.set_uint16 slot 2 1 (* status only, as _make_tx_response *))
+      answers;
+    tx_push v
+  end
+
+let tx_aggregated () = match Api_txgso.tx_aggregated with Some f -> string_of_int (f ()) | None -> "-"
+
+(* a write of frame [f], given time to finish: never waits for good (a
+   netvm that answers nothing leaves a writer waiting for a slot) *)
+let try_write ?(service = fun () -> ()) dev f =
+  let size = Cstruct.length f in
+  let p = N.write dev ~size (fun b -> Cstruct.blit f 0 b 0 size; size) in
+  settle ();
+  (* a writer waiting for pages or slots the netvm gives back *)
+  let rec again n = if n > 0 && Lwt.state p = Lwt.Sleep then (service (); settle (); again (n - 1)) in
+  again 3;
+  match Lwt.state p with
+  | Lwt.Return (Ok ()) -> `Ok
+  | Lwt.Return (Error `Invalid_length) -> `Invalid_length
+  | Lwt.Return (Error _) | Lwt.Fail _ -> `Error
+  | Lwt.Sleep -> `Stuck
+
+(* The uplink's netfront to a Linux netvm, whose backend writes
+   feature-gso-tcpv4: TCP frames of 60 to 65,535 bytes, in bursts of five,
+   250 times; each read by the netvm as Linux's netback reads the ring,
+   answered as it answers. Every frame must arrive intact and in order,
+   one longer than the link with a TCPv4 descriptor (gso_size the MTU less
+   the frame's headers: 1,460), in at most 17 slots, with nothing netback
+   takes as fatal and nothing it drops; every write Ok; the pages reused
+   (grants made bounded by the pools), nothing raised, no warning.
+   Before the frontend aggregated, a frame longer than the link went out
+   in half-page blocks with no descriptor: 33 slots for 64 KB, which
+   Linux's netback takes for a malicious frontend. *)
+let netfront_tx_gso () =
+  count_async ();
+  backend_gso := true;
+  let dev, listener, conf = frontend () in
+  let v = txvm conf in
+  let l = linuxtx v in
+  let w0 = !warnings in
+  let g0 = !Xg.Export.n_granted in
+  let sizes = [ 60; 1514; 9014; 64294; 65535 ] in
+  let sent = Queue.create () and bad_writes = ref 0 and stuck = ref false in
+  for round = 0 to 249 do
+    if l.fatal = [] && not !stuck then begin
+      List.iteri
+        (fun i size ->
+          let f = tcp_frame (round + i) size in
+          if not !stuck then begin
+            Queue.push f sent;
+            match try_write ~service:(fun () -> linux_tx_poll l) dev f with
+            | `Ok -> ()
+            | `Stuck -> stuck := true
+            | `Invalid_length | `Error -> incr bad_writes
+          end)
+        sizes;
+      linux_tx_poll l;
+      settle ()
+    end
+  done;
+  let got = List.rev l.frames in
+  let wrong = ref 0 and gso_ok = ref true and n = ref 0 in
+  List.iter
+    (fun (f, gso) ->
+      incr n;
+      (match Queue.take_opt sent with Some e when Cstruct.equal e f -> () | _ -> incr wrong);
+      let want = if Cstruct.length f > 1514 then Some 1460 else None in
+      if gso <> want then gso_ok := false)
+    got;
+  let grants = !Xg.Export.n_granted - g0 in
+  check "netfront_tx_gso"
+    (l.fatal = [] && l.dropped = 0 && !n = 1250 && !wrong = 0 && !gso_ok && l.most_slots <= 17 && !bad_writes = 0
+     && (not !stuck) && grants <= 128 + 32 && !async_exns = [] && !warnings = w0 && Lwt.state listener = Lwt.Sleep)
+    "1,250 TCP frames of 60 to 65,535 bytes to a netback that takes GSO: %d received as Linux's netback reads them (%d wrong, descriptors %s), %d slots, at most %d a frame (17 allowed); netback would have %s, dropped %d; %d writes not Ok%s; aggregated frames sent %s; %d grants made (pools of 128 and 32 pages); %d exceptions at Lwt's async hook, %d warnings; listen %s"
+    !n !wrong (if !gso_ok then "right" else "WRONG") l.slots_seen l.most_slots
+    (match l.fatal with [] -> "disabled nothing" | m :: _ -> "disabled the vif (" ^ m ^ "), nothing sent after")
+    l.dropped !bad_writes (if !stuck then ", a write waiting for good" else "") (tx_aggregated ()) grants (List.length !async_exns) (!warnings - w0) (state listener)
+
+(* The same netfront to a netvm whose backend does not write
+   feature-gso-tcpv4 (fw-net's): nothing longer than the link reaches the
+   ring (the write is refused, Invalid_length), frames up to it go as
+   before, one slot each. *)
+let netfront_tx_nogso () =
+  count_async ();
+  backend_gso := false;
+  let dev, listener, conf = frontend () in
+  let v = txvm conf in
+  let l = linuxtx v in
+  let w0 = !warnings in
+  let results =
+    List.map
+      (fun size ->
+        let f = tcp_frame size size in
+        let r = if l.fatal = [] then try_write dev f else `Error in
+        linux_tx_poll l;
+        settle ();
+        (size, r))
+      [ 60; 1514; 1515; 9014; 65535 ]
+  in
+  let refused = List.filter_map (fun (s, r) -> match r with `Invalid_length -> Some s | _ -> None) results in
+  let longest = List.fold_left (fun a (f, _) -> max a (Cstruct.length f)) 0 l.frames in
+  check "netfront_tx_nogso"
+    (refused = [ 1515; 9014; 65535 ] && List.length l.frames = 2 && longest = 1514 && l.most_slots = 1
+     && l.fatal = [] && !async_exns = [] && !warnings = w0 && Lwt.state listener = Lwt.Sleep)
+    "frames of 60, 1,514, 1,515, 9,014 and 65,535 bytes to a netback without GSO: refused %s (1,515, 9,014, 65,535 wanted); %d on the ring, the longest %d bytes, at most %d slots a frame; netback would have %s; %d exceptions, %d warnings; listen %s"
+    (String.concat ", " (List.map string_of_int refused)) (List.length l.frames) longest l.most_slots
+    (match l.fatal with [] -> "disabled nothing" | m :: _ -> "disabled the vif (" ^ m ^ ")")
+    (List.length !async_exns) (!warnings - w0) (state listener)
+
+let () = add [ ("netfront_tx_gso", netfront_tx_gso); ("netfront_tx_nogso", netfront_tx_nogso) ]
+
+(* What the netfront spends on each MB sent, in TCP frames of [size]
+   bytes, to a netvm that takes GSO and answers every request at once (one
+   push and one event a batch, reading no data): frames, ring slots,
+   grants made, events (ours to the netvm), the OCaml words allocated (the
+   netvm's answering counted apart) and the time. *)
+let bench_netfront_tx_size ~mb size =
+  backend_gso := true;
+  let dev, _listener, conf = frontend () in
+  let v = txvm conf in
+  let f = tcp_frame 0 size in
+  let total = mb * 1048576 in
+  let slots = ref 0 and player = ref 0. in
+  let answer () =
+    let w = Gc.minor_words () in
+    let extra_next = ref false in
+    Ring.Rpc.Back.ack_requests v.tback (fun slot ->
+        incr slots;
+        let rslot = slot in
+        if !extra_next then begin
+          extra_next := false;
+          Cstruct.LE.set_uint16 rslot 2 1
+        end else begin
+          let id = Cstruct.LE.get_uint16 slot 8 and fl = Cstruct.LE.get_uint16 slot 6 in
+          extra_next := fl land 8 <> 0;
+          Cstruct.LE.set_uint16 rslot 0 id;
+          Cstruct.LE.set_uint16 rslot 2 0
+        end;
+        ignore (Ring.Rpc.Back.next_res_id v.tback));
+    tx_push v;
+    player := !player +. (Gc.minor_words () -. w)
+  in
+  let g0 = !Xg.Export.n_granted and n0 = !Xen_os.Eventchn.notified in
+  let a0 = Gc.minor_words () and st0 = Gc.quick_stat () in
+  let t0 = Unix.gettimeofday () in
+  let sent = ref 0 and bytes = ref 0 in
+  let fill b = Cstruct.blit f 0 b 0 size; size in
+  while !bytes < total do
+    let p = N.write dev ~size fill in
+    (match Lwt.state p with
+     | Lwt.Sleep -> answer (); Lwt_main.run (Lwt.map ignore p)
+     | _ -> ());
+    incr sent; bytes := !bytes + size;
+    if !sent mod 8 = 0 then (answer (); Lwt_main.run (Lwt.pause ()))
+  done;
+  answer ();
+  settle ();
+  let dt = Unix.gettimeofday () -. t0 in
+  let st1 = Gc.quick_stat () in
+  let words = Gc.minor_words () -. a0 +. (st1.Gc.major_words -. st0.Gc.major_words) -. (st1.Gc.promoted_words -. st0.Gc.promoted_words) -. !player in
+  let mbf = float !bytes /. 1048576. in
+  let per x = float x /. mbf in
+  Printf.printf
+    "bench netfront_tx %d-byte frames: %.0f MB in %d frames (%s aggregated): per MB %.1f frames, %.1f slots, %.1f grants made, %.1f events to the netvm, %.0f words allocated (%.1f a frame), %.2f ms (%.0f MB/s)\n%!"
+    size mbf !sent (tx_aggregated ()) (per !sent) (per !slots) (per (!Xg.Export.n_granted - g0))
+    (per (!Xen_os.Eventchn.notified - n0)) (words /. mbf) (words /. float !sent) (dt *. 1000. /. mbf) (mbf /. dt)
+
+let bench_netfront_tx mb =
+  match Sys.getenv_opt "NETFRONT_SIZE" with
+  | Some n -> bench_netfront_tx_size ~mb (int_of_string n)
+  | None ->
+      List.iter
+        (fun size ->
+          Unix.putenv "NETFRONT_SIZE" (string_of_int size);
+          let pid =
+            Unix.create_process Sys.executable_name [| Sys.executable_name; "bench"; "netfront_tx"; string_of_int mb |] Unix.stdin Unix.stdout Unix.stderr
+          in
+          ignore (Unix.waitpid [] pid))
+        [ 1514; 9014; 32768; 64294 ]
+
+let () = benches := ("netfront_tx", bench_netfront_tx) :: !benches
 
 (* What the netfront spends on each MB received, in frames of [size] bytes
    from the netvm as above (one push and one event a frame, as fw-net's
