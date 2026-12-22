@@ -5789,31 +5789,66 @@ let relay_conn ?(tso = false) ?(mss = 1460) () =
   in
   (tcp, flow, sent, to_us)
 
-(* A partial ACK: the peer acknowledges part of a segment (with
-   aggregated segments, set_tso, the usual case: the netvm cuts them,
-   and the peer acknowledges what it has). mirage-tcpip 9.0.1 put the
-   segment back whole: the acknowledged bytes stayed unacknowledged
-   (tx_una at the segment's start) and the retransmission resent them.
-   Here 4,096 bytes go out as 1,460, 1,460 and 1,176; the relay
-   acknowledges 700 and then nothing: the retransmission must start at
-   700 (it started at 0). *)
+(* A partial ACK: the peer acknowledges part of a segment, on a
+   connection that sends no aggregated segments (they are off, the
+   netvm takes none, or it has sent none yet): what mirage-tcpip 9.0.1
+   does with it stays as it was. The segment goes back whole: the
+   acknowledged bytes stay unacknowledged (tx_una at its start) and its
+   retransmission sends them again. Here 4,096 bytes are written and
+   1,460 and 1,460 go out (the rest waits for an ACK of all of that); the
+   relay acknowledges 700 and then nothing: the first segment again, all
+   of it, from 0. (With aggregated segments the netvm cuts them and most
+   ACKs are such; then the acknowledged part goes and the retransmission
+   starts after it: tso_rexmit.) *)
 let tcp_partial_ack () =
-  let _tcp, flow, sent, to_us = relay_conn () in
-  ignore (Lwt_main.run (Term.TT.write flow (Cstruct.create 4096)));
-  run_wait 0.05;
-  let first = List.rev !sent in
-  to_us ~flags:Raw.ack ~ack_off:700 ();
-  run_wait 0.1;
-  let n0 = List.length first in
-  sent := [];
-  run_wait 3.;
-  let re = List.filter (fun s -> s.len > 0) (List.rev !sent) in
-  let shown = String.concat " " (List.map (fun s -> Printf.sprintf "%d+%d" s.off s.len) re) in
-  let ok = match re with r :: _ -> r.off = 700 && r.len <= 1460 - 700 | [] -> false in
-  check "tcp_partial_ack" ok
-    "first sent %s; 700 acknowledged; retransmitted (offset+length): %s (the first at 700 wanted, of the 760 bytes left of the first segment)"
-    (String.concat " " (List.map (fun s -> Printf.sprintf "%d+%d" s.off s.len) first)) (if re = [] then "nothing" else shown);
-  ignore n0
+  let run tso =
+    let _tcp, flow, sent, to_us = relay_conn ~tso () in
+    ignore (Lwt_main.run (Term.TT.write flow (Cstruct.create 4096)));
+    run_wait 0.05;
+    let first = List.rev !sent in
+    to_us ~flags:Raw.ack ~ack_off:700 ();
+    run_wait 0.1;
+    sent := [];
+    run_wait 3.;
+    let re = List.filter (fun s -> s.len > 0) (List.rev !sent) in
+    (first, re, match re with r :: _ -> r.off = 0 && r.len = 1460 | [] -> false)
+  in
+  let show l = if l = [] then "nothing" else String.concat " " (List.map (fun s -> Printf.sprintf "%d+%d" s.off s.len) l) in
+  let f0, r0, ok0 = run false in
+  let f1, r1, ok1 = run true in
+  check "tcp_partial_ack" (ok0 && ok1)
+    "(offset+length) first sent %s; 700 acknowledged; retransmitted %s; with set_tso and no aggregated segment sent yet: %s; retransmitted %s (the first segment whole, 0+1460, wanted of both, as mirage-tcpip 9.0.1)"
+    (show f0) (show r0) (show f1) (show r1)
+
+(* Aggregated segments off: the stack puts the same bytes on the wire as
+   before it could send them. One scripted connection (stackwire.ml: a
+   cell's records and long writes, whole and partial ACKs, a timeout,
+   duplicate ACKs and a fast recovery, a FIN sent again), every packet
+   whole, to a relay with an MSS of 1,460 and to one with 1,220. The
+   digests are those of the same script over the library as it was before
+   set_tso (this patch of commit 39f880a). A run in which this process
+   was held up for most of a second sees a timer too early, so three may
+   be tried. *)
+let stack_off_wire () =
+  let want = [ (1460, "b29a9102267dfb10b40aa8dbe899c4b4"); (1220, "b6cb3cc0f9847713744cbab7fba290b4") ] in
+  let one (mss, digest) =
+    let rec go left =
+      let r = Stackwire.transcript ~mss in
+      let got = Digest.to_hex (Digest.string (Buffer.contents r.Stackwire.log)) in
+      if got = digest || left = 0 then (got = digest, Printf.sprintf "MSS %d: %d packets, %d bytes, digest %s (%s)" mss r.packets
+        (Buffer.length r.log) got (if got = digest then "as before" else "WANTED " ^ digest))
+      else go (left - 1)
+    in
+    go 2
+  in
+  let l = List.map one want in
+  let inside = Stackwire.inside_recovery ~inside:500 in
+  check "stack_off_wire" (List.for_all fst l)
+    "%s; not judged, as mirage-tcpip 9.0.1 has it: an ACK of 500 bytes of a segment during fast recovery, resent then %s"
+    (String.concat "; " (List.map snd l))
+    (if inside = [] then "nothing"
+     else String.concat ", " (List.map (fun (off, len, right) ->
+       Printf.sprintf "%d bytes at %d (%s)" len off (if right then "the stream's there" else "NOT the stream's there: the segment's from its first byte")) inside))
 
 (* Aggregated segments (set_tso, as the uplink to a netvm that takes
    GSO). Writes reach the stack a MSS at a time (Flow.write), so what
@@ -7539,6 +7574,7 @@ let tests =
     ("small_mss", 1., small_mss); ("stream_reserve", 1., stream_reserve);
     (* aggregated segments to a netvm that takes GSO (2026-12-22) *)
     ("tcp_partial_ack", 1., tcp_partial_ack); ("tso_rexmit", 1., tso_rexmit); ("tso_upload", 1., tso_upload); ("ipv4_tso", 1., ipv4_tso);
+    ("stack_off_wire", 1., stack_off_wire);
     (* the guard's own microdescriptor at bootstrap (2026-12-17) *)
     ("guard_md_sources", 100., guard_md_sources); ("guard_dir_link", 1., guard_dir_link);
     (* the release candidate's review (2026-12-18) *)

@@ -838,15 +838,17 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        in
        txalert (Window.ack_serviced q.wnd) >>= fun () ->
        (* Use the fin path to inform the application of end of stream *)
-@@ -265,6 +416,7 @@
+@@ -265,6 +416,9 @@
      tx_wnd_update: int Lwt_mvar.t; (* Received updates to the transmit window *)
      rexmit_timer: Tcptimer.t;      (* Retransmission timer for this connection *)
      mutable dup_acks: int;         (* dup ack count for re-xmits *)
 +    mutable rexmitting: bool;      (* PATCH: a fast retransmission is on its way *)
++    mutable aggregated: bool;      (* PATCH: a segment longer than the MSS was
++                                      sent (set_tso); stays so *)
    }
  
    type t = T: ('a, 'b) q -> t
-@@ -273,6 +425,19 @@
+@@ -273,6 +427,19 @@
    (* Take any action to the user transmit queue due to this being
       successfully ACKed *)
  
@@ -866,7 +868,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
    (* URG_TODO: Add sequence number to the Syn_rcvd rexmit to only
       rexmit most recent *)
    let ontimer xmit st segs wnd seq =
-@@ -299,14 +464,14 @@
+@@ -299,14 +466,14 @@
                State.tick st State.Timeout;
                Lwt.return Tcptimer.Stoptimer
              ) else (
@@ -883,22 +885,22 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
                     (* TODO should this return value really be ignored? *)
                     >|= fun (_: ('a,'b) result) -> () );
                Window.alert_fast_rexmit wnd rexmit_seg.seq;
-@@ -337,9 +502,23 @@
+@@ -337,9 +504,23 @@
          match Sequence.lt ack_remaining seg_len with
          | true ->
            Log.debug (fun f -> f "Partial ACK received");
 -          (* return uncleared segment to the sequence *)
 -          lwt_sequence_add_l s segs;
 -          ack_remaining
-+          (* PATCH: the acknowledged front of the segment trimmed, and the
-+             rest put back: 9.0.1 put it back whole and left the
-+             acknowledged bytes unacknowledged (tx_una stayed at the
-+             segment's start, its retransmission resent them); with
-+             aggregated segments (set_tso) an ACK lands inside a segment
-+             most of the time. A SYN takes no data, so a partial ACK of
-+             one is never seen; a FIN stays with the last byte. *)
++          (* PATCH: of a connection that sends aggregated segments
++             (set_tso), where an ACK lands inside a segment most of the
++             time, the acknowledged front is trimmed and the rest put
++             back; a FIN stays with the last byte. Any other connection
++             does what 9.0.1 did: the segment goes back whole, and what
++             was acknowledged of it stays unacknowledged (tx_una at its
++             start, its retransmission sends it all again). *)
 +          let n = Sequence.to_int32 ack_remaining |> Int32.to_int in
-+          if n > 0 && n <= Cstruct.length s.data && s.flags <> Syn then begin
++          if q.aggregated && n > 0 && n <= Cstruct.length s.data && s.flags <> Syn then begin
 +            lwt_sequence_add_l
 +              { s with data = Cstruct.shift s.data n; seq = Sequence.add s.seq ack_remaining } segs;
 +            Sequence.zero
@@ -910,7 +912,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
          | false ->
            ack_segment q s;
            clearsegs q (Sequence.sub ack_remaining seg_len) segs
-@@ -364,12 +543,21 @@
+@@ -364,12 +545,21 @@
                  fmt "TCP fast retransmission seq=%a, dupack=%a"
                    Sequence.pp rexmit_seg.seq Sequence.pp seq);
              let { wnd; _ } = q in
@@ -937,12 +939,12 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
              Lwt.return_unit
            end else
              Lwt.return_unit
-@@ -411,11 +599,20 @@
+@@ -411,11 +601,20 @@
      let rexmit_timer = Tcptimer.t ~period_ns ~expire in
      let q =
        { xmit; wnd; state; rx_ack; segs; tx_wnd_update;
 -        rexmit_timer; dup_acks }
-+        rexmit_timer; dup_acks; rexmitting = false }
++        rexmit_timer; dup_acks; rexmitting = false; aggregated = false }
      in
      let t = rto_t q tx_ack in
      T q, t
@@ -959,6 +961,14 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
    (* Queue a segment for transmission. May block if:
         - There is no transmit window available.
         - The wire transmit function blocks.
+@@ -430,6 +629,7 @@
+     let seq = Window.tx_nxt wnd in
+     let seg = { data; flags; seq } in
+     let seq_len = len seg in
++    if Cstruct.length data > Window.tx_mss wnd then q.aggregated <- true;
+     Window.tx_advance q.wnd seq_len;
+     (* Queue up segment just sent for retransmission if needed *)
+     let q_rexmit () =
 diff -ruN a/src/tcp/segment.mli b/src/tcp/segment.mli
 --- a/src/tcp/segment.mli
 +++ b/src/tcp/segment.mli
