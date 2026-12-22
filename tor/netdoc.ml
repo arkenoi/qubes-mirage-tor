@@ -121,7 +121,19 @@ type consensus = {
   signatures : signature list;
 }
 
-let has_flag r f = List.mem f r.flags
+(* The flags anything reads. A relay keeps only these of its "s" line, as
+   shared constant strings (a list per combination, made once a reader):
+   nothing a directory chose is hashed or kept for them. Asking for any
+   other flag is a programming error, not a relay without it. *)
+let known_flags = [| "BadExit"; "Exit"; "Fast"; "Guard"; "HSDir"; "Running"; "Stable"; "V2Dir"; "Valid" |]
+
+let flag_bit f =
+  let rec go i = if i = Array.length known_flags then None else if known_flags.(i) = f then Some i else go (i + 1) in
+  go 0
+
+let has_flag r f =
+  if flag_bit f = None then invalid_arg ("Netdoc.has_flag: not a known flag: " ^ f);
+  List.mem f r.flags
 
 let kv_list ws =
   List.filter_map
@@ -184,13 +196,13 @@ let max_relays = 20_000 (* about 10,000 today *)
    (regress dir_flags). *)
 let max_parsed = 6 lsl 20
 
-(* Values that many records repeat are kept once and shared (interned):
-   the consensus has about 40 distinct flag sets for 10,000 relays, and
-   about 200 distinct exit policies serve 9,500 microdescriptors. Kept
-   apart, the flag lists were 2.4 MB of a 4.4 MB consensus and the policies
-   6.3 MB of 8.1 MB of microdescriptors. A table is keyed by the line as
-   served and holds at most [max_interned] entries; when full it starts
-   again (what was shared stays shared). *)
+(* Values that many microdescriptors repeat are kept once and shared
+   (interned): about 200 distinct exit policies serve 9,500 of them; kept
+   apart, the policies were 6.3 MB of 8.1 MB. A table is keyed by the line
+   as served and holds at most [max_interned] entries; when full it starts
+   again (what was shared stays shared). Only microdescriptors whose digest
+   a verified consensus lists are parsed, so no unverified line reaches a
+   table. The consensus's flag lines are not interned: see [known_flags]. *)
 let max_interned = 4096
 
 let interned tbl key make =
@@ -216,7 +228,8 @@ let consensus_reader () =
   (* the body *)
   let va = ref 0. and fu = ref 0. and vu = ref 0. in
   let relays = ref [] and n = ref 0 and weights = ref [] and params = ref [] in
-  let flag_sets = Hashtbl.create 64 in
+  (* bound: one list per combination of known_flags (512), each charged once *)
+  let flag_sets = Array.make (1 lsl Array.length known_flags) None in
   let srv_prev = ref None and srv_cur = ref None in
   let srv v = match Base64.decode v with Ok d when String.length d = 32 -> Some d | _ -> None in
   let cur = ref None in
@@ -256,8 +269,19 @@ let consensus_reader () =
               or_port = int_of_string orp; dir_port = int_of_string dirp; flags = []; bw = 0; md_digest = "" }
     | "s" :: fl -> (
         match !cur with
-        (* a flag list kept once per distinct line: its cells and strings *)
-        | Some r -> cur := Some { r with flags = interned flag_sets l (fun () -> List.iter (fun f -> charge (24 + str f)) fl; fl) }
+        (* the known flags of the line, as a mask; a list per mask, its cells charged once *)
+        | Some r ->
+            let m = List.fold_left (fun m f -> match flag_bit f with Some i -> m lor (1 lsl i) | None -> m) 0 fl in
+            let flags =
+              match flag_sets.(m) with
+              | Some l -> l
+              | None ->
+                  let l = List.filter (fun f -> match flag_bit f with Some i -> m land (1 lsl i) <> 0 | None -> false) (Array.to_list known_flags) in
+                  charge (24 * List.length l);
+                  flag_sets.(m) <- Some l;
+                  l
+            in
+            cur := Some { r with flags }
         | None -> ())
     | "w" :: ws -> (
         match !cur, List.assoc_opt "Bandwidth" (kv_list ws) with
@@ -266,6 +290,16 @@ let consensus_reader () =
     | [ "m"; d ] -> (match !cur with Some r -> cur := Some { r with md_digest = Wire.b64_decode d } | None -> ())
     | "directory-footer" :: _ -> push ()
     | _ -> ()
+  in
+  (* Lines are parsed before the signatures are checked: what fails here
+     fails with a fixed text, never one that carries the directory's bytes
+     (an address field is up to 64 KB, and the error reaches the log and
+     dom0's status line). The reader's own failures are fixed texts. *)
+  let body_line l =
+    try body_line l with
+    | Failure _ as e -> raise e
+    | (Out_of_memory | Stack_overflow) as e -> raise e
+    | _ -> failwith "consensus: malformed line"
   in
   (* the signatures; state: expecting a signature line, a BEGIN line, or object lines *)
   let sigs = ref [] and nsig = ref 0 in
@@ -292,7 +326,7 @@ let consensus_reader () =
         if Wire.starts_with ~prefix:"-----BEGIN" l then (Buffer.clear obj; st := `Obj) else failwith "expected object"
     | `Obj ->
         if Wire.starts_with ~prefix:"-----END" l then begin
-          let sig_ = match Base64.decode (Buffer.contents obj) with Ok v -> v | Error (`Msg m) -> failwith m in
+          let sig_ = match Base64.decode (Buffer.contents obj) with Ok v -> v | Error (`Msg _) -> failwith "consensus: bad signature object" in
           (match !pending with
            (* bound: max_signatures, checked above *)
            | Some (alg, identity, signing_key_digest) -> sigs := { alg; identity; signing_key_digest; sig_ } :: !sigs

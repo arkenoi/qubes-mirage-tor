@@ -46,7 +46,8 @@ let b64_decode s =
   let s = String.trim s in
   match Base64.decode ~pad:false s with
   | Ok v -> v
-  | Error (`Msg m) -> failwith ("base64: " ^ m)
+  (* a fixed text: what fails to decode may be a directory's, unverified *)
+  | Error (`Msg _) -> failwith "base64: malformed"
 
 let b64_encode_nopad s = Base64.encode_string ~pad:false s
 

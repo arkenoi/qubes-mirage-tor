@@ -125,7 +125,10 @@ let differential text certs_text =
   let a = O.parse_consensus text and b = N.parse_consensus text in
   let same_relay (x : O.relay) (y : N.relay) =
     x.nickname = y.nickname && x.rsa_id = y.rsa_id && Ipaddr.V4.compare x.ip y.ip = 0 && x.or_port = y.or_port
-    && x.dir_port = y.dir_port && x.flags = y.flags && x.bw = y.bw && x.md_digest = y.md_digest
+    && x.dir_port = y.dir_port
+    (* the new parser keeps only the flags anything reads *)
+    && Array.for_all (fun f -> O.has_flag x f = N.has_flag y f) N.known_flags
+    && x.bw = y.bw && x.md_digest = y.md_digest
   in
   let same_sig (x : O.signature) (y : N.signature) =
     x.alg = y.alg && x.identity = y.identity && x.signing_key_digest = y.signing_key_digest && x.sig_ = y.sig_

@@ -794,12 +794,22 @@ signature) the consensus held stays as it was, the very value
 "never used before verified": an unsigned document costs its parse,
 bounded by the reply's cap (6 MB) and 20,000 relays, and a line by 64 KB
 (1 KB among the signatures), as before, and what the parse keeps by
-6 MB (each relay's record and strings, each distinct flag list, charged
-as they are kept: a genuine consensus about 2 MB). Without that bound,
-flag lines of 400 one-letter flags kept 76 MB for 3.8 MB of unsigned
-reply; now that document fails with 11.2 MB of heap at most (`regress
-dir_flags`). The text is kept only for a cache (torcat). The HTTP
-status is checked once the head is in.
+6 MB (each relay's record and strings, charged as they are kept: a
+genuine consensus about 2 MB). Without that bound, flag lines of 400
+one-letter flags kept 76 MB for 3.8 MB of unsigned reply (`regress
+dir_flags`). Work done before the signatures are checked must not depend
+on what a directory chose to send, beyond its size:
+- a relay keeps only the flags anything reads (`Netdoc.known_flags`,
+  nine), one shared list of constant strings per combination: no flag
+  line is hashed or kept. Flag lines were interned by their text in an
+  unseeded `Hashtbl`; 3 MB of lines chosen to collide took 13 s of CPU
+  against 0.07 s (`regress dir_flag_collide`), and the keys were not
+  charged, so a reply held twice the reader's bound;
+- what fails there fails with a fixed text: an address field (up to
+  64 KB) or a time no longer reaches the log and dom0's status line in a
+  parse error (`regress dir_unverified_text`, a marker in each field).
+The text is kept only for a cache (torcat). The HTTP status is checked
+once the head is in.
 - `regress refresh_peak`, the same method as before (high-water mark
   above the cell traffic's own floor): 1.37 times the text at `c1fb1a3`,
   0.87 now; its bound goes from 1.75 to 1.1.
@@ -826,15 +836,16 @@ status is checked once the head is in.
   about 24 MB to 30.4 MB at its refresh (other changes there make it a
   rough comparison; the unix pair above is the controlled one).
 - The 96 MB worst case (`client_bounds`: everything at its bound at
-  once) goes from 62.6 MB (71%) to 58.5 MB (66%), 60.7 MB (69%) with the
-  solver (its context measured at 2,248 KB); at 64 MB from 48.0 MB (86%)
-  to 43.9 MB (78%), 46.1 MB (82%) with the solver. Its directory row is
-  today's directory and a second consensus parsed (7.0 MB; 11.1 with the
-  refresh's text). That is for a genuine reply (charged 2.3 MB for 9,955
-  relays, 4.6 MB at 20,000); a hostile one is held until it fails at the
-  reader's bound, 6 MB charged plus the flag lines' text as the interning
-  table's keys, which is not charged (`dir_flags`: 11.2 MB of heap at
-  most): against such a reply the worst case is about what it was.
+  once) is 62.5 MB (71%, against the check's 72%), 64.7 MB (74%) with
+  the solver (its context measured at 2,248 KB), against the high level
+  at 75%; at 64 MB 47.9 MB (86%), 50.1 MB (90%) with the solver. Its
+  directory row is today's directory and a second consensus parsed at
+  the reader's bound (11.0 MB): a genuine reply is charged 2.3 MB for
+  9,955 relays (4.6 MB at 20,000), but an unauthenticated cache can make
+  the parse hold its 6 MB until the reply fails, for as long as the
+  fetch's deadline (300 s). Counted as a genuine reply, as before, the
+  worst case was 58.5 MB (66%): that margin is not there against a
+  hostile cache. About one point is left under each limit.
 
 **The proof-of-work solver** (`tor/equix.ml`, `tor/client.ml`):
 - its index tables are kept as C keeps them, 16 and 32 bits in bytes:

@@ -581,6 +581,93 @@ let dir_error_text () =
   in
   check "dir_error_text" (not (contains msg "guard=")) "a 503 reply whose reason phrase is %S becomes the error %S" evil msg
 
+(* The consensus is parsed before its signatures are checked: a failure
+   there must not carry the directory's text into the error, which reaches
+   the log and dom0's status line. A marker in each field the parse reads. *)
+let dir_unverified_text () =
+  let mark = "EVILMARK" in
+  let head t = "network-status-version 3 microdesc\nvalid-after " ^ t ^ "\nfresh-until 2026-12-18 11:00:00\nvalid-until 2026-12-18 13:00:00\n" in
+  let good_t = "2026-12-18 10:00:00" in
+  let r ?(id = "AAAAAAAAAAAAAAAAAAAAAAAAAAA") ?(ip = "1.2.3.4") ?(orp = "9001") ?(dirp = "0") () =
+    Printf.sprintf "r n %s 2026-12-18 09:00:00 %s %s %s\n" id ip orp dirp
+  in
+  let sigs obj =
+    "directory-footer\ndirectory-signature sha256 " ^ String.make 40 'A' ^ " " ^ String.make 40 'B'
+    ^ "\n-----BEGIN SIGNATURE-----\n" ^ obj ^ "\n-----END SIGNATURE-----\n"
+  in
+  let ok_obj = Base64.encode_string (String.make 256 's') in
+  let cases =
+    [ ("address", head good_t ^ r ~ip:(mark ^ "-" ^ String.make 2000 'Z') () ^ sigs ok_obj);
+      ("OR port", head good_t ^ r ~orp:mark () ^ sigs ok_obj);
+      ("dir port", head good_t ^ r ~dirp:mark () ^ sigs ok_obj);
+      ("time", head ("2026-12-18 1" ^ mark) ^ r () ^ sigs ok_obj);
+      ("short time", head "2026-12-18 10" ^ r () ^ sigs ok_obj);
+      ("identity", head good_t ^ r ~id:(mark ^ "*") () ^ sigs ok_obj);
+      ("digest", head good_t ^ r () ^ "m " ^ mark ^ "*\n" ^ sigs ok_obj);
+      ("signature object", head good_t ^ r () ^ sigs (mark ^ "*")) ]
+  in
+  let leaks =
+    List.filter_map
+      (fun (what, doc) ->
+        let flow, rr = Mock.mk_link () in
+        let chan = Compat.mk_chan flow in
+        rr.serve <- (fun ~hop:_ _ -> Some doc);
+        let c = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+        let msg =
+          Lwt_main.run
+            (Lwt.catch (fun () -> let* _ = T.Client.get_consensus_from c ~certs:[] in Lwt.return "accepted")
+               (fun e -> Lwt.return (Printexc.to_string e)))
+        in
+        if contains msg mark || contains msg "ZZZZ" || String.length msg > 200 then Some (what ^ ": " ^ String.sub msg 0 (min 120 (String.length msg)))
+        else None)
+      cases
+  in
+  check "dir_unverified_text" (leaks = []) "unsigned consensus fields whose text reached the error: %s"
+    (if leaks = [] then "none" else String.concat "; " leaks)
+
+(* Flag lines are read before the signatures are checked. Kept in a table
+   keyed by the line (Hashtbl.hash, unseeded: anyone can find colliding
+   lines), a reply of 4,095 colliding lines and then the first of them
+   again, about 3 MB, walked a 4,095-long chain each line: 26 s of CPU
+   against 0.15 s for lines that do not collide (8a0189e). The same reply
+   must cost about what lines that do not collide cost. *)
+let dir_flag_collide () =
+  let n_keys = 4095 and size = 3_000_000 in
+  let key i = Printf.sprintf "s %07d" i in
+  let collide =
+    let want = Hashtbl.hash (key 0) land 2047 in
+    let acc = ref [] and n = ref 0 and i = ref 0 in
+    while !n < n_keys do
+      let k = key !i in
+      if Hashtbl.hash k land 2047 = want then (acc := k :: !acc; incr n);
+      incr i
+    done;
+    List.rev !acc
+  in
+  let plain = List.init n_keys key in
+  let doc keys =
+    let b = Buffer.create (size + 65536) in
+    Buffer.add_string b "network-status-version 3 microdesc\nvalid-after 2026-12-18 10:00:00\n";
+    Buffer.add_string b "r n AAAAAAAAAAAAAAAAAAAAAAAAAAA 2026-12-18 09:00:00 1.2.3.4 9001 0\n";
+    List.iter (fun k -> Buffer.add_string b k; Buffer.add_char b '\n') keys;
+    let first = List.hd keys in
+    while Buffer.length b + String.length first + 1 < size do Buffer.add_string b first; Buffer.add_char b '\n' done;
+    Buffer.contents b
+  in
+  let cpu d =
+    let r = T.Netdoc.consensus_reader () in
+    let n = String.length d in
+    let c0 = Sys.time () in
+    (try
+       let rec go o = if o < n then (let l = min 498 (n - o) in r.feed d o l; go (o + l)) in
+       go 0; ignore (r.finish ())
+     with Failure _ -> ());
+    Sys.time () -. c0
+  in
+  let p = cpu (doc plain) and c = cpu (doc collide) in
+  check "dir_flag_collide" (c < 0.2 +. (4. *. p))
+    "3 MB of colliding flag lines read in %.2f s of CPU, against %.2f s for lines that do not collide" c p
+
 (* RDV1: a guard that trickles every microdescriptor batch *)
 let dir_trickle () =
   let flow, r = Mock.mk_link () in
@@ -5728,8 +5815,11 @@ let client_bounds () =
            measured; no family lines are served today, and the families'
            table is at most Netdoc.max_families_bytes, 2 MB) and, while a
            refresh finds a newer one, the second consensus parsed as it
-           arrives (2.0 MB): its text is not held (regress refresh_peak) *)
-        ("directory, and a refresh's second copy", (5 lsl 20) + (2 lsl 20));
+           arrives: its text is not held (regress refresh_peak). A genuine
+           one is 2.0 MB parsed; an unauthenticated cache can make the parse
+           hold up to Netdoc.max_parsed (6 MB) before its signatures are
+           checked, for as long as the fetch's deadline (300 s) *)
+        ("directory, and a refresh's second copy", (5 lsl 20) + T.Netdoc.max_parsed);
         (* connections Term has closed whose FIN is unacknowledged: at most
            max_lingering (a quarter of max_half_open) once their 5 s grace
            is over, and the SYN admissions of those 6 s (a burst of 100 and
@@ -7074,7 +7164,7 @@ let tests =
     ("ended_uncounted", 1., ended_uncounted); ("cap_during_build", 1., cap_during_build); ("dead_streams", 1., dead_streams);
     ("room_before_build", 1., room_before_build); ("cancelled_writer", 1., cancelled_writer); ("end_reasons", 1., end_reasons);
     ("dir_newlines", 1., dir_newlines); ("dir_flags", 1., dir_flags); ("dir_md_newlines", 1., dir_md_newlines); ("dir_certs_time", 1., dir_certs_time);
-    ("dir_error_text", 1., dir_error_text); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
+    ("dir_error_text", 1., dir_error_text); ("dir_unverified_text", 1., dir_unverified_text); ("dir_flag_collide", 1., dir_flag_collide); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
     ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., flow_table_full);
     ("memory_policy", 1., memory_policy); ("client_share_flows", 1., client_share_flows); ("syn_share", 1., syn_share);
     ("stream_share", 1., stream_share); ("circuit_share", 1., circuit_share); ("build_share", 1., build_share);
