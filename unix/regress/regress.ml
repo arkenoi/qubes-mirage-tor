@@ -5975,7 +5975,8 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
     poll ()
   in
   Lwt.async poll;
-  let deliver seg = Lwt.async (fun () -> let* () = Lwt_unix.sleep d in Queue.push seg ring; Lwt.return_unit) in
+  let acks = ref 0 and frames_in = ref 0 in
+  let deliver seg = incr frames_in; Lwt.async (fun () -> let* () = Lwt_unix.sleep d in Queue.push seg ring; Lwt.return_unit) in
   let scale_of opts =
     let rec go i = if i + 2 >= String.length opts then 0 else match Char.code opts.[i] with
       | 0 -> 0 | 1 -> go (i + 1) | 3 -> Char.code opts.[i + 2] | _ -> go (i + max 2 (Char.code opts.[i + 1])) in
@@ -5983,6 +5984,7 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
   in
   (* what our stack sends, at the relay a one-way delay later *)
   let on_out seg =
+    incr acks;
     let flags = Cstruct.get_uint8 seg 13 and hl = (Cstruct.get_uint8 seg 12 lsr 4) * 4 in
     if flags land Raw.syn <> 0 then begin
       our_isn := Cstruct.BE.get_uint32 seg 4;
@@ -6017,6 +6019,8 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
       Lwt.async (fun () -> let* () = Lwt_unix.sleep d in on_out seg; Lwt.return_unit);
       Lwt.return_unit));
   let got = ref 0 and t_start = ref 0. and got_start = ref 0 in
+  let cpu () = let t = Unix.times () in t.Unix.tms_utime +. t.Unix.tms_stime in
+  let counts0 = ref (0, 0, 0., 0.) and counts1 = ref (0, 0, 0., 0.) in
   let reader flow =
     let rec go () =
       let* r = Term.TT.read flow in
@@ -6059,10 +6063,21 @@ let bulk_uplink ~rate ~rtt ~window ~secs ~loss =
         let* () = Lwt_unix.sleep 1. in
         t_start := Unix.gettimeofday ();
         got_start := !got;
+        counts0 := (!frames_in, !acks, cpu (), Gc.minor_words ());
         let* () = Lwt_unix.sleep secs in
+        counts1 := (!frames_in, !acks, cpu (), Gc.minor_words ());
         Lwt.return (float_of_int (!got - !got_start) /. (Unix.gettimeofday () -. !t_start) /. 1048576.)
   in
   let mbs = Lwt_main.run run in
+  (* what the stack spent per MB read, over the measured seconds: the
+     relay's frames, our segments (ACKs, window updates), CPU (the relay
+     simulated in this process too) and OCaml words (the relay's frames
+     included) *)
+  let (f0, a0, c0, w0), (f1, a1, c1, w1) = (!counts0, !counts1) in
+  let mb_read = float_of_int (!got - !got_start) /. 1048576. in
+  let per x = float_of_int x /. mb_read in
+  Printf.printf "bulk uplink per MB read: %.1f frames in, %.1f segments out, CPU %.2f ms, %.0f words allocated\n%!"
+    (per (f1 - f0)) (per (a1 - a0)) ((c1 -. c0) *. 1000. /. mb_read) ((w1 -. w0) /. mb_read);
   Printf.printf "bulk uplink: %.0f Mbit/s link, %.0f ms RTT, %d-byte frames, window %d KB asked, scale %d offered: %.2f MB/s (%.1f Mbit/s)%s; %d retransmissions; frames in flight at most %d KB of a %d KB budget, %d refused\n%!"
     rate (rtt *. 1000.) seg_max (window / 1024) !scale mbs (mbs *. 8.388608)
     (match loss with Some f -> Printf.sprintf ", one frame lost %.0f MB in" f | None -> "") !rexmits (!peak / 1024) (limit / 1024) !refused
