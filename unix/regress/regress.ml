@@ -5740,6 +5740,221 @@ let cwnd_rule () =
     "tx cap lifted; first flight %d bytes; 2000 ACKs acknowledging nothing, the window changed by one unit each: %d bytes in flight then (at most the first flight); first flight %d bytes, 2000 ACKs each acknowledging one byte more: %d bytes in flight then (at most the first flight and 2 MSS); first flight %d bytes, 2000 duplicate ACKs: %d bytes in flight then (at most twice the first flight and 4 MSS)"
     f0 still f1 divided f2 duplicated
 
+(* A connection of our stack to a relay played here, for the checks of
+   what it sends: our segments recorded (sequence offset from our ISN,
+   flags, payload length), the relay's segments handed in at once; the
+   SYN-ACK offers [mss] and window scale 7, and the relay then
+   acknowledges only what the check says. [tso]: the stack's set_tso, as
+   the uplink sets it on a netfront that sends aggregated frames. *)
+type sent_seg = { off : int; len : int; sflags : int }
+
+let relay_conn ?(tso = false) ?(mss = 1460) () =
+  let term = { Term.Term_ip.gw = Raw.gw; lookup = (fun _ -> None) } in
+  let tcp = Lwt_main.run (Term.connect_stack term) in
+  if tso then Term.TT.set_tso tcp (65535 - 54);
+  let our_isn = ref 0l and our_port = ref 0 and isn = 7000l in
+  let sent = ref [] in
+  let to_us ~flags ~ack_off ?(opts = "") () =
+    let hl = 20 + String.length opts in
+    let seg = Cstruct.create hl in
+    Cstruct.BE.set_uint16 seg 0 9001;
+    Cstruct.BE.set_uint16 seg 2 !our_port;
+    Cstruct.BE.set_uint32 seg 4 (if flags land Raw.syn <> 0 then isn else Int32.succ isn);
+    Cstruct.BE.set_uint32 seg 8 (Int32.add !our_isn (Int32.of_int (1 + ack_off)));
+    Cstruct.set_uint8 seg 12 ((hl / 4) lsl 4);
+    Cstruct.set_uint8 seg 13 flags;
+    Cstruct.BE.set_uint16 seg 14 65535;
+    Cstruct.blit_from_string opts 0 seg 20 (String.length opts);
+    Lwt.async (fun () -> Term.TT.input tcp ~src:Raw.cli_ip ~dst:Raw.gw seg)
+  in
+  term.lookup <- (fun _ -> Some (fun fill ->
+      let buf = Cstruct.create 65536 in
+      let n = fill buf in
+      let seg = Cstruct.sub buf 20 (n - 20) in
+      let hl = (Cstruct.get_uint8 seg 12 lsr 4) * 4 and flags = Cstruct.get_uint8 seg 13 in
+      if flags land Raw.syn <> 0 then begin
+        our_isn := Cstruct.BE.get_uint32 seg 4;
+        our_port := Cstruct.BE.get_uint16 seg 0;
+        let m = Printf.sprintf "\002\004%c%c\001\003\003\007" (Char.chr (mss lsr 8)) (Char.chr (mss land 0xff)) in
+        to_us ~flags:(Raw.syn lor Raw.ack) ~ack_off:0 ~opts:m ()
+      end else begin
+        let off = Int32.to_int (Int32.sub (Cstruct.BE.get_uint32 seg 4) (Int32.succ !our_isn)) in
+        sent := { off; len = Cstruct.length seg - hl; sflags = flags } :: !sent
+      end;
+      Lwt.return_unit));
+  let flow =
+    match Lwt_main.run (Term.TT.create_connection tcp (Raw.cli_ip, 9001)) with
+    | Ok f -> f
+    | Error _ -> failwith "relay_conn: no connection"
+  in
+  (tcp, flow, sent, to_us)
+
+(* A partial ACK: the peer acknowledges part of a segment (with
+   aggregated segments, set_tso, the usual case: the netvm cuts them,
+   and the peer acknowledges what it has). mirage-tcpip 9.0.1 put the
+   segment back whole: the acknowledged bytes stayed unacknowledged
+   (tx_una at the segment's start) and the retransmission resent them.
+   Here 4,096 bytes go out as 1,460, 1,460 and 1,176; the relay
+   acknowledges 700 and then nothing: the retransmission must start at
+   700 (it started at 0). *)
+let tcp_partial_ack () =
+  let _tcp, flow, sent, to_us = relay_conn () in
+  ignore (Lwt_main.run (Term.TT.write flow (Cstruct.create 4096)));
+  run_wait 0.05;
+  let first = List.rev !sent in
+  to_us ~flags:Raw.ack ~ack_off:700 ();
+  run_wait 0.1;
+  let n0 = List.length first in
+  sent := [];
+  run_wait 3.;
+  let re = List.filter (fun s -> s.len > 0) (List.rev !sent) in
+  let shown = String.concat " " (List.map (fun s -> Printf.sprintf "%d+%d" s.off s.len) re) in
+  let ok = match re with r :: _ -> r.off = 700 && r.len <= 1460 - 700 | [] -> false in
+  check "tcp_partial_ack" ok
+    "first sent %s; 700 acknowledged; retransmitted (offset+length): %s (the first at 700 wanted, of the 760 bytes left of the first segment)"
+    (String.concat " " (List.map (fun s -> Printf.sprintf "%d+%d" s.off s.len) first)) (if re = [] then "nothing" else shown);
+  ignore n0
+
+(* Aggregated segments (set_tso, as the uplink to a netvm that takes
+   GSO). Writes reach the stack a MSS at a time (Flow.write), so what
+   goes out aggregated is what waited in the buffer for the congestion
+   window: a 64 KB write, its first flight (one MSS a segment)
+   acknowledged, then the next flight: segments of a whole number of MSS
+   (the last excepted), longer than the MSS. The relay acknowledges 2,000
+   bytes into the first of them and then nothing: the retransmission
+   resends at most one MSS from there (a whole aggregated segment after a
+   loss would be a burst the congestion window does not allow; 9.0.1 also
+   resent the acknowledged front). The same to a relay whose MSS (1,400)
+   is under the link's (1,460): no segment longer than 1,400 (the netvm
+   would cut at 1,460). *)
+let tso_rexmit () =
+  let run mss =
+    let _tcp, flow, sent, to_us = relay_conn ~tso:true ~mss () in
+    Lwt.async (fun () -> Lwt.map ignore (Term.TT.write flow (Cstruct.create 65536)));
+    run_wait 0.05;
+    let f1 = List.filter (fun s -> s.len > 0) (List.rev !sent) in
+    let top = List.fold_left (fun a s -> max a (s.off + s.len)) 0 f1 in
+    sent := [];
+    to_us ~flags:Raw.ack ~ack_off:top ();
+    run_wait 0.05;
+    let f2 = List.filter (fun s -> s.len > 0) (List.rev !sent) in
+    (f1, f2, top, to_us, sent)
+  in
+  let f1, f2, top, to_us, sent = run 1460 in
+  let longest = List.fold_left (fun a s -> max a s.len) 0 f2 in
+  let rec whole = function [] | [ _ ] -> true | s :: r -> (s.len mod 1460 = 0 || s.len < 1460) && whole r in
+  to_us ~flags:Raw.ack ~ack_off:(top + 2000) ();
+  run_wait 0.1;
+  sent := [];
+  run_wait 3.;
+  let re = List.filter (fun s -> s.len > 0) (List.rev !sent) in
+  let head = match f2 with s :: _ -> s.len | [] -> 0 in
+  let g1, g2, _, _, _ = run 1400 in
+  let longest2 = List.fold_left (fun a s -> max a s.len) 0 (g1 @ g2) in
+  let show l = String.concat " " (List.map (fun s -> Printf.sprintf "%d+%d" s.off s.len) l) in
+  check "tso_rexmit"
+    (longest > 1460 && whole f2
+     && (match re with r :: _ -> r.off = top + 2000 && r.len = min 1460 (head - 2000) | [] -> false)
+     && longest2 <= 1400 && longest2 > 0)
+    "MSS 1,460: first flight %s, acknowledged; next %s (the longest %d); %d acknowledged; retransmitted %s (%d bytes at %d wanted); MSS 1,400: the longest segment %d bytes (at most 1,400 wanted)"
+    (show f1) (show f2) longest (top + 2000) (if re = [] then "nothing" else show re) (min 1460 (head - 2000)) (top + 2000) longest2
+
+(* The uplink's IPv4 layer (mirage-tcpip's Static_ipv4) over an Ethernet
+   played here, which carries frames up to [carry] bytes after its header *)
+module Fake_eth = struct
+  type error = [ `Exceeds_mtu ]
+  let pp_error ppf (_ : error) = Fmt.string ppf "exceeds MTU"
+  type t = { frames : Cstruct.t list ref; carry : int }
+  let disconnect _ = Lwt.return_unit
+  let mac _ = Macaddr.of_string_exn "00:16:3e:00:00:02"
+  let mtu _ = 1500
+  let input ~arpv4:_ ~ipv4:_ ~ipv6:_ _ _ = Lwt.return_unit
+  let write t ?src:_ _dst _proto ?(size = 1500) fill =
+    if size > t.carry then Lwt.return (Error `Exceeds_mtu)
+    else begin
+      let b = Cstruct.create size in
+      let n = fill b in
+      t.frames := Cstruct.sub b 0 n :: !(t.frames);
+      Lwt.return (Ok ())
+    end
+end
+
+module Fake_arp = struct
+  type t = unit
+  type error = [ `Timeout ]
+  let disconnect () = Lwt.return_unit
+  let pp_error ppf (_ : error) = Fmt.string ppf "timeout"
+  let pp ppf () = Fmt.string ppf "arp"
+  let get_ips () = []
+  let set_ips () _ = Lwt.return_unit
+  let remove_ip () _ = Lwt.return_unit
+  let add_ip () _ = Lwt.return_unit
+  let query () _ = Lwt.return (Ok (Macaddr.of_string_exn "00:16:3e:00:00:01"))
+  let input () _ = Lwt.return_unit
+end
+
+module I4 = Static_ipv4.Make (Fake_eth) (Fake_arp)
+
+(* Static_ipv4.set_tso: a TCP packet longer than the MTU that may not be
+   fragmented (as TCP writes every segment) goes as one frame, DF set, up
+   to the length set; without it, or longer, Would_fragment as before; a
+   packet that may be fragmented (UDP, or TCP asked to) is fragmented as
+   before. *)
+let ipv4_tso () =
+  let frames = ref [] in
+  let eth = { Fake_eth.frames; carry = 65535 } in
+  let ip = Lwt_main.run (I4.connect ~no_init:true ~cidr:(Ipaddr.V4.Prefix.of_string_exn "10.137.0.10/24") eth ()) in
+  let dst = Ipaddr.V4.of_string_exn "10.137.0.1" in
+  let wr ?(fragment = false) proto n =
+    frames := [];
+    let payload = Cstruct.create n in
+    let r = Lwt_main.run (I4.write ip ~fragment dst proto ~size:20 (fun b -> Cstruct.memset (Cstruct.sub b 0 20) 0; 20) [ payload ]) in
+    (match r with Ok () -> "ok" | Error `Would_fragment -> "would fragment" | Error _ -> "error"), List.rev !frames
+  in
+  let r0, _ = wr `TCP 30000 in
+  I4.set_tso ip 65535;
+  let r1, f1 = wr `TCP 30000 in
+  let hdr f = match Ipv4_packet.Unmarshal.of_cstruct f with Ok (h, p) -> Some (h, Cstruct.length p) | Error _ -> None in
+  let one_ok =
+    match f1 with
+    | [ f ] -> (
+        match hdr f with
+        | Some (h, plen) -> h.Ipv4_packet.off = 0x4000 && plen = 30020 && Cstruct.BE.get_uint16 f 2 = 30040
+                            && Tcpip_checksum.ones_complement (Cstruct.sub f 0 20) = 0
+        | None -> false)
+    | _ -> false
+  in
+  let r2, _ = wr `TCP (65535 - 39) in
+  let r3, f3 = wr `UDP 30000 ~fragment:true in
+  let r4, f4 = wr `TCP 30000 ~fragment:true in
+  let small l = List.for_all (fun f -> Cstruct.length f <= 1500) l in
+  check "ipv4_tso"
+    (r0 = "would fragment" && r1 = "ok" && one_ok && r2 = "would fragment" && r3 = "ok" && List.length f3 > 1 && small f3
+     && r4 = "ok" && List.length f4 > 1 && small f4)
+    "a 30,040-byte TCP packet, not to be fragmented: %s before set_tso; after it %s in %d frame(s)%s; one of 65,536 bytes: %s; 30,000 bytes of UDP: %s in %d frames, of TCP that may be fragmented: %s in %d frames"
+    r0 r1 (List.length f1) (if one_ok then " (DF, its lengths and header checksum right)" else " (WRONG)") r2 r3 (List.length f3) r4 (List.length f4)
+
+(* An upload through a 100 Mbit/s link with a 10 ms round trip, a segment
+   lost at 1 MB (regress bulk upload: the relay checks every byte), for 3
+   s with aggregated segments (the link cutting them at the MSS, as the
+   netvm does) and 3 s without: with them, every byte right, the loss
+   recovered, segments longer than the MSS and at most 64,240 bytes, none
+   on the wire longer than the MSS, retransmissions of at most one MSS; at
+   most half as many segments a MB from our stack; the rate at least 90%
+   of what it is without. *)
+let tso_upload () =
+  let a = Bulkup.run ~quiet:true ~loss:1.0 ~tso:true ~rate:100. ~rtt:0.01 ~secs:3. () in
+  let b = Bulkup.run ~quiet:true ~loss:1.0 ~rate:100. ~rtt:0.01 ~secs:3. () in
+  let per st = float_of_int st.Bulkup.ours /. (float_of_int (max 1 st.Bulkup.ours_bytes) /. 1048576.) in
+  let mbit st = st.Bulkup.steady_bps *. 8. /. 1e6 in
+  check "tso_upload"
+    (a.bad_bytes = 0 && b.bad_bytes = 0 && a.recovered_s <> None && a.longest > 1460 && a.longest <= 64240
+     && a.wire_longest <= 1460 && a.longest_rexmit <= 1460 && per a <= per b /. 2. && mbit a >= 0.9 *. mbit b)
+    "aggregated: %.1f Mbit/s, %.1f segments a MB from our stack (the longest %d bytes; %d on the wire, the longest %d), %d retransmissions (the longest %d bytes), the loss %s, %d bytes wrong; one MSS a segment: %.1f Mbit/s, %.1f segments a MB, the loss %s, %d bytes wrong"
+    (mbit a) (per a) a.longest a.wire a.wire_longest a.rexmits a.longest_rexmit
+    (match a.recovered_s with Some t -> Printf.sprintf "recovered in %.3f s" t | None -> "NOT recovered") a.bad_bytes
+    (mbit b) (per b) (match b.recovered_s with Some t -> Printf.sprintf "recovered in %.3f s" t | None -> "NOT recovered") b.bad_bytes
+
 (* A client that advertises a tiny MSS (88, the least mirage-tcpip takes)
    got segments of 88 bytes, and each segment kept for it has its
    bookkeeping beside the payload: the transmit cap (Term.tx_window) and
@@ -5866,6 +6081,13 @@ let client_bounds () =
            1 MB receive block, at most 512 KB of transmit pages, two rings);
            no breakdown of the 3 MB was ever measured *)
         ("rings and onion caches", 3 lsl 20);
+        (* the net-xen patch's whole pages for the aggregated frames the
+           netfront sends to a backend that writes feature-gso-tcpv4 (32,
+           made as such frames need them: Netif's tx_gso_pages; none to
+           fw-net), and the one frame being copied into them (its buffer,
+           at most 65,535 bytes, one at a time under the netfront's
+           tx_mutex) *)
+        ("uplink netfront's pages for aggregated frames", (32 * 4096) + 65535);
         (* pages of torn-down netfronts the netvm still maps, which stay
            ours until it lets go: the net-xen patch's Netif.connect makes no
            new netfront past 256 KB of them (libregress/xen netfront_held),
@@ -6111,8 +6333,11 @@ let bulk args =
       let loss = match rest with [ l ] -> Some (float_of_string l) | _ -> None in
       bulk_uplink ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~window ~secs:(float_of_string secs) ~loss
   | "upload" :: rate :: rtt :: secs :: rest ->
-      let loss = match rest with [ l ] -> Some (float_of_string l) | _ -> None in
-      Bulkup.run ?loss ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~secs:(float_of_string secs) ()
+      (* [LOSS_MB] [tso] [mss=N] *)
+      let tso = List.mem "tso" rest in
+      let relay_mss = List.fold_left (fun a w -> match String.split_on_char '=' w with [ "mss"; n ] -> int_of_string n | _ -> a) 1460 rest in
+      let loss = List.find_map (fun w -> float_of_string_opt w) rest in
+      ignore (Bulkup.run ?loss ~tso ~relay_mss ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~secs:(float_of_string secs) ())
   | [ "term"; mb ] -> bulk_term ~mb:(int_of_string mb)
   | [ "term"; mb; "policy" ] ->
       (* with the memory policy the unikernel runs (its GC pacing) *)
@@ -6140,7 +6365,7 @@ let bulk args =
         (Array.length c.relays) (mb cw) (cw * 8 / max 1 (Array.length c.relays)) (Hashtbl.length tbl)
         (if rest = [ "nofamily" ] then " without family lines" else "") (mb mw) (mw * 8 / max 1 (Hashtbl.length tbl))
   | [ "costs" ] -> costs ()
-  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk upload RATE_MBIT RTT_MS SECONDS [LOSS_MB] | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
+  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk upload RATE_MBIT RTT_MS SECONDS [LOSS_MB] [tso] [mss=N] | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
 
 (* Tor.Client's shares with three clients attached: each named client
    may take half of the streams (and of the circuit waits), so two that
@@ -7291,6 +7516,8 @@ let tests =
     ("cwnd_rule", 1., cwnd_rule); ("stall_note", 10., stall_note);
     (* the review of the open issues' fixes (2026-12-17) *)
     ("small_mss", 1., small_mss); ("stream_reserve", 1., stream_reserve);
+    (* aggregated segments to a netvm that takes GSO (2026-12-22) *)
+    ("tcp_partial_ack", 1., tcp_partial_ack); ("tso_rexmit", 1., tso_rexmit); ("tso_upload", 1., tso_upload); ("ipv4_tso", 1., ipv4_tso);
     (* the guard's own microdescriptor at bootstrap (2026-12-17) *)
     ("guard_md_sources", 100., guard_md_sources); ("guard_dir_link", 1., guard_dir_link);
     (* the release candidate's review (2026-12-18) *)

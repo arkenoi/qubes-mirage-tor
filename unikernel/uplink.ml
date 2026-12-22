@@ -11,7 +11,53 @@ open Lwt.Syntax
 let src = Logs.Src.create "uplink" ~doc:"Uplink to netvm"
 
 module Log = (val Logs.src_log src : Logs.LOG)
-module Eth = Ethernet.Make (Netif)
+
+(* The ethernet package's layer, which refuses a frame longer than the
+   link (Exceeds_mtu), with one difference: a frame up to what the
+   netfront carries (Netif.max_frame_size: 65,535 bytes to a backend that
+   writes feature-gso-tcpv4, the link otherwise) is written, its header
+   here, so that the IPv4 layer's aggregated TCP (Static_ipv4.set_tso)
+   reaches the netfront, which sends it with a GSO descriptor and the
+   netvm cuts it at the MSS. *)
+module Eth = struct
+  module E = Ethernet.Make (Netif)
+
+  type error = [ `Exceeds_mtu | `Netif of Netif.error | `Eth of E.error ]
+
+  let pp_error ppf = function
+    | `Exceeds_mtu -> Fmt.string ppf "exceeds MTU"
+    | `Netif e -> Netif.pp_error ppf e
+    | `Eth e -> E.pp_error ppf e
+
+  type t = { e : E.t; net : Netif.t }
+
+  let connect net = Lwt.map (fun e -> { e; net }) (E.connect net)
+  let disconnect t = E.disconnect t.e
+  let mac t = E.mac t.e
+  let mtu t = E.mtu t.e
+  let input ~arpv4 ~ipv4 ~ipv6 t frame = E.input ~arpv4 ~ipv4 ~ipv6 t.e frame
+
+  let write t ?src destination ethertype ?size payload =
+    let hl = Ethernet.Packet.sizeof_ethernet in
+    match size with
+    | Some s when s > mtu t ->
+        if s + hl > Netif.max_frame_size t.net then Lwt.return (Error `Exceeds_mtu)
+        else begin
+          let source = match src with None -> mac t | Some x -> x in
+          let hdr = { Ethernet.Packet.source; destination; ethertype } in
+          let fill frame =
+            match Ethernet.Packet.into_cstruct hdr frame with
+            | Error _ -> 0
+            | Ok () -> hl + payload (Cstruct.shift frame hl)
+          in
+          let+ r = Netif.write t.net ~size:(s + hl) fill in
+          Result.map_error (fun e -> `Netif e) r
+        end
+    | _ ->
+        let+ r = E.write t.e ?src destination ethertype ?size payload in
+        Result.map_error (fun e -> `Eth e) r
+end
+
 module A = Arp.Make (Eth)
 module I = Static_ipv4.Make (Eth) (A)
 module T = Tcp.Flow.Make (I)
@@ -38,9 +84,11 @@ let read_backend () =
 (* What the two ends advertised, for one log line per uplink. Receiving
    aggregated frames needs our feature-gso-tcpv4 (mirage-net-xen 2.1.9
    always offers it, with feature-sg); the backend's own feature-gso-tcpv4
-   is about what it accepts from us, which we never send (2.1.9's frontend
-   does not aggregate). With no feature-no-csum-offload from us, a Linux
-   backend may hand us TCP with a blank checksum (see frames.ml). *)
+   is about what it accepts from us: where it is 1 (a Linux netback; not
+   fw-net), the net-xen patch's netfront sends aggregated frames, and the
+   stack is told to make them (connect: Static_ipv4.set_tso,
+   Tcp.set_tso). With no feature-no-csum-offload from us, a Linux backend
+   may hand us TCP with a blank checksum (see frames.ml). *)
 let negotiated net backend =
   let* xs = Xen_os.Xs.make () in
   Xen_os.Xs.(
@@ -53,8 +101,11 @@ let negotiated net backend =
         let* be_gso = get (backend ^ "/feature-gso-tcpv4") in
         Lwt.return
           (Printf.sprintf
-             "uplink netfront: mtu %d; we offer feature-sg=%s feature-gso-tcpv4=%s feature-no-csum-offload=%s; backend feature-sg=%s feature-gso-tcpv4=%s; RX flags (csum_blank, data_validated, gso_size) are not passed up by mirage-net-xen 2.1.9: IPv4 header checksums verified here, TCP checksums not"
-             (Netif.mtu net) our_sg our_gso our_nocsum be_sg be_gso)))
+             "uplink netfront: mtu %d; we offer feature-sg=%s feature-gso-tcpv4=%s feature-no-csum-offload=%s; backend feature-sg=%s feature-gso-tcpv4=%s; we send %s; RX flags (csum_blank, data_validated, gso_size) are not passed up by mirage-net-xen 2.1.9: IPv4 header checksums verified here, TCP checksums not"
+             (Netif.mtu net) our_sg our_gso our_nocsum be_sg be_gso
+             (if Netif.max_frame_size net > Netif.mtu net + Ethernet.Packet.sizeof_ethernet
+              then Printf.sprintf "aggregated TCP, frames of up to %d bytes" (Netif.max_frame_size net)
+              else "one MSS a segment"))))
 
 (* Set at boot (Unikernel.start, from Memory_pressure): the receive window
    offered to relays, and the gate on frames in flight (one for every
@@ -78,6 +129,16 @@ let connect (config : Dao.network_config) =
      other way (uploads), while a relay that stops acknowledging keeps no
      more than that in our retransmission queue *)
   T.set_tx_window tcp !window;
+  (* aggregated TCP (TSO) where the netfront sends aggregated frames (its
+     backend writes feature-gso-tcpv4): IPv4 writes such a segment whole,
+     TCP makes segments of a whole number of MSS (only while a
+     connection's MSS is the link's: the netvm cuts at the MTU less the
+     headers), a retransmission one MSS *)
+  let agg = Netif.max_frame_size net - Ethernet.Packet.sizeof_ethernet in
+  if agg > Netif.mtu net then begin
+    I.set_tso ip agg;
+    T.set_tso tcp (agg - 40)
+  end;
   let* backend = Lwt.catch read_backend (fun _ -> Lwt.return "") in
   Log.info (fun f -> f "uplink connected (backend %s)" backend);
   let* line = Lwt.catch (fun () -> negotiated net backend) (fun e -> Lwt.return ("uplink netfront: " ^ Printexc.to_string e)) in
