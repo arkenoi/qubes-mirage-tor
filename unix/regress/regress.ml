@@ -668,6 +668,42 @@ let dir_flag_collide () =
   check "dir_flag_collide" (c < 0.2 +. (4. *. p))
     "3 MB of colliding flag lines read in %.2f s of CPU, against %.2f s for lines that do not collide" c p
 
+(* The reader hashes the signed span in runs, lines of 4 KB and more
+   directly: the digests must be those of the span's bytes, whatever the
+   line lengths around the run's size and however the reply is cut. *)
+let dir_digest_runs () =
+  let sig_kw = "directory-signature " in
+  let sigs =
+    sig_kw ^ "sha256 " ^ String.make 40 'A' ^ " " ^ String.make 40 'B' ^ "\n-----BEGIN SIGNATURE-----\n"
+    ^ Base64.encode_string (String.make 256 's') ^ "\n-----END SIGNATURE-----\n"
+  in
+  let doc lens =
+    "network-status-version 3 microdesc\n"
+    ^ String.concat "" (List.map (fun n -> if n = 0 then "\n" else "x" ^ String.make (n - 1) 'y' ^ "\n") lens)
+    ^ sigs
+  in
+  let docs =
+    [ doc [ 4094; 4095; 4096; 4097; 1; 0; 8191; 3; 5000 ]; doc (List.init 3000 (fun i -> i mod 7));
+      doc [ 4095 ]; doc [ 4096 ]; doc [ 2047; 2048; 1 ]; doc [] ]
+  in
+  let bad = ref [] in
+  List.iteri
+    (fun di d ->
+      let span = String.sub d 0 (Option.get (T.Netdoc.find_after d ~from:0 ("\n" ^ sig_kw))) in
+      let want = Digestif.SHA256.(to_raw_string (digest_string span)) and want1 = Digestif.SHA1.(to_raw_string (digest_string span)) in
+      List.iter
+        (fun piece ->
+          let r = T.Netdoc.consensus_reader () in
+          let n = String.length d in
+          let rec go o = if o < n then (let l = min piece (n - o) in r.feed d o l; go (o + l)) in
+          go 0;
+          let c = r.finish () in
+          if c.digest_sha256 <> want || c.digest_sha1 <> want1 then bad := Printf.sprintf "doc %d in %d-byte pieces" di piece :: !bad)
+        [ 1; 7; 498; 4096; 65536 ])
+    docs;
+  check "dir_digest_runs" (!bad = []) "digests of the signed span, lines around 4 KB, in pieces of 1 to 65,536 bytes: %s"
+    (if !bad = [] then "all as the bytes'" else String.concat ", " !bad)
+
 (* RDV1: a guard that trickles every microdescriptor batch *)
 let dir_trickle () =
   let flow, r = Mock.mk_link () in
@@ -7164,7 +7200,7 @@ let tests =
     ("ended_uncounted", 1., ended_uncounted); ("cap_during_build", 1., cap_during_build); ("dead_streams", 1., dead_streams);
     ("room_before_build", 1., room_before_build); ("cancelled_writer", 1., cancelled_writer); ("end_reasons", 1., end_reasons);
     ("dir_newlines", 1., dir_newlines); ("dir_flags", 1., dir_flags); ("dir_md_newlines", 1., dir_md_newlines); ("dir_certs_time", 1., dir_certs_time);
-    ("dir_error_text", 1., dir_error_text); ("dir_unverified_text", 1., dir_unverified_text); ("dir_flag_collide", 1., dir_flag_collide); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
+    ("dir_error_text", 1., dir_error_text); ("dir_unverified_text", 1., dir_unverified_text); ("dir_flag_collide", 1., dir_flag_collide); ("dir_digest_runs", 1., dir_digest_runs); ("dir_trickle", 100., dir_trickle); ("guard_md", 1., guard_md);
     ("guard_down", 10., guard_down); ("md_withheld", 1., md_withheld); ("flow_table_full", 1., flow_table_full);
     ("memory_policy", 1., memory_policy); ("client_share_flows", 1., client_share_flows); ("syn_share", 1., syn_share);
     ("stream_share", 1., stream_share); ("circuit_share", 1., circuit_share); ("build_share", 1., build_share);

@@ -341,6 +341,30 @@ let consensus_reader () =
           Buffer.add_string obj l
         end
   in
+  (* The signed span is hashed in runs of about 4 KB, not twice a line:
+     each feed copies both contexts, so 6 MB of newlines allocated 5.7 GB.
+     Flushed before the first signature line's keyword. *)
+  let hbuf = Buffer.create 4096 in
+  let flush () =
+    if Buffer.length hbuf > 0 then begin
+      let t = Buffer.contents hbuf in
+      Buffer.clear hbuf;
+      hash t 0 (String.length t)
+    end
+  in
+  let hash_line l =
+    if String.length l >= 4096 then begin
+      flush ();
+      hash l 0 (String.length l);
+      hash "\n" 0 1
+    end
+    else begin
+      (* bound: 4 KB, flushed past it *)
+      Buffer.add_string hbuf l;
+      Buffer.add_char hbuf '\n';
+      if Buffer.length hbuf >= 4096 then flush ()
+    end
+  in
   let phase = ref `First in
   (* a whole line, without its newline *)
   let line l =
@@ -348,18 +372,17 @@ let consensus_reader () =
     | `First ->
         if not (Wire.starts_with ~prefix l) then failwith "not a microdesc consensus";
         phase := `Body;
-        hash l 0 (String.length l);
-        hash "\n" 0 1;
+        hash_line l;
         body_line l
     | `Body ->
         if Wire.starts_with ~prefix:sig_kw l then begin
+          flush ();
           hash sig_kw 0 (String.length sig_kw);
           phase := `Sigs;
           sig_line l
         end
         else begin
-          hash l 0 (String.length l);
-          hash "\n" 0 1;
+          hash_line l;
           body_line l
         end
     | `Sigs -> sig_line l

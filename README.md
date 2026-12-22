@@ -812,7 +812,8 @@ The text is kept only for a cache (torcat). The HTTP status is checked
 once the head is in.
 - `regress refresh_peak`, the same method as before (high-water mark
   above the cell traffic's own floor): 1.37 times the text at `c1fb1a3`,
-  0.87 now; its bound goes from 1.75 to 1.1.
+  0.54 now (0.87 while each line went to both digests on its own, each
+  feed copying both contexts); its bound goes from 1.75 to 1.1.
 - `doctest`: the cached genuine consensus read in pieces of 1, 7, 498,
   509 and 65,536 bytes, and cut in two at each of 61 offsets around the
   end of its signed span, is the same (relays, digests, signatures) and
