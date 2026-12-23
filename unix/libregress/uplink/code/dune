@@ -1,0 +1,14 @@
+; The uplink's code of the image (unikernel/uplink.ml and what it calls,
+; linked here) on unix, with stand-ins for the two Xen-side modules it
+; names: netif.ml, the patched mirage-net-xen's netfront to the netvm the
+; checks play, and qubes.ml, a QubesDB that never changes. Optional: it
+; needs ../../xen/gen, with a netfront that has the switch
+; --uplink-tx-gso sets.
+(library
+ (name uplink_unix)
+ (optional)
+ (libraries tor mirage_net_xen xen_os xr_xenstore xr_netvm xr_tx_gso_switch
+  lwt logs fmt cstruct ipaddr macaddr duration ptime
+  mirage-net mirage-sleep mirage-mtime mirage-ptime
+  ethernet arp.mirage tcpip tcpip.ipv4 tcpip.tcp tcpip.checksum
+  tls tls-mirage x509))

@@ -1,0 +1,458 @@
+(* The uplink's code of the image (unikernel/uplink.ml: its Ethernet layer
+   Eth, connect, listen, teardown), run on unix. Below it is the patched
+   mirage-net-xen's netfront, above it the patched tcpip's ARP, IPv4 and TCP,
+   as in the image; at the other end of the netfront's rings a netvm played
+   here (Xr_netvm), which reads what the uplink sends as Linux's netback
+   does, sends it on to a relay, a second MirageOS stack, cutting an
+   aggregated frame where its descriptor says, and merges what comes back.
+   Sending aggregated frames is turned on by this code (--uplink-tx-gso: the
+   netfront told before it connects, the two set_tso, the way past the
+   Ethernet layer's limit); the libraries' own checks (../xen, ../../regress)
+   make those calls themselves.
+
+   The uplinks are made one after another in one process, as when the netvm
+   is replaced, and the option can differ, which it cannot in the image.
+
+   Not run here: what the uplink asks of xenstore, of which there is none
+   (the log line on what the two ends offer; serve, which makes a new uplink
+   when the netvm goes), and TLS (connect_tls).
+
+     uplinkregress.exe [CASE...]     all of them, or those named *)
+
+open Lwt.Syntax
+open Xr_netvm
+module Uplink = Uplink_unix.Uplink
+
+(* what went wrong in the case that runs: how much, and the first of it *)
+let n_wrong = ref 0
+let wrong = ref []
+let bad fmt = Printf.ksprintf (fun m -> incr n_wrong; if !n_wrong <= 4 then wrong := m :: !wrong) fmt
+
+(* ---------- frames ---------- *)
+
+let link = 1514 (* a frame of the link's 1,500-byte MTU *)
+let mss = 1460
+let max_frame = 65535 (* the longest aggregated one (max_tx_aggregated in the net-xen patch) *)
+let our_mac = Conf.mac
+let netvm_mac = Macaddr.of_string_exn "fe:ff:ff:ff:ff:ff"
+let relay_mac = Macaddr.of_string_exn "00:16:3e:00:00:77"
+let ip = Ipaddr.V4.of_string_exn
+let our_ip = ip "10.137.0.10" and netvm_ip = ip "10.137.0.1"
+let relay_ip = ip "192.0.2.7" and relay_gateway = ip "192.0.2.1"
+let port = 9001
+
+let ethernet ~src ~dst ty payload =
+  let b = Buffer.create (14 + String.length payload) in
+  Buffer.add_string b (Macaddr.to_octets dst);
+  Buffer.add_string b (Macaddr.to_octets src);
+  Buffer.add_uint16_be b ty;
+  Buffer.add_string b payload;
+  Buffer.contents b
+
+(* The answer to an ARP request: whatever it asks for is at the netvm. None
+   for an announcement, which asks for the asker's own address. *)
+let arp_reply f =
+  let mac = String.sub f 22 6 and from = String.sub f 28 4 and asked = String.sub f 38 4 in
+  if be16 f 20 <> 1 || from = asked then None
+  else
+    Some
+      (ethernet ~src:netvm_mac ~dst:(Macaddr.of_octets_exn mac) 0x0806
+         (String.sub f 14 6 ^ "\000\002" ^ Macaddr.to_octets netvm_mac ^ asked ^ mac ^ from))
+
+(* where a TCPv4 frame's TCP header starts, and its data *)
+let tcp_at f = 14 + ((Char.code f.[14] land 15) * 4)
+let data_at f = tcp_at f + ((Char.code f.[tcp_at f + 12] lsr 4) * 4)
+let data f = String.length f - data_at f
+let flags f = Char.code f.[tcp_at f + 13]
+let fin = 1 and psh = 8 and ack = 16
+
+(* a TCPv4 frame's IPv4 length and its two checksums, as the frame now is *)
+let seal b =
+  let n = Bytes.length b and tcp = tcp_at (Bytes.to_string b) in
+  let put o v = Bytes.set_uint16_be b o (v land 0xffff) in
+  put 16 (n - 14); put 24 0; put (tcp + 16) 0;
+  let s = Bytes.to_string b in
+  put 24 (lnot (sum16 s 14 (tcp - 14)));
+  put (tcp + 16) (lnot (sum16 ~init:(sum16 s 26 8 + 6 + (n - tcp)) s tcp (n - tcp)));
+  Bytes.to_string b
+
+(* [f] as TSO cuts it (net/ipv4/tcp_offload.c, tcp_gso_segment): segments of
+   [size] bytes, each with its sequence number and IPv4 id; FIN and PSH stay
+   on the last *)
+let cut f size =
+  let tcp = tcp_at f and d = data_at f and n = data f in
+  if n <= size then [ f ]
+  else
+    List.init ((n + size - 1) / size) (fun k ->
+        let off = k * size in
+        let len = min size (n - off) in
+        let b = Bytes.of_string (String.sub f 0 d ^ String.sub f (d + off) len) in
+        Bytes.set_uint16_be b 18 ((be16 f 18 + k) land 0xffff);
+        Bytes.set_int32_be b (tcp + 4) (Int32.add (String.get_int32_be f (tcp + 4)) (Int32.of_int off));
+        if off + len < n then Bytes.set_uint8 b (tcp + 13) (flags f land lnot (fin lor psh));
+        seal b)
+
+(* Frames to the uplink as the netvm's GRO leaves them, each with the size
+   of its segments: a run of data merged while each goes on where the last
+   ended, with the same acknowledgement and window, up to a segment shorter
+   than the first. PSH does not end a run, as it does in GRO: the relay's
+   stack marks it on every segment. *)
+let rec merge = function
+  | [] -> []
+  | f :: rest when be16 f 12 <> 0x0800 || data f = 0 || flags f land lnot psh <> ack -> (f, mss) :: merge rest
+  | f :: rest ->
+      let tcp = tcp_at f and d = data_at f and size = data f in
+      let seq g = String.get_int32_be g (tcp + 4) in
+      let same g o n = String.sub g o n = String.sub f o n in
+      let rec take got len = function
+        | g :: rest
+          when be16 g 12 = 0x0800 && tcp_at g = tcp && data_at g = d && same g 26 (tcp + 4 - 26) && same g (tcp + 8) 4
+               && same g (tcp + 14) 2
+               && flags g land lnot psh = ack
+               && data g > 0 && data g <= size
+               && Int32.equal (seq g) (Int32.add (seq f) (Int32.of_int len))
+               && d + len + data g <= 65535 + 14 ->
+            let len = len + data g in
+            if data g < size then (g :: got, rest) else take (g :: got) len rest
+        | rest -> (got, rest)
+      in
+      let got, rest = take [ f ] size rest in
+      (match got with
+       | [ _ ] -> (f, size)
+       | last :: _ ->
+           let b = Bytes.of_string (String.concat "" (String.sub f 0 d :: List.rev_map (fun g -> String.sub g d (data g)) got)) in
+           Bytes.set_uint8 b (tcp + 13) (flags last);
+           (seal b, size)
+       | [] -> assert false)
+      :: merge rest
+
+(* a TCPv4 packet, without its Ethernet header, of [size] bytes in all *)
+let packet size =
+  let b = Bytes.init (14 + size) (fun i -> Char.unsafe_chr (i * 7 land 255)) in
+  Bytes.blit_string "\x08\x00\x45\x00\x00\x00\x12\x34\x40\x00\x26\x06\x00\x00" 0 b 12 14;
+  Bytes.blit_string (Ipaddr.V4.to_octets our_ip ^ Ipaddr.V4.to_octets relay_ip) 0 b 26 8;
+  Bytes.set_uint16_be b 46 0x5010;
+  let s = seal b in
+  String.sub s 14 size
+
+(* ---------- the relay ---------- *)
+
+(* a wire to the netvm, of [mtu] bytes a packet *)
+module Wire = struct
+  type error = Mirage_net.Net.error
+
+  let pp_error = Mirage_net.Net.pp_error
+
+  type t = { mtu : int; out : string -> unit; mutable rx : Cstruct.t -> unit Lwt.t; stats : Mirage_net.stats }
+
+  let connect mtu out = { mtu; out; rx = (fun _ -> Lwt.return_unit); stats = Mirage_net.Stats.create () }
+  let disconnect _ = Lwt.return_unit
+
+  let write t ~size fill =
+    let b = Cstruct.create size in
+    let n = fill b in
+    t.out (Cstruct.to_string b ~len:n);
+    Lwt.return (Ok ())
+
+  let listen t ~header_size:_ f = t.rx <- f; fst (Lwt.wait ())
+  let mac _ = relay_mac
+  let mtu t = t.mtu
+  let get_stats_counters t = t.stats
+  let reset_stats_counters t = Mirage_net.Stats.reset t.stats
+end
+
+module RE = Ethernet.Make (Wire)
+module RA = Arp.Make (RE)
+module RI = Static_ipv4.Make (RE) (RA)
+module RT = Tcp.Flow.Make (RI)
+
+let relay wire on_connection =
+  let* eth = RE.connect wire in
+  let* arp = RA.connect eth in
+  let* ip = RI.connect ~cidr:(Ipaddr.V4.Prefix.make 24 relay_ip) ~gateway:relay_gateway eth arp in
+  let* tcp = RT.connect ip in
+  RT.listen tcp ~port on_connection;
+  let noop ~src:_ ~dst:_ _ = Lwt.return_unit in
+  Lwt.async (fun () ->
+      Wire.listen wire ~header_size:14
+        (RE.input eth ~arpv4:(RA.input arp)
+           ~ipv4:(RI.input ip ~tcp:(RT.input tcp) ~udp:noop ~default:(fun ~proto:_ -> noop))
+           ~ipv6:(fun _ -> Lwt.return_unit)));
+  Lwt.return tcp
+
+(* ---------- the netvm between them ---------- *)
+
+type between = {
+  rx : netvm;
+  tx : linuxtx;
+  wire : Wire.t;
+  up : (string * int) Queue.t; (* frames for the uplink, and their segments' size, not written yet *)
+  from_relay : string Queue.t;
+  mutable sent : int; (* TCP frames the uplink sent *)
+  mutable long : int; (* of them longer than the link *)
+  mutable longest : int;
+  mutable got : int; (* TCP frames written to the uplink *)
+  mutable got_long : int;
+  mutable stop : bool;
+}
+
+let to_relay v f = Lwt.async (fun () -> v.wire.Wire.rx (Cstruct.of_string f))
+
+(* A frame the uplink sent: from its address, a TCP packet's lengths and
+   checksums right; longer than the link only with a descriptor, whose size
+   is the link's MSS, and don't-fragment set. Sent on to the relay, cut. *)
+let from_uplink v (frame, gso, _) =
+  let f = Cstruct.to_string frame in
+  let n = String.length f in
+  if String.sub f 6 6 <> Macaddr.to_octets our_mac then bad "a frame of %d bytes not from the uplink's MAC" n;
+  match be16 f 12 with
+  | 0x0806 -> Option.iter (fun r -> Queue.push (r, mss) v.up) (arp_reply f)
+  | 0x0800 ->
+      v.sent <- v.sent + 1;
+      if n > link then v.long <- v.long + 1;
+      v.longest <- max v.longest n;
+      if String.sub f 0 6 <> Macaddr.to_octets netvm_mac then bad "a frame of %d bytes not to the netvm's MAC" n;
+      if n > link && be16 f 20 <> 0x4000 then bad "a frame of %d bytes that may be fragmented" n;
+      (match gso with
+       | None when n <= link -> ()
+       | Some size when n > link && size = mss -> ()
+       | _ -> bad "a frame of %d bytes with %s" n (match gso with None -> "no descriptor" | Some s -> Printf.sprintf "a descriptor of %d" s));
+      if not (ipv4_tcp_ok f) then bad "a frame of %d bytes with a wrong IPv4 or TCP length or checksum" n
+      else
+        List.iter
+          (fun s ->
+            let n = String.length s - 14 in
+            if n > v.wire.Wire.mtu then bad "a packet of %d bytes for the relay's link of %d" n v.wire.Wire.mtu
+            else to_relay v (ethernet ~src:netvm_mac ~dst:relay_mac 0x0800 (String.sub s 14 n)))
+          (match gso with Some size -> cut f size | None -> [ f ])
+  | ty -> bad "a frame of type %04x" ty
+
+let drain q = let l = List.of_seq (Queue.to_seq q) in Queue.clear q; l
+
+(* A turn of the netvm a millisecond: what the relay sent since the last,
+   merged and written to the uplink as its requests allow; what the uplink
+   published since, read, answered and sent on. What the uplink writes
+   between two turns waits for the congestion window: TCP makes aggregated
+   segments of what waits. *)
+let rec turns v =
+  if v.stop then Lwt.return_unit
+  else begin
+    let arp, ipv4 = List.partition (fun f -> be16 f 12 = 0x0806) (drain v.from_relay) in
+    List.iter (fun f -> Option.iter (to_relay v) (arp_reply f)) arp;
+    let ours = List.map (fun f -> ethernet ~src:netvm_mac ~dst:our_mac 0x0800 (String.sub f 14 (String.length f - 14))) ipv4 in
+    List.iter (fun f -> Queue.push f v.up) (merge ours);
+    let rec write wrote =
+      match Queue.peek_opt v.up with
+      | Some (f, mss) when send ~push_it:false ~mss v.rx (Cstruct.of_string f) ->
+          ignore (Queue.pop v.up);
+          if be16 f 12 = 0x0800 then v.got <- v.got + 1;
+          if String.length f > link then v.got_long <- v.got_long + 1;
+          write true
+      | _ -> if wrote then push v.rx
+    in
+    write false;
+    linux_tx_poll v.tx;
+    let frames = List.rev v.tx.frames in
+    v.tx.frames <- [];
+    List.iter (from_uplink v) frames;
+    let* () = Lwt_unix.sleep 0.001 in
+    turns v
+  end
+
+(* ---------- the cases ---------- *)
+
+let byte seed i = Char.unsafe_chr (((i * 7) + (i lsr 9) + seed) land 0xff)
+
+let write_all what seed total write =
+  let rec go off =
+    if off >= total then Lwt.return_unit
+    else
+      let n = min 30_000 (total - off) in
+      let* r = write (Cstruct.of_string (String.init n (fun i -> byte seed (off + i)))) in
+      match r with Ok () -> go (off + n) | Error _ -> bad "%s: a write failed at %d" what off; Lwt.return_unit
+  in
+  go 0
+
+(* [total] bytes read, each what [seed] says *)
+let read_all what seed total read =
+  let rec go off =
+    if off >= total then Lwt.return_unit
+    else
+      let* r = read () in
+      match r with
+      | Ok (`Data b) ->
+          let wrong_at = ref (-1) in
+          for i = Cstruct.length b - 1 downto 0 do if Cstruct.get_char b i <> byte seed (off + i) then wrong_at := off + i done;
+          if !wrong_at >= 0 then bad "%s: byte %d wrong" what !wrong_at;
+          go (off + Cstruct.length b)
+      | Ok `Eof -> bad "%s: ended at %d of %d" what off total; Lwt.return_unit
+      | Error _ -> bad "%s: failed at %d of %d" what off total; Lwt.return_unit
+  in
+  go 0
+
+let up_bytes = 2_000_000
+let down_bytes = 1_000_000
+
+(* What the uplink's Ethernet layer takes: a TCPv4 packet as long as the
+   netfront takes, whole on the ring behind the header asked for, and not a
+   byte more. Before anything else is sent: the rings are read here. *)
+let ethernet_limit (t : Uplink.t) tx ~longest =
+  let src = Macaddr.of_string_exn "02:00:00:00:00:05" in
+  let write size =
+    let p = packet size in
+    let* r = Uplink.Eth.write t.eth ~src netvm_mac `IPv4 ~size (fun b -> Cstruct.blit_from_string p 0 b 0 size; size) in
+    let* () = Lwt_unix.sleep 0.001 in
+    linux_tx_poll tx;
+    let got = List.filter (fun (f, _, _) -> Cstruct.BE.get_uint16 f 12 = 0x0800) tx.frames in
+    tx.frames <- [];
+    Lwt.return (p, r, got)
+  in
+  let* p, r, got = write (longest - 14) in
+  (match (r, got) with
+   | Ok (), [ (f, gso, _) ]
+     when Cstruct.to_string f = ethernet ~src ~dst:netvm_mac 0x0800 p && gso = (if longest > link then Some mss else None) ->
+       ()
+   | Ok (), _ -> bad "Eth.write: a packet of %d bytes Ok, but not what the netvm got (%d frames)" (longest - 14) (List.length got)
+   | Error e, _ -> bad "Eth.write: a packet of %d bytes refused: %s" (longest - 14) (Fmt.str "%a" Uplink.Eth.pp_error e));
+  let* _, r, got = write (longest - 13) in
+  (match (r, got) with
+   | Error `Exceeds_mtu, [] -> ()
+   | Error e, _ -> bad "Eth.write: a packet of %d bytes: %s, not Exceeds_mtu" (longest - 13) (Fmt.str "%a" Uplink.Eth.pp_error e)
+   | Ok (), _ -> bad "Eth.write: a packet of %d bytes Ok" (longest - 13));
+  Lwt.return_unit
+
+(* A connection to the relay, made as connect_tls makes one, but for the
+   TLS; 2 MB up on it, then 1 MB down, both ends' bytes checked; the relay
+   taken down after *)
+let transfers (t : Uplink.t) wire =
+  let relay_flow = ref None and relay_end, relay_ended = Lwt.wait () in
+  let* rtcp =
+    relay wire (fun flow ->
+        relay_flow := Some flow;
+        let* () = read_all "upload" 1 up_bytes (fun () -> RT.read flow) in
+        let* () = write_all "download" 2 down_bytes (RT.write flow) in
+        let* () = RT.close flow in
+        Lwt.wakeup_later relay_ended ();
+        Lwt.return_unit)
+  in
+  let run () =
+    let* c =
+      Uplink_unix.Relink.connect t.flows
+        ~deadline:(fun () -> Lwt_unix.sleep 10.)
+        ~tcp_connect:(fun () -> Lwt.map (Result.map_error (Fmt.str "%a" Uplink.T.pp_error)) (Uplink.T.create_connection t.tcp (relay_ip, port)))
+        ~tls:(fun flow -> Lwt.return (Ok flow))
+        ~abort:Uplink.T.abort
+        ~ready:(fun ~forget flow _ -> (flow, forget))
+    in
+    match c with
+    | Error e -> bad "no connection: %s" e; Lwt.return_unit
+    | Ok (flow, forget) ->
+        let* () = write_all "upload" 1 up_bytes (Uplink.T.write flow) in
+        let* () = read_all "download" 2 down_bytes (fun () -> Uplink.T.read flow) in
+        let* () = Uplink.T.close flow in
+        forget ();
+        let* () = relay_end in
+        (* the last acknowledgements *)
+        Lwt_unix.sleep 0.05
+  in
+  let late () =
+    let* () = Lwt_unix.sleep 30. in
+    bad "not done after 30 s";
+    Option.iter RT.abort !relay_flow;
+    Lwt.return_unit
+  in
+  let* () = Lwt.pick [ run (); late () ] in
+  RT.disconnect rtcp
+
+(* An uplink made with the option [on] or not, to a netvm whose backend
+   [takes] aggregated frames or not: the Ethernet layer's limit; the two
+   transfers, with a relay whose link carries [relay_mtu] bytes; the uplink
+   taken down. Aggregated frames go out only with the option on, to a netvm
+   that takes them, on a connection whose MSS is the link's; each is checked
+   (from_uplink). No warning, no exception, nothing netback calls fatal or
+   drops, no frame the uplink drops; every page back after. *)
+let uplink name ~on ~takes ~relay_mtu () =
+  backend_gso := takes;
+  Uplink.tx_gso := on;
+  let told0 = Mirage_net_xen.Netif.tx_aggregated () in
+  let* t = Uplink.connect { Uplink_unix.Dao.from_cmdline = false; netvm_ip; our_ip; dns = netvm_ip; dns2 = netvm_ip } in
+  let conf = Option.get !frontend_conf in
+  let longest = if on && takes then max_frame else link in
+  let from_relay = Queue.create () in
+  let wire = Wire.connect relay_mtu (fun f -> Queue.push f from_relay) in
+  let v =
+    { rx = netvm conf; tx = linuxtx (txvm conf); wire; up = Queue.create (); from_relay;
+      sent = 0; long = 0; longest = 0; got = 0; got_long = 0; stop = false }
+  in
+  let listening = ref Lwt.return_unit in
+  let t0 = Unix.gettimeofday () in
+  let* () =
+    Lwt.finalize
+      (fun () ->
+        let* () = ethernet_limit t v.tx ~longest in
+        listening := Uplink.listen t;
+        Lwt.async (fun () -> turns v);
+        let* () = transfers t wire in
+        if Lwt.state !listening <> Lwt.Sleep then bad "listen ended";
+        Lwt.return_unit)
+      (fun () ->
+        v.stop <- true;
+        Lwt.cancel !listening;
+        Uplink.teardown t)
+  in
+  let took = Unix.gettimeofday () -. t0 in
+  (* the turn under way *)
+  let* () = Lwt_unix.sleep 0.01 in
+  let told = Mirage_net_xen.Netif.tx_aggregated () - told0 and long = v.long + if longest > link then 1 (* ethernet_limit's *) else 0 in
+  if told <> long then bad "the netfront counts %d aggregated frames, the netvm got %d" told long;
+  (match (on && takes && relay_mtu = 1500, v.long) with
+   | true, n when n < 20 -> bad "%d frames longer than the link, of %d" n v.sent
+   | false, n when n > 0 -> bad "%d frames longer than the link, where there must be none" n
+   | _ -> ());
+  if v.got_long < 20 || not t.big_seen then
+    bad "%d of %d frames to the uplink aggregated, %sseen by it" v.got_long v.got (if t.big_seen then "" else "not ");
+  if v.tx.fatal <> [] || v.tx.dropped > 0 || v.tx.over_mtu > 0 || v.tx.most_slots > 17 then
+    bad "netback: %s, %d dropped, %d longer than the link without a descriptor, %d slots at most" (verdict v.tx) v.tx.dropped v.tx.over_mtu
+      v.tx.most_slots;
+  if Uplink.dropped t <> "" then bad "frames the uplink dropped: %s" (Uplink.dropped t);
+  if Uplink.gate.held <> 0 then bad "%d bytes of frames still in flight" Uplink.gate.held;
+  let left = Hashtbl.length Xg.Export.granted in
+  if left > 0 then bad "%d pages still granted" left;
+  Lwt.return
+    (Printf.sprintf
+       "%s: Ethernet takes %d bytes; %d KB up: %d frames, %d of them aggregated, the longest %d bytes; %d KB down: %d frames, %d aggregated; %.1f s"
+       name (longest - 14) (up_bytes / 1000) v.sent v.long v.longest (down_bytes / 1000) v.got v.got_long took)
+
+let cases =
+  [ ("on", "the option on, a netvm that takes aggregated frames", uplink ~on:true ~takes:true ~relay_mtu:1500);
+    ("no_feature", "the option on, a netvm that does not take them", uplink ~on:true ~takes:false ~relay_mtu:1500);
+    ("off", "the option off, a netvm that takes them", uplink ~on:false ~takes:true ~relay_mtu:1500);
+    ("small_mss", "the option on, a relay behind a link of 1,420 bytes", uplink ~on:true ~takes:true ~relay_mtu:1420);
+    ("on_again", "the option on, and a netvm that takes them again", uplink ~on:true ~takes:true ~relay_mtu:1500) ]
+
+let () =
+  Mirage_crypto_rng_unix.use_default ();
+  Lwt.async_exception_hook := (fun e -> bad "an exception at Lwt's async hook: %s" (Printexc.to_string e));
+  Logs.set_level ~all:true (Some Logs.Warning);
+  Logs.set_reporter
+    { Logs.report =
+        (fun src _ ~over k msgf ->
+          msgf (fun ?header:_ ?tags:_ fmt ->
+              Format.kasprintf (fun m -> bad "logged by %s: %s" (Logs.Src.name src) m; over (); k ()) fmt)) };
+  let args = List.tl (Array.to_list Sys.argv) in
+  List.iter (fun a -> if not (List.exists (fun (n, _, _) -> n = a) cases) then (prerr_endline ("no case " ^ a); exit 2)) args;
+  let run = if args = [] then cases else List.filter (fun (n, _, _) -> List.mem n args) cases in
+  let failed =
+    List.filter
+      (fun (name, what, f) ->
+        n_wrong := 0;
+        wrong := [];
+        let line = try Lwt_main.run (f what ()) with e -> bad "exception %s" (Printexc.to_string e); what in
+        Printf.printf "%s %s: %s%s\n%!" (if !n_wrong = 0 then "ok  " else "FAIL") name line
+          (if !n_wrong = 0 then "" else Printf.sprintf "; wrong %d times: %s" !n_wrong (String.concat "; " (List.rev !wrong)));
+        !n_wrong > 0)
+      run
+  in
+  Printf.printf "%d of %d checks failed%s\n" (List.length failed) (List.length run)
+    (if failed = [] then "" else ": " ^ String.concat " " (List.map (fun (n, _, _) -> n) failed));
+  exit (if failed = [] then 0 else 1)

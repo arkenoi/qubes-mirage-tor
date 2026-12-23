@@ -1,6 +1,7 @@
 #!/bin/bash
 # Make unix/libregress/xen/src and gen for the library checks
-# (unix/libregress/xen/xenregress.ml): the Xen-side libraries of the image,
+# (unix/libregress/xen/xenregress.ml) and for the uplink's, which runs over
+# them (unix/libregress/uplink): the Xen-side libraries of the image,
 # patched by scripts/patch-*.sh, built on unix where they can be.
 #
 #   scripts/vendor-xenlibs.sh DUNIVERSE_DIR
@@ -21,8 +22,8 @@
 # opam package), warnings off, the parts that need Xen (grant tables,
 # event channels, Xen_os, Vchan_xen) replaced by the stubs in
 # unix/libregress/xen/glue. Both directories are generated (see the
-# .gitignore there). Without them, xenregress.exe builds a stub that says
-# to run this script.
+# .gitignore there). Without them, xenregress.exe and uplinkregress.exe
+# are stubs that say to run this script.
 set -euo pipefail
 dun=$(realpath "${1:?usage: vendor-xenlibs.sh DUNIVERSE_DIR}")
 cd "$(dirname "$0")/.."
@@ -123,4 +124,4 @@ if grep -q 'backlogged' "$x/gen/netxen/netif.ml"; then marker xr_netif_backlog; 
 if grep -q 'rx_oversize' "$x/gen/netxen/netif.ml"; then marker xr_rx_oversize; fi
 if grep -q 'tx_aggregated' "$x/gen/netxen/netif.ml"; then marker xr_tx_gso; fi
 if grep -q 'set_frontend_tx_gso' "$x/gen/netxen/netif.ml"; then marker xr_tx_gso_switch; fi
-echo "vendor-xenlibs: $x/gen ready; dune build ./$x/xenregress.exe"
+echo "vendor-xenlibs: $x/gen ready; dune build ./$x/xenregress.exe ./unix/libregress/uplink/uplinkregress.exe"
