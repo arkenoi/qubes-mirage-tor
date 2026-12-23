@@ -1451,7 +1451,8 @@ let netfront_gso_wrap () =
    grant come back; and, as mirage-tcpip checks no TCP checksum on
    receive, each frame's IPv4 and TCP checksums and IPv4 total length are
    checked here, and every connection's payload must run on, in sequence,
-   from the first frame of each case. *)
+   from the first frame of each case. Nor does this netfront look into a
+   GSO descriptor, so what each says is checked here too. *)
 
 let le16 s o = Char.code s.[o] lor (Char.code s.[o + 1] lsl 8)
 let be16 s o = (Char.code s.[o] lsl 8) lor Char.code s.[o + 1]
@@ -1537,6 +1538,21 @@ let ipv4_tcp_ok d =
   let tl = be16 d 16 - ihl in
   sum16 d 14 ihl = 0xffff && sum16 ~init:(sum16 d 26 8 + 6 + tl) d (14 + ihl) tl = 0xffff
 
+(* What the slots of frame [d], its IPv4 and TCP headers [headers] bytes, say
+   of it: on a frame longer than the link, and on no other, one GSO
+   descriptor, after the first data slot, of the frame's protocol, TCPv4 (1),
+   and of a segment size that fits the link and cuts the frame. Linux's
+   netfront takes TCPv6's number (2) as well, for any frame; a client that
+   sends the frame on then has it refused by its stack (tcp4_gso_segment). *)
+let descriptor_ok slots d ~headers =
+  match slots with
+  | (first, _) :: (x, _) :: _ when le16 first 4 land 8 <> 0 ->
+      let size = le16 x 2 in
+      String.length d > 1514 && le16 x 0 = 1 && x.[4] = '\001' && size > 0 && size <= 1500 - headers
+      && size < String.length d - 14 - headers
+  | (first, _) :: _ -> le16 first 4 land 8 = 0 && String.length d <= 1514
+  | [] -> false
+
 let capture_path () =
   let here = Filename.dirname Sys.executable_name in
   let candidates =
@@ -1557,6 +1573,7 @@ let netfront_gro_replay () =
       let posted0 = outstanding v and out0 = grants_out () in
       let w0 = !warnings in
       let frames = ref 0 and refused = ref 0 and bad_sums = ref 0 and gso_frames = ref 0 and nslots = ref 0 in
+      let bad_descriptors = ref 0 in
       let stream_bad = ref [] in
       List.iter
         (fun (name, fs) ->
@@ -1579,6 +1596,7 @@ let netfront_gro_replay () =
                 let port = be16 d (14 + ihl + 2) in
                 let seq = (be16 d (14 + ihl + 4) lsl 16) lor be16 d (14 + ihl + 6) in
                 let p = String.sub d (14 + ihl + thl) (String.length d - 14 - ihl - thl) in
+                if not (descriptor_ok slots d ~headers:(ihl + thl)) then incr bad_descriptors;
                 let base, l = match Hashtbl.find_opt pieces port with Some x -> x | None -> (seq, []) in
                 (* a segment before the first, by less than 2^31, counts from it *)
                 let off = (seq - base) land 0xffff_ffff in
@@ -1611,10 +1629,10 @@ let netfront_gro_replay () =
       settle ();
       let posted = outstanding v and out = grants_out () in
       check "netfront_gro_replay"
-        (!frames > 0 && !refused = 0 && s.got = !frames && s.wrong = 0 && !bad_sums = 0 && !stream_bad = []
+        (!frames > 0 && !refused = 0 && s.got = !frames && s.wrong = 0 && !bad_sums = 0 && !bad_descriptors = 0 && !stream_bad = []
          && posted = posted0 && out = out0 && !warnings = w0 && Lwt.state listener = Lwt.Sleep)
-        "%d cases, %d frames (%d GSO) in %d slots as fw-net's netback wrote them: %d handed up, %d wrong, %d never sent for want of requests; %d with a wrong IPv4 or TCP checksum or length; connections whose bytes do not run on: %s; receive requests posted %d before, %d after; grants out %d before, %d after; %d warnings; listen %s"
-        (List.length cases) !frames !gso_frames !nslots s.got s.wrong !refused !bad_sums
+        "%d cases, %d frames (%d GSO) in %d slots as fw-net's netback wrote them: %d handed up, %d wrong, %d never sent for want of requests; %d with a wrong IPv4 or TCP checksum or length; %d whose slots say something else of them (a TCPv4 descriptor on each frame longer than the link, on no other); connections whose bytes do not run on: %s; receive requests posted %d before, %d after; grants out %d before, %d after; %d warnings; listen %s"
+        (List.length cases) !frames !gso_frames !nslots s.got s.wrong !refused !bad_sums !bad_descriptors
         (match !stream_bad with [] -> "none" | l -> String.concat ", " (List.sort_uniq compare l))
         posted0 posted out0 out (!warnings - w0) (state listener)
 
