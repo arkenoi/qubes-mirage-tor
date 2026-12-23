@@ -1618,11 +1618,102 @@ let netfront_gro_replay () =
         (match !stream_bad with [] -> "none" | l -> String.concat ", " (List.sort_uniq compare l))
         posted0 posted out0 out (!warnings - w0) (state listener)
 
+(* The forms of a frame that the ring allows and nothing above reaches. The
+   netvms we know fill each page from its first byte and write one
+   descriptor, after the first data slot; the reader goes by any response's
+   offset, and takes descriptors after any data slot and in chains (Linux's
+   netback writes a hash after the GSO one, to a frontend that asks for
+   hashes), each in a slot that has spent a posted page. The longest frame
+   taken, to the byte: 65,549 bytes handed up, 65,550 in as many slots
+   dropped before it is assembled. And data said to run past its page, an
+   error. Each form goes with an ordinary frame behind it, which a reader
+   that lost its place in the ring loses too, and then all go in one batch. *)
+
+(* a data slot as send_raw takes it (its id is the request's), its bytes *)
+let data_slot ?size ~offset ~flags bytes =
+  let b = Bytes.make 8 '\000' in
+  Bytes.set_uint16_le b 2 offset;
+  Bytes.set_uint16_le b 4 flags;
+  Bytes.set_uint16_le b 6 (Option.value ~default:(String.length bytes) size);
+  (Bytes.to_string b, bytes)
+
+let gso_descriptor = "\001\000\168\005\001\000\000\000" (* 1,448 bytes a segment, TCPv4 *)
+let hash_descriptor = "\004\000\002\001\001\002\003\004" (* of an IPv4 TCP flow, Toeplitz *)
+
+(* [data] in the data slots [cuts] (from which byte of the page, how many);
+   [extras]: the descriptors after the data slots of those numbers, each but
+   a chain's last with XEN_NETIF_EXTRA_FLAG_MORE *)
+let form ?(extras = []) cuts data =
+  let last = List.length cuts - 1 and at = ref 0 in
+  List.concat
+    (List.mapi
+       (fun k (offset, len) ->
+         let bytes = String.sub data !at len in
+         at := !at + len;
+         let chain = Option.value ~default:[] (List.assoc_opt k extras) in
+         let flags = 1 lor (if k < last then 4 else 0) lor if chain = [] then 0 else 8 in
+         let more j d = if j = List.length chain - 1 then d else String.mapi (fun i c -> if i = 1 then '\001' else c) d in
+         data_slot ~offset ~flags bytes :: List.mapi (fun j d -> (more j d, "")) chain)
+       cuts)
+
+let netfront_rx_forms () =
+  let s = seen () in
+  let _dev, listener, conf = frontend ~cb:(on_frame s) () in
+  let v = netvm conf in
+  let posted0 = outstanding v and out0 = grants_out () in
+  let data n = Cstruct.to_string (pattern n n) in
+  let pages n = List.init ((n + 4095) / 4096) (fun k -> (0, min 4096 (n - (k * 4096)))) in
+  let long ?(cuts = pages 9014) extras = form ~extras cuts (data 9014) in
+  let longest n = form ~extras:[ (0, [ gso_descriptor ]) ] (pages n) (data n) in
+  let forms =
+    [ ("1,514 bytes from byte 2 of the page", form [ (2, 1514) ] (data 1514), `Up);
+      ("each slot's bytes from another byte of its page",
+       long ~cuts:[ (2, 4094); (1000, 3096); (96, 1824) ] [ (0, [ gso_descriptor ]) ], `Up);
+      ("a descriptor after the second data slot", long [ (1, [ gso_descriptor ]) ], `Up);
+      ("one after the first and one after the last", long [ (0, [ gso_descriptor ]); (2, [ hash_descriptor ]) ], `Up);
+      ("two chained after the first", long [ (0, [ gso_descriptor; hash_descriptor ]) ], `Up);
+      ("65,549 bytes", longest 65549, `Up);
+      ("65,550 bytes", longest 65550, `Too_long);
+      ("data past the end of its page", [ data_slot ~size:200 ~offset:4000 ~flags:1 (String.make 96 'x') ], `Bad) ]
+  in
+  let count o l = List.length (List.filter (fun (_, _, o') -> o' = o) l) in
+  let bad = ref [] in
+  Xr_alloc.Cstruct.reset ();
+  let run name l =
+    let got = s.got and wrong = s.wrong and posted = outstanding v and out = grants_out () and long = oversize_n () in
+    let sent =
+      List.for_all
+        (fun (_, slots, outcome) ->
+          let next = pattern 7 1514 in
+          if outcome = `Up then Queue.push (Cstruct.of_string (raw_bytes slots)) s.expect;
+          Queue.push next s.expect;
+          send_raw v slots && send v next)
+        l
+    in
+    settle ();
+    if
+      not
+        (sent && s.got = got + List.length l + count `Up l && s.wrong = wrong && outstanding v = posted && grants_out () = out
+         && (match long, oversize_n () with Some a, Some b -> b - a = count `Too_long l | _ -> true))
+    then bad := name :: !bad;
+    Queue.clear s.expect
+  in
+  List.iter (fun ((name, _, _) as f) -> run name [ f ]) forms;
+  run "all in one batch" forms;
+  let largest = !Xr_alloc.Cstruct.largest in
+  let posted = outstanding v and out = grants_out () in
+  check "netfront_rx_forms"
+    (!bad = [] && largest <= 65549 && posted = posted0 && out = out0 && Lwt.state listener = Lwt.Sleep)
+    "%d forms of a frame, each followed by an ordinary one, then all in one batch: %d frames handed up, %d wrong; forms that went wrong: %s; the largest buffer the netfront made %d bytes (at most 65,549 wanted); receive requests posted %d before, %d after; grants out %d before, %d after; listen %s"
+    (List.length forms) s.got s.wrong
+    (match !bad with [] -> "none" | l -> String.concat ", " (List.rev l))
+    largest posted0 posted out0 out (state listener)
+
 let () =
   add
     [ ("netfront_gso_rx", netfront_gso_rx); ("netfront_gso_errors", netfront_gso_errors);
       ("netfront_rx_oversize", netfront_rx_oversize); ("netfront_gso_wrap", netfront_gso_wrap);
-      ("netfront_gro_replay", netfront_gro_replay) ]
+      ("netfront_gro_replay", netfront_gro_replay); ("netfront_rx_forms", netfront_rx_forms) ]
 
 (* ==== netfront-tx ==== *)
 
