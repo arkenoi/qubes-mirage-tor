@@ -4226,8 +4226,8 @@ Nothing here has run on Xen yet.
     vendor/ocaml-tls, vendor/ocaml-x509, vendor/ocaml-asn1-combinators
                          tls and asn1 patched, x509 with them, for the unix harness (scripts/vendor-tls.sh; not in git)
     unix/libregress/xen  checks of the Xen-side libraries' patches on unix: glue/ stands in for Xen (Xen_os,
-                         Vchan_xen, the grant-table and clock externals); src/ and gen/ are made by
-                         scripts/vendor-xenlibs.sh (not in git)
+                         Vchan_xen, the grant-table and clock externals) and, glue/netvm, for the uplink's
+                         netvm; src/ and gen/ are made by scripts/vendor-xenlibs.sh (not in git)
     unix/libregress/tls  checks of the tls and asn1 patches, and the TLS record path's bench
     unikernel/           Qubes netvm unikernel (xen): unikernel, uplink, relink (the uplink's rebuild backoff, its
                          attempts' deadline and relay connections; no Xen, linked into unix/regress), relay_tls (the

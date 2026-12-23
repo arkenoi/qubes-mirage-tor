@@ -19,7 +19,7 @@
    xenregress.ml
    from
    (xr_ring xr_sleep xr_fakeclock xr_xen xr_gnttab xr_io_page xr_xenstore
-     vchan vchan_xen qubes mirage_net_xen xen_os macaddr mirage-net
+     vchan vchan_xen qubes mirage_net_xen xen_os xr_netvm macaddr mirage-net
      -> xenregress.real.ml)
    (-> xenregress.none.ml))
   (select
