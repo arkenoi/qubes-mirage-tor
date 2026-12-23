@@ -84,12 +84,12 @@ let read_backend () =
 (* What the two ends advertised, for one log line per uplink. Receiving
    aggregated frames needs our feature-gso-tcpv4 (mirage-net-xen 2.1.9
    always offers it, with feature-sg); the backend's own feature-gso-tcpv4
-   is about what it accepts from us: where it is 1 (a Linux netback; not
-   fw-net) and tx_gso is on, the net-xen patch's netfront sends aggregated
-   frames, and the stack is told to make them (connect:
-   Static_ipv4.set_tso, Tcp.set_tso). With no feature-no-csum-offload from
-   us, a Linux backend may hand us TCP with a blank checksum (see
-   frames.ml). *)
+   is about what it accepts from us: where it is 1 (a Linux netback always;
+   a mirage firewall only if told to take such frames) and tx_gso is on, the
+   net-xen patch's netfront sends aggregated frames, and the stack is told
+   to make them (connect: Static_ipv4.set_tso, Tcp.set_tso). With no
+   feature-no-csum-offload from us, a Linux backend may hand us TCP with a
+   blank checksum (see frames.ml). *)
 let negotiated ~tx_gso net backend =
   let* xs = Xen_os.Xs.make () in
   Xen_os.Xs.(
@@ -141,8 +141,9 @@ let connect (config : Dao.network_config) =
      to, and its backend writes feature-gso-tcpv4): IPv4 writes such a
      segment whole, TCP makes segments of a whole number of MSS (only while
      a connection's MSS is the link's: the netvm cuts at the MTU less the
-     headers), a retransmission one MSS. Otherwise neither is told
-     anything, and no segment is longer than an MSS. *)
+     headers) and sends what is lost of one again an MSS a segment.
+     Otherwise neither is told anything, and no segment is longer than an
+     MSS. *)
   let agg = Netif.max_frame_size net - Ethernet.Packet.sizeof_ethernet in
   if agg > Netif.mtu net then begin
     I.set_tso ip agg;

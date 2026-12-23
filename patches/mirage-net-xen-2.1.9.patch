@@ -174,18 +174,18 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +
 +(* PATCH (qubes-mirage-tor): a frontend's aggregated (GSO) frames, sent only
 +   if [set_frontend_tx_gso true] was called before it connected, and to a
-+   backend that writes feature-gso-tcpv4 (a Linux netback always does;
-+   fw-net's writes 0). The transmit pool's blocks are half pages, so a 64 KB
-+   frame would take 33 slots: Linux's netback drops a frame of more than 18
-+   and disables the vif as malicious past fatal_skb_slots (20). An
-+   aggregated frame goes in whole pages from a pool of its own,
-+   [tx_gso_pages] of them (two frames of 16 pages in flight, 128 KB), ids
-+   from [tx_gso_first_id], after the half-page pool's; while those are
-+   unanswered, one of up to [max_half_page_gso] bytes goes in half-page
-+   blocks instead (16, and the descriptor), so that it waits for ring slots
-+   only, as every frame. The first request's size is the frame's and 16
-+   bits, so a frame is at most [max_tx_aggregated] bytes: 16 pages and the
-+   descriptor, 17 slots. *)
++   backend that writes feature-gso-tcpv4 (a Linux netback always does; a
++   mirage firewall's writes 0 unless it was told to take them). The transmit
++   pool's blocks are half pages, so a 64 KB frame would take 33 slots:
++   Linux's netback drops a frame of more than 18 and disables the vif as
++   malicious past fatal_skb_slots (20). An aggregated frame goes in whole
++   pages from a pool of its own, [tx_gso_pages] of them (two frames of 16
++   pages in flight, 128 KB), ids from [tx_gso_first_id], after the half-page
++   pool's; while those are unanswered, one of up to [max_half_page_gso]
++   bytes goes in half-page blocks instead (16, and the descriptor), so that
++   it waits for ring slots only, as every frame. The first request's size is
++   the frame's and 16 bits, so a frame is at most [max_tx_aggregated] bytes:
++   16 pages and the descriptor, 17 slots. *)
 +(* raised before anything is written: a frame longer than the link that
 +   is not TCPv4, to a backend that takes aggregated frames (only TCPv4 is
 +   segmented; written in half-page blocks it would be a chain netback

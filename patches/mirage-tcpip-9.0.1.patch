@@ -470,8 +470,8 @@ diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 +      connection's MSS is the link's (the IP MTU less 20); for a link that
 +      takes aggregated TCP and cuts it at that MSS (TSO, e.g. a netfront
 +      whose backend writes feature-gso-tcpv4). The IP layer must write such
-+      a segment whole. 0 (the default): one MSS a segment. A
-+      retransmission sends at most one MSS. *)
++      a segment whole. 0 (the default): one MSS a segment. What is lost
++      of such a segment is sent again an MSS a segment. *)
 +
 +  val held : flow -> int
 +  (** PATCH: [held flow] is what the connection holds in the stack, in
