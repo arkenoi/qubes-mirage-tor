@@ -3834,15 +3834,19 @@ Unset it:
     qvm-prefs core-tor-u kernelopts -- '--guard=FP'          # keep the pinned guard
 
 `lq-mirage-tor.sh pin-guard` keeps a `--pow-min-effort=N` already set (the
-last one, after the guard: `--guard=FP --pow-min-effort=N`), since
-2026-12-23 an `--uplink-tx-gso=on` or `=off` as well (between the two), and
-drops any other option. It used to pass `--guard=FP` to qvm-prefs as a lone
-value, which qvm-prefs refuses ("unrecognized arguments"), so it never
-pinned anything; it now passes the value after `--`. Checked with a mock
-`qvm-prefs` that runs qubesadmin's own argument parser (4.3.35, the one
-in this AppVM, Python 3.14; dom0's Python is 3.13): before, all five
-cases that pin failed; after, all six pass (keeping 50, keeping the last
-good of `50 junk 7 -1`, dropping `abc`, refusing to pin while not ready).
+last one, after the guard: `--guard=FP --pow-min-effort=N`) and, since
+2026-12-23, an `--uplink-tx-gso=on` or `=off` (between the two), in any
+spelling the image takes: the value after a space, in quotes, `On`. Any
+other option it drops, and names (`dropped from kernelopts: ...`). It used
+to pass `--guard=FP` to qvm-prefs as a lone value, which qvm-prefs refuses
+("unrecognized arguments"), so it never pinned anything; it now passes the
+value after `--`. `scripts/test-pin-guard.sh` checks what it makes of 27
+kernelopts strings, against a stand-in for `qvm-prefs` that runs
+qubesadmin's own argument parser (4.3.35, the one in this AppVM, Python
+3.14; dom0's Python is 3.13). The script that kept only
+`--uplink-tx-gso=on|off` to the letter fails 16 of them: with `=ON`, or
+`on` after a space, the image sent aggregated frames until the guard was
+pinned, and then no more, without a word.
 A kept value past 4294967295 (all digits) is then ignored at boot with
 the warning above.
 
@@ -4230,7 +4234,8 @@ Nothing here has run on Xen yet.
                          and forces a consensus refresh 25 s after bootstrap (test hook)
     liteqube/            lq-mirage-tor.sh (dom0 install/switch/status/pin-guard/rollback)
     scripts/             toolchain bootstrap, env, pack-tor.sh, gen-dirs.py (authorities + fallbacks from tor's source),
-                         patch-*.sh and vendor-*.sh (above); check-bounds.sh (every growth site's bound note),
+                         patch-*.sh and vendor-*.sh (above); test-pin-guard.sh (the dom0 script's pin-guard, against
+                         mocks); check-bounds.sh (every growth site's bound note),
                          bounds-baseline.tsv (the image's code: empty), bounds-baseline-<lib>.tsv (the patched
                          libraries), check-bounds-selftest/ (its self-test and expected output)
     vendor/tor           C tor source checkout, only read by gen-dirs.py

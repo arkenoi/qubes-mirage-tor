@@ -160,17 +160,28 @@ cmd_pin_guard() {
     fp=$(cmd_status | head -c 4096 | head -n 1 | sed -n 's/^ready guard=\([0-9A-F]\{40\}\) .*/\1/p')
     [ -n "${fp}" ] || die "${VM} is not ready (lq-mirage-tor.sh status): pin only a guard in use"
     # --uplink-tx-gso=on|off and the test option --pow-min-effort=N stay if
-    # they are set (the last of each; there is no other to keep)
-    local opts opt keep=""
-    opts=$(qvm-prefs "${VM}" kernelopts | tr ' ' '\n')
-    for opt in '--uplink-tx-gso=(on|off)' '--pow-min-effort=[0-9]+'; do
-        opt=$(grep -E "^${opt}\$" <<<"${opts}" | tail -n 1 || true)
-        keep="${keep}${opt:+${keep:+ }${opt}}"
-    done
+    # they are set (the last of each), spelled in any way the image takes: the
+    # value after = or after a space, in quotes or not, on and off in any case.
+    # Any other option goes, and is named.
+    local opts opt gso="" pow="" gone="" keep
+    opts=$(qvm-prefs "${VM}" kernelopts | tr -d '"' |
+        sed -E 's/(^| )(--guard|--uplink-tx-gso|--pow-min-effort) +([^ -])/\1\2=\3/g' | tr ' ' '\n')
+    while read -r opt; do
+        case "${opt}" in
+            ""|--guard=*) ;;
+            --uplink-tx-gso=[Oo][Nn]) gso=" --uplink-tx-gso=on" ;;
+            --uplink-tx-gso=[Oo][Ff][Ff]) gso=" --uplink-tx-gso=off" ;;
+            --pow-min-effort=|--pow-min-effort=*[!0-9]*) gone="${gone} ${opt}" ;;
+            --pow-min-effort=*) pow=" ${opt}" ;;
+            *) gone="${gone} ${opt}" ;;
+        esac
+    done <<<"${opts}"
+    keep=${gso}${pow}
     # "--": a value that starts with "--" and has no space is otherwise
     # taken by qvm-prefs for an option of its own, and refused
-    qvm-prefs --quiet --set "${VM}" kernelopts -- "--guard=${fp}${keep:+ ${keep}}"
-    echo "guard ${fp} pinned via kernelopts${keep:+, ${keep} kept} (takes effect on next start)"
+    qvm-prefs --quiet --set "${VM}" kernelopts -- "--guard=${fp}${keep}"
+    [ -z "${gone}" ] || echo "dropped from kernelopts:${gone} (pin-guard keeps --uplink-tx-gso=on|off and --pow-min-effort=N)" >&2
+    echo "guard ${fp} pinned via kernelopts${keep:+,${keep} kept} (takes effect on next start)"
 }
 
 cmd_rollback() {
