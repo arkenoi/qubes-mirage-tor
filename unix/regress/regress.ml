@@ -5894,6 +5894,146 @@ let tso_rexmit () =
     "MSS 1,460: first flight %s, acknowledged; next %s (the longest %d); %d acknowledged; retransmitted %s (%d bytes at %d wanted); MSS 1,400: the longest segment %d bytes (at most 1,400 wanted)"
     (show f1) (show f2) longest (top + 2000) (if re = [] then "nothing" else show re) (min 1460 (head - 2000)) (top + 2000) longest2
 
+(* An upload, aggregated, to a relay (relay_conn) that acknowledges whole
+   flights until one starts with a segment of [long] MSS and has [others]
+   more after it: one segment of what waited for the window (a write of
+   more than an MSS reaches the stack an MSS at a time), then one MSS a
+   segment. Offsets are from its start from then on. Returns our segments
+   as they are recorded, what was sent so far, and [ack ~n off]: the ACK
+   of [off] bytes, [n] times, and what comes of it, data sent again and
+   new data apart, by offset and length. No step waits for a time (a
+   timer could go off in it), only until nothing more is sent. *)
+let upload_flight ~long ~others =
+  let mss = 1460 in
+  let _tcp, flow, sent, to_us = relay_conn ~tso:true ~mss () in
+  Lwt.async (fun () -> Lwt.map ignore (Term.TT.write flow (Cstruct.create 3_000_000)));
+  let settle () =
+    let rec go left n =
+      if left = 0 then Lwt.return_unit
+      else
+        let* () = Lwt.pause () in
+        let m = List.length !sent in
+        go (if m = n then left - 1 else 50) m
+    in
+    Lwt_main.run (go 50 (-1))
+  in
+  let data () = List.filter (fun s -> s.len > 0) (List.rev !sent) in
+  let top = ref 0 in
+  let reach l = List.iter (fun s -> top := max !top (s.off + s.len)) l in
+  let rec go left base =
+    settle ();
+    let flight = data () in
+    reach flight;
+    match flight with
+    | a :: rest when a.off = base && a.len = long * mss && List.length rest = others -> base
+    | _ when left = 0 -> failwith "upload_flight: no such flight"
+    | _ ->
+        let t = !top in
+        sent := [];
+        to_us ~flags:Raw.ack ~ack_off:t ();
+        go (left - 1) t
+  in
+  let base = go 60 0 in
+  let ack ?(n = 1) off =
+    let before = !top in
+    sent := [];
+    for _ = 1 to n do to_us ~flags:Raw.ack ~ack_off:(base + off) () done;
+    settle ();
+    let l = data () in
+    reach l;
+    let again, fresh = List.partition (fun s -> s.off < before) l in
+    let show = List.map (fun s -> (s.off - base, s.len)) in
+    (show again, show fresh)
+  in
+  (sent, (fun () -> !top - base), ack)
+
+let show_pieces l =
+  if l = [] then "nothing" else String.concat " " (List.map (fun (o, n) -> Printf.sprintf "%d+%d" o n) l)
+
+(* An aggregated segment is one frame up to where it is cut, so a loss
+   before that (the netvm's ring or queue) takes all of it. The peer's
+   ACKs tell it from the loss of one MSS after the cut only one round
+   trip later: the first MSS, sent again, is acknowledged, and nothing
+   past it. The rest then goes out again in slow start, twice as much for
+   each ACK of all that was sent again, an MSS a segment, at most the
+   window after the loss (half of what was in flight): 16 KB in five
+   round trips, where one MSS for each took eleven. The relay's ACKs
+   here, and the retransmissions each must bring (offset+length in the
+   flight; new data may go out as well):
+   - a flight of 11 MSS in one segment and 14 more: three duplicates of
+     the ACK before it: the first MSS; three more duplicates: nothing;
+     the ACK of that MSS: two; of one of these: nothing (the other is on
+     its way); of both: four; of those: the last four; then the relay has
+     the two segments that follow as well, and not the third: that one;
+     then it has the flight: nothing; then all that was sent since: new
+     data;
+   - a flight of 7 MSS in one segment, lost too: one MSS, two, three
+     (half of the flight, where twice two would be more), one. *)
+let tso_frame_loss () =
+  let run ~long ~others steps =
+    let _, reached, ack = upload_flight ~long ~others in
+    let mss = 1460 in
+    let flight = reached () in
+    let bad =
+      List.filter_map (fun (n, at, want) ->
+          let again, _ = ack ~n (at * mss) in
+          let want = List.map (fun (o, k) -> (o * mss, k * mss)) want in
+          if again = want then None
+          else Some (Printf.sprintf "%d ACK(s) of %d MSS brought %s, %s wanted" n at (show_pieces again) (show_pieces want)))
+        steps
+    in
+    let again, fresh = ack (reached ()) in
+    (bad, flight, again = [] && fresh <> [])
+  in
+  let one k = List.init k (fun i -> i) in
+  let from o k = List.map (fun i -> (o + i, 1)) (one k) in
+  let b1, f1, fresh =
+    run ~long:11 ~others:14
+      [ (3, 0, from 0 1); (3, 0, []); (1, 1, from 1 2); (1, 2, []); (1, 3, from 3 4); (1, 7, from 7 4); (1, 13, from 13 1);
+        (1, 25, []) ]
+  in
+  let b2, f2, fresh2 = run ~long:7 ~others:0 [ (3, 0, from 0 1); (1, 1, from 1 2); (1, 3, from 3 3); (1, 6, from 6 1) ] in
+  check "tso_frame_loss" (b1 = [] && b2 = [] && fresh && fresh2)
+    "the first segment of a flight lost whole: %d bytes in flight, 16,060 of them in that segment: %s; %d bytes in flight, all in one: %s (sent again: 1, 2, 4 and 4 MSS wanted, and 1, 2, 3 and 1, each for the ACK of the last)%s"
+    f1 (if b1 = [] then "as wanted" else String.concat "; " b1)
+    f2 (if b2 = [] then "as wanted" else String.concat "; " b2)
+    (if fresh && fresh2 then "; then new data" else "; and NO new data after it")
+
+(* A recovery that takes several timeouts: a whole aggregated segment
+   lost, and each time all but the first MSS of what is sent again. The
+   ACK of that MSS ends the backoff, and the next timeout comes as soon
+   as the first did. mirage-tcpip 9.0.1 ends it only with the recovery:
+   it waited longer after each, and gave the connection up at the
+   seventh, with a peer that had answered every one. The times are the
+   stack's, 50 times as fast here. *)
+let tso_backoff () =
+  let sent, _, ack = upload_flight ~long:11 ~others:4 in
+  let mss = 1460 in
+  let t0 = Unix.gettimeofday () in
+  let rec go n =
+    if n = 9 then n
+    else begin
+      sent := [];
+      (* the next retransmission: 9.0.1's sixth came 85 s after its
+         fifth, and a seventh would have taken 171 s *)
+      let rec wait left =
+        if List.exists (fun s -> s.len > 0) !sent then true
+        else if left = 0 then false
+        else begin run_wait 0.5; wait (left - 1) end
+      in
+      if not (wait 500) then n
+      else begin
+        ignore (ack ((n + 1) * mss));
+        go (n + 1)
+      end
+    end
+  in
+  let n = go 0 in
+  check "tso_backoff" (n = 9)
+    "one MSS more acknowledged after each timeout of one recovery, all that follows it lost: %d timeouts answered (9 wanted) in %.0f s of the stack's time%s"
+    n (50. *. (Unix.gettimeofday () -. t0))
+    (if n < 9 then ", and then nothing more came: the connection was given up" else "")
+
 (* The uplink's IPv4 layer (mirage-tcpip's Static_ipv4) over an Ethernet
    played here, which carries frames up to [carry] bytes after its header *)
 module Fake_eth = struct
@@ -7574,7 +7714,7 @@ let tests =
     ("small_mss", 1., small_mss); ("stream_reserve", 1., stream_reserve);
     (* aggregated segments to a netvm that takes GSO (2026-12-22) *)
     ("tcp_partial_ack", 1., tcp_partial_ack); ("tso_rexmit", 1., tso_rexmit); ("tso_upload", 1., tso_upload); ("ipv4_tso", 1., ipv4_tso);
-    ("stack_off_wire", 1., stack_off_wire);
+    ("stack_off_wire", 1., stack_off_wire); ("tso_frame_loss", 1., tso_frame_loss); ("tso_backoff", 50., tso_backoff);
     (* the guard's own microdescriptor at bootstrap (2026-12-17) *)
     ("guard_md_sources", 100., guard_md_sources); ("guard_dir_link", 1., guard_dir_link);
     (* the release candidate's review (2026-12-18) *)
