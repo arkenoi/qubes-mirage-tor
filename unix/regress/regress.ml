@@ -6109,27 +6109,51 @@ let ipv4_tso () =
     "a 30,040-byte TCP packet, not to be fragmented: %s before set_tso; after it %s in %d frame(s)%s; one of 65,536 bytes: %s; 30,000 bytes of UDP: %s in %d frames, of TCP that may be fragmented: %s in %d frames"
     r0 r1 (List.length f1) (if one_ok then " (DF, its lengths and header checksum right)" else " (WRONG)") r2 r3 (List.length f3) r4 (List.length f4)
 
-(* An upload through a 100 Mbit/s link with a 10 ms round trip, a segment
-   lost at 1 MB (regress bulk upload: the relay checks every byte), for 3
-   s with aggregated segments (the link cutting them at the MSS, as the
-   netvm does) and 3 s without: with them, every byte right, the loss
-   recovered, segments longer than the MSS and at most 64,240 bytes, none
-   on the wire longer than the MSS, retransmissions of at most one MSS; at
-   most half as many segments a MB from our stack. The rates are printed,
-   not compared: two runs one after the other on a loaded machine differ
-   by more than aggregation does (regress bulk upload compares them). *)
+(* Uploads through a 100 Mbit/s link with a 10 ms round trip, about 3 s
+   each (regress bulk upload: the relay checks every byte), aggregated but
+   for the last, the link cutting each segment at the MSS as the netvm
+   does:
+   - a segment lost at 1 MB, after the cut;
+   - the frame our stack wrote there lost, before the cut;
+   - writes of 543 bytes, a Tor cell in its TLS record, as a channel makes
+     them: three of them that waited together are one segment, in a frame
+     of 1,515 to 2,048 bytes, longer than the link and short enough for
+     one of the netfront's half-page blocks;
+   - the same, where the netfront does not mark a frame of one block as
+     aggregated, as it once did not: a netvm that forwards it drops it
+     (longer than the MTU, not to be fragmented), and the upload stalls;
+   - one MSS a segment, a segment lost at 1 MB.
+   Wanted: every byte right; every loss recovered (tso_frame_loss judges
+   how); segments longer than the MSS and at most 64,240 bytes, none on
+   the wire longer than the MSS, retransmissions of at most one MSS; at
+   most half as many segments a MB from our stack; and, for the two runs
+   with a cell's records to say anything, frames of that length in the
+   first and losses of them in the second. The times and rates are
+   printed, not judged: two runs one after the other on a loaded machine
+   differ by more than aggregation does (regress bulk upload compares
+   them). *)
 let tso_upload () =
-  let a = Bulkup.run ~quiet:true ~loss:1.0 ~tso:true ~rate:100. ~rtt:0.01 ~secs:3. () in
-  let b = Bulkup.run ~quiet:true ~loss:1.0 ~rate:100. ~rtt:0.01 ~secs:3. () in
+  let run = Bulkup.run ~quiet:true ~rate:100. ~rtt:0.01 in
+  let a = run ~loss:1.0 ~tso:true ~secs:3. () in
+  let w = run ~loss:1.0 ~whole:true ~tso:true ~secs:3. () in
+  let c = run ~record:543 ~tso:true ~secs:3. () in
+  let u = run ~record:543 ~unmarked:2048 ~tso:true ~secs:2.5 () in
+  let b = run ~loss:1.0 ~secs:3. () in
   let per st = float_of_int st.Bulkup.ours /. (float_of_int (max 1 st.Bulkup.ours_bytes) /. 1048576.) in
   let mbit st = st.Bulkup.steady_bps *. 8. /. 1e6 in
+  let recovered st = match st.Bulkup.recovered_s with Some t -> Printf.sprintf "recovered in %.3f s" t | None -> "NOT recovered" in
+  let sizes st =
+    st.Bulkup.longest > 1460 && st.longest <= 64240 && st.wire_longest <= 1460 && st.longest_rexmit <= 1460 && st.bad_bytes = 0
+  in
   check "tso_upload"
-    (a.bad_bytes = 0 && b.bad_bytes = 0 && a.recovered_s <> None && a.longest > 1460 && a.longest <= 64240
-     && a.wire_longest <= 1460 && a.longest_rexmit <= 1460 && per a <= per b /. 2.)
-    "aggregated: %.1f Mbit/s, %.1f segments a MB from our stack (the longest %d bytes; %d on the wire, the longest %d), %d retransmissions (the longest %d bytes), the loss %s, %d bytes wrong; one MSS a segment: %.1f Mbit/s, %.1f segments a MB, the loss %s, %d bytes wrong"
-    (mbit a) (per a) a.longest a.wire a.wire_longest a.rexmits a.longest_rexmit
-    (match a.recovered_s with Some t -> Printf.sprintf "recovered in %.3f s" t | None -> "NOT recovered") a.bad_bytes
-    (mbit b) (per b) (match b.recovered_s with Some t -> Printf.sprintf "recovered in %.3f s" t | None -> "NOT recovered") b.bad_bytes
+    (List.for_all sizes [ a; w; c; u ] && b.bad_bytes = 0 && List.for_all (fun st -> st.Bulkup.recovered_s <> None) [ a; w; b ]
+     && per a <= per b /. 2. && c.half_page > 0 && u.unmarked_dropped > 0)
+    "aggregated: %.1f Mbit/s, %.1f segments a MB from our stack (the longest %d bytes; %d on the wire, the longest %d), %d retransmissions (the longest %d bytes), the loss %s, %d bytes wrong; a whole frame lost: %.1f Mbit/s, %d retransmissions, the loss %s, %d bytes wrong; writes of 543 bytes: %.1f Mbit/s, %d of %d segments in frames of 1,515 to 2,048 bytes, %d retransmissions, %d bytes wrong; were those not marked as aggregated: %d of them dropped, %.1f Mbit/s (%.2f MB in all, %.2f MB with them marked); one MSS a segment: %.1f Mbit/s, %.1f segments a MB, the loss %s, %d bytes wrong"
+    (mbit a) (per a) a.longest a.wire a.wire_longest a.rexmits a.longest_rexmit (recovered a) a.bad_bytes
+    (mbit w) w.rexmits (recovered w) w.bad_bytes
+    (mbit c) c.half_page c.ours c.rexmits c.bad_bytes
+    u.unmarked_dropped (mbit u) (float_of_int u.acked /. 1048576.) (float_of_int c.acked /. 1048576.)
+    (mbit b) (per b) (recovered b) b.bad_bytes
 
 (* A client that advertises a tiny MSS (88, the least mirage-tcpip takes)
    got segments of 88 bytes, and each segment kept for it has its
@@ -6509,11 +6533,12 @@ let bulk args =
       let loss = match rest with [ l ] -> Some (float_of_string l) | _ -> None in
       bulk_uplink ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~window ~secs:(float_of_string secs) ~loss
   | "upload" :: rate :: rtt :: secs :: rest ->
-      (* [LOSS_MB] [tso] [mss=N] *)
-      let tso = List.mem "tso" rest in
-      let relay_mss = List.fold_left (fun a w -> match String.split_on_char '=' w with [ "mss"; n ] -> int_of_string n | _ -> a) 1460 rest in
+      (* [LOSS_MB] [lose=N] [whole] [tso] [mss=N] [record=N] [unmarked=N] [queue=KB] *)
+      let tso = List.mem "tso" rest and whole = List.mem "whole" rest in
+      let num key = List.find_map (fun w -> match String.split_on_char '=' w with [ k; n ] when k = key -> Some (int_of_string n) | _ -> None) rest in
       let loss = List.find_map (fun w -> float_of_string_opt w) rest in
-      ignore (Bulkup.run ?loss ~tso ~relay_mss ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~secs:(float_of_string secs) ())
+      ignore (Bulkup.run ?loss ?lose:(num "lose") ~whole ~tso ?relay_mss:(num "mss") ?record:(num "record") ?unmarked:(num "unmarked")
+        ?queue:(num "queue") ~rate:(float_of_string rate) ~rtt:(float_of_string rtt /. 1000.) ~secs:(float_of_string secs) ())
   | [ "term"; mb ] -> bulk_term ~mb:(int_of_string mb)
   | [ "term"; mb; "policy" ] ->
       (* with the memory policy the unikernel runs (its GC pacing) *)
@@ -6541,7 +6566,7 @@ let bulk args =
         (Array.length c.relays) (mb cw) (cw * 8 / max 1 (Array.length c.relays)) (Hashtbl.length tbl)
         (if rest = [ "nofamily" ] then " without family lines" else "") (mb mw) (mw * 8 / max 1 (Hashtbl.length tbl))
   | [ "costs" ] -> costs ()
-  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk upload RATE_MBIT RTT_MS SECONDS [LOSS_MB] [tso] [mss=N] | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
+  | _ -> prerr_endline "regress bulk uplink RATE_MBIT RTT_MS WINDOW_KB SECONDS [LOSS] | regress bulk upload RATE_MBIT RTT_MS SECONDS [LOSS_MB] [lose=N] [whole] [tso] [mss=N] [record=N] [unmarked=N] [queue=KB] | regress bulk term MB [policy] | regress bulk netdoc CONSENSUS MICRODESCS [nofamily]"; exit 2
 
 (* Tor.Client's shares with three clients attached: each named client
    may take half of the streams (and of the circuit waits), so two that
