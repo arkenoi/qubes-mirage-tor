@@ -43,7 +43,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | the release candidate with the growth audit (2026-12-18, branch `feat/integrated2`: `feat/hygiene` merged into `feat/integrated` at `e127245`) | the two sides joined where they meet: the guard's microdescriptor rounds with the byte-sized directory batches, one eviction for joined onion circuits (the 5 s grace now also when a join completes), and closing flows tracked until gone with their unacknowledged bytes counted once (at the merge they were counted twice and the stack budget was reached at half of it: `closing_bytes` failed, fixed in `9cc4316`); a `client-stack-lingering` field in the `[mem]` line; every unix suite passes (`unix/regress` 186, twice, `libregress/xen` 19, `libregress/tls` 9, `hstest` 388, `powtest` 265, `controltest` 114, `termtest` offline 8 and live, `timetest` 20, `doctest` 12, `dune runtest`); live bootstraps ready, cold and warm; the 96 MB worst case 62.6 MB, 71% (65.9 MB with the solver, 0.1 MB under the high level); throughput as `e127245`'s; the Xen image builds and links (16.2 MB); **never booted** (see [The release candidate with the growth audit](#the-release-candidate-with-the-growth-audit-2026-12-18-branch-featintegrated2)) |
 | proof-of-work diagnostics and the test option `--pow-min-effort` (2026-12-18, branch `feat/pow-diag`, from `feat/integrated2`) | the HSDir line says whether a descriptor asks for proof of work (suggested effort, seed expiry), each onion connection says once what it solved at and why; `--pow-min-effort=N` (kernelopts, testing only) makes the unikernel solve for services with v1 parameters, and a value that is not a number is ignored with a warning; `lq-mirage-tor.sh pin-guard` keeps it, and now passes its value to qvm-prefs after `--` (before, qvm-prefs refused `--guard=FP`); 4 new `unix/regress` checks and 1 `hstest` check, each failing with the change taken out; every unix suite passes; live against the Whonix forum and securedrop.org at efforts 20 to 800, all HTTP 200; **never booted** (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) |
 | memory peaks, kept pools, notices (2026-12-20, branch `feat/mem-peaks`, from `feat/pow-diag`) | the consensus parsed as it arrives (the refresh's large blocks 12.1 -> 6.8 MB under the unix heavy load, the heap's high-water mark 26.2 -> 19.5 MB); the proof-of-work context 3.4 -> 2.2 MB, dropped after a solve, kept apart from directory work; a compaction when OCaml's kept pools (the runtime's counts) pass 8 MB, at most every 30 minutes; malloc's footprint and the kept pools in the `[mem]` line; a `[net]` line; dom0 notices for memory trouble and for the compaction (through liteqube's `liteqube.Error` and `liteqube.Message`); the netvm rebuild's EACCES lines at info; dom0's dnf proxy moved by `switch` and `rollback`; `--pow-min-effort` bare or twice no longer stops the boot; every unix suite passes (`unix/regress` 201, twice on the final code (seven passes in all: on a loaded machine three each had one timing check fail, `pow_dir` (since made to wait for the solve), `tcp_keepalive`, `closing_bytes`, the last two passing alone, here and at `c1fb1a3`), `libregress/xen` 20, `libregress/tls` 9, `hstest` 389, `powtest` 266, `controltest` 114, `termtest` offline 8 and live (one run of two failing at a TLS step to check.torproject.org, as on earlier commits), `timetest` 20, `doctest` 14, `dune runtest`; torcat cold and warm); throughput as `c1fb1a3`'s; the Xen image builds and links (16.3 MB); **never booted** (see [Memory peaks](#memory-peaks-2026-12-20-branch-featmem-peaks)) |
-| receiving aggregated frames, checked and measured (2026-12-22, branch `perf/rx-gso`, from `feat/mem-peaks`) | what was there: the netfront has taken fw-net's 64 KB frames since `feat/gso`; now its receive path is driven in `unix/libregress/xen` (4 new checks; `netfront_rx_oversize` fails before the fix), and a frame longer than an IPv4 packet is dropped before it is assembled (a netvm could make it assemble 1 MB); per MB, 64 KB frames take 43 times fewer frames and events and 6.8 times fewer words in the netfront than 1514-byte ones; the worst case unchanged by it (62.5 MB, 71%); sending aggregated frames, on our side, behind feature negotiation: to a backend that writes `feature-gso-tcpv4` (a Linux netvm; fw-net does not, so against fw-net nothing changes) the netfront sends TCPv4 frames of up to 65,535 bytes in whole pages (17 slots at most) with a GSO descriptor, the ring skips the NULL response for the descriptor's slot, and the uplink's TCP stack makes segments of a whole number of MSS while the connection's MSS is the link's, retransmits one MSS, trims partially acknowledged segments; 7.6 times fewer segments a MB on a simulated upload, the rate unchanged; the worst case 62.7 MB (71%, +192 KB for the transmit pages); `unix/regress` 209 (4 new: `tcp_partial_ack` fails before), `libregress/xen` 27 (3 new, all failing before; `netfront_rx_oversize` now bounds what the netfront allocates), `doctest` 14, `dune runtest`; the Xen image builds and links; **never booted**, and the sending path has never met a real netback (see [Sending aggregated frames](#sending-aggregated-frames-2026-12-22-branch-perfrx-gso)) |
+| receiving aggregated frames, checked and measured (2026-12-22, branch `perf/rx-gso`, from `feat/mem-peaks`) | what was there: the netfront has taken fw-net's 64 KB frames since `feat/gso`; now its receive path is driven in `unix/libregress/xen` (4 new checks; `netfront_rx_oversize` fails before the fix), and a frame longer than an IPv4 packet is dropped before it is assembled (a netvm could make it assemble 1 MB); per MB, 64 KB frames take 43 times fewer frames and events and 6.8 times fewer words in the netfront than 1514-byte ones; the worst case unchanged by it (62.5 MB, 71%); sending aggregated frames, on our side, **off by default** (`--uplink-tx-gso=on`; without it the uplink writes byte for byte what it wrote before): to a backend that writes `feature-gso-tcpv4` (a Linux netvm; fw-net only where told to) the netfront sends TCPv4 frames of up to 65,535 bytes, each one longer than the link with a GSO descriptor, in 17 slots at most, the ring skips the NULL response for the descriptor's slot, and the uplink's TCP stack makes segments of a whole number of MSS while the connection's MSS is the link's and sends what one loses again in slow start, an MSS a segment; about 7 times fewer segments a MB on a simulated upload, the rate unchanged; the worst case 62.8 MB (71%; the transmit pages' 192 KB, made only with the option on, and about 110 bytes more a connection); `unix/regress` 213 (8 new), `libregress/xen` 33 (8 new for sending, all but the one that shows the option's off failing before; `netfront_rx_oversize` now bounds what the netfront allocates), `doctest` 14, `dune runtest`; the Xen image builds and links; **never booted**, and the sending path has never met a real netback (see [Sending aggregated frames](#sending-aggregated-frames-2026-12-22-branch-perfrx-gso)) |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -538,22 +538,45 @@ aggregate):
 the out-of-order caps are in bytes. What the netfront can be made to
 allocate for one frame before the gate sees it falls from 1 MB to 64 KB.
 `client_bounds` gives what it gave: 62.5 MB at 96 MB (71%), 64.7 MB
-(74%, the high level at 75%) with the solver (62.7 and 64.9 MB since the
-transmit pages for aggregated frames, below). The uplink's code on unix
+(74%, the high level at 75%) with the solver (62.8 and 65.0 MB with the
+sending of aggregated frames, below). The uplink's code on unix
 is the same as `b48a138`'s, and so is its throughput (`bulk uplink 100
 100 0 5`: 95.3 and 95.5 Mbit/s).
 
 ### Sending aggregated frames (2026-12-22, branch `perf/rx-gso`)
 
-**Who takes them.** fw-net does not: its client backend writes
-`feature-gso-tcpv4=0` (its own netfront to the netvm cannot send an
-aggregated frame either), so against fw-net nothing changes: the
-netfront refuses a frame longer than the link (`Invalid_length`) and the
-stack sends one MSS a segment. A Linux netvm (`sys-net` or a Linux
-firewall as core-tor-u's netvm) writes `feature-gso-tcpv4=1`, and there
-the netfront and the stack now send aggregated TCP (a long frame that is
-not TCPv4 is refused: only TCPv4 is segmented). This is on our side
-only, behind that negotiation; **nothing of it has run on Xen**.
+**Off by default: `--uplink-tx-gso=on`** (since 2026-12-23). Without the
+option the uplink sends a frame for each MSS, byte for byte what it sent
+before any of this was written (see "With the option off" below). With
+it, and a netvm whose backend takes aggregated TCP, what waited for the
+congestion window goes out in one frame of up to 16 KB, and the netvm (or
+its NIC) cuts it at the MSS. **Nothing of it has run on Xen.** In dom0
+(the value begins with `-`, so it goes after `--`):
+
+    qvm-prefs core-tor-u kernelopts                         # what is set now
+    qvm-prefs core-tor-u kernelopts -- '--uplink-tx-gso=on'
+    qvm-prefs core-tor-u kernelopts -- '--guard=FP --uplink-tx-gso=on'   # with a pinned guard: both in one string
+    qvm-shutdown --wait core-tor-u; qvm-start core-tor-u    # kernelopts take effect at the next start
+                                                            # (shut down the qubes attached to it first)
+
+`on` turns it on; `off`, or no option, is off; anything else is off too,
+with a warning (`uplink: ignoring the option uplink-tx-gso, ...`).
+`lq-mirage-tor.sh pin-guard` keeps it. An image built before the option
+stops at boot on it (exit 64, as on any option it does not know): take it
+out before going back to such an image. Once per uplink the log says what
+came of it, in the line with what both ends advertised: `we send
+aggregated TCP, frames of up to 65535 bytes`, `we send a frame for each
+MSS (the backend takes no aggregated TCP)`, or `we send a frame for each
+MSS (--uplink-tx-gso is off)`.
+
+**Who takes them.** A Linux netvm (`sys-net`, or a Linux firewall as
+core-tor-u's netvm) writes `feature-gso-tcpv4=1` whatever lies behind it
+(`drivers/net/xen-netback/xenbus.c`), so its word alone does not turn
+this on. fw-net's client backend writes 0 unless it was told to take such
+frames: against it the option changes nothing. Where they are not sent,
+the netfront refuses a frame longer than the link (`Invalid_length`) and
+the stack sends one MSS a segment. A long frame that is not TCPv4 is
+refused everywhere: only TCPv4 is segmented.
 
 **The ring** (`patches/shared-memory-ring-3.2.1.patch`). The backend
 answers the slot of each extra-info request (a GSO descriptor) with
@@ -564,23 +587,45 @@ async hook, which ends a unikernel) and its block went back to the pool
 unanswered. `Lwt_ring.Front.poll_filtered` lets the netfront skip such a
 slot, as xen-netfront does.
 
-**The netfront** (`patches/mirage-net-xen-2.1.9.patch`). To a backend
-that writes `feature-gso-tcpv4`, a TCPv4 frame longer than the link goes
-as xen-netfront sends one: the first request (the frame's size,
-`extra_info|more_data`), the GSO descriptor in the next slot (`gso_size`
-the MTU less the frame's IPv4 and TCP headers), then a request a page.
-The half-page pool would take 33 slots for 64 KB (Linux's netback drops a
-frame of more than 18 and disables the vif past 20), so aggregated frames
-take whole pages from a pool of their own: 32 pages (two frames in
-flight, 128 KB, made as they are needed), ids from 256, at most 16 pages
-and 17 slots a frame, at most 65,535 bytes (the first request's size is
-16 bits). Every page and slot is there before the first request is
-written, and the frame is pushed whole (netback disables the vif on a
-descriptor or slot it is told of and cannot see). Checksums stay
-complete, `data_validated`: Linux's netback makes a GSO frame
-`CHECKSUM_PARTIAL` and recomputes the pseudo-header sum
-(`checksum_setup`), so we send no `csum_blank`. `Netif.tx_aggregated`
-counts them; `Netif.max_frame_size` is 65,535 to such a backend.
+**The netfront** (`patches/mirage-net-xen-2.1.9.patch`;
+`Netif.set_frontend_tx_gso`, false unless called, read when a frontend
+connects). To a backend that writes `feature-gso-tcpv4`, **every** TCPv4
+frame longer than the link (1,514 bytes) carries a GSO descriptor, in the
+slots of xen-netfront's: the first request (the frame's size,
+`extra_info`, and `more_data` if pieces follow), the descriptor in the next
+slot (`gso_size` the MTU less the frame's IPv4 and TCP headers), then a
+request for each further piece.
+- That holds for a frame of 1,515 to 2,048 bytes as well, which fits one
+  half-page block of the transmit pool. Three cells written one by one
+  make such a segment (1,629 bytes, don't-fragment set), and a Linux netvm
+  that forwards it without a descriptor drops it for its length
+  (`net/ipv4/ip_forward.c`) with an ICMP error, which the uplink does not
+  read: uploads all but stopped (on the simulated link below 22.6 Mbit/s,
+  after nothing at all in the first second, where 97.2 go through with a
+  descriptor).
+- In half-page blocks 64 KB would take 33 slots, and Linux's netback drops
+  a frame of more than 18 and disables the vif past 20. So aggregated
+  frames take whole pages from a pool of their own: 32 pages (two frames
+  of 64 KB in flight, 128 KB, made as they are needed), ids from 256, at
+  most 16 pages and 17 slots a frame, at most 65,535 bytes (the first
+  request's size is 16 bits).
+- While those pages wait for their answers, a frame of up to 32,768 bytes
+  goes in half-page blocks (16 and the descriptor), so that it waits for
+  ring slots only, as every frame does. A longer one waits for its pages,
+  and the frames after it go first; the stack makes none (its segments end
+  at 16 KB, below).
+- Every page and slot is there before the first request is written, and
+  the frame is pushed whole (netback disables the vif on a descriptor or
+  slot it is told of and cannot see). A frame still waiting for its pages
+  when the netvm goes fails, as one written after that.
+- Checksums stay complete and the frame `data_validated`, as in every
+  frame we send. xen-netfront marks such a frame `csum_blank` as well,
+  with only the pseudo-header's sum in it; Linux's netback takes ours
+  too: it makes the frame `CHECKSUM_PARTIAL` and writes that sum itself
+  (`checksum_setup`, counted in the vif's `rx_gso_checksum_fixup`).
+
+`Netif.tx_aggregated` counts them; `Netif.max_frame_size` is 65,535 where
+they are sent.
 
 **The stack** (`patches/mirage-tcpip-9.0.1.patch`, `unikernel/uplink.ml`).
 - `Tcp.Flow.set_tso` (the uplink: 65,481 bytes, so 64,240 at MSS
@@ -591,30 +636,60 @@ counts them; `Netif.max_frame_size` is 65,535 to such a backend.
   reach the transmit buffer an MSS at a time and it holds 16 KB, so what
   goes out aggregated is what waited for the congestion window: at most
   16 KB a segment, in practice.
-- A partial ACK trims the segment it lands in (9.0.1 kept it whole:
-  `tx_una` stayed at its start, and the retransmission resent the
-  acknowledged bytes; `tcp_partial_ack` fails before); a retransmission
-  sends at most one MSS of the segment (after a loss the congestion
-  window is about that).
+- What such a segment loses is sent again an MSS a segment, in slow start:
+  one MSS at the third duplicate ACK or the timeout; twice as much for
+  each ACK of just what was resent, up to `ssthresh`; one MSS again where
+  an ACK shows the next hole. (A netvm that drops a frame before it is cut
+  loses 11 MSS at once: one MSS a round trip took 11 round trips.) A
+  partial ACK trims the segment it lands in, and any ACK that moves ends
+  the timeout's backoff, in fast recovery too: with each doubling kept,
+  a long segment and what follows it, both lost, ran out of timeouts.
+- That is for a connection that has sent an aggregated segment. Any other
+  one, and so every connection without the option, retransmits as before: a
+  partial ACK leaves the segment whole, and it is sent again from its first
+  byte. A fault of 9.0.1's stays there with it: in fast recovery, an ACK
+  that falls inside the segment just resent brings that segment's first
+  bytes under the sequence number of the ACK. A peer that acknowledges
+  whole segments never meets it.
 - `Static_ipv4.set_tso`: a TCP packet past the MTU that may not be
   fragmented is written as one frame, DF set (default: `Would_fragment`).
 - `uplink.ml`: the ethernet package refuses a frame longer than the link,
   so `Eth` wraps it and writes such a frame itself, up to
-  `Netif.max_frame_size`; `connect` sets both `set_tso` only when the
-  netfront takes aggregated frames, and the negotiation line says "we
-  send aggregated TCP, frames of up to 65535 bytes" or "one MSS a
-  segment". This glue is compiled in the image only, never run.
+  `Netif.max_frame_size`; `connect` tells the netfront what the option
+  says before it connects, and calls both `set_tso` only when the netfront
+  then takes aggregated frames. This glue is compiled in the image only,
+  never run.
 
-**The checks.**
+**With the option off** the ring and the wire carry what they did. Two
+checks hold that to digests recorded from the code before any of this
+(`39f880a`): `libregress/xen netfront_tx_gso_off_wire`, every request and
+every byte the netfront writes for 2,010 frames to a backend that takes
+aggregated ones; `regress stack_off_wire`, every packet of a scripted
+connection (records of one cell, flights of many MSS, an ACK inside a
+segment, timeouts, a fast retransmission and what follows it, a FIN sent
+again: 243 packets at MSS 1,460, 283 at 1,220). One thing differs, which
+nothing here does: a frame longer than the link given to the netfront is
+refused, where 2.1.9 wrote it as a chain of half pages without a
+descriptor; the ethernet layer above refuses such a frame first.
+
+**The checks** ("before": without what the row's change brought).
 
 | check | what | before |
 |---|---|---|
 | `libregress/xen netfront_tx_null` | four frames in flight answered OKAY, NULL with the second's id, OKAY, OKAY: nothing raised, no warning | **fails** (the second's write fails at the async hook) |
-| `libregress/xen netfront_tx_gso` | 1,250 TCP frames of 60 to 65,535 bytes, the netvm reading the ring as Linux's netback does (its fatal conditions and drops) and answering as it does: all intact and in order, a TCPv4 descriptor of 1,460 on those longer than the link, at most 17 slots, 33 grants in all; a 9,014-byte UDP frame refused (only TCPv4 is segmented), nothing on the ring | **fails**: the first 64 KB frame is a "malicious frontend" (20 slots) |
-| `libregress/xen netfront_tx_nogso` | to a backend without GSO: 1,515, 9,014 and 65,535 bytes refused, nothing longer than 1,514 on the ring | **fails** (a 9,014-byte chain of 5 slots) |
-| `regress tcp_partial_ack` | 700 bytes of a segment acknowledged, then nothing: the retransmission starts at 700 | **fails** (resent from 0) |
-| `regress tso_rexmit` | the second flight in one segment of a whole number of MSS (5,840), 2,000 bytes into it acknowledged: one MSS retransmitted from there; MSS 1,400: nothing over 1,400 | fails with `set_tso` compiled out (one MSS a segment) |
-| `regress tso_upload` | 3 s up a 100 Mbit/s, 10 ms link, a loss at 1 MB, the link cutting at the MSS, against 3 s without: every byte right, loss recovered, half the segments a MB or fewer (the rates printed, not compared: on a loaded machine two runs differ more than aggregation does) | new (`set_tso` is new) |
+| `libregress/xen netfront_tx_gso` | 2,250 TCP frames of 60 to 65,535 bytes, 1,515 to 2,048 among them, the netvm reading the ring as Linux's netback does (its fatal conditions and drops) and dropping, as a forwarding Linux does, a frame longer than the link without a descriptor: all intact and in order, a TCPv4 descriptor of 1,460 on each one longer than the link, at most 17 slots; UDP frames of 1,683 and 9,014 bytes refused, nothing on the ring | **fails**: the first 64 KB frame is a "malicious frontend" (20 slots); with a descriptor on whole-page frames only, the 750 of 1,515 to 2,048 bytes lost in the netvm, and the UDP frames sent |
+| `libregress/xen netfront_tx_gso_ooo` | the same, answered three frames late, the newest first, a frame's first slot last: no page written again before its answer | **fails** in the same way |
+| `libregress/xen netfront_tx_gso_error` | a 64 KB frame answered ERROR in every slot: one exception at the async hook, its pages back; the netvm gone with two in flight and a third waiting for pages: the third fails, everything is held until the netvm unmaps it, then nothing | **fails**: the third was written on the shut ring and called sent, its 32 pages neither freed nor counted as held |
+| `libregress/xen netfront_tx_gso_hol` | 64,294, 64,294, 16,438, 60, 64,294 and 60 bytes, nothing answered yet: only the third long one waits | **fails**: everything after the second waited |
+| `libregress/xen netfront_tx_nogso` | to a backend without GSO, the switch on: 1,515, 1,683, 9,014 and 65,535 bytes refused, nothing longer than 1,514 on the ring | **fails** (a 9,014-byte chain of 5 slots) |
+| `libregress/xen netfront_tx_gso_off` | to a backend that takes GSO, the switch untouched, and once more turned on with the netfront up: the same refusals | **fails**: frames of up to 65,535 bytes on the ring |
+| `libregress/xen netfront_tx_gso_off_wire`, `regress stack_off_wire` | with the option off, the digests of the code before (above) | the first passes on every version; the second **fails** where the trim was for every connection (344,024 bytes for 344,724) |
+| `regress bootopts`, `uplink_tx_gso_arg` | what the option takes: `on`, `off`, neither, given twice, without a value, any other text (off, one warning, the text not repeated) | new |
+| `regress tcp_partial_ack` | not told to aggregate, or told to and no such segment sent yet, 700 bytes of a segment acknowledged, then nothing: the timeout resends it whole, as 9.0.1 | **fails** where the trim was for every connection (700 to 1,460) |
+| `regress tso_rexmit` | a flight of one 5,840-byte segment (4 MSS), 2,000 bytes of it acknowledged: one MSS retransmitted from there; to a relay with an MSS of 1,400 no segment is longer | fails with `set_tso` compiled out (one MSS a segment) |
+| `regress tso_frame_loss` | a flight of 36,500 bytes whose first segment (16,060 bytes, 11 MSS) is lost whole: 1, 2, 4 and 4 MSS sent again, each for the ACK of the last; the same with one 10,220-byte segment in flight: 1, 2, 3 and 1; then new data | **fails**: one MSS for each ACK |
+| `regress tso_backoff` | one MSS more acknowledged after each timeout of one recovery, all that follows it lost: nine timeouts answered in under 30 s | **fails**: each wait twice the last, six answered in 167 s, then the connection was given up |
+| `regress tso_upload` | up a 100 Mbit/s, 10 ms link that cuts at the MSS: aggregated with a segment lost, with a whole frame lost, with records of one cell; the same with the frames of 1,515 to 2,048 bytes dropped as if not marked; and one MSS a segment: every byte right, every loss recovered, half the segments a MB or fewer (times and rates printed, not compared: on a loaded machine two runs differ more than aggregation does) | new (`set_tso` is new) |
 | `regress ipv4_tso` | `Static_ipv4` over a played Ethernet: `Would_fragment` without `set_tso`; one frame, DF, right lengths and checksum with it; UDP and fragmentable TCP fragmented as before | new |
 
 **What a MB costs the netfront to send** (`xenregress.exe bench
@@ -623,10 +698,16 @@ the pools' and made once):
 
 | frame (bytes) | frames | ring slots | events to the netvm | OCaml words (a frame) |
 |---|---|---|---|---|
-| 1,514 | 692.6 | 692.6 | 86.6 | 357,300 (516) |
-| 9,014 | 116.3 | 465.3 | 14.5 | 135,000 (1,160) |
-| 32,768 | 32.0 | 288.0 | 8.0 | 70,400 (2,201) |
-| 64,294 | 16.3 | 277.3 | 8.2 | 48,800 (2,992) |
+| 1,514 | 692.6 | 692.6 | 86.6 | 358,000 (517) |
+| 1,683 | 623.0 | 1,246.1 | 77.9 | 416,200 (668) |
+| 9,014 | 116.3 | 465.3 | 14.5 | 138,300 (1,189) |
+| 16,438 | 63.8 | 446.5 | 8.0 | 125,500 (1,968) |
+| 32,768 | 32.0 | 416.0 | 4.0 | 112,800 (3,525) |
+| 64,294 | 16.3 | 277.3 | 8.2 | 49,700 (3,049) |
+
+A frame just past the link costs a slot more than the link's; the
+32,768-byte frames take 13 slots on average, not 9, because every other
+one finds the pages in flight and goes in half pages.
 
 **What a MB costs the stack to send** (`regress bulk upload 100 10 4
 [tso]`, our stack to a relay simulated in the same process, which checks
@@ -634,35 +715,54 @@ every byte and acknowledges every second segment; pinned, alternated):
 
 | | our segments a MB | the relay's a MB | the longest | Mbit/s | CPU ms a MB | OCaml words a MB |
 |---|---|---|---|---|---|---|
-| one MSS a segment | 768.0 | 768.0 | 1,460 | 97.2, 97.2, 97.2 | 24.5-25.5 | 665,000 |
-| aggregated (`tso`) | 98.5-101.9 | 731.7 | 16,384 | 97.4, 97.4, 97.4 | 24.9-25.0 | 381,000 |
-| a loss at 1 MB, one MSS | 768.0 | 768.0 | 1,460 | 89.3, 87.9, 90.0 (the relay had it 14 ms later) | 26.2-27.5 | 694,000 |
-| a loss at 1 MB, aggregated | 107.5-109.6 | 725.0 | 16,384 (the retransmission 1,460) | 89.2, 87.5, 89.3 (15 ms) | 27.7-29.2 | 410,000 |
+| one MSS a segment | 768.0 | 768.0 | 1,460 | 97.2, 97.2, 97.2 | 25.3-30.1 | 657,000 |
+| aggregated (`tso`) | 101.0-117.7 | 732.1-735.6 | 16,384 | 97.3, 97.4, 97.3 | 26.3-29.1 | 379,000 |
+| a loss at 1 MB, one MSS | 768.0 | 768.0 | 1,460 | 83.8, 87.5, 87.5 | 27.8-31.9 | 689,000 |
+| a loss at 1 MB, aggregated | 110.1-115.9 | 725.2-726.5 | 16,384 (the retransmission 1,460) | 86.5, 87.3, 86.3 | 29.1-29.9 | 410,000 |
 
-7.6 times fewer segments from the stack, 43% fewer words; the relay gets
-5% fewer segments (fuller ones: without aggregation each 4 KB write ends
-in a short segment). The CPU is the same here: the simulated relay, the
-link's cutting and our handling of the relay's ACKs (as many as before)
-dominate it; on Xen the netfront's share falls as in the table above.
-The rate is the link's either way.
+About 7 times fewer segments and 42% fewer words; the relay gets fewer
+short ones too, since a segment ends short where it empties the buffer, not
+at the end of each write. The CPU time is the same here because the
+simulated relay, which handles every MSS, is most of it.
 
-**Nothing else got slower** (alternated with the code before the TCP
-change, `before` below, pinned, three pairs; the partial-ACK trim and the
-one-MSS retransmission apply to every connection):
-- `bulk upload 100 10 4`: 97.2, 97.2, 97.2 Mbit/s; before 97.2, 97.2, 97.2;
-- with a loss at 1 MB: 89.3, 87.9, 90.0; before 89.4, 89.3, 90.5 (each
-  pair within the spread of the runs);
-- `bulk term 64` (the client side): 31.7, 32.3, 31.2 MB/s; before 31.9,
-  29.9, 30.5;
-- `bulk uplink 100 100 0 5` (downloads): 95.9 and 95.5 Mbit/s; before
-  95.5 and 95.4; 16.0 frames in and 16.0 segments out a MB, about 7 ms.
+**A loss.** What is lost at 1 MB, at 100 Mbit/s, and how long until the
+relay had it all (retransmissions); several runs each:
+
+| lost | round trip 10 ms | round trip 100 ms |
+|---|---|---|
+| one MSS, not aggregated | 0.012-0.014 s (1) | 0.102-0.106 s (1) |
+| one MSS of an aggregated segment, after the netvm cut it | 0.013-0.014 s (1) | |
+| a whole aggregated segment | 0.052-0.054 s (8 to 11) | 0.456-0.460 s |
+| the same at one MSS a round trip | 0.129-0.140 s (11, 12) | 0.759-0.960 s |
+
+Behind a queue of 32 KB, which 16 KB frames overrun (100 Mbit/s, 10 ms, 4
+s, 24 runs): 18.4 MB on average (11.7-24.9), 14.6 (6.5-21.7) at one MSS a
+round trip; not aggregated 14.3 (8 runs, 10.2-17.8). With 64 KB: 28.2
+against 27.1; with 128 and 512 KB the link's rate, all three.
+
+**With the option off nothing got slower**: the same harness over the
+libraries as they were before any of this (`39f880a`, in brackets),
+alternated, pinned, three pairs unless noted; times are noisy.
+- `bulk upload 100 10 4`: 97.2 Mbit/s in every run of both; 25.3-30.1 ms
+  a MB (25.9-28.2), 657,000 words (656,000). With a loss at 1 MB:
+  83.8-87.5 Mbit/s (85.0-88.0), recovered in 0.013-0.014 s (0.014).
+- `bulk uplink 100 100 0 5`, down: 95.4, 95.2 and 94.7 Mbit/s (95.3, 95.3
+  and 94.7), 7.7-8.3 ms a MB (7.4-8.1), 44,200 words (44,100).
+- `bulk term 64`, on to a client, nine pairs: 27.8 MB/s on average,
+  24.4-29.4 (27.9, 25.7-30.1).
+- `bench netfront_tx 128` with `NETFRONT_TX_GSO=off`: the same frames, slots
+  and events, 517 words a frame (516), at 1,514 bytes 0.41-0.47 ms a MB
+  (0.39-0.44). `bench netfront 512`, receiving: the same words a frame,
+  1.02-1.11 ms a MB at 1,514 bytes (1.01-1.19).
 
 **Memory.** The pool's 32 pages and the frame being copied into them
 (one at a time, under the netfront's `tx_mutex`): 192 KB, only once the
-netfront sends aggregated frames; `client_bounds` counts them: 62.7 MB at
-96 MB (71%, against the 72% check; 62.5 before), 64.9 MB with the solver
-(74%, the high level at 75%; 64.7 before). The transmit buffer stays at
-16 KB a connection and the sent-and-unacknowledged cap at the window
+netfront sends aggregated frames, so none without the option. A
+connection's state is about 110 bytes larger with or without it (10,660
+where it was 10,550). `client_bounds` counts both always: 62.8 MB at 96 MB
+(71%, against the 72% check; 62.5 before), 65.0 MB with the solver (74%,
+the high level at 75%; 64.7 before). The transmit buffer stays at 16 KB a
+connection and the sent-and-unacknowledged cap at the window
 (`set_tx_window`), as before; an aggregated segment's bookkeeping is one
 segment's for up to 11 MSS of payload.
 
@@ -983,6 +1083,7 @@ Not exercised anywhere yet:
 - the Xen clock
 - the `--guard` kernel option
 - the `--pow-min-effort` kernel option (testing only)
+- the `--uplink-tx-gso` kernel option, and with it every aggregated frame we send
 - multiple client qubes
 - the liteqube install
 
@@ -3086,7 +3187,7 @@ the old version, delete the stamp, and run the script again.
   - Before replacing a guard it asks a fallback directory: if that does not answer either, the network is down, not the guard; the guard is kept, the status says `NOT READY (network down ...)`, and the question is asked again 10 minutes later. A machine offline for an hour does not walk through guards. A pinned guard is never probed this way.
   - No circuit goes through the guard without its Ed25519 identity from its microdescriptor. At boot the fallback directory is asked for that microdescriptor inside a batch of 500, so it cannot tell which relay is the guard. Without it (a fallback that leaves it out or does not answer, a cached consensus), the guard link opens by RSA identity for directory requests only, as C tor uses a directory guard; a circuit uses that link only if the Ed25519 identity its CERTS cell proved is the microdescriptor's. Other sources are asked in turn while it is missing (see [The guard's microdescriptor at bootstrap](#the-guards-microdescriptor-at-bootstrap-2026-12-17-branch-featintegrated)).
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
-  - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise); it keeps the test option `--pow-min-effort=N` if that is set (see [Proof of work](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)). A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
+  - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise); it keeps `--uplink-tx-gso=on|off` (see [Sending aggregated frames](#sending-aggregated-frames-2026-12-22-branch-perfrx-gso)) and the test option `--pow-min-effort=N` (see [Proof of work](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) if they are set. A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - No prop-271 sampled or filtered guard sets, and no vanguards.
 - **Missing features.** No onion service hosting (the client side works, proof of work included), no client authorization for onion services, no bridges or pluggable transports, no C tor control port (only onion-grater's Whonix profile, see [Control port](#control-port-whonix-workstations)), no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
 - **Uplink changes.** A restarted or changed netvm is picked up without a
@@ -3733,8 +3834,9 @@ Unset it:
     qvm-prefs core-tor-u kernelopts -- '--guard=FP'          # keep the pinned guard
 
 `lq-mirage-tor.sh pin-guard` keeps a `--pow-min-effort=N` already set (the
-last one, after the guard: `--guard=FP --pow-min-effort=N`) and drops
-any other option. It used to pass `--guard=FP` to qvm-prefs as a lone
+last one, after the guard: `--guard=FP --pow-min-effort=N`), since
+2026-12-23 an `--uplink-tx-gso=on` or `=off` as well (between the two), and
+drops any other option. It used to pass `--guard=FP` to qvm-prefs as a lone
 value, which qvm-prefs refuses ("unrecognized arguments"), so it never
 pinned anything; it now passes the value after `--`. Checked with a mock
 `qvm-prefs` that runs qubesadmin's own argument parser (4.3.35, the one
@@ -3850,15 +3952,18 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (190; about 17 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (24; a few seconds)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (213; about 18 minutes)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (33; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes
+    ./_build/default/unix/libregress/xen/xenregress.exe bench netfront_tx 128   # and sending, 1514 to 64294 bytes (NETFRONT_TX_GSO=off: the option off)
     ./_build/default/unix/libregress/tls/tlsregress.exe   # checks of the tls and asn1 patches (9)
     ./_build/default/unix/libregress/tls/tlsregress.exe bench 64   # the TLS record path: 64 MB of cells as records
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
     ./_build/default/unix/regress/regress.exe bulk upload 100 100 8      # upload: our stack to a relay, the slow-start ramp
+    ./_build/default/unix/regress/regress.exe bulk upload 100 10 4 1.0 tso   # the same in aggregated segments, one lost at 1 MB
+                                                # (whole: before it is cut; record=543: a cell's records; queue=32: KB before the link)
     ./_build/default/unix/regress/regress.exe bulk term 8 policy        # throughput: 8 MB through Term, the VM's GC pacing
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
@@ -3941,7 +4046,8 @@ image with the tls and asn1 patches has not been built).
     bash lq-mirage-tor.sh status      # "ready guard=<FP> circuits=N consensus-valid-until=... paths=NN% clients=1 ..."
     # in a torified AppVM: curl https://check.torproject.org/api/ip  -> "IsTor":true
     bash lq-mirage-tor.sh pin-guard   # keep the guard across restarts (only while status says ready)
-    qvm-prefs core-tor-u kernelopts   # what is set: "--guard=FP", and "--pow-min-effort=N" while testing proof of work
+    qvm-prefs core-tor-u kernelopts   # what is set: "--guard=FP", "--uplink-tx-gso=on" (see Sending aggregated frames),
+                                      # and "--pow-min-effort=N" while testing proof of work
     bash lq-mirage-tor.sh rollback    # fw-tor back on core-tor
 
 The script tries the unikernel behind `fw-tor`; without `fw-tor`, `switch`
@@ -4095,7 +4201,8 @@ Nothing here has run on Xen yet.
                          memshim (what the memory checks need from the budget; memshim_96c8196.ml.in
                          runs the first round's ten mem_ checks on 96c8196, where they fail, with
                          regress.ml, mock.ml and raw.ml of 195610c); regress bulk (throughput;
-                         bulkup.ml: uploads)
+                         bulkup.ml: uploads); stackwire.ml (every packet of one scripted connection,
+                         whose digest must stay what it was)
     patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it),
                          shared-memory-ring-3.2.1.patch (scripts/patch-ring.sh),
                          mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh),
