@@ -986,18 +986,21 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        ending;
        peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
        accepts_gso_v4;
-@@ -656,11 +1189,19 @@
+@@ -656,11 +1189,22 @@
  
    let plug_frontend vif_id =
      let id = `Client vif_id in
 +    (* PATCH (qubes-mirage-tor): the backend has seen the frontend before
-+       this one close (close_frontend); a caller that gives up (the
-+       uplink's rebuild has a deadline) cancels that wait too, and the next
-+       attempt goes on without it *)
++       this one close (close_frontend). A caller that gives up (the uplink's
++       rebuild has a deadline) cancels that wait too; if the backend is
++       still Connected at the next attempt (a netvm that hangs), it is told
++       again and waited for (release_backend): Linux's netback takes no new
++       rings while it is Connected *)
 +    (match Hashtbl.find_opt closing vif_id with
 +     | None -> Lwt.return_unit
 +     | Some p -> Lwt.catch (fun () -> p) (function Lwt.Canceled as ex -> Lwt.fail ex | _ -> Lwt.return_unit))
 +    >>= fun () ->
++    C.release_backend id >>= fun () ->
      C.read_backend id >>= fun backend_conf ->
      let backend_id = backend_conf.S.backend_id in
      C.read_frontend_mac id >>= fun mac ->
@@ -1007,7 +1010,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        ~peer_accepts_gso_v4:backend_conf.S.features_available.gso_tcpv4
      >>= fun transport ->
      let front_conf = { S.
-@@ -669,9 +1210,25 @@
+@@ -669,9 +1213,25 @@
        event_channel = string_of_int (Xen_os.Eventchn.to_int transport.evtchn);
        feature_requests = Features.supported;
      } in
@@ -1036,7 +1039,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      (* packets are dropped until listen is called *)
      Log.info (fun f -> f "[Frontend] Connected to backend dom:%d/vif:%d"
        backend_id vif_id);
-@@ -683,17 +1240,31 @@
+@@ -683,17 +1243,31 @@
        in
        let to_grant, remaining = take [] n t.free_pages in
        t.free_pages <- remaining;
@@ -1073,7 +1076,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      }
  
    let connect id =
-@@ -703,6 +1274,15 @@
+@@ -703,6 +1277,15 @@
      | Some id' -> begin
          if Hashtbl.mem devices id' then
            Lwt.return (Hashtbl.find devices id')
@@ -1089,7 +1092,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          else begin
            Log.info (fun f -> f "connect %d" id');
            plug_frontend id' >>= fun dev ->
-@@ -722,7 +1302,14 @@
+@@ -722,7 +1305,14 @@
      let id = `Server (domid, device_id) in
      let cleanup = Cleanup.create () in
      Lwt_switch.add_hook (Some switch) (fun () -> Cleanup.perform cleanup);
@@ -1104,7 +1107,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      C.read_backend_mac id >>= fun mac ->
      C.read_frontend_mac id >>= fun frontend_mac ->
      (* Do not invite the peer to send what we could not pass on. Only a backend
-@@ -740,8 +1327,15 @@
+@@ -740,8 +1330,15 @@
        ~peer_accepts_gso_v4:f.S.feature_requests.gso_tcpv4
        ~accepts_gso_v4:backend_features.Features.gso_tcpv4
      >>= fun transport ->
@@ -1120,7 +1123,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      (* The backend owns no shared pages: the peer grants them and we copy into
         them, so the ring is never refilled from this side. *)
      let dev = {
-@@ -749,14 +1343,40 @@
+@@ -749,14 +1346,40 @@
        l = Lwt_mutex.create ();
        c = Lwt_condition.create ();
        get_rx_grants = (fun _t _n -> Lwt.return []);
@@ -1165,7 +1168,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        Lwt_switch.turn_off switch
      );
      Lwt.return dev
-@@ -767,13 +1387,17 @@
+@@ -767,13 +1390,17 @@
        (fun () -> create_backend_device ~switch ~domid ~device_id)
        (fun ex -> Lwt_switch.turn_off switch >>= fun () -> Lwt.fail ex)
  
@@ -1189,7 +1192,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
           Unified_TX_Ops.write_single_block nf.t ~size fillf
         | _ ->
           (* Several blocks, or the backend, which writes into the peer's pages:
-@@ -800,11 +1424,78 @@
+@@ -800,11 +1427,78 @@
           in
           let len = fillf data in
           if len > size then failwith "length exceeds total size";
@@ -1272,7 +1275,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
    let rec write nf ~size fillf =
      match nf.t.ending with
-@@ -815,30 +1506,69 @@
+@@ -815,30 +1509,69 @@
          (fun () -> write_locked nf ~size fillf >|= fun _released -> Ok ())
          (function
            | Netback_shutdown -> Lwt.return (Error `Disconnected)
@@ -1354,7 +1357,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
    let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
  
-@@ -847,27 +1577,64 @@
+@@ -847,27 +1580,64 @@
         data the peer controls. *)
      match Unified_RX_Ops.read_packets nf with
      | exception Netback_shutdown -> Lwt.fail Netback_shutdown
@@ -1427,7 +1430,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            Log.err (fun f -> f "[%s-RX] Callback FAILED with exception: %s"
              (direction nf) (Printexc.to_string ex));
            Lwt.return_unit))
-@@ -877,11 +1644,29 @@
+@@ -877,11 +1647,29 @@
        rx_poll nf callback >>= fun () ->
        Unified_RX_Ops.post_receive nf >>= fun () ->
        Unified_RX_Ops.notify_if_needed nf;
@@ -1459,7 +1462,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
         | _ -> ());
        Xen_os.Activations.after nf.t.evtchn after >>= loop
      in
-@@ -889,6 +1674,11 @@
+@@ -889,6 +1677,11 @@
        (fun () -> loop Xen_os.Activations.program_start)
        (function
          | Netback_shutdown -> Lwt.return (Ok ())
@@ -1471,7 +1474,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          | ex -> Lwt.fail ex)
  
    let frontend_mac nf =
-@@ -899,32 +1689,34 @@
+@@ -899,32 +1692,34 @@
    let mac nf = nf.t.mac
    let mtu nf = nf.t.mtu
  
@@ -1520,7 +1523,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  end
  
  (* Mirage's [network] device emits Netif (and uses connect), so exposes it as
-@@ -942,3 +1734,4 @@
+@@ -942,3 +1737,4 @@
  let get_stats_counters = Root.get_stats_counters
  let reset_stats_counters = Root.reset_stats_counters
  let max_frame_size = Root.max_frame_size
@@ -1706,7 +1709,7 @@ diff -ruN a/lib/s.ml b/lib/s.ml
  
    val write_frontend_configuration: id -> frontend_configuration -> unit Lwt.t
  
-@@ -57,8 +76,17 @@
+@@ -57,8 +76,22 @@
    val disconnect_frontend: id -> unit Lwt.t
    (** Set the frontend state to Closed. *)
  
@@ -1715,6 +1718,11 @@ diff -ruN a/lib/s.ml b/lib/s.ml
 +      frontend's directory still names [backend] as its backend, and
 +      resolve once that backend has left Connected, is gone, or the vif
 +      names another backend. *)
++
++  val release_backend: id -> unit Lwt.t
++  (** PATCH (qubes-mirage-tor): for a frontend that is about to connect: if
++      its backend is Connected already, it has not seen the frontend before
++      this one close; [close_frontend] again, and its wait. *)
 +
    val disconnect_backend: id -> unit Lwt.t
 -  (** Delete the backend directory. *)
@@ -1725,7 +1733,7 @@ diff -ruN a/lib/s.ml b/lib/s.ml
  
    val wait_until_backend_connected: backend_configuration -> unit Lwt.t
  
-@@ -73,7 +101,9 @@
+@@ -73,7 +106,9 @@
  
    val wait_for_frontend_closing: id -> unit Lwt.t
    (** [wait_for_frontend_closing id] is a thread that returns when
@@ -2294,7 +2302,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
  
    let disconnect_frontend id =
      Xs.make ()
-@@ -344,19 +468,67 @@
+@@ -344,19 +468,88 @@
        write h (path / "state") Xen_os.Device_state.(to_string Closed)
      ))
  
@@ -2347,6 +2355,27 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 +          (function
 +            | Xs_protocol.Enoent _ -> return ()
 +            | ex -> fail ex))
++
++  (* PATCH (qubes-mirage-tor): see S.CONFIGURATION.release_backend. A backend
++     that is not there is left to read_backend and
++     wait_until_backend_connected. *)
++  let release_backend id =
++    frontend id
++    >>= fun path ->
++    Xs.make ()
++    >>= fun xsc ->
++    Lwt.catch
++      (fun () ->
++        Xs.(immediate xsc (fun h ->
++          read h (path / "backend") >>= fun backend ->
++          read h (backend / "state") >|= fun state ->
++          if Xen_os.Device_state.(of_string state = Connected) then Some backend else None)))
++      (function
++        | Xs_protocol.Enoent _ -> return None
++        | ex -> fail ex)
++    >>= function
++    | Some backend -> close_frontend id ~backend
++    | None -> return ()
 +
 +  (* PATCH (qubes-mirage-tor): 2.1.9 wrote Closed, waited for the frontend to
 +     close, for ever if it did not, and removed our directory: a client whose

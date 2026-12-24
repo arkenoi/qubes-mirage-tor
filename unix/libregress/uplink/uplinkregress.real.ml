@@ -722,6 +722,43 @@ let attempt_unwatched what () =
    | l -> bad "logged: %s" (String.concat " | " l));
   Lwt.return what
 
+(* The netvm hangs, its state still Connected, as the uplink on it ends, and
+   for longer than an attempt at the next one. It has not seen us close, and
+   Linux's netback takes no new rings while it is Connected: a frontend that
+   says Connected before that has rings the netvm never looks at. *)
+let netvm_hangs what () =
+  let u = Xr_dom0.attach ~gso:true 1 in
+  Xr_dom0.start u;
+  let* lines =
+    served ~tx_gso:true (fun holder ->
+        let* () = up_on "the netvm" holder u ~for_:5. in
+        let* () = sleep 70. in
+        u.answers <- false;
+        (* a wrong index on the receive ring: the listener ends *)
+        let conf = Option.get u.conf in
+        let ring = Hashtbl.find Xg.Export.granted (Int32.to_int conf.rx_ring_ref) in
+        Cstruct.LE.set_uint32 (Io_page.to_cstruct ring) 8 100_000l;
+        Xen_os.Activations.fire (int_of_string conf.event_channel);
+        let* () = until "the uplink given up" (fun () -> holder.current = None) in
+        let* () = sleep 200. in
+        if holder.current <> None then bad "an uplink on a netvm that hangs";
+        u.answers <- true;
+        Xr_dom0.answer u;
+        let* () = up_on "the netvm that goes on" holder u ~for_:70. in
+        if u.connects <> 2 then bad "the netvm has connected %d times" u.connects;
+        match holder.current with
+        | None -> Lwt.return_unit
+        | Some t ->
+            let v = txvm (Option.get u.conf) in
+            take_tx v;
+            let before = Queue.length v.treqs in
+            let+ () = Uplink.Eth.write t.eth netvm_mac `IPv4 ~size:100 (fun b -> Cstruct.memset b 0; 100) |> Lwt.map ignore in
+            take_tx v;
+            if Queue.length v.treqs <= before then bad "a frame we sent is not on the netvm's ring")
+  in
+  Xr_dom0.detach u;
+  Lwt.return (Printf.sprintf "%s: warnings: %s" what (String.concat " | " lines))
+
 (* ---------- clients ---------- *)
 
 module Clients = Uplink_unix.Clients
@@ -1353,6 +1390,7 @@ let cases =
     ("new_number", "a netvm set while we run, whose vif has another number", new_number);
     ("which_vif", "two vifs, one of them not to be taken", which_vif);
     ("attempt_unwatched", "the watch on the vif refused as we connect", attempt_unwatched);
+    ("netvm_hangs", "the netvm hangs as the uplink ends", netvm_hangs);
     ("client_vanishes", "a client's directory gone between two reads", client_vanishes);
     ("watch_fails", "xenstore answers with an error", watch_fails);
     ("client_returns", "a client's driver loaded again, 20 times", client_returns);

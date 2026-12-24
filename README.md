@@ -2577,6 +2577,12 @@ design, so 28 fail before:
     or whose caller gives up (the uplink's rebuild has a deadline, see
     the glue), gives back its grants and event channel and tells the
     backend it closed; before, both stayed taken.
+    If the netvm hangs, the wait of its next netfront ends with that
+    attempt; the attempt after it looks at the backend's state, and tells
+    a backend that is still `Connected` again and waits for it
+    (`CONFIGURATION.release_backend`). Before, it connected at once, and
+    once the netvm went on the uplink looked connected, with rings the
+    netvm had never seen (`uplinkregress` `netvm_hangs`).
   - *Checks:* `netfront_close` (40 rebuilds, the netvm unmapping the
     rings once told: 33 netfronts made before, 40 now; one that keeps
     them anyway is refused from the 34th, the refusal naming it),
@@ -2681,7 +2687,7 @@ design, so 28 fail before:
   number (a netvm set while the qube runs may bring another one than 0),
   with a line in the log after 10 s and then once an hour. Checks:
   `uplinkregress` `late_netvm`, `new_number`, `which_vif`,
-  `attempt_unwatched`.
+  `attempt_unwatched`, `netvm_hangs`.
 - **The attempts to connect end** (`Relink.rebuild`). One that
   waited for a backend that never became `Connected` waited for good, the
   uplink down with nothing in the log. Each attempt now has 60 s, and

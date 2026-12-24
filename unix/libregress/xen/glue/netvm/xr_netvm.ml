@@ -46,6 +46,7 @@ module Conf = struct
        | Some c -> Xg.Export.unmap (Int32.to_int c.tx_ring_ref); Xg.Export.unmap (Int32.to_int c.rx_ring_ref)
        | None -> ());
     !close_wait ()
+  let release_backend _ = Lwt.return_unit
   let wait_frontend_ready _ = Lwt.return_unit
   let wait_removed _ = fst (Lwt.wait ())
   let disconnect_backend _ = incr backend_closed; !backend_close ()
