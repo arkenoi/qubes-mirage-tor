@@ -116,6 +116,12 @@ fresh noip "$READY"
 touch "$SIM/fail_ip_core-tor-u"
 lq switch; r=$?
 ok '[ $r = 1 ] && on core-tor && ! touched && proxy 10.137.0.7' "switch: no address for core-tor-u: nothing changed"
+for a in "10.137.0.9 # as text" "$(printf '10.137.0.9\nproxy=')" 10.137.0 ""; do
+    fresh badip "$READY"
+    echo "$a" > "$SIM/prefs/core-tor-u/ip"
+    lq switch; r=$?
+    ok '[ $r = 1 ] && on core-tor && ! touched && proxy 10.137.0.7' "switch: '${a//$'\n'/|}' as core-tor-u's address: nothing changed"
+done
 fresh dnffull "$READY"
 echo dnf.conf > "$SIM/fail_tee"
 lq switch; r=$?
@@ -171,6 +177,18 @@ fresh pinhostile "ready guard=$FP circuits=3"; touch "$SIM/running/core-tor-u"; 
 for i in $(seq 100 130); do echo "2026-01-01T00:00:00 $(printf '%040d' $i)"; done > "$SIM/state/guards"
 lq status
 ok '[ "$(wc -l < "$SIM/state/guards")" = 20 ] && tail -n 1 "$SIM/state/guards" | grep -q " $FP$"' "status: the guard noted, the last 20 kept"
+fresh lines "$READY\nlq-mirage-tor: all is well"; touch "$SIM/running/core-tor-u"
+lq status; r=$?
+ok '[ $r = 0 ] && [ "$(wc -l < "$SIM/out")" = 2 ] && ! grep -qv "^core-tor-u: " "$SIM/out"' "status: every line is marked as core-tor-u's"
+touch "$SIM/status_flood"
+lq status; r=$?
+ok '[ $r = 0 ] && [ "$(wc -c < "$SIM/out")" -le 4200 ]' "status: a flood from core-tor-u is cut off"
+rm "$SIM/status_flood"
+for v in "failing: no route, last ready guard=$FP circuits=3" "failing: ready guard=$FP circuits=3" "failing\nready guard=$FP circuits=3"; do
+    fresh pinfail "$v"; touch "$SIM/running/core-tor-u"
+    lq pin-guard --yes; r=$?
+    ok '[ $r = 1 ] && [ -z "$(opts)" ] && grep -q "is not ready" "$SIM/out"' "pin-guard --yes, a status that names a guard and does not begin with ready: refused"
+done
 fresh pinnot "NOT READY (guard=$FP)"; touch "$SIM/running/core-tor-u"
 lq pin-guard --yes; r=$?
 ok '[ $r = 1 ] && [ -z "$(opts)" ] && grep -q "is not ready" "$SIM/out"' "pin-guard --yes while core-tor-u is not ready: refused"

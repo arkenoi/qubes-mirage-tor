@@ -4190,7 +4190,7 @@ image with the tls and asn1 patches has not been built).
     bash lq-mirage-tor.sh install <build-qube> /home/user/devel/qubes-mirage-tor/unikernel/dist/qubes-tor.xen <sha256>
     bash lq-mirage-tor.sh switch
     sudo xl console core-tor-u        # expect: "consensus verified ...", "microdescriptors: ...", "Tor ready: ready guard=..."
-    bash lq-mirage-tor.sh status      # "ready guard=<FP> circuits=N consensus-valid-until=... paths=NN% clients=1 ..."
+    bash lq-mirage-tor.sh status      # "core-tor-u: ready guard=<FP> circuits=N consensus-valid-until=... paths=NN% clients=1 ..."
     # in a torified AppVM: curl https://check.torproject.org/api/ip  -> "IsTor":true
     bash lq-mirage-tor.sh pin-guard   # keep the guard across restarts (only while status says ready; shows it and asks)
     qvm-prefs core-tor-u kernelopts   # what is set: "--guard=FP", "--uplink-tx-gso=on" (see Sending aggregated frames),
