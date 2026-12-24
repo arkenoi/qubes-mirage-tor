@@ -38,6 +38,8 @@ lq() { /usr/bin/timeout 60 setsid -w bash "$S" "$@" > "$SIM/out" 2>&1 < "$IN"; }
 up() { [ -e "$SIM/running/$1" ]; }
 on() { [ "$(cat "$SIM/prefs/fw-tor/netvm")" = "$1" ] && up fw-tor; }
 proxy() { [ "$(sed -n 's/^proxy=//p' "$SIM/dnf.conf")" = "socks5h://$1:9050" ] && [ "$(stat -c %a "$SIM/dnf.conf")" = 640 ] && grep -q ^gpgcheck=1 "$SIM/dnf.conf"; }
+# alive PID: still there a second later (what ends it has only just been sent)
+alive() { local i; for i in {1..10}; do kill -0 "$1" 2>/dev/null || return 1; /usr/bin/sleep 0.1; done; }
 touched() { grep -q "fw-tor" <(grep -v "^qvm-check" "$SIM/log"); }
 before() { [ "$(grep -n -m1 -F -- "$1" "$SIM/log" | cut -d: -f1)" -lt "$(grep -n -m1 -F -- "$2" "$SIM/log" | cut -d: -f1)" ]; }
 
@@ -66,6 +68,12 @@ touch "$SIM/copy_hangs"; t=$SECONDS
 lq install build "$W/image" "$sum"; r=$?
 ok '[ $r = 1 ] && [ $((SECONDS - t)) -lt 15 ] && grep -q "not copied within 10 minutes" "$SIM/out" && [ ! -e "$SIM/kdir/vmlinuz" ]' \
    "install: a build qube that sends nothing: given up after a time"
+ok '! alive "$(cat "$SIM/client")"' "and nothing of the copy is left running"
+fresh copyint
+touch "$SIM/interrupt_in_copy"; t=$SECONDS
+lq install build "$W/image" "$sum"; r=$?
+ok '[ $r != 0 ] && [ $((SECONDS - t)) -lt 10 ] && ! alive "$(cat "$SIM/client")" && [ ! -e "$SIM/kdir/vmlinuz" ]' \
+   "install: Ctrl-C while the build qube sends nothing: ended at once, and the copy too"
 
 # switch
 fresh switch "connecting" "NOT READY (no circuit yet)" "$READY"

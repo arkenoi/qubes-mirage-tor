@@ -115,19 +115,24 @@ MAX_IMAGE=$((64 * 1024 * 1024))
 cmd_install() {
     local src_vm=${1:?build qube} src_path=${2:?path to qubes-tor.xen}
     local want=${3:?the image sha256 (sha256sum in the build qube), or --no-hash to install unchecked}
-    TMP_IMAGE=$(mktemp)
-    trap 'rm -f -- "${TMP_IMAGE:-}"' EXIT
+    TMP_IMAGE=$(mktemp) COPY=""
+    trap '[ -z "${COPY}" ] || kill "${COPY}" 2>/dev/null || true; rm -f -- "${TMP_IMAGE:-}"' EXIT
     local tmp=${TMP_IMAGE}
     # The path travels on stdin, never inside the command line the build
     # qube's shell parses; the copy into dom0 is capped.
-    # (a pipeline cut short by head ends with SIGPIPE: under pipefail that
-    # must not end the script before the size check says why)
-    # (the build qube may be started for it; --foreground: Ctrl-C ends it)
-    { printf '%s\n' "${src_path}" | timeout --foreground 600 qvm-run --pass-io --no-gui "${src_vm}" 'IFS= read -r p && cat -- "$p"' \
-        | head -c $((MAX_IMAGE + 1)) > "${tmp}"; } || true
+    # (the build qube may be started for it) timeout ends its whole process
+    # group: qvm-run alone would leave its qrexec-client, which holds the pipe
+    # open for as long as the build qube sends nothing. A Ctrl-C does not reach
+    # that group, so it is run in the background and waited for: install ends
+    # at once, and its EXIT trap the copy.
+    timeout 600 bash -c 'printf "%s\n" "$1" | qvm-run --pass-io --no-gui "$2" "$3" | head -c "$4"' - \
+        "${src_path}" "${src_vm}" 'IFS= read -r p && cat -- "$p"' $((MAX_IMAGE + 1)) > "${tmp}" &
+    COPY=$!
+    wait "${COPY}" || die "the image was not copied within 10 minutes, or dom0's /tmp is full: ${src_path}"
+    COPY=""
     [ "$(stat -c %s "${tmp}")" -le "${MAX_IMAGE}" ] || die "image larger than ${MAX_IMAGE} bytes: ${src_path}"
     # The same check as liteqube's installer and upgrade.sh: ELF, and a Solo5 unikernel.
-    head -c 4 "${tmp}" | grep -q $'\x7fELF' || die "not an ELF image (missing, or not copied within 10 minutes?): ${src_path}"
+    head -c 4 "${tmp}" | grep -q $'\x7fELF' || die "not an ELF image (missing?): ${src_path}"
     grep -q -a Solo5 "${tmp}" || die "not a Solo5/Xen unikernel: ${src_path}"
     local got; got=$(sha256sum < "${tmp}" | cut -d' ' -f1)
     if [ "${want}" = "--no-hash" ]; then

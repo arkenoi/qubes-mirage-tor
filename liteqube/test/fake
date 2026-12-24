@@ -11,11 +11,15 @@
 # refused while a running qube is attached; qvm-prefs refuses a value that
 # starts with "-" unless "--" came before; a netvm changed while its qube
 # runs is logged as LIVE. timeout is the real one, its arguments logged; with
-# copy_hangs, its 600 seconds are 1 and install's copy never ends.
+# copy_hangs, its 600 seconds are 1 and install's copy never ends: a child of
+# qvm-run, as its qrexec-client, holds the pipe (its PID in $SIM/client). With
+# interrupt_in_copy the same, and Ctrl-C instead of the time.
 cmd=$(basename "$0")
 log() { echo "$cmd $*" >> "$SIM/log"; }
 up() { [ -e "$SIM/running/$1" ]; }
 netvm() { cat "$SIM/prefs/$1/netvm" 2>/dev/null; }
+interrupt() { kill -INT -- "-$(ps -o sid= -p $$ | tr -d ' ')"; }   # the script's group, also from under timeout
+case "$cmd" in qvm-*) [ ! -e "$SIM/qubesd_down" ] || { echo "fake: $cmd: no answer from qubesd" >&2; exit 1; } ;; esac
 case "$cmd" in
 qvm-check)
   running=0; vm=""
@@ -49,7 +53,7 @@ qvm-start)
   vm=${@: -1}; log "$*"
   ! up "$vm" || { [ "$1" = --quiet ] && [ "${2-}" = --skip-if-running ]; exit $?; }
   if [ -e "$SIM/interrupt_on_start_$vm" ]; then
-    rm -f "$SIM/interrupt_on_start_$vm"; kill -INT -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; exec /usr/bin/sleep 5; fi
+    rm -f "$SIM/interrupt_on_start_$vm"; interrupt; exec /usr/bin/sleep 5; fi
   [ ! -e "$SIM/fail_start_$vm" ] || { echo "fake: $vm failed to start" >&2; exit 1; }
   nv=$(netvm "$vm"); [ -z "$nv" ] || up "$nv" || { log "autostart $nv"; touch "$SIM/running/$nv"; }
   touch "$SIM/running/$vm" ;;
@@ -75,7 +79,10 @@ qvm-features) log "$*" ;;
 qvm-run)
   readlink "/proc/$$/fd/0" >> "$SIM/stdin"
   case " $* " in *" --service "*) ;; *) # install's copy, in "the build qube"
-    [ ! -e "$SIM/copy_hangs" ] || exec /usr/bin/sleep 20
+    if [ -e "$SIM/copy_hangs" ] || [ -e "$SIM/interrupt_in_copy" ]; then
+      /usr/bin/sleep 20 & echo $! > "$SIM/client"
+      [ ! -e "$SIM/interrupt_in_copy" ] || interrupt
+      wait; exit; fi
     exec bash -c "${@: -1}" ;; esac
   vm=""; prev=""; auto=1
   for a in "$@"; do [ "$prev" = --service ] && vm=$a; [ "$a" = --no-autostart ] && auto=0; prev=$a; done
