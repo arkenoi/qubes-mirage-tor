@@ -13,8 +13,12 @@ let set_speed s =
   from := (Unix.gettimeofday (), now ());
   speed := s
 
+let sleeping = ref 0 (* the sleeps under way *)
+
 module Mirage_sleep = struct
-  let ns n = Lwt_unix.sleep (Int64.to_float n /. 1e9 /. !speed)
+  let ns n =
+    incr sleeping;
+    Lwt.finalize (fun () -> Lwt_unix.sleep (Int64.to_float n /. 1e9 /. !speed)) (fun () -> decr sleeping; Lwt.return_unit)
 end
 
 module Mirage_mtime = struct

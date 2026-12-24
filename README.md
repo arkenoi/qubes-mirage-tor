@@ -2619,6 +2619,20 @@ design, so 28 fail before:
     connection takes over the rings of a frontend that stayed connected
     where the last one stopped, as Linux's netback does; before, it began
     at index 0 (shared-memory-ring patch).
+  - *A client that waits for each of our answers.* Windows' driver closes
+    and connects step by step, and waits for our state at each step
+    without a limit, one CPU busy. Before, it waited for good, and the
+    qube had no network until it was started again, if xenstore had
+    refused a request of ours at the end of its last connection, or if it
+    closed while nobody served its vif: the next connection waited for it
+    to be ready, and it for our `Closing`. Now a close that the client has
+    begun is answered before the next connection, whatever our state was
+    left at (it is read from xenstore), and a step of our close that is
+    refused does not hold up the rest. A client that has not begun to
+    close gets our `Closed` at once: Windows' driver answers `Closing` in
+    the middle of a connection with `Closed`, and then both would wait.
+    The removal of our directory is tried up to five times, a second
+    apart; before, one refused request left it there for good.
   - *Two vifs with one address* (an HVM's and its stub domain's, or a
     qube's that starts again before its old vif is gone): the one that
     came last has it, also after the other connects again, and nothing the
@@ -2628,7 +2642,11 @@ design, so 28 fail before:
   - *Checks:* `uplinkregress` `client_returns`, `client_goes`,
     `client_stays`, `client_breaks`, `client_paused`, `two_vifs`,
     `made_again` (dom0 makes the vif again at once, with another address:
-    served with the old one before); `xenregress` `ring_taken_over`.
+    served with the old one before), `waits_starts`, `waits_returns`,
+    `waits_goes` (a client that waits for each answer, each of our
+    xenstore requests refused in turn, once and twice in a row),
+    `client_halts` (one that stops in the middle of its close costs a
+    wait and no request); `xenregress` `ring_taken_over`.
 - **Every transmit request of a client is answered**, also one that makes
   no sense (mirage-net-xen patch). One that begins past the end of its
   page was skipped, so its sender never had the slot back, and what was

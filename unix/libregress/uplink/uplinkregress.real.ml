@@ -1377,6 +1377,178 @@ let each_request act what () =
   in
   Lwt.return what
 
+(* whether [p ()] within [s] seconds of the clock *)
+let within s p =
+  let stop = Xr_clock.now () +. s in
+  let rec look () =
+    if p () then Lwt.return_true
+    else if Xr_clock.now () > stop then Lwt.return_false
+    else Lwt.bind (Lwt_unix.sleep 0.002) look
+  in
+  look ()
+
+(* The same for a client whose driver waits for each of our states, as
+   Windows' does (Xr_dom0.windows): if one of them never comes, it has no
+   network until dom0 attaches its vif anew. xenstore refuses one of our
+   requests, or two in a row, each in turn, while the client starts, and
+   closes once before it connects; while it closes and comes back; or while
+   dom0 takes its vif away, as libxl does. It is served within a few
+   seconds; or our end is Closed and then its directory gone before libxl
+   gives up, after ten seconds each. Nothing is left behind. *)
+let each_answer story what () =
+  let kinds =
+    let open Xs_protocol.Request in
+    [ ("read", function PathOp (_, (Read | Directory)) -> true | _ -> false);
+      ("write", function PathOp (_, (Write _ | Mkdir | Rm)) -> true | _ -> false);
+      ("transaction", function Transaction_start | Transaction_end _ -> true | _ -> false) ]
+  in
+  let counts = ref [] and longest = ref 0. and requests = ref 0 in
+  let failed = ref [] in (* what went wrong, each with the requests that were refused then *)
+  let* _ =
+    from_one (fun clients c ~one:_ ~none ->
+        Xr_dom0.detach_client c;
+        attached := [];
+        let* () = until "the first client gone" (fun () -> held () = none) in
+        let* () = sleep 3. in
+        let all_held () =
+          Printf.sprintf "%s, %d transactions, %d sleeps, clients %S" (held ()) (Hashtbl.length St.open_transactions)
+            !Xr_clock.sleeping (up clients)
+        in
+        let nothing = all_held () in
+        (St.before := fun _ -> incr requests);
+        (* The story with a vif of its own, [n] requests that are [such]
+           refused from the [k]th on. Whether there were as many. *)
+        let refused_at ~late (kind, such) n k =
+          let hooks = !St.changed in
+          let c = Xr_dom0.attach_client 5 (address 5) in
+          attached := [ c ];
+          let left = ref k in
+          let refuse r =
+            if such r then decr left;
+            if such r && !left <= 0 && !left > -n then Some "EIO" else None
+          in
+          if story = `Starts then St.refuse := refuse;
+          let w = Xr_dom0.start_windows ~late ~closes:(if story = `Starts then 1 else 0) c in
+          (* connected, all our requests about it made, and its frame read *)
+          let seen = ref (-1) in
+          let quiet () = let was = !seen in seen := !requests; was = !requests in
+          let served () =
+            let* connected =
+              within 60. (fun () ->
+                  quiet () && w.step = `Work && Xr_dom0.state c.cback = Xr_dom0.connected
+                  && Xr_dom0.state c.cfront = Xr_dom0.connected)
+            in
+            let before = frames clients in
+            if connected then Xr_dom0.send_frame c;
+            if connected then within 60. (fun () -> frames clients > before) else Lwt.return_false
+          in
+          let* at_first = if story = `Starts then Lwt.return_true else served () in
+          if not at_first then bad "not connected at first";
+          St.refuse := refuse;
+          let since = Xr_clock.now () in
+          let* took =
+            match story with
+            | `Starts | `Returns ->
+                if story = `Returns then Xr_dom0.close_windows ~back:true w;
+                let+ served = served () in
+                if served then [ Xr_clock.now () -. since ] else [ infinity ]
+            | `Goes ->
+                Xr_dom0.take_away c;
+                Xr_dom0.close_windows ~back:false w;
+                let* gone = within 60. (fun () -> St.read_opt c.cback = None) in
+                let now = Xr_clock.now () in
+                let+ _ = within 5. (fun () -> all_held () = nothing) in
+                if gone && !closed_at > since then [ !closed_at -. since; now -. !closed_at ] else [ infinity ]
+          in
+          St.refuse := (fun _ -> None);
+          let slowest = List.fold_left max 0. took in
+          let say fmt =
+            Printf.ksprintf
+              (fun m ->
+                let at = Printf.sprintf "%s%s %d%s" (if late then "late " else "") kind k (if n = 1 then "" else Printf.sprintf "+%d" (k + 1)) in
+                failed := (m, at :: Option.value ~default:[] (List.assoc_opt m !failed)) :: List.remove_assoc m !failed)
+              fmt
+          in
+          if slowest = infinity then
+            say "stuck, our end at %S, the client's at %S" (Xr_dom0.state c.cback) (Xr_dom0.state c.cfront)
+          else if slowest > 10. then say "%.1f s" slowest
+          else longest := max !longest slowest;
+          Xr_dom0.detach_client c;
+          attached := [];
+          let+ clean = within 60. (fun () -> all_held () = nothing) in
+          if not clean then say "left behind: %s; before: %s" (all_held ()) nothing;
+          Hashtbl.reset St.open_transactions;
+          St.changed := hooks;
+          !left <= 0
+        in
+        let rec each ~late kind n k =
+          let* there = refused_at ~late kind n k in
+          if there && k < 200 then each ~late kind n (k + 1)
+          else begin
+            if not late && n = 1 then counts := Printf.sprintf "%d %ss" (k - 1) (fst kind) :: !counts;
+            Lwt.return_unit
+          end
+        in
+        let* () =
+          Lwt_list.iter_s
+            (fun late -> Lwt_list.iter_s (fun kind -> Lwt_list.iter_s (fun n -> each ~late kind n 1) [ 1; 2 ]) kinds)
+            [ false; true ]
+        in
+        St.before := ignore;
+        Lwt.return_unit)
+  in
+  List.iter (fun (m, at) -> bad "%s, with %d refusals: %s" m (List.length at) (String.concat ", " (List.rev at))) (List.rev !failed);
+  Lwt.return (Printf.sprintf "%s: %s, %.1f s at most" what (String.concat ", " (List.rev !counts)) !longest)
+
+(* A client that goes no further in its close, for good: at Closing, also if
+   xenstore refused our answer; at Closed; at Closed before it was connected.
+   It costs us a wait and no request, until dom0 takes its vif away. *)
+let client_halts what () =
+  let* _ =
+    from_one (fun clients c ~one:_ ~none ->
+        let requests = ref 0 in
+        (St.before := fun _ -> incr requests);
+        let halts at (c : Xr_dom0.client) ~ours =
+          let* () = until (at ^ ": our end's state") (fun () -> Xr_dom0.state c.cback = ours) in
+          let* () = sleep 5. in
+          let before = !requests in
+          let* () = sleep 100. in
+          if !requests > before then bad "%s: %d requests of ours in 100 s" at (!requests - before);
+          Xr_dom0.take_away c;
+          let* () = until (at ^ ", taken away: Closed") (fun () -> Xr_dom0.state c.cback = Xr_dom0.closed) in
+          let+ () = directory_removed at c !closed_at in
+          same at none;
+          Xr_dom0.detach_client c
+        in
+        let own (c : Xr_dom0.client) s = c.runs <- false; St.write (c.cfront ^ "/state") s in
+        own c Xr_dom0.closing;
+        let* () = halts "at Closing" c ~ours:Xr_dom0.closing in
+        let c = client 5 in
+        let* () = connected "the second" clients c in
+        let refused = ref 0 in
+        (St.refuse :=
+           function
+           | Xs_protocol.Request.PathOp ("backend/vif/5/0/state", Write s) when s = Xr_dom0.closing -> incr refused; Some "EIO"
+           | _ -> None);
+        own c Xr_dom0.closing;
+        let* () = until "our Closing refused" (fun () -> !refused > 0 && Xr_dom0.state c.cback = Xr_dom0.closed) in
+        (St.refuse := fun _ -> None);
+        let* () = halts "at Closing, our answer refused" c ~ours:Xr_dom0.closed in
+        let c = client 5 in
+        let* () = connected "the third" clients c in
+        own c Xr_dom0.closing;
+        let* () = until "Closing" (fun () -> Xr_dom0.state c.cback = Xr_dom0.closing) in
+        own c Xr_dom0.closed;
+        let* () = halts "at Closed" c ~ours:Xr_dom0.closed in
+        let c = Xr_dom0.attach_client 5 (address 5) in
+        let* () = until "InitWait" (fun () -> Xr_dom0.state c.cback = Xr_dom0.init_wait) in
+        own c Xr_dom0.closed;
+        let* () = halts "at Closed before it was connected" c ~ours:Xr_dom0.closed in
+        St.before := ignore;
+        Lwt.return_unit)
+  in
+  Lwt.return what
+
 let cases =
   [ ("on", "the option on, a netvm that takes aggregated frames", uplink ~on:true ~takes:true ~relay_mtu:1500);
     ("no_feature", "the option on, a netvm that does not take them", uplink ~on:true ~takes:false ~relay_mtu:1500);
@@ -1402,7 +1574,11 @@ let cases =
     ("two_vifs", "two vifs with one address", two_vifs);
     ("made_again", "a vif made again with another address", made_again);
     ("each_refused", "each request of an attach refused once", each_request `Refuse);
-    ("each_destroyed", "a client destroyed at each request of an attach", each_request `Destroy) ]
+    ("each_destroyed", "a client destroyed at each request of an attach", each_request `Destroy);
+    ("waits_starts", "a client that waits for each answer closes before it connects, our requests refused", each_answer `Starts);
+    ("waits_returns", "a client that waits for each answer closes and comes back, our requests refused", each_answer `Returns);
+    ("waits_goes", "dom0 takes the vif of a client that waits for each answer away, our requests refused", each_answer `Goes);
+    ("client_halts", "a client that goes no further in its close", client_halts) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();

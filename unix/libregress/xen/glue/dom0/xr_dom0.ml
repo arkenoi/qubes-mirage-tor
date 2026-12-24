@@ -105,12 +105,8 @@ let share c page =
   if c.grants then Hashtbl.replace Xg.Import.pages !refs page;
   !refs
 
-(* Linux's netfront (xen-netfront's netback_changed): connects once the
-   backend waits for it, closes when the backend does. One whose driver is
-   loaded again, Windows' at every start, Linux's after a kexec
-   (xenbus_reset_state), asks for the close itself, waits for our end at
-   each step, and begins again. *)
-let connect_front c =
+(* What a client writes of its rings before it is Connected; they are new *)
+let write_rings c =
   let ring () = Io_page.get 1 in
   let tx = ring () and rx = ring () in
   let init page idx_size name =
@@ -123,15 +119,23 @@ let connect_front c =
   List.iter
     (fun (k, v) -> St.write (c.cfront ^ "/" ^ k) v)
     [ ("tx-ring-ref", string_of_int (share c tx)); ("rx-ring-ref", string_of_int (share c rx)); ("event-channel", string_of_int c.port);
-      ("request-rx-copy", "1"); ("feature-rx-notify", "1"); ("feature-sg", "1"); ("feature-gso-tcpv4", "1") ];
+      ("request-rx-copy", "1"); ("feature-rx-notify", "1"); ("feature-sg", "1"); ("feature-gso-tcpv4", "1") ]
+
+(* Linux's netfront (xen-netfront's netback_changed): connects once the
+   backend waits for it, closes when the backend does. One whose driver is
+   loaded again (after a kexec: xenbus_reset_state) asks for the close
+   itself, waits for our end at each step, and begins again. *)
+let connect_front c =
+  write_rings c;
   c.times <- c.times + 1;
   St.write (c.cfront ^ "/state") connected
 
-let answer_back c =
+let rec answer_back c =
   match (state c.cback, state c.cfront) with
   | "2", "1" -> connect_front c
   | "6", "1" -> () (* one that starts waits for it to leave Closed *)
-  | ("5" | "6"), ("1" | "2" | "3" | "4" | "5") -> St.write (c.cfront ^ "/state") closed
+  | "5", ("1" | "2" | "3" | "4" | "5") -> St.write (c.cfront ^ "/state") closed
+  | "6", ("2" | "3" | "4" | "5") -> St.write (c.cfront ^ "/state") closed; answer_back c (* our Closing missed *)
   | "6", "6" when c.again -> c.again <- false; St.write (c.cfront ^ "/state") initialising
   | _ -> ()
 
@@ -159,6 +163,45 @@ let start_client c = c.runs <- true; answer_back c
 let reload_client c =
   c.again <- true;
   if state c.cfront = closed then answer_back c else St.write (c.cfront ^ "/state") closing
+
+(* Windows' driver (xenvif's frontend.c). It goes from one state of its to the
+   next in a loop, which ends at one state of ours and else waits for ours to
+   change, for good if it never does: [`Prepare] until our InitWait
+   (FrontendPrepare), [`Connect], its rings written, until our Connected
+   (FrontendConnect), [`Close] until our Closed (FrontendClose). In [`Work] it
+   looks at none of our states. *)
+type windows = {
+  c : client;
+  late : bool; (* it looks some time after we have changed, so it can miss a state; else at once *)
+  mutable step : [ `Prepare | `Connect | `Work | `Close | `Off ];
+  mutable closes : int; (* so many times more it closes where it could connect *)
+  mutable back : bool; (* it begins again once it has closed *)
+}
+
+let rec look w =
+  let own s = if state w.c.cfront <> s then St.write (w.c.cfront ^ "/state") s in
+  let go_on step = w.step <- step; look w in
+  match (w.step, state w.c.cback) with
+  | (`Work | `Off), _ -> ()
+  | _, "" -> w.step <- `Off (* the vif is gone *)
+  | _, "5" -> own closed
+  | `Prepare, "2" when w.closes > 0 -> w.closes <- w.closes - 1; go_on `Close
+  | `Prepare, "2" -> write_rings w.c; go_on `Connect
+  | `Prepare, "6" -> if St.read_opt (w.c.cback ^ "/online") = Some "1" then own initialising else w.step <- `Off
+  | `Connect, "2" -> own connected
+  | `Connect, "4" -> w.step <- `Work
+  | (`Prepare, "4" | `Close, ("2" | "4")) -> own closing
+  | `Close, "6" -> if w.back then go_on `Prepare else w.step <- `Off
+  | _ -> ()
+
+let start_windows ~late ~closes c =
+  let w = { c; late; step = `Prepare; closes; back = true } in
+  let looks () = if late then Lwt.async (fun () -> Lwt.map (fun () -> look w) (Lwt.pause ())) else look w in
+  St.changed := (fun path -> if path = c.cback ^ "/state" then looks ()) :: !St.changed;
+  look w;
+  w
+
+let close_windows ~back w = w.step <- `Close; w.back <- back; look w
 
 let event c = Xen_os.Activations.fire (Hashtbl.find Xen_os.Eventchn.ours (c.dom, c.port))
 

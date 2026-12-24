@@ -133,14 +133,12 @@ let watch_clients fn =
 
 (* Our part in a vif's removal, once its state is Closed and dom0 has asked
    for that or the client's own directory is gone: libxl waits, up to 10 s,
-   for the driver domain to remove its directory. True if it is no longer
-   Closed: another vif, which dom0 has made there since. *)
+   for the driver domain to remove its directory. [Ok true] if it is not
+   Closed: another vif, which dom0 has made there since, or the same one, if
+   xenstore refused our Closed; that is written when it is served again. An
+   error if xenstore refused a step of the removal: nothing is done then. *)
 let finish_removal { ClientVif.domid; device_id } =
   let path = Fmt.str "backend/vif/%d/%d" domid device_id in
-  let failed ex =
-    Log.warn (fun f -> f "Cannot remove %s: %s" path (Printexc.to_string ex));
-    Lwt.return_false
-  in
   Lwt.catch
     (fun () ->
       Xen_os.Xs.make () >>= fun xs ->
@@ -150,10 +148,10 @@ let finish_removal { ClientVif.domid; device_id } =
             (fun () ->
               Xen_os.Xs.read handle (path ^ "/state") >>= fun state ->
               if Xen_os.Device_state.(of_string state = Closed) then
-                Xen_os.Xs.rm handle path >|= fun () -> false
-              else Lwt.return_true)
-            (function Xs_protocol.Enoent _ -> Lwt.return_false | ex -> failed ex)))
-    failed
+                Xen_os.Xs.rm handle path >|= fun () -> Ok false
+              else Lwt.return_ok true)
+            (function Xs_protocol.Enoent _ -> Lwt.return_ok false | ex -> Lwt.return_error ex)))
+    Lwt.return_error
 
 type network_config = {
   from_cmdline : bool;

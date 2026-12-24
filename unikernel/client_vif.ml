@@ -122,13 +122,24 @@ and removed t =
   else begin
     Log.info (fun f -> f "client %a: its vif is taken away" Dao.ClientVif.pp t.vif);
     (* Its directory goes a second later: that it goes before libxl has
-       read Closed is an error to libxl *)
-    (* bound: one sleeper per vif, at its end *)
-    let* () = Lwt.pick [ Mirage_sleep.ns (Duration.of_sec 1); t.gone ] in
-    if is_gone t then Lwt.return_false
-    else
-      let+ another = Dao.finish_removal t.vif in
-      another && not (is_gone t)
+       read Closed is an error to libxl. If xenstore refuses that, it is
+       tried again: libxl waits ten seconds, and nobody would come back to a
+       directory left behind. *)
+    let rec finish tries =
+      (* bound: one sleeper per vif, at its end *)
+      let* () = Lwt.pick [ Mirage_sleep.ns (Duration.of_sec 1); t.gone ] in
+      if is_gone t then Lwt.return_false
+      else
+        let* finished = Dao.finish_removal t.vif in
+        match finished with
+        | Ok another -> Lwt.return (another && not (is_gone t))
+        | Error ex ->
+            Log.warn (fun f ->
+                f "client %a: its directory cannot be removed (%s)%s" Dao.ClientVif.pp t.vif (Printexc.to_string ex)
+                  (if tries > 1 then ", trying again" else ""));
+            if tries > 1 then finish (tries - 1) else Lwt.return_false
+    in
+    finish 5
   end
 
 (* [run backend cleanup] is what is done with a connection: it ends with it,
