@@ -2571,14 +2571,21 @@ design, so 28 fail before:
 - **Uplink rebuilds.** An uplink that lasted under 60 s is followed by a
   wait that starts at 10 s and doubles to 5 minutes. The log gives the
   rebuild count. Check: `uplink_backoff`.
-- **A rebuild's attempts end** (`Relink.rebuild`). An attempt that
-  waited for a backend that never became `Connected` (right after a
-  netvm went, the vif may still name its backend) waited for good, the
+- **A netvm is connected once it is ready** (`Uplink.attach`, at boot and
+  for a rebuild). dom0 makes the vif first; the netvm's backend writes
+  what it can do some time later and then goes to `InitWait`. Read before
+  that, an uplink had no aggregated frames for as long as it lived. The
+  uplink now waits for a vif whose netvm has come that far, whatever its
+  number (a netvm set while the qube runs may bring another one than 0),
+  with a line in the log after 10 s and then once an hour. Checks:
+  `uplinkregress` `late_netvm`, `new_number`.
+- **The attempts to connect end** (`Relink.rebuild`). One that
+  waited for a backend that never became `Connected` waited for good, the
   uplink down with nothing in the log. Each attempt now has 60 s, and
-  ends sooner once the vif names another backend (a watch that fails
-  counts as the deadline come); it is cancelled (the
+  ends sooner once the vif is gone or names another backend (a watch that
+  fails counts as the deadline come); it is cancelled (the
   netfront gives back what it made), a line says why, and the next
-  attempt reads the vif again after 5 s, 10 s, ... up to 60 s. One that
+  one looks for the vif again after 5 s, 10 s, ... up to 60 s. One that
   could not be cancelled and makes an uplink late is taken down. Check:
   `uplink_rebuild_deadline` (with no deadline, the rebuild waits for
   good).
@@ -3971,7 +3978,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront_tx 128   # and sending, 1514 to 64294 bytes (NETFRONT_TX_GSO=off: the option off)
-    ./_build/default/unix/libregress/uplink/uplinkregress.exe   # the image's uplink and client code over them (10; about 30 seconds)
+    ./_build/default/unix/libregress/uplink/uplinkregress.exe   # the image's uplink and client code over them (12; about 35 seconds)
     ./_build/default/unix/libregress/tls/tlsregress.exe   # checks of the tls and asn1 patches (9)
     ./_build/default/unix/libregress/tls/tlsregress.exe bench 64   # the TLS record path: 64 MB of cells as records
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms

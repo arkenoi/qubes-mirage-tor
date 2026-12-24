@@ -37,10 +37,10 @@ let next_wait b ~lasted =
 
 (* Each attempt at a new uplink has [connect_deadline] seconds. Netif's
    connect waits for the netvm's backend to be Connected, a wait with no
-   end of its own: right after a netvm went, the vif's xenstore entry may
-   still name the old netvm's backend, which never comes back, and the
+   end of its own: a netvm may go, or never come that far, and the
    rebuild waited for good, the uplink down with nothing in the log. (The
-   uplink also gives an attempt up once the vif names another backend.) *)
+   uplink also gives an attempt up once the vif goes or names another
+   backend.) *)
 let connect_deadline = 60.
 
 (* [within ~deadline ~late attempt]: [Ok x] if [attempt ()] gives [x]
@@ -81,8 +81,8 @@ let within ~deadline ~late attempt =
   result
 
 (* An uplink again, after one went: [config ()] (the netvm's addresses,
-   which may wait for QubesDB to give them), then [connect config] within
-   [deadline ()], until one gives an uplink. Each failure or timeout is a
+   which may wait for a vif, and for QubesDB to give them), then [connect
+   config] within [deadline config], until one gives an uplink. Each failure or timeout is a
    [warn] line, and a wait of 5 s, 10 s, ... up to 60 s ([sleep] seconds)
    before the next. *)
 let rebuild ~config ~connect ~deadline ~late ~sleep ~warn =
@@ -97,9 +97,9 @@ let rebuild ~config ~connect ~deadline ~late ~sleep ~warn =
                    | Error `Timeout ->
                        Error
                          (Printf.sprintf
-                            "attempt given up at its deadline (%.0f s, or the vif naming another backend): the netvm's backend did not become Connected"
+                            "attempt given up at its deadline (%.0f s, or the vif gone or given to another netvm): the netvm's backend did not become Connected"
                             connect_deadline))
-                 (within ~deadline ~late (fun () -> connect c))))
+                 (within ~deadline:(fun () -> deadline c) ~late (fun () -> connect c))))
          (fun e -> Lwt.return (Error (Printexc.to_string e))))
       (function
         | Ok r -> Lwt.return r

@@ -248,9 +248,7 @@ let start () =
     let* (`Poweroff | `Reboot) = Xen_os.Lifecycle.await_shutdown_request () in
     Lwt.return_unit
   in
-  let* config = Dao.read_network_config qubesDB in
-  Dao.print_network_config config;
-  let* uplink = Uplink.connect config in
+  let* config, uplink = Uplink.attach qubesDB in
   let holder = Uplink.holder () in
   let net = Uplink.tor_net holder in
   (* bound: once, at boot *)

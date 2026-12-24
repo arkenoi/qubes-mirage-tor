@@ -383,7 +383,7 @@ let uplink name ~on ~takes ~relay_mtu () =
   Xr_dom0.start u;
   Uplink.tx_gso := on;
   let told0 = Mirage_net_xen.Netif.tx_aggregated () in
-  let* t = Uplink.connect network in
+  let* t = Uplink.connect (0, u.back) network in
   let conf = Option.get u.conf in
   let longest = if on && takes then max_frame else link in
   let from_relay = Queue.create () in
@@ -471,8 +471,8 @@ let served ?(tx_gso = false) f =
   expected := Some [];
   Uplink.tx_gso := tx_gso;
   let holder = Uplink.holder () in
-  let* t = Uplink.connect network in
-  let serving = Uplink.serve holder (db ()) ~on_change:ignore (network, t) in
+  let db = db () in
+  let serving = Lwt.bind (Uplink.attach db) (Uplink.serve holder db ~on_change:ignore) in
   let* () = f holder in
   let lines = List.rev (Option.get !expected) in
   if Lwt.state serving <> Lwt.Sleep then bad "serve ended";
@@ -588,6 +588,75 @@ let restarted what () =
   if longest <> max_frame then bad "the new uplink's longest frame: %d bytes" longest;
   Lwt.return (Printf.sprintf "%s: the uplink up %.0f s after the new netvm, frames of up to %d bytes; warnings: %s" what after longest (String.concat " | " lines))
 
+let sleep s = Lwt_unix.sleep (s /. 60.) (* seconds of the uplink's clock *)
+
+(* The uplink on the vif [u] within [for_] seconds of its clock, and it has
+   read what the netvm can do *)
+let up_on what (holder : Uplink.holder) (u : Xr_dom0.uplink) ~for_ =
+  let t0 = Xr_clock.now () in
+  let on () = match holder.current with Some t -> t.backend = u.back | None -> false in
+  let* () = until ("an uplink on " ^ what) (fun () -> on () || Xr_clock.now () -. t0 > 4. *. for_) in
+  let took = Xr_clock.now () -. t0 in
+  if not (on ()) || took > for_ then bad "%s: no uplink %.0f s after the netvm was ready" what took;
+  (match holder.current with
+   | Some t when Uplink_unix.Netif.max_frame_size t.net <> max_frame ->
+       bad "%s: takes aggregated frames, but the uplink's longest is %d bytes" what (Uplink_unix.Netif.max_frame_size t.net)
+   | _ -> ());
+  Lwt.return_unit
+
+(* As dom0 and Linux do it: the vif is made first, and the netvm's backend
+   writes what it can do some time after, both as we start and as the netvm
+   is started again. One that does not come that far is waited for with a
+   line in the log. *)
+let late_netvm what () =
+  let last = ref None in
+  let vif netvm = let u = Xr_dom0.attach ~gso:true netvm in last := Some u; u in
+  let u1 = vif 1 in
+  let* lines =
+    served ~tx_gso:true (fun holder ->
+        let* () = sleep 5. in
+        if holder.Uplink.current <> None then bad "an uplink on a netvm that has not come up";
+        Xr_dom0.start u1;
+        let* () = up_on "the first netvm" holder u1 ~for_:20. in
+        let* () = sleep 70. in
+        Xr_dom0.netvm_gone u1;
+        let* () = until "the uplink given up" (fun () -> holder.current = None) in
+        Xr_dom0.detach u1;
+        let u2 = vif 2 in
+        let* () = sleep 40. in
+        Xr_dom0.start u2;
+        up_on "the second netvm" holder u2 ~for_:20.)
+  in
+  Option.iter Xr_dom0.detach !last;
+  if List.length (List.filter (has "still no uplink") lines) <> 1 then bad "not one line about the wait for the netvm";
+  Lwt.return (Printf.sprintf "%s: warnings: %s" what (String.concat " | " lines))
+
+(* The netvm is changed while we run: the vif to the new one has another
+   number. It says it is ready, and then goes away as we connect; the next
+   vif is taken, long before that attempt's deadline. *)
+let new_number what () =
+  let u1 = Xr_dom0.attach ~gso:true 1 in
+  Xr_dom0.start u1;
+  let last = ref u1 in
+  let* lines =
+    served ~tx_gso:true (fun holder ->
+        let* () = up_on "the first netvm" holder u1 ~for_:20. in
+        let* () = sleep 70. in
+        let u2 = Xr_dom0.attach ~dev:1 ~gso:true 2 in
+        Xr_dom0.start u2;
+        u2.Xr_dom0.answers <- false;
+        Xr_dom0.detach u1;
+        let* () = until "vif 1 connecting" (fun () -> Xr_dom0.state u2.front = Xr_dom0.connected) in
+        let* () = sleep 5. in
+        Xr_dom0.detach u2;
+        let u3 = Xr_dom0.attach ~dev:2 ~gso:true 2 in
+        last := u3;
+        Xr_dom0.start u3;
+        up_on "vif 2" holder u3 ~for_:20.)
+  in
+  Xr_dom0.detach !last;
+  Lwt.return (Printf.sprintf "%s: warnings: %s" what (String.concat " | " lines))
+
 (* ---------- clients ---------- *)
 
 module Clients = Uplink_unix.Clients
@@ -699,6 +768,8 @@ let cases =
     ("refused", "a netvm that answers every frame with an error", answered_with_errors ?but:None);
     ("refused_some", "a netvm that answers nine frames of ten with an error", answered_with_errors ~but:10);
     ("restarted", "the netvm started again", restarted);
+    ("late_netvm", "a netvm that says what it can do some time after its vif is there", late_netvm);
+    ("new_number", "a netvm set while we run, whose vif has another number", new_number);
     ("client_vanishes", "a client's directory gone between two reads", client_vanishes);
     ("watch_fails", "xenstore answers with an error", watch_fails) ]
 

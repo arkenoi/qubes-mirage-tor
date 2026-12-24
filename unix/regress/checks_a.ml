@@ -139,7 +139,8 @@ let uplink_rebuild_deadline ?(deadline_off = false) () =
   let r =
     Relink.rebuild
       ~config:(fun () -> Lwt.return "netvm")
-      ~connect ~deadline
+      ~connect
+      ~deadline:(fun _ -> deadline ())
       ~late:(fun t -> late := t :: !late)
       ~sleep:(fun s -> sleeps := s :: !sleeps; Lwt.return_unit)
       ~warn:(fun w -> warns := w :: !warns)

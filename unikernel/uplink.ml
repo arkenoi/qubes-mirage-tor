@@ -69,17 +69,51 @@ type t = {
   arp : A.t;
   ip : I.t;
   tcp : T.t;
+  dev : int; (* our vif's number *)
   backend : string; (* xenstore path of our vif's backend, in the netvm *)
   flows : T.flow Relink.flows; (* TCP connections of Tor's, aborted when the uplink goes (at most 32) *)
   mutable big_seen : bool; (* a frame longer than the link has come (logged once) *)
   dropped : (string, int) Hashtbl.t; (* frames Frames.check dropped, by reason *)
 }
 
-let vif = "device/vif/0" (* relative to our domain's xenstore home *)
+let vif dev = Printf.sprintf "device/vif/%d" dev (* relative to our domain's xenstore home *)
 
-let read_backend () =
+(* What reading the directory of a netvm that is gone answers: EACCES where
+   the store asks the next directory above for leave, which is dom0's *)
+let gone = function Xs_protocol.Enoent _ | Xs_protocol.Error "EACCES" -> true | _ -> false
+
+(* The vif to connect, once there is one whose netvm is ready: its number
+   and its backend. dom0 makes a vif with a backend in state 1
+   (Initialising) and nothing else; the netvm writes what it can do and
+   then goes to 2 (InitWait), and a feature read before that counts as one
+   it has not. A backend in a later state has written them: ours again,
+   after we closed (one InitWait goes before it). Not one that dom0 is
+   taking away (online 0). The number is dom0's: a netvm set while the
+   qube runs may come with another one. *)
+let ready_vif () =
   let* xs = Xen_os.Xs.make () in
-  Xen_os.Xs.(immediate xs (fun h -> read h (vif ^ "/backend")))
+  Xen_os.Xs.wait xs (fun h ->
+      let read p = Xen_os.Xs.read h p in
+      let* devs =
+        Lwt.catch (fun () -> Xen_os.Xs.directory h "device/vif") (function Xs_protocol.Enoent _ -> Lwt.return [] | e -> Lwt.fail e)
+      in
+      let look dev =
+        Lwt.catch
+          (fun () ->
+            let* backend = read (vif dev ^ "/backend") in
+            let* st = read (backend ^ "/state") in
+            match Xen_os.Device_state.of_string st with
+            | Xen_os.Device_state.Initialising -> Lwt.return_none
+            | Xen_os.Device_state.InitWait -> Lwt.return_some (0, dev, backend)
+            | _ ->
+                let* online = Lwt.catch (fun () -> read (backend ^ "/online")) (fun e -> if gone e then Lwt.return "" else Lwt.fail e) in
+                Lwt.return (if online = "0" then None else Some (1, dev, backend)))
+          (fun e -> if gone e then Lwt.return_none else Lwt.fail e)
+      in
+      let* ready = Lwt_list.filter_map_s look (List.filter_map int_of_string_opt devs) in
+      match List.sort compare ready with
+      | (_, dev, backend) :: _ -> Lwt.return (dev, backend)
+      | [] -> Lwt.fail Xs_protocol.Eagain)
 
 (* What the two ends advertised, for one log line per uplink. Receiving
    aggregated frames needs our feature-gso-tcpv4 (mirage-net-xen 2.1.9
@@ -90,14 +124,14 @@ let read_backend () =
    to make them (connect: Static_ipv4.set_tso, Tcp.set_tso). With no
    feature-no-csum-offload from us, a Linux backend may hand us TCP with a
    blank checksum (see frames.ml). *)
-let negotiated ~tx_gso net backend =
+let negotiated ~tx_gso net ~dev backend =
   let* xs = Xen_os.Xs.make () in
   Xen_os.Xs.(
     immediate xs (fun h ->
         let get path = Lwt.catch (fun () -> read h path) (fun _ -> Lwt.return "-") in
-        let* our_sg = get (vif ^ "/feature-sg") in
-        let* our_gso = get (vif ^ "/feature-gso-tcpv4") in
-        let* our_nocsum = get (vif ^ "/feature-no-csum-offload") in
+        let* our_sg = get (vif dev ^ "/feature-sg") in
+        let* our_gso = get (vif dev ^ "/feature-gso-tcpv4") in
+        let* our_nocsum = get (vif dev ^ "/feature-no-csum-offload") in
         let* be_sg = get (backend ^ "/feature-sg") in
         let* be_gso = get (backend ^ "/feature-gso-tcpv4") in
         Lwt.return
@@ -120,10 +154,10 @@ let window = ref (256 * 1024)
 let gate = Tor.Membudget.Gate.create (8 lsl 20)
 let on_bytes = ref (fun (_ : int) -> ())
 
-let connect (config : Dao.network_config) =
+let connect (dev, backend) (config : Dao.network_config) =
   let tx_gso = !tx_gso in
   Netif.set_frontend_tx_gso tx_gso;
-  let* net = Netif.connect "0" in
+  let* net = Netif.connect (string_of_int dev) in
   let* eth = Eth.connect net in
   let* arp = A.connect eth in
   (* /32 + gateway: every destination is routed via the netvm *)
@@ -149,57 +183,28 @@ let connect (config : Dao.network_config) =
     I.set_tso ip agg;
     T.set_tso tcp (agg - 40)
   end;
-  let* backend = Lwt.catch read_backend (fun _ -> Lwt.return "") in
   Log.info (fun f -> f "uplink connected (backend %s)" backend);
-  let* line = Lwt.catch (fun () -> negotiated ~tx_gso net backend) (fun e -> Lwt.return ("uplink netfront: " ^ Printexc.to_string e)) in
+  let* line = Lwt.catch (fun () -> negotiated ~tx_gso net ~dev backend) (fun e -> Lwt.return ("uplink netfront: " ^ Printexc.to_string e)) in
   Log.info (fun f -> f "%s" line);
   Lwt.return
-    { net; eth; arp; ip; tcp; backend; flows = Relink.flows (); big_seen = false;
+    { net; eth; arp; ip; tcp; dev; backend; flows = Relink.flows (); big_seen = false;
       dropped = Hashtbl.create 4 }
 
-(* Resolves once the netvm behind our vif is gone or replaced: the vif's
-   backend path changes (a restarted netvm is a new domain, so a new path,
-   even with the same IP), or the backend is no longer Connected, or either
-   is gone from xenstore. *)
-let backend_gone t =
+(* Resolves once the netvm behind the vif [dev] is gone or replaced: the
+   vif's backend path changes (a restarted netvm is a new domain, so a new
+   path, even with the same IP), or its state is one that [lost] names, or
+   either is gone from xenstore. *)
+let backend_gone ~dev ~backend ~lost =
   let* xs = Xen_os.Xs.make () in
   Xen_os.Xs.wait xs (fun h ->
       Lwt.catch
         (fun () ->
-          let* be = Xen_os.Xs.read h (vif ^ "/backend") in
-          if be <> t.backend then Lwt.return_unit
+          let* be = Xen_os.Xs.read h (vif dev ^ "/backend") in
+          if be <> backend then Lwt.return_unit
           else
             let* st = Xen_os.Xs.read h (be ^ "/state") in
-            match Xen_os.Device_state.of_string st with
-            | Xen_os.Device_state.Connected -> Lwt.fail Xs_protocol.Eagain
-            | _ -> Lwt.return_unit)
-        (function Xs_protocol.Enoent _ -> Lwt.return_unit | e -> Lwt.fail e))
-
-(* Resolves once the vif names a backend other than [from] (a new netvm's
-   vif): an attempt still waiting on the old one is given up then. While
-   the vif has no backend, or had none at first (Netif.connect waits for
-   one), it waits. A watch that fails waits too, with a line: the attempt's
-   timer still bounds it (a failure here must not end every attempt at
-   once, Relink.within taking a failed deadline as come). *)
-let backend_moved ~from =
-  (* bound: one per attempt (its deadline), cancelled when it ends *)
-  if from = "" then fst (Lwt.task ())
-  else
-    Lwt.catch
-      (fun () ->
-        let* xs = Xen_os.Xs.make () in
-        Xen_os.Xs.wait xs (fun h ->
-            Lwt.catch
-              (fun () ->
-                let* be = Xen_os.Xs.read h (vif ^ "/backend") in
-                if be <> from then Lwt.return_unit else Lwt.fail Xs_protocol.Eagain)
-              (function Xs_protocol.Enoent _ -> Lwt.fail Xs_protocol.Eagain | e -> Lwt.fail e)))
-      (function
-        | Lwt.Canceled as e -> Lwt.fail e
-        | e ->
-            Log.warn (fun f -> f "uplink: watching the vif's backend: %s; the attempt keeps its timer" (Printexc.to_string e));
-            (* bound: one per attempt (its deadline), cancelled when it ends *)
-            fst (Lwt.task ()))
+            if lost (Xen_os.Device_state.of_string st) then Lwt.return_unit else Lwt.fail Xs_protocol.Eagain)
+        (fun e -> if gone e then Lwt.return_unit else Lwt.fail e))
 
 (* Resolves when QubesDB gives us another netvm (gateway) or our own
    address changes, or they are removed (netvm set to none): as
@@ -338,10 +343,59 @@ let net_count holder =
   Option.iter (fun t -> Netstat.add c (driver_count t)) holder.current;
   c
 
+(* A line while there is no vif whose netvm is ready: after 10 s, then once
+   an hour *)
+let rec remind after =
+  (* bound: one sleeper, ended with the wait for the vif (attach) *)
+  let* () = Mirage_sleep.ns (Duration.of_sec after) in
+  Log.warn (fun f -> f "still no uplink: no network device with a netvm that is ready");
+  remind 3600
+
+(* An uplink to the netvm we have, or the next one, however long it takes
+   until there is one. Each attempt is within Relink.connect_deadline, and
+   given up sooner if the vif goes or names another backend: a netfront
+   whose backend never becomes Connected is given up (and gives back what
+   it made), and the next attempt looks for the vif again. *)
+let attach qubesDB =
+  let* (_, config), t =
+    Relink.rebuild
+      ~config:(fun () ->
+        (* bound: one xenstore watch and one sleeper, while no uplink is up *)
+        let* v = Lwt.pick [ ready_vif (); remind 10 ] in
+        let* config = Dao.read_network_config qubesDB in
+        Lwt.return (v, config))
+      ~connect:(fun (v, config) -> connect v config)
+      ~deadline:(fun ((dev, backend), _) ->
+        (* bound: one timer and one xenstore watch per attempt, one attempt
+           at a time, both cancelled when it ends *)
+        Lwt.pick
+          [ Mirage_sleep.ns (Duration.of_f Relink.connect_deadline);
+            (* a watch that fails waits, with a line: the timer still ends
+               the attempt (Relink.within takes a failed deadline as come) *)
+            Lwt.catch
+              (fun () -> backend_gone ~dev ~backend ~lost:(fun _ -> false))
+              (function
+                | Lwt.Canceled as e -> Lwt.fail e
+                | e ->
+                    Log.warn (fun f -> f "uplink: watching the vif's backend: %s; the attempt keeps its timer" (Printexc.to_string e));
+                    (* bound: one per attempt (its deadline), cancelled when it ends *)
+                    fst (Lwt.task ())) ])
+      (* an attempt that could not be cancelled and made an uplink after
+         its deadline: taken down at once *)
+      ~late:(fun t ->
+        Log.warn (fun f -> f "uplink: an attempt past its deadline made an uplink; taking it down");
+        (* bound: one per late attempt, each attempt late at most once *)
+        Lwt.async (fun () -> teardown t))
+      (* bound: one sleeper: the reconnect loop waits here alone, 60 s at most *)
+      ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_sec s))
+      ~warn:(fun why -> Log.warn (fun f -> f "uplink: %s; trying again" why))
+  in
+  Dao.print_network_config config;
+  Lwt.return (config, t)
+
 (* Serve [t] until its netvm goes or changes; then take it down, wait for
-   the next netvm (QubesDB config, then a Connected backend) and serve
-   that. [on_change] runs when the uplink goes and when a new one is up.
-   Never returns. *)
+   the next netvm and serve that. [on_change] runs when the uplink goes and
+   when a new one is up. Never returns. *)
 let rec serve holder qubesDB ~on_change (config, t) =
   holder.current <- Some t;
   let since = Mirage_mtime.elapsed_ns () in
@@ -350,7 +404,8 @@ let rec serve holder qubesDB ~on_change (config, t) =
       (fun () ->
         (* bound: one per uplink served: one uplink at a time, the pick ends with it *)
         Lwt.pick
-          [ Lwt.map (fun () -> "the netvm's network device went away") (backend_gone t);
+          [ Lwt.map (fun () -> "the netvm's network device went away")
+              (backend_gone ~dev:t.dev ~backend:t.backend ~lost:(fun st -> st <> Xen_os.Device_state.Connected));
             Lwt.map (fun () -> "the netvm changed") (config_changed qubesDB config);
             (* bound: one sleeper per uplink served, a minute at a time *)
             Lwt.map (fun () -> "the netvm refused every frame sent for a minute or more")
@@ -372,30 +427,7 @@ let rec serve holder qubesDB ~on_change (config, t) =
   let* () = teardown t in
   (* bound: one timer, 5 minutes at most, while no uplink is up *)
   let* () = if wait > 0. then Mirage_sleep.ns (Duration.of_f wait) else Lwt.return_unit in
-  (* each attempt within Relink.connect_deadline, and given up sooner if
-     the vif names another backend: a netfront whose backend never becomes
-     Connected is given up (and gives back what it made), and the next
-     attempt reads the vif's backend again *)
-  let* next =
-    Relink.rebuild
-      ~config:(fun () -> Dao.read_network_config qubesDB)
-      ~connect
-      ~deadline:(fun () ->
-        let* from = Lwt.catch read_backend (fun _ -> Lwt.return "") in
-        (* bound: one timer and one xenstore watch per attempt, one attempt
-           at a time, both cancelled when it ends *)
-        Lwt.pick [ Mirage_sleep.ns (Duration.of_f Relink.connect_deadline); backend_moved ~from ])
-      (* an attempt that could not be cancelled and made an uplink after
-         its deadline: taken down at once *)
-      ~late:(fun t ->
-        Log.warn (fun f -> f "uplink: an attempt past its deadline made an uplink; taking it down");
-        (* bound: one per late attempt, each attempt late at most once *)
-        Lwt.async (fun () -> teardown t))
-      (* bound: one sleeper: the reconnect loop waits here alone, 60 s at most *)
-      ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_sec s))
-      ~warn:(fun why -> Log.warn (fun f -> f "uplink: %s; trying again" why))
-  in
-  Dao.print_network_config (fst next);
+  let* next = attach qubesDB in
   holder.current <- Some (snd next);
   on_change ();
   serve holder qubesDB ~on_change next
