@@ -1469,7 +1469,16 @@ let uplink_changed t =
    and from a fallback while the guard cannot be used (a pin is BLOCKED, or
    refreshes keep failing and the consensus is past its validity). Only a
    newer consensus is taken (C tor rejects older ones too); the same one
-   means nothing new yet. *)
+   means nothing new yet while it is valid. Once it is not, a directory that
+   has nothing newer cannot help: that is a failure, and another one is
+   asked (dirclient.c handle_response_fetch_consensus counts every answer
+   but 200 as a failed download). *)
+exception Nothing_newer
+let () =
+  Printexc.register_printer (function
+    | Nothing_newer -> Some "the directory has nothing newer than our consensus, which is out of date"
+    | _ -> None)
+
 (* If-Modified-Since for a refresh, as C tor sends it
    (dir_consensus_request_set_additional_headers): the consensus held's
    valid-after plus 180 s, or half its voting interval if that is shorter.
@@ -1498,16 +1507,22 @@ let refresh_once t =
   let* () = pow_quiet t (t.net.now () +. pow_quiet_max) in
   dir_work t @@ fun () ->
   let ims = ims_of t.consensus in
+  let stale = t.net.now () > t.consensus.valid_until in
   let fetch circ =
     Lwt.catch
-      (fun () -> Lwt.map Option.some (get_consensus_from ~ims ~keep_text:(t.cache != no_cache) circ ~certs:t.certs))
-      (function Not_modified -> Lwt.return_none | e -> Lwt.fail e)
+      (fun () ->
+        let* ((c : Netdoc.consensus), _, _) as got = get_consensus_from ~ims ~keep_text:(t.cache != no_cache) circ ~certs:t.certs in
+        if stale && c.valid_after = t.consensus.valid_after then Lwt.fail Nothing_newer else Lwt.return_some got)
+      (function Not_modified -> if stale then Lwt.fail Nothing_newer else Lwt.return_none | e -> Lwt.fail e)
   in
-  let stale = t.net.now () > t.consensus.valid_until in
+  let from_fallback () = with_fallback_circ ~connect:(fun _ -> t.connect_channel) t.net fetch in
   let* got =
-    if t.blocked <> None || (stale && t.refresh_failures >= 3) then
-      with_fallback_circ ~connect:(fun _ -> t.connect_channel) t.net fetch
+    if t.blocked <> None || (stale && t.refresh_failures >= 3) then from_fallback ()
     else if ready t = Ok () then Lwt.catch (fun () -> with_dir_circ3 t fetch) (fun _ -> with_dir_circ t fetch)
+    else if t.net.now () > t.consensus.valid_until +. live_grace then
+      (* no circuit until there is a newer one: a fallback at once, as C tor
+         asks them when it bootstraps *)
+      Lwt.catch (fun () -> with_dir_circ t fetch) (fun _ -> from_fallback ())
     else with_dir_circ t fetch
   in
   match got with
@@ -1558,8 +1573,8 @@ let rec wait_for_memory t n =
   else Lwt.return_unit
 
 (* Next refresh: after fresh-until when we got a new one; 5 to 10 minutes
-   when the directory had nothing newer; backing off up to 30 minutes after
-   failures, so a failing directory does not cost a full download a minute.
+   when the directory had nothing newer and ours is valid; backing off up to
+   30 minutes after failures, so a failing directory does not cost a full download a minute.
    A malformed pin never refreshes (nothing would change it); another
    BLOCKED pin refreshes through a fallback every 3 hours (RD7). *)
 let rec refresher t =

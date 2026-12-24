@@ -7885,6 +7885,60 @@ let offline_ends () =
     "the first guard taken back after an outage (%b, %b, %s): %S, a connect: %s; another guard from a new consensus (%b): %S, a connect: %s; the guard reached while a fallback is asked (%s, %s): %S, a connect: %s"
     moved off1 back r1 (String.concat "," o1) off2 r2 (String.concat "," o2) g3 t.guard.nickname r3 (String.concat "," o3)
 
+(* A directory with nothing newer than a consensus that is out of date
+   cannot help, though another one may: it is asked, as after a failure.
+   Its 304 passed for "nothing new yet" before, however old the consensus;
+   past its day of grace no circuit can be built and the guard was asked
+   for ever, while no connection was made. *)
+let refresh_stale () =
+  let relays = Mock.relays () in
+  (* the refresher for [minutes] with a consensus out of date for [age] s,
+     every relay answering 304 and a fallback failing: who was asked for a
+     consensus, when (s) *)
+  let run ~age ~minutes =
+    let links = ref [] in
+    let connect ~addr ~port:_ ~rsa_id ~ed_id:_ =
+      let relay = Array.find_opt (fun (r : T.Netdoc.relay) -> Ipaddr.V4.compare r.ip addr = 0) relays in
+      let flow, r = Mock.mk_link () in
+      r.not_modified <- relay <> None;
+      links := (relay <> None, r) :: !links;
+      Lwt.return (Ok (Compat.mk_chan ~rsa_id ?ed_id:(Option.bind relay (fun r -> (Mock.md_of_relay r).ed_id)) flow))
+    in
+    let t = Compat.mk_client ~relays ~connect () in
+    let start = Mock.now () in
+    let until = start -. age in
+    t.consensus <- { t.consensus with valid_after = until -. 10800.; fresh_until = until -. 7200.; valid_until = until };
+    Lwt_main.run (Lwt.pick [ T.Client.refresher t; wait (60. *. minutes) ]);
+    let asked =
+      List.concat_map
+        (fun (relay, (r : Mock.relay)) ->
+          List.map2
+            (fun at (hop, _) -> (at -. start, if not relay then "fallback" else if hop = 0 then "guard" else "cache"))
+            r.dir_at r.dir_requests)
+        !links
+      |> List.sort compare
+    in
+    let one = Lwt_main.run (T.Client.refresh_result t) in
+    (asked, one)
+  in
+  let kinds l = List.map snd l in
+  let rec starts p l = match p, l with [], _ -> true | a :: p, b :: l -> a = b && starts p l | _ -> false in
+  let show l = String.concat " " (List.map (fun (at, k) -> Printf.sprintf "%s@%.0f" k at) l) in
+  (* its first day out of date: caches over three hops and the guard, with
+     the pauses after a failure, then fallbacks *)
+  let a, ra = run ~age:7200. ~minutes:30. in
+  (* later: no circuit can be built any more *)
+  let b, rb = run ~age:108000. ~minutes:15. in
+  (* still valid: nothing new yet, and nobody else is asked *)
+  let c, rc = run ~age:(-3600.) ~minutes:15. in
+  let pauses = match a with (_, _) :: (g1, _) :: (c2, _) :: (g2, _) :: (c3, _) :: _ -> c2 -. g1 >= 29. && c3 -. g2 >= 59. | _ -> false in
+  check "refresh_stale"
+    (starts [ "cache"; "guard"; "cache"; "guard"; "cache"; "guard"; "fallback" ] (kinds a)
+     && pauses && ra = `Failed
+     && starts [ "guard"; "fallback" ] (kinds b) && rb = `Failed
+     && c <> [] && List.for_all (( = ) "cache") (kinds c) && rc = `Same)
+    "every relay answers 304; asked for a consensus two hours out of date: %s; 30 hours: %s; one that is valid: %s" (show a) (show b) (show c)
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -7941,7 +7995,7 @@ let tests =
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the Tor side: memory levels, onion services, the guard's link (2026-12-24) *)
-    ("mem_swings", 1., mem_swings); ("onion_middles", 1., onion_middles); ("offline_ends", 100., offline_ends);
+    ("mem_swings", 1., mem_swings); ("onion_middles", 1., onion_middles); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
