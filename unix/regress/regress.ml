@@ -8282,6 +8282,70 @@ let onion_middles () =
     (String.concat "; "
        (List.map (fun (d, miss, b) -> Printf.sprintf "to %s never %s, bad paths %d" d (if miss = [] then "(none missing)" else String.concat "," miss) b) dirs))
 
+(* "Network down" ends with the first sign that it is not: after the first
+   guard was taken back, after a consensus refreshed through a fallback
+   brought another guard, and when a directory request reaches the guard
+   while the fallback is still being asked. Nothing else asked the guard
+   again then: every connection was refused until its idle link was closed
+   and the next directory request came. *)
+let offline_ends () =
+  let relays = Mock.relays ~guards:4 () in
+  let primary_up = ref false and net_up = ref true and slow_fallback = ref false in
+  let connect ~addr ~port:_ ~rsa_id ~ed_id:_ =
+    match Array.find_opt (fun (r : T.Netdoc.relay) -> Ipaddr.V4.compare r.ip addr = 0) relays with
+    | None when !slow_fallback -> let* () = wait 30. in Lwt.return (Error "unreachable")
+    | _ when not !net_up -> Lwt.return (Error "unreachable")
+    | Some r when r.rsa_id = relays.(0).rsa_id && not !primary_up -> Lwt.return (Error "unreachable")
+    | r ->
+        let flow, _ = Mock.mk_link () in
+        Lwt.return (Ok (Compat.mk_chan ~rsa_id ?ed_id:(Option.bind r (fun r -> (Mock.md_of_relay r).ed_id)) flow))
+  in
+  let t = Compat.mk_client ~relays ~connect () in
+  let tick () = let* () = wait 60. in T.Client.sweep t; T.Client.check_guard t in
+  let rec until n f = if n = 0 || f () then Lwt.return_unit else let* () = tick () in until (n - 1) f in
+  let ready () = match T.Client.ready t with Ok () -> "ready" | Error e -> e in
+  let connects l = Lwt_main.run (Lwt_list.map_s (fun i -> outcome (connect_k t i)) l) in
+  let outage () =
+    net_up := false;
+    (match t.guard_chan with Some c -> T.Channel.close c "outage" | None -> ());
+    ignore (connects [ 1; 2; 3 ]);
+    Lwt_main.run (until 30 (fun () -> t.offline));
+    t.offline
+  in
+  (* the first guard does not answer: another one is used *)
+  ignore (connects [ 1; 2; 3 ]);
+  Lwt_main.run (until 15 (fun () -> t.guard.rsa_id <> relays.(0).rsa_id && t.guard_chan <> None));
+  let moved = t.guard.rsa_id <> relays.(0).rsa_id in
+  let off1 = outage () in
+  (* the network is back just before the first guard is tried again *)
+  Lwt_main.run (until 400 (fun () -> t.retry_primary_at -. Mock.now () < 55.));
+  net_up := true;
+  primary_up := true;
+  Lwt_main.run (tick ());
+  let back = t.guard.nickname and r1 = ready () and o1 = connects [ 4 ] in
+  let off2 = outage () in
+  net_up := true;
+  Lwt_main.run (T.Client.switch_guard t relays.(1) ~chan:None);
+  let r2 = ready () and o2 = connects [ 5 ] in
+  t.offline <- false;
+  (* an outage as long as it takes to ask a fallback, which is slow to fail *)
+  net_up := false;
+  (match t.guard_chan with Some c -> T.Channel.close c "outage" | None -> ());
+  ignore (connects [ 1; 2; 3 ]);
+  Lwt_main.run (wait 700.);
+  slow_fallback := true;
+  let g3 = t.guard.nickname in
+  Lwt_main.run
+    (Lwt.join
+       [ T.Client.check_guard t;
+         (let* () = wait 10. in net_up := true; let* _ = T.Client.guard_channel ~dir:true t in Lwt.return_unit) ]);
+  let r3 = ready () and o3 = connects [ 6 ] in
+  check "offline_ends"
+    (moved && off1 && back = relays.(0).nickname && r1 = "ready" && o1 = [ "ok" ] && off2 && r2 = "ready" && o2 = [ "ok" ]
+     && t.guard.nickname = g3 && r3 = "ready" && o3 = [ "ok" ])
+    "the first guard taken back after an outage (%b, %b, %s): %S, a connect: %s; another guard from a new consensus (%b): %S, a connect: %s; the guard reached while a fallback is asked (%s, %s): %S, a connect: %s"
+    moved off1 back r1 (String.concat "," o1) off2 r2 (String.concat "," o2) g3 t.guard.nickname r3 (String.concat "," o3)
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -8339,7 +8403,7 @@ let tests =
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the Tor side: memory levels, onion services, the guard's link (2026-12-24) *)
-    ("mem_swings", 1., mem_swings); ("onion_middles", 1., onion_middles);
+    ("mem_swings", 1., mem_swings); ("onion_middles", 1., onion_middles); ("offline_ends", 100., offline_ends);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
