@@ -10,6 +10,46 @@ diff -ruN a/lib/bindings/Makefile b/lib/bindings/Makefile
  
  libmirage-xen_bindings.a: $(OBJS)
  	$(AR) r $@ $^
+diff -ruN a/lib/bindings/gnttab.c b/lib/bindings/gnttab.c
+--- a/lib/bindings/gnttab.c
++++ b/lib/bindings/gnttab.c
+@@ -493,22 +493,30 @@
+ 
+ /*
+  * Returns false if revoking access failed due to the pages still being in use.
++ *
++ * PATCH (qubes-mirage-tor): after a failed exchange the flags it found are
++ * looked at, not the ones from before. With those the loop went on until a
++ * peer that had begun to use the page at that moment was done with it, and
++ * the whole unikernel with it. After END_ACCESS_ROUNDS exchanges the answer
++ * is false too: the caller keeps the page and asks again later.
+  */
++#define END_ACCESS_ROUNDS 16
++
+ static bool gnttab_end_access(grant_ref_t ref)
+ {
+     assert(ref >= GNTTAB_NR_RESERVED_ENTRIES && ref < NR_GRANT_TABLE_ENTRIES);
+     uint16_t *pflags = &gnttab_table[ref].flags;
+     uint16_t flags, nflags;
+-    bool rc = true;
++    bool rc = false;
+ 
+     nflags = *pflags;
+-    do {
++    for (int i = 0; i < END_ACCESS_ROUNDS && !rc; i++) {
+         flags = nflags;
+-        if (flags & (GTF_reading | GTF_writing)) {
+-            rc = false;
++        if (flags & (GTF_reading | GTF_writing))
+             break;
+-        }
+-    } while (atomic_sync_cmpxchgw(pflags, flags, 0) != flags);
++        nflags = atomic_sync_cmpxchgw(pflags, flags, 0);
++        rc = (nflags == flags);
++    }
+ 
+     DPRINTF(2, "(ref = 0x%x) = %d\n", ref, rc);
+     return rc;
 diff -ruN a/lib/bindings/memstat.c b/lib/bindings/memstat.c
 --- a/lib/bindings/memstat.c
 +++ b/lib/bindings/memstat.c

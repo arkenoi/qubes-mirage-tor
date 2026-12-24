@@ -2493,6 +2493,10 @@ design, so 28 fail before:
     every 10 s, never awaited); shuts the pool; unbinds the event
     channel.
   - *Export.get.* It fails instead of waiting without limit.
+  - *Taking a grant back* does not wait for the peer. A peer that began to
+    use the page at the very moment kept the whole unikernel in that loop
+    until it was done; now this counts as still mapped. Check:
+    `grant_end_race`.
   - *Pages the netvm keeps.* A grant the netvm still maps keeps its page
     ours (mirage-xen's `Export` holds it), and one receive page keeps the
     whole 1 MB block the receive pages are cut from. A netvm that kept
@@ -3999,7 +4003,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
     ./_build/default/unix/regress/regress.exe   # the regression checks (213; about 18 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (41; a few seconds)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (42; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes

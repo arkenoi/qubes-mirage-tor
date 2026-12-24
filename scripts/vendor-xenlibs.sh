@@ -88,6 +88,14 @@ group sleep "(library (name xr_sleep) (wrapped false) $quiet
 group xen "(library (name xr_xen) $quiet
  (libraries lwt lwt-dllist logs fmt duration xr_io_page xr_sleep xr_gnttab))" \
     mirage-xen/lib/xen.ml
+# and the one function of its gnttab.c that takes a grant back, over the
+# grant and the peer in glue/end_access
+group end_access "(copy_files# ../../glue/end_access/*.{ml,c})
+(library (name xr_end_access) $quiet
+ (foreign_stubs (language c) (names end_access_stubs)))"
+sed -n -e '/^#define END_ACCESS_ROUNDS/p' -e '/^static bool gnttab_end_access/,/^}/p' \
+    "$x/src/mirage-xen/lib/bindings/gnttab.c" > "$x/gen/end_access/end_access_cut.h"
+grep -q gnttab_end_access "$x/gen/end_access/end_access_cut.h" || { echo "vendor-xenlibs: no gnttab_end_access in mirage-xen's gnttab.c" >&2; exit 1; }
 group xenstore "(library (name xr_xenstore) (wrapped false) $quiet
  (libraries lwt))" \
     ocaml-xenstore/core/{xs_protocol.ml,xs_protocol.mli,xs_handle.ml,xs_handle.mli} \

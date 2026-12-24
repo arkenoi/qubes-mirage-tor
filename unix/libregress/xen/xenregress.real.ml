@@ -711,6 +711,33 @@ let export_exhausted () =
 
 let () = add [ ("export_exhausted", export_exhausted) ]
 
+(* A grant is taken back without waiting for its peer (gnttab.c itself, its
+   peer in glue/end_access): one that begins to use the page between the
+   look and the exchange is an answer, "still in use", as one that uses it
+   already. *)
+let grant_end_race () =
+  let module A = Xr_end_access in
+  let granted = 1 and readonly = 4 and reading = 8 and writing = 16 in
+  let bad = ref [] and most = ref 0 in
+  let ask what peer flags ~ended ~left ~at_most =
+    let e, f, n = A.run peer flags in
+    most := max !most n;
+    if not (e = ended && f land left = left && (f = 0) = ended && n <= at_most) then
+      bad := Printf.sprintf "%s: %s, flags %d, %d exchanges" what (if e then "ended" else "still in use") f n :: !bad
+  in
+  ask "nobody uses it" A.Idle (granted + readonly) ~ended:true ~left:0 ~at_most:1;
+  ask "it is read" A.Idle (granted + reading) ~ended:false ~left:(granted + reading) ~at_most:0;
+  ask "it is written" A.Idle (granted + writing) ~ended:false ~left:(granted + writing) ~at_most:0;
+  ask "read from that moment on" A.Reads granted ~ended:false ~left:(granted + reading) ~at_most:1;
+  ask "written from that moment on" A.Writes granted ~ended:false ~left:(granted + writing) ~at_most:1;
+  ask "other flags at each look" A.Flickers granted ~ended:false ~left:granted ~at_most:16;
+  check "grant_end_race" (!bad = [])
+    "a grant taken back while its page is free, in use, taken into use just then, and with flags that change at each look: %s; at most %d exchanges"
+    (if !bad = [] then "each answered at once, as it is" else "WRONG: " ^ String.concat "; " (List.rev !bad))
+    !most
+
+let () = add [ ("grant_end_race", grant_end_race) ]
+
 (* ==== netfront-teardown ==== *)
 
 let netfront_teardown () =

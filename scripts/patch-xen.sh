@@ -25,6 +25,10 @@
 # grants had leaked the next uplink hung with nothing logged: it now fails
 # (Failure "Grant table full").
 #
+# And taking a grant back (gnttab.c) compared the grant's flags with the ones
+# from before the first try, so a peer that began to use the page at that
+# moment held the unikernel until it was done: it now answers "in use".
+#
 # And Memory gains two readings for the memory line and budget:
 # footprint_words (dlmalloc's malloc_footprint) and ocaml_pool_words (the
 # OCaml runtime's pools in use and their high-water mark), from
