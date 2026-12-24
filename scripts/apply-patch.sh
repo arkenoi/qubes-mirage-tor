@@ -7,7 +7,8 @@
 # says, or that carries another version of the patch, is refused with HOW,
 # which says how to get the library as it was: it is never built
 # half patched. A tree without a stamp (just pulled, or patched before there
-# were stamps) is patched if PATCH reverses. All of it is tried on a copy first
+# were stamps) is patched if PATCH reverses, and a warning says that nothing
+# else in it was checked. All of it is tried on a copy first
 # and with no fuzz, so a patch that does not fit exactly leaves the tree as it
 # was. With FILE and SHA256, an unpatched tree is taken only if FILE has that
 # hash (a git pin has no version to look at).
@@ -94,6 +95,9 @@ apply_patches() {
     else
         # no stamp: a pristine tree, or one patched before there were stamps
         while [ "$applied" -gt 0 ] && ! are_applied "$applied" "$@"; do applied=$((applied - 1)); done
+        # a patch reverses also where an older version of it changed more
+        [ "$applied" = 0 ] ||
+            echo "$label: warning: $dir has no $(basename "$stamp"), and is taken as patched because the patches reverse: another patch in it, or more of an older version of one, would not show. If in doubt: $again" >&2
     fi
     if [ "$applied" = 0 ] && [ -n "$known" ] && [ "$(sum < "$dir/$known")" != "$known_sum" ]; then
         echo "$label: $dir is not the version the patch is for ($known differs). $again" >&2

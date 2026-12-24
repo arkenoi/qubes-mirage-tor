@@ -24,7 +24,7 @@ run() { bash scripts/patch-ring.sh d > out 2>&1; r=$?; }
 fresh() { rm -rf d; cp -r "$1" d; }
 
 cp good.patch $P; fresh v0; run
-ok '[ $r = 0 ] && as v1' "a library as released: patched"
+ok '[ $r = 0 ] && as v1 && ! grep -q warning out' "a library as released: patched"
 run
 ok '[ $r = 0 ] && as v1 && grep -q "already patched" out' "again: nothing to do"
 sed -i 's/line 20/line twenty/' d/lib/a.ml; cp -r d before; run
@@ -35,7 +35,9 @@ ok '[ $r != 0 ] && grep -q "is not as the patches left it" out && as v0' "the re
 fresh v0; run; cp better.patch $P; run
 ok '[ $r != 0 ] && grep -q "another set of patches\|another version of the patch" out && as v1' "the patch corrected: refused"
 cp good.patch $P; fresh v1; run
-ok '[ $r = 0 ] && as v1 && grep -q "already patched" out' "patched, without a stamp: known"
+ok '[ $r = 0 ] && as v1 && grep -q "already patched" out && grep -q "warning: d has no $stamp" out' "patched, without a stamp: known, with a warning"
+run
+ok '[ $r = 0 ] && ! grep -q warning out' "again, now with its stamp: no warning"
 # the stamp of earlier versions of the scripts: the hash of the patch and no more
 fresh v1; sha256sum < $P | cut -d' ' -f1 > d/$stamp; run
 ok '[ $r = 0 ] && as v1 && [ "$(wc -l < d/$stamp)" -gt 1 ]' "an earlier version's stamp on a patched tree: known, the stamp renewed"
