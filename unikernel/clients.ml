@@ -50,6 +50,8 @@ let link_mtu = 1500
 
 type client = {
   ip : Ipaddr.V4.t;
+  came : int; (* when its vif came, among the others *)
+  mutable has_address : bool; (* it is the one in [t.clients] *)
   mac : Macaddr.t;
   eth : ClientEth.t;
   name : string;
@@ -83,7 +85,9 @@ let send_ipv4 client fill =
 type t = {
   gw : Ipaddr.V4.t;
   dns_ips : Ipaddr.V4.t list;
-  mutable clients : client Ipaddr.V4.Map.t;
+  mutable clients : client Ipaddr.V4.Map.t; (* the one that has the address *)
+  mutable others : client list; (* connected too, but a newer vif has their address *)
+  mutable vifs_came : int; (* so many vifs have had a connection *)
   term : Term.Term_ip.t;
   tcp : Term.TT.t;
   listening : (int, unit) Hashtbl.t;
@@ -103,6 +107,7 @@ let count c =
 let net_count t =
   let c = Netstat.copy gone_count in
   Ipaddr.V4.Map.iter (fun _ client -> Netstat.add c (count client)) t.clients;
+  List.iter (fun client -> Netstat.add c (count client)) t.others;
   c
 
 let status t =
@@ -184,12 +189,62 @@ let arp_input client payload =
         (fun _ -> Lwt.return_unit)
   | Ok _ -> Lwt.return_unit
 
+(* Several vifs can have one address: an HVM's and its stub domain's, or a
+   qube's that is started again before its old vif is gone. Of those that are
+   connected, the one that came last has it: it is the client there, and the
+   others' frames are dropped. A vif comes with its first connection, so an
+   old one that connects again takes nothing from a newer one. When the last
+   goes, the one before it has the address again, as a new client. *)
+let gets_address t client =
+  client.has_address <- true;
+  (* bound: one entry per client vif; dom0 decides the vifs (trusted); removed when its connection ends (gone_from) *)
+  t.clients <- Ipaddr.V4.Map.add client.ip client t.clients;
+  reshare t;
+  Term.new_client t.ctx client.ip
+
+let loses_address t client =
+  client.has_address <- false;
+  t.clients <- Ipaddr.V4.Map.remove client.ip t.clients;
+  reshare t;
+  (* bound: one drop each time a client loses its address *)
+  Lwt.async (fun () -> Term.drop_client t.ctx client.ip)
+
+let connected_to t client =
+  match Ipaddr.V4.Map.find_opt client.ip t.clients with
+  | Some now when now.came > client.came ->
+      Log.info (fun f -> f "client %s connected, but %s came later and has the address" client.name now.name);
+      (* bound: one per client vif, as in [gets_address] *)
+      t.others <- client :: t.others
+  | before ->
+      Log.info (fun f -> f "client %s connected" client.name);
+      Option.iter
+        (fun c ->
+          Log.info (fun f -> f "client %s no longer has the address" c.name);
+          loses_address t c;
+          (* bound: as above *)
+          t.others <- c :: t.others)
+        before;
+      gets_address t client
+
+let gone_from t client =
+  Log.info (fun f -> f "client %s gone" client.name);
+  if not client.has_address then t.others <- List.filter (( != ) client) t.others
+  else begin
+    loses_address t client;
+    match List.sort (fun a b -> compare b.came a.came) (List.filter (fun c -> ip_eq c.ip client.ip) t.others) with
+    | [] -> ()
+    | next :: _ ->
+        Log.info (fun f -> f "client %s has the address again" next.name);
+        t.others <- List.filter (( != ) next) t.others;
+        gets_address t next
+  end
+
 (* A client's vif is connected (Client_vif): one who comes back after it has
    closed is a new client, as a qube that is started again is. Ends with the
    connection. The cleanup is registered before anything is awaited, so a
-   vif that goes away meanwhile is not added afterwards; and it removes only
-   this client, never a newer one with the same address. *)
-let add_client t (vif : Dao.ClientVif.t) ip backend cleanup =
+   vif that goes away meanwhile is not added afterwards. [came]: 0 until the
+   vif's first connection. *)
+let add_client t (vif : Dao.ClientVif.t) ip ~came backend cleanup =
   let gone = ref false and added = ref None and listener = ref None in
   (* bound: one per connection of a client vif, woken by its cleanup *)
   let gone_p, gone_u = Lwt.wait () in
@@ -198,21 +253,13 @@ let add_client t (vif : Dao.ClientVif.t) ip backend cleanup =
       Option.iter Lwt.cancel !listener;
       (match !added with
        | Some client ->
-           (* only this client: a newer one with the same address keeps its
-              flows and names *)
-           if (match Ipaddr.V4.Map.find_opt ip t.clients with Some c -> c == client | None -> false) then begin
-             t.clients <- Ipaddr.V4.Map.remove ip t.clients;
-             (* bound: one drop per client removed (this client only, once: removed from t.clients first) *)
-             Lwt.async (fun () -> Term.drop_client t.ctx ip)
-           end;
+           gone_from t client;
            (* its writes end (send_ipv4), and its frames' threads give
               their share of the shared gate back now; they are not
               cancelled (Gate.retire) *)
            if Lwt.is_sleeping gone_p then Lwt.wakeup_later gone_u ();
            Tor.Membudget.Gate.retire ~within:t.client_gate client.gate;
-           Netstat.add gone_count (count client);
-           reshare t;
-           Log.info (fun f -> f "client %s gone" client.name)
+           Netstat.add gone_count (count client)
        | None -> ()));
   let* eth = ClientEth.connect backend in
   if !gone then Lwt.return_unit
@@ -225,16 +272,16 @@ let add_client t (vif : Dao.ClientVif.t) ip backend cleanup =
        share of what all clients' frames may hold together (t.client_gate;
        see [reshare]), so no client, nor all but one, can take it all. *)
     let gate = Tor.Membudget.Gate.create 0 in
+    if !came = 0 then begin
+      t.vifs_came <- t.vifs_came + 1;
+      came := t.vifs_came
+    end;
     let client =
-      { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p;
-        stats = Netback.get_stats_counters backend }
+      { ip; came = !came; has_address = false; mac = Netback.frontend_mac backend; eth;
+        name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p; stats = Netback.get_stats_counters backend }
     in
-    (* bound: one entry per client vif; dom0 decides the vifs (trusted); removed when its connection ends *)
-    t.clients <- Ipaddr.V4.Map.add ip client t.clients;
-    reshare t;
-    Term.new_client t.ctx ip;
+    connected_to t client;
     added := Some client;
-    Log.info (fun f -> f "client %s connected" client.name);
     (* one bad frame must not end the listener or the VM *)
     let max_frame = link_mtu + Ethernet.Packet.sizeof_ethernet and oversized = ref false in
     let on_frame frame =
@@ -270,7 +317,11 @@ let add_client t (vif : Dao.ClientVif.t) ip backend cleanup =
             Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
                 let n = Cstruct.length frame in
                 Tor.Membudget.tick (Memory_pressure.get ()) n;
-                if not (Tor.Membudget.Gate.run ~within:t.client_gate gate n (fun () -> on_frame frame)) && gate.dropped = 1 then
+                if
+                  client.has_address
+                  && (not (Tor.Membudget.Gate.run ~within:t.client_gate gate n (fun () -> on_frame frame)))
+                  && gate.dropped = 1
+                then
                   Log.warn (fun f ->
                       f "%s: frames in flight past the client's budget (%d KB, its share of all clients' %d KB): dropped (logged once; counted in the memory line)"
                         client.name (gate.limit / 1024) (t.client_gate.limit / 1024));
@@ -293,7 +344,7 @@ let watch t =
   Dao.VifMap.iter
     (fun k ip ->
       if not (Dao.VifMap.mem k !known) then begin
-        let c, served = Client_vif.serve k (add_client t k ip) in
+        let c, served = Client_vif.serve k (add_client t k ip ~came:(ref 0)) in
         (* bound: one entry per vif in xenstore (dom0's, trusted); removed above when it goes, or below *)
         known := Dao.VifMap.add k c !known;
         (* dom0 can make the vif again before we have seen that it was gone *)
@@ -310,7 +361,7 @@ let create ~gw ~dns_ips ~tor =
   let* tcp = Term.connect_stack term in
   let arena = (Memory_pressure.get ()).arena in
   let t =
-    { gw; dns_ips; clients = Ipaddr.V4.Map.empty; term; tcp; listening = Hashtbl.create 16;
+    { gw; dns_ips; clients = Ipaddr.V4.Map.empty; others = []; vifs_came = 0; term; tcp; listening = Hashtbl.create 16;
       client_gate = Tor.Membudget.(Gate.create (client_inflight_budget arena));
       ctx =
         Term.make_ctx ~gw ~tor

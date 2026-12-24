@@ -2562,10 +2562,16 @@ design, so 28 fail before:
     So does one that closes more than five times in a row, none of its
     connections a minute long: the first five are answered at once. The
     pause ends when dom0 takes the vif away: libxl gives us 10 s for
-    that. One that comes back is a new client: its flows, its names' addresses
-    and its circuits are gone, as after a restart.
+    that. One that comes back is a new client: its flows, its names'
+    addresses and its circuits are gone, as after a restart.
+  - *Two vifs with one address* (an HVM's and its stub domain's, or a
+    qube's that starts again before its old vif is gone): the one that
+    came last has it, also after the other connects again, and nothing the
+    other sends is taken. When it goes, the other has the address again,
+    as a new client. Before, both were served, and nobody had the address
+    once the newer one was gone.
   - *Checks:* `uplinkregress` `client_returns`, `client_goes`,
-    `client_breaks`, `client_paused`.
+    `client_breaks`, `client_paused`, `two_vifs`.
 - **Every transmit request of a client is answered**, also one that makes
   no sense (mirage-net-xen patch). One that begins past the end of its
   page was skipped, so its sender never had the slot back, and what was

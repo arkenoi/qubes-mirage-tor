@@ -1040,6 +1040,72 @@ let client_paused what () =
   if List.length lines <> 24 then bad "%d lines logged: %s" (List.length lines) (String.concat " | " lines);
   Lwt.return what
 
+(* a connection's first segment, as the client [k] sends it from [sport] *)
+let syn k sport =
+  let b = Bytes.make 54 '\000' in
+  Bytes.set_uint8 b 14 0x45; Bytes.set_uint8 b 22 64; Bytes.set_uint8 b 23 6;
+  Bytes.blit_string (Ipaddr.V4.to_octets (ip (address k)) ^ Ipaddr.V4.to_octets relay_ip) 0 b 26 8;
+  Bytes.set_uint16_be b 34 sport; Bytes.set_uint16_be b 36 80; Bytes.set_uint8 b 46 0x50; Bytes.set_uint8 b 47 2;
+  Bytes.set_uint16_be b 48 8192;
+  ethernet ~src:(Macaddr.of_string_exn "00:16:3e:5e:6c:01") ~dst:netvm_mac 0x0800 (String.sub (seal b) 14 40)
+
+(* Two vifs with one address, as of a qube that is started again before its
+   old vif is gone. The one that came last has it: it is the client there,
+   and nothing the other sends is taken. When it goes, the other has the
+   address again, as a new client. One that connects again takes the address
+   from no newer one. *)
+let two_vifs what () =
+  let* lines =
+    from_one (fun clients c ~one ~none:_ ->
+        let owner () =
+          match Ipaddr.V4.Map.find_opt (ip (address 5)) clients.Clients.clients with
+          | Some o -> List.hd (String.split_on_char ':' o.Clients.name)
+          | None -> "nobody"
+        in
+        let half () = Uplink_unix.Term.TT.half_open clients.Clients.tcp and port = ref 1000 in
+        (* [n] of its connections begun: those taken *)
+        let take c n =
+          let was = half () in
+          for _ = 1 to n do incr port; Xr_dom0.send_frame ~frame:(syn 5 !port) c done;
+          let+ () = sleep 1. in
+          half () - was
+        in
+        let is what want ~takes =
+          let* () = until (what ^ ": the address with " ^ want) (fun () -> owner () = want) in
+          let* () = sleep 0.5 in
+          let last = attachment clients c in
+          Lwt_list.iter_s
+            (fun (c, n) ->
+              let+ took = take c 3 in
+              if took <> n then bad "%s: %d of dom%d's 3 connections taken" what took c.Xr_dom0.dom)
+            takes
+          |> Lwt.map (fun () -> last)
+        in
+        let* first = is "alone" "dom5" ~takes:[ (c, 3) ] in
+        let newer () = let d = Xr_dom0.attach_client 6 (address 5) in attached := d :: !attached; Xr_dom0.start_client d; d in
+        let d = newer () in
+        let* second = is "a newer one" "dom6" ~takes:[ (c, 0); (d, 3) ] in
+        Xr_dom0.reload_client c;
+        let* () = until "the older one served again" (fun () -> (not c.again) && Xr_dom0.state c.cback = Xr_dom0.connected) in
+        let* _ = is "the older one closes and connects" "dom6" ~takes:[ (c, 0); (d, 3) ] in
+        Xr_dom0.detach_client d;
+        attached := [ c ];
+        let* third = is "the newer one gone" "dom5" ~takes:[ (c, 3) ] in
+        same "one left" one;
+        let d = newer () in
+        let* _ = is "a newer one again" "dom6" ~takes:[ (c, 0); (d, 3) ] in
+        Xr_dom0.detach_client ~dies:true c;
+        attached := [ d ];
+        let* () = sleep 3. in
+        let* _ = is "the older one gone" "dom6" ~takes:[ (d, 3) ] in
+        if not (first < second && second < third) then bad "attachments %d %d %d" first second third;
+        Lwt.return_unit)
+  in
+  (* the stack says once in a program that keep-alives cost memory *)
+  let lines = List.filter (fun l -> not (has "keep-alives" l)) lines in
+  if lines <> [] then bad "%d warnings, the first: %s" (List.length lines) (List.hd lines);
+  Lwt.return what
+
 let cases =
   [ ("on", "the option on, a netvm that takes aggregated frames", uplink ~on:true ~takes:true ~relay_mtu:1500);
     ("no_feature", "the option on, a netvm that does not take them", uplink ~on:true ~takes:false ~relay_mtu:1500);
@@ -1056,7 +1122,8 @@ let cases =
     ("client_returns", "a client's driver loaded again, 20 times", client_returns);
     ("client_goes", "a client's vif taken away and attached again", client_goes);
     ("client_breaks", "a client that breaks its ring each time", client_breaks);
-    ("client_paused", "a client's vif in the pause after connections that failed", client_paused) ]
+    ("client_paused", "a client's vif in the pause after connections that failed", client_paused);
+    ("two_vifs", "two vifs with one address", two_vifs) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();

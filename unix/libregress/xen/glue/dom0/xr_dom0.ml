@@ -162,14 +162,17 @@ let reload_client c =
 
 let event c = Xen_os.Activations.fire (Hashtbl.find Xen_os.Eventchn.ours (c.dom, c.port))
 
-(* The client sends an empty frame of 60 bytes, of no protocol we know *)
-let send_frame c =
+(* The client sends a frame, if not said otherwise an empty one of 60 bytes,
+   of no protocol we know *)
+let send_frame ?(frame = String.make 60 '\000') c =
   let _, front = Option.get c.tx in
   let open Ring.Rpc.Front in
   ack_responses front ignore;
-  let gref = Int32.of_int (share c (Io_page.get 1)) in
+  let page = Io_page.get 1 and size = String.length frame in
+  Cstruct.blit_from_string frame 0 (Io_page.to_cstruct page) 0 size;
+  let gref = Int32.of_int (share c page) in
   let slot = slot front (next_req_id front) in
-  Nx.TX.Request.write { Nx.TX.Request.gref; offset = 0; flags = Nx.Flags.empty; id = 1; size = 60; extras = [] } slot;
+  Nx.TX.Request.write { Nx.TX.Request.gref; offset = 0; flags = Nx.Flags.empty; id = 1; size; extras = [] } slot;
   ignore (push_requests_and_check_notify front);
   event c
 
