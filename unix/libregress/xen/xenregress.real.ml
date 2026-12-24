@@ -1684,6 +1684,76 @@ let netfront_rx_oversize () =
     "a 262,144-byte frame in 64 slots and a 1,044,480-byte one in 255, between three honest 65,549-byte ones: %d frames handed up (%d wrong), the longest %d bytes (an IPv4 packet is at most 65,549 with its Ethernet header); %s dropped before assembly (Netif.rx_oversize, 2 wanted); from the first long frame on, the netfront made %d buffers of %d bytes, the largest %d (at most 65,549 wanted); receive requests posted %d before, %d after; grants out %d before, %d after; listen %s"
     s.got s.wrong s.longest (match dropped with Some d -> string_of_int d | None -> "-") allocs abytes largest posted0 posted out0 out (state listener)
 
+(* A frame there is no buffer for: a heap full of holes may not have 64 KB in
+   one piece. It is lost, and nothing with it: a client has its slots back, the
+   uplink posts its pages again, and the frame behind it is read. Before, the
+   slots were left behind: a client's transmit ring was full after 85 frames of
+   three slots, and the netvm had no receive request left to answer. The log
+   does not grow with them. *)
+let no_buffer () =
+  let w0 = !warnings in
+  let refuse yes = Xr_alloc.Cstruct.refuse := if yes then fun n -> n > 1514 else fun _ -> false in
+  (* a client's *)
+  let c = client () in
+  let got = ref [] in
+  let l = N.listen c.dev ~header_size:14 (fun f -> got := Cstruct.length f :: !got; Lwt.return_unit) in
+  settle ();
+  for g = 400 to 402 do Hashtbl.replace Xg.Import.pages g (page ()) done;
+  let more = Nx.Flags.more_data and last = Nx.Flags.empty in
+  let small = [ (400, 1514, last) ] and big = [ (400, 9014, more); (401, 4096, more); (402, 822, last) ] in
+  let okay = ref 0 and error = ref 0 and unsent = ref 0 in
+  let push slots =
+    if Ring.Rpc.Front.get_free_requests c.tx_front < List.length slots then incr unsent
+    else begin
+      List.iter (fun (gref, size, flags) ->
+          let id = Ring.Rpc.Front.next_req_id c.tx_front in
+          Nx.TX.Request.write
+            { Nx.TX.Request.id = id land 0xffff; gref = Int32.of_int gref; offset = 0; flags; size; extras = [] }
+            (Ring.Rpc.Front.slot c.tx_front id)) slots;
+      ignore (Ring.Rpc.Front.push_requests_and_check_notify c.tx_front);
+      Xen_os.Activations.fire c.evtchn;
+      settle ();
+      Ring.Rpc.Front.ack_responses c.tx_front (fun slot ->
+          match (Nx.TX.Response.read slot).Nx.TX.Response.status with
+          | Nx.TX.Response.OKAY -> incr okay
+          | _ -> incr error)
+    end
+  in
+  refuse true;
+  for _ = 1 to 100 do push big; push small done;
+  let okay1 = !okay and error1 = !error and got1 = List.length !got and longest1 = List.fold_left max 0 !got in
+  refuse false;
+  push big;
+  let longest = List.fold_left max 0 !got in
+  let client_ok =
+    !unsent = 0 && okay1 = 100 && error1 = 300 && got1 = 100 && longest1 = 1514 && !okay = 103 && longest = 9014
+    && Lwt.state l = Lwt.Sleep
+  in
+  (* the netvm's *)
+  let s = seen () in
+  let _dev, listener, conf = frontend ~cb:(on_frame s) () in
+  let v = netvm conf in
+  let posted0 = outstanding v and out0 = grants_out () in
+  let kept = ref 0 in
+  let good d = Queue.push d s.expect; if not (send_when v d) then incr kept in
+  refuse true;
+  for k = 1 to 300 do
+    if not (send_when v (pattern k 9014)) then incr kept;
+    good (pattern k 1514)
+  done;
+  settle ();
+  refuse false;
+  let got2 = s.got in
+  good (pattern 301 65549);
+  settle ();
+  let posted = outstanding v and out = grants_out () in
+  let lines = !warnings - w0 in
+  check "no_buffer"
+    (client_ok && !kept = 0 && got2 = 300 && s.got = 301 && s.wrong = 0 && posted = posted0 && out = out0
+     && Lwt.state listener = Lwt.Sleep && lines <= 3)
+    "no memory for a buffer of more than 1514 bytes. A client's 100 frames of three slots, one of 1514 bytes behind each: %d never sent for want of slots, %d slots answered as refused (300 wanted), %d small ones handed up; with memory again one of %d bytes; listen %s. 300 of 9,014 bytes from the netvm, one of 1514 behind each: %d never sent for want of requests, %d handed up, %d wrong; with memory again %d; receive requests posted %d before, %d after; grants out %d before, %d after; listen %s; %d warnings (at most 3 wanted)"
+    !unsent error1 got1 longest (state l) !kept got2 s.wrong s.got posted0 posted out0 out (state listener) lines
+
 (* The ids a netfront gives its receive requests are 16 bits, and the
    descriptor slot's page is found by position, the id after the first
    response's: 7,000 aggregated frames, each followed by a single-page or
@@ -1982,7 +2052,7 @@ let netfront_rx_forms () =
 let () =
   add
     [ ("netfront_gso_rx", netfront_gso_rx); ("netfront_gso_errors", netfront_gso_errors);
-      ("netfront_rx_oversize", netfront_rx_oversize); ("netfront_gso_wrap", netfront_gso_wrap);
+      ("netfront_rx_oversize", netfront_rx_oversize); ("no_buffer", no_buffer); ("netfront_gso_wrap", netfront_gso_wrap);
       ("netfront_gro_replay", netfront_gro_replay); ("netfront_rx_forms", netfront_rx_forms) ]
 
 (* ==== netfront-tx ==== *)

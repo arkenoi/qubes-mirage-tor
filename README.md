@@ -2637,6 +2637,15 @@ design, so 28 fail before:
   peer wrote into its slots, sent to us or by us, is logged at the 1st,
   10th, 100th and so on of the vif, with the reason; before, each was one
   to three lines. Check: `netback_answers`.
+- **A frame that there is no buffer for is lost alone** (the same patch).
+  A heap full of holes may not have 64 KB in one piece.
+  - *Before.* The frame's slots were left behind: a client's were never
+    answered, the uplink's pages never posted again. After enough such
+    frames (85 of three slots) nothing came in from there any more, also
+    when there was memory again, and each made a line in the log.
+  - *Now.* A client's slots are answered with an error, the uplink's
+    pages posted again, and the 1st, 10th, 100th and so on is logged.
+  - *Check:* `no_buffer`.
 - **qrexec calls close their vchan** (new `patches/mirage-qubes-2.1.0.patch`).
   - *Change.* `RExec.Client_flow.close` is new. `signal_tor` closes its
     call's vchan without waiting: dom0 unmaps on its own time.
