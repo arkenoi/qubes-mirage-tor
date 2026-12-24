@@ -2603,6 +2603,16 @@ design, so 28 fail before:
     pause ends when dom0 takes the vif away: libxl gives us 10 s for
     that. One that comes back is a new client: its flows, its names'
     addresses and its circuits are gone, as after a restart.
+  - *A client that does not close when we do.* Windows' driver stays
+    connected whatever our state is. Before, our close waited for its, so
+    such a client was not served again after a fault in its ring, and one
+    that did not close when dom0 took its vif away held that up until
+    libxl's time limit. Now a connection ends at once when dom0 takes the
+    vif away (`online` is 0) or when the frontend begins anew, and our
+    close does not wait for a frontend that is connected. The next
+    connection takes over the rings of a frontend that stayed connected
+    where the last one stopped, as Linux's netback does; before, it began
+    at index 0 (shared-memory-ring patch).
   - *Two vifs with one address* (an HVM's and its stub domain's, or a
     qube's that starts again before its old vif is gone): the one that
     came last has it, also after the other connects again, and nothing the
@@ -2610,9 +2620,9 @@ design, so 28 fail before:
     as a new client. Before, both were served, and nobody had the address
     once the newer one was gone.
   - *Checks:* `uplinkregress` `client_returns`, `client_goes`,
-    `client_breaks`, `client_paused`, `two_vifs`, `made_again` (dom0 makes
-    the vif again at once, with another address: served with the old one
-    before).
+    `client_stays`, `client_breaks`, `client_paused`, `two_vifs`,
+    `made_again` (dom0 makes the vif again at once, with another address:
+    served with the old one before); `xenregress` `ring_taken_over`.
 - **Every transmit request of a client is answered**, also one that makes
   no sense (mirage-net-xen patch). One that begins past the end of its
   page was skipped, so its sender never had the slot back, and what was

@@ -1012,6 +1012,55 @@ let client_goes what () =
   if lines <> [] then bad "warnings: %s" (String.concat " | " lines);
   Lwt.return what
 
+(* Frontends that do not go through Linux's steps. One that stays connected
+   when we close, as Windows' does, is served again over the rings it has,
+   which go on where they stopped. One that begins anew without closing is
+   served with its new rings. One that does not close when dom0 takes its
+   vif away does not hold that up. *)
+let client_stays what () =
+  let* lines =
+    from_one (fun clients c ~one ~none ->
+        let send n =
+          for _ = 1 to n do Xr_dom0.send_frame c done;
+          let+ () = until (Printf.sprintf "%d frames read" n) (fun () -> frames clients >= !last_frames + n) in
+          last_frames := frames clients
+        in
+        let* () = send 200 in
+        let* () = send 200 in
+        c.Xr_dom0.runs <- false;
+        (* what breaks its ring is gone once we are Closed (its page is
+           unmapped then, for this frontend too) *)
+        let page = fst (Option.get c.tx) in
+        let sent = Cstruct.LE.get_uint32 (Io_page.to_cstruct page) 0 in
+        let mend p =
+          if p = c.cback ^ "/state" && St.read_opt p = Some Xr_dom0.closed then begin
+            Xg.Import.page_mapped page true;
+            Cstruct.LE.set_uint32 (Io_page.to_cstruct page) 0 sent;
+            Xg.Import.page_mapped page false
+          end
+        in
+        let hooks = !St.changed in
+        St.changed := mend :: hooks;
+        Xr_dom0.break_ring c;
+        let* () = connected "over the rings it has" clients c in
+        St.changed := hooks;
+        same "over the rings it has" one;
+        c.runs <- true;
+        St.write (c.cfront ^ "/state") Xr_dom0.initialising;
+        let* () = connected "begun anew" clients c in
+        same "begun anew" one;
+        c.runs <- false;
+        let since = Xr_clock.now () in
+        Xr_dom0.take_away c;
+        let* () = until "taken away: Closed" (fun () -> Xr_dom0.state c.cback = Xr_dom0.closed) in
+        if !closed_at -. since > 1. then bad "taken away: Closed after %.1f s" (!closed_at -. since);
+        let* () = directory_removed "taken away" c !closed_at in
+        same "taken away" none;
+        Lwt.return_unit)
+  in
+  if List.length lines <> 2 then bad "%d lines logged: %s" (List.length lines) (String.concat " | " lines);
+  Lwt.return what
+
 (* A client whose connections fail, or that breaks its ring each time: all
    given back, and a pause before each next one, longer each time, while
    the other clients are served; after a connection of a minute, a short
@@ -1308,6 +1357,7 @@ let cases =
     ("watch_fails", "xenstore answers with an error", watch_fails);
     ("client_returns", "a client's driver loaded again, 20 times", client_returns);
     ("client_goes", "a client's vif taken away and attached again", client_goes);
+    ("client_stays", "a client that does not close when we do", client_stays);
     ("client_breaks", "a client that breaks its ring each time", client_breaks);
     ("client_paused", "a client's vif in the pause after connections that failed", client_paused);
     ("pauses_leave_nothing", "2000 pauses of one vif", pauses_leave_nothing);

@@ -1152,7 +1152,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 -        domid device_id);
 +      Lwt.try_bind (fun () -> closing)
 +        (fun () ->
-+          Log.info (fun f -> f "Frontend asked to close network device dom:%d/vif:%d"
++          Log.info (fun f -> f "[Backend] dom:%d/vif:%d: its frontend closes, or dom0 takes the vif away"
 +            domid device_id);
 +          Lwt.return_unit)
 +        (function
@@ -1706,7 +1706,7 @@ diff -ruN a/lib/s.ml b/lib/s.ml
  
    val write_frontend_configuration: id -> frontend_configuration -> unit Lwt.t
  
-@@ -57,8 +76,16 @@
+@@ -57,8 +76,17 @@
    val disconnect_frontend: id -> unit Lwt.t
    (** Set the frontend state to Closed. *)
  
@@ -1719,11 +1719,23 @@ diff -ruN a/lib/s.ml b/lib/s.ml
    val disconnect_backend: id -> unit Lwt.t
 -  (** Delete the backend directory. *)
 +  (** PATCH (qubes-mirage-tor): close the backend, with its frontend: its
-+      state goes to Closing and, once the frontend has closed, to Closed.
-+      Its directory stays, the vif may be connected again. Does not fail. *)
++      state goes to Closing and then to Closed, for a frontend that is closing
++      once that has closed. Its directory stays, the vif may be connected
++      again. Does not fail. *)
  
    val wait_until_backend_connected: backend_configuration -> unit Lwt.t
  
+@@ -73,7 +101,9 @@
+ 
+   val wait_for_frontend_closing: id -> unit Lwt.t
+   (** [wait_for_frontend_closing id] is a thread that returns when
+-      [id]'s frontend moves to the closing state. *)
++      [id]'s frontend moves to the closing state. PATCH (qubes-mirage-tor):
++      or begins anew without that, or when dom0 takes the vif away. Fails
++      with an error of xenstore's. *)
+ 
+   val wait_for_backend_closing: id -> unit Lwt.t
+   (** [wait_for_backend_closing id] is a thread that returns when
 diff -ruN a/lib/shared_page_pool.ml b/lib/shared_page_pool.ml
 --- a/lib/shared_page_pool.ml
 +++ b/lib/shared_page_pool.ml
@@ -2045,7 +2057,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
    let read_int x =
      try
        return (int_of_string x)
-@@ -149,38 +159,122 @@
+@@ -149,38 +159,125 @@
      >>= fun frontend ->
      Xs.make ()
      >>= fun xsc ->
@@ -2059,9 +2071,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
        write_features h frontend `Client f.feature_requests
 -    ))
 +    )
- 
--  let read_frontend_configuration id =
--    frontend id
++
 +  (* PATCH (qubes-mirage-tor): what xenstored says of a path that is gone.
 +     EACCES if what is left above it is not ours to read, as with a
 +     directory of another domain's: nobody but that domain and dom0 may read
@@ -2083,31 +2093,15 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 +     there). *)
 +  let wait_frontend id wanted =
 +    let removed ex = fail (if is_gone ex then Vif_removed else ex) in
-+    Lwt.catch (fun () -> frontend id) removed
-     >>= fun frontend ->
-+    backend id
-+    >>= fun backend ->
-     Xs.make ()
-     >>= fun xsc ->
-     Xs.wait xsc (fun h ->
-       Lwt.catch
-         (fun () ->
--          Xs.read h (frontend / "state")
--          >>= fun state ->
--          let open Xen_os.Device_state in
--          match of_string state with
--          | Initialised | Connected -> return ()
--          | Unknown
--          | Initialising
--          | InitWait
--          | Closing
--          | Closed        (* XXX: stop waiting? *)
--          | Reconfigured  (* XXX: stop waiting? *)
--          | Reconfiguring -> fail Xs_protocol.Eagain
--        ) (function
--          | Xs_protocol.Enoent _ -> fail Xs_protocol.Eagain
--          | e -> fail e)
--    ) >>= fun () ->
++    (* [protected]: a cancel is not lost in the requests before the wait *)
++    Lwt.protected
++      (Lwt.catch (fun () -> frontend id) removed >>= fun frontend ->
++       backend id >>= fun backend ->
++       Xs.make () >|= fun xsc -> (frontend, backend, xsc))
++    >>= fun (frontend, backend, xsc) ->
++    Xs.wait xsc (fun h ->
++      Lwt.catch
++        (fun () ->
 +          Lwt.catch
 +            (fun () -> Xs.read h (backend / "online"))
 +            (function
@@ -2150,8 +2144,9 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 +
 +  (* Out of a connection step by step, as Linux's netback goes, for a
 +     frontend found in the state [was]: one that is Closing waits for our
-+     Closing before it goes to Closed; one that is neither is asked to
-+     close, and is done when it has, or has begun anew. An error of
++     Closing before it goes to Closed. One that is neither is asked to
++     close, and not waited for: Windows' stays Connected whatever we write,
++     and the next connection takes its rings over as they are. An error of
 +     xenstore's does not keep it from the next step. *)
 +  let close_backend id was =
 +    let open Xen_os.Device_state in
@@ -2166,16 +2161,37 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 +      if was = Closed then return ()
 +      else
 +        set_backend_state id Closing >>= fun () ->
-+        wait_frontend id (fun state -> state <> was && state <> Closing) >|= ignore
++        wait_frontend id
++          (function Closed | Initialising | Initialised | Connected -> true | _ -> false)
++        >|= ignore
 +    end
 +    >>= fun () ->
 +    set_backend_state id Closed
-+
-+  let read_frontend_configuration id =
-+    frontend id
-+    >>= fun frontend ->
-+    Xs.make ()
-+    >>= fun xsc ->
+ 
+   let read_frontend_configuration id =
+     frontend id
+     >>= fun frontend ->
+     Xs.make ()
+     >>= fun xsc ->
+-    Xs.wait xsc (fun h ->
+-      Lwt.catch
+-        (fun () ->
+-          Xs.read h (frontend / "state")
+-          >>= fun state ->
+-          let open Xen_os.Device_state in
+-          match of_string state with
+-          | Initialised | Connected -> return ()
+-          | Unknown
+-          | Initialising
+-          | InitWait
+-          | Closing
+-          | Closed        (* XXX: stop waiting? *)
+-          | Reconfigured  (* XXX: stop waiting? *)
+-          | Reconfiguring -> fail Xs_protocol.Eagain
+-        ) (function
+-          | Xs_protocol.Enoent _ -> fail Xs_protocol.Eagain
+-          | e -> fail e)
+-    ) >>= fun () ->
 +    let open Xen_os.Device_state in
 +    begin
 +      wait_frontend id (function Initialised | Connected | Closing | Closed -> true | _ -> false)
@@ -2189,7 +2205,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
      Xs.(immediate xsc
        (fun h ->
          read h (frontend / "tx-ring-ref")
-@@ -224,12 +318,14 @@
+@@ -224,12 +321,14 @@
      )
  
    let connect id =
@@ -2207,7 +2223,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
        >>= fun path ->
        write h (path / "state") Xen_os.Device_state.(to_string Connected)
      ))
-@@ -239,12 +335,23 @@
+@@ -239,12 +338,23 @@
      >>= fun backend ->
      Xs.make ()
      >>= fun xsc ->
@@ -2235,7 +2251,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
      Xs.(immediate xsc (fun h ->
        read h (backend / "frontend-id")
        >>= read_int
-@@ -313,9 +420,11 @@
+@@ -313,9 +423,11 @@
  
    let description = "Configuration information will be shared via Xenstore keys"
  
@@ -2249,7 +2265,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
      Xs.wait xsc (fun h ->
          Lwt.try_bind
            (fun () ->
-@@ -327,13 +436,15 @@
+@@ -327,13 +439,25 @@
               | _ -> Lwt.fail Xs_protocol.Eagain
            )
            (fun ex ->
@@ -2263,12 +2279,22 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
  
 -  let wait_for_frontend_closing id = frontend id >>= closing
 -  let wait_for_backend_closing id = backend id >>= closing
-+  let wait_for_frontend_closing id = closing (frontend id)
++  (* PATCH (qubes-mirage-tor): a connection is over when its frontend closes,
++     or has begun anew without that, and when the vif goes: dom0 waits ten
++     seconds for our Closed then, whatever the client does. *)
++  let wait_for_frontend_closing id =
++    Lwt.catch
++      (fun () ->
++        wait_frontend id
++          Xen_os.Device_state.(function Closing | Closed | Initialising -> true | _ -> false)
++        >|= ignore)
++      (function Vif_removed -> return () | ex -> fail ex)
++
 +  let wait_for_backend_closing id = closing (backend id)
  
    let disconnect_frontend id =
      Xs.make ()
-@@ -344,19 +455,67 @@
+@@ -344,19 +468,67 @@
        write h (path / "state") Xen_os.Device_state.(to_string Closed)
      ))
  
