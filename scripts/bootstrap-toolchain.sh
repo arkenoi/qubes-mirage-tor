@@ -1,16 +1,28 @@
 #!/bin/bash
-# Bootstrap an unprivileged OCaml/Mirage toolchain (no sudo) pinned like
-# qubes-mirage-firewall v0.9.5's Dockerfile.
+# Bootstrap an unprivileged OCaml/Mirage toolchain (no sudo).
+#
+# What is pinned: the opam binary and gmp by the sha256 below, opam-repository by
+# its commit, and with it the checksum of every source opam fetches.
+# Where the two sha256 come from: they are those of the files the project's own
+# toolchain was built from, fetched over TLS from the addresses below. They were
+# not compared with a signature; they say that you get the same files, not more.
+# What is not checked: the C compiler and the other programs of the system, an
+# opam that is in ~/bin already, and a gmp that is in ~/.local already. opam runs
+# the builds without its sandbox, and picks the versions of the packages below
+# itself: the repository's commit is what limits them.
 set -euxo pipefail
+. "$(cd "$(dirname "$0")" && pwd)/fetch.sh"
 mkdir -p ~/bin ~/.local/src
 if [ ! -x ~/bin/opam ]; then
-  wget -q -O ~/bin/opam https://github.com/ocaml/opam/releases/download/2.4.1/opam-2.4.1-x86_64-linux
-  chmod 755 ~/bin/opam
+  fetch https://github.com/ocaml/opam/releases/download/2.4.1/opam-2.4.1-x86_64-linux \
+    30da8eb20c8f4cfd3818db867d85f26df1ca5ca27cb25910c0235c5a02e12d3b ~/.local/src/opam-2.4.1-x86_64-linux
+  install -m 755 ~/.local/src/opam-2.4.1-x86_64-linux ~/bin/opam
 fi
 # gmp for host-side zarith (mirage-crypto-pk); the xen target builds its own.
 if [ ! -e ~/.local/include/gmp.h ]; then
   cd ~/.local/src
-  wget -q https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
+  fetch https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz \
+    a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898 gmp-6.3.0.tar.xz
   tar xf gmp-6.3.0.tar.xz && cd gmp-6.3.0
   CFLAGS="-O2 -std=gnu17" ./configure --prefix=$HOME/.local --enable-shared >/dev/null
   make -j3 >/dev/null && make install >/dev/null
