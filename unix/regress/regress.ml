@@ -5665,8 +5665,9 @@ let tcp_keepalive () =
     incr sent
   in
   (* 200 segments over 200 s *)
-  for _ = 1 to 200 do byte (); Raw.settle (1. /. Mock.scale ()) done;
-  let last = Mock.now () in
+  let last = ref 0. in
+  for _ = 1 to 200 do last := Mock.now (); byte (); Raw.settle (1. /. Mock.scale ()) done;
+  let last = !last in
   let probe (o : Raw.out) = o.data = "" && o.flags land (Raw.rst lor Raw.syn) = 0 && o.seq = isn in
   let probes () = count probe (Raw.outs t sport) in
   let wait_until cond limit = let rec go () = if cond () || Mock.now () -. last > limit then Mock.now () -. last else (Raw.settle 0.01; go ()) in go () in
