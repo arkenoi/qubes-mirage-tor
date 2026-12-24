@@ -976,6 +976,10 @@ let forget_epoch ctx ip =
   Option.iter (fun e -> Option.iter Lwt.cancel e.timer) (Hashtbl.find_opt ctx.control.epochs ip);
   Hashtbl.remove ctx.control.epochs ip
 
+(* what is remembered of its onion services *)
+let forget_onions ctx ip =
+  match Lwt.state ctx.tor with Lwt.Return tor -> Tor.Client.forget_owner tor (client_id ctx ip) | _ -> ()
+
 (* A client that is gone takes its connections with it, half open or open:
    nothing more is sent to its address, which may be another qube's soon.
    Each flow is aborted, which ends its splice and so its Tor stream
@@ -986,7 +990,7 @@ let drop_client ctx ip =
   forget_epoch ctx ip;
   Hashtbl.filter_map_inplace (fun _ s -> if ip_eq s.owner_ip ip then None else Some s) ctx.control.sessions;
   Hashtbl.remove ctx.client_syn ip;
-  (match Lwt.state ctx.tor with Lwt.Return tor -> Tor.Client.forget_owner tor (client_id ctx ip) | _ -> ());
+  forget_onions ctx ip (* by the name it has until the next line *);
   Hashtbl.remove ctx.client_gen ip;
   Automap.forget_client ctx.automap ip;
   Option.iter (TT.drop_peer ~from:(ip_eq ip)) ctx.stack;
@@ -1397,8 +1401,9 @@ let control_answers ctx =
 
 (* SIGNAL NEWNYM from [ip], answered already: its epoch moves now, or
    once C tor's 10 s since its last one have passed (one deferred NEWNYM
-   at a time, so one timer per client). Its old circuits are not closed:
-   new streams never join them, and they leave the pool when idle past
+   at a time, so one timer per client). What is remembered of its onion
+   services goes then, as in C tor. Its old circuits are not closed: new
+   streams never join them, and they leave the pool when idle past
    Tor.Client's max_dirtiness, or as the client's share needs room (joined
    onion-service circuits too: Tor.Client.hs_circuit_for). *)
 let newnym ctx ip =
@@ -1413,7 +1418,9 @@ let newnym ctx ip =
         e
   in
   match Control.Newnym.request e.nym ~now:(ctx.mono ()) with
-  | `Applied -> note ctx (fun f -> f "control %a: NEWNYM: new circuits for new streams" Ipaddr.V4.pp ip)
+  | `Applied ->
+      forget_onions ctx ip;
+      note ctx (fun f -> f "control %a: NEWNYM: new circuits for new streams" Ipaddr.V4.pp ip)
   | `Pending -> ()
   | `Defer d ->
       note ctx (fun f -> f "control %a: NEWNYM rate limited: delaying by %.0f s" Ipaddr.V4.pp ip d);
@@ -1428,7 +1435,9 @@ let newnym ctx ip =
                 (fun () ->
                   let* () = p in
                   (* only if the client is still the one it was for *)
-                  (match Hashtbl.find_opt c.epochs ip with Some e' when e' == e -> Control.Newnym.fire e.nym ~now:(ctx.mono ()) | _ -> ());
+                  (match Hashtbl.find_opt c.epochs ip with
+                   | Some e' when e' == e -> Control.Newnym.fire e.nym ~now:(ctx.mono ()); forget_onions ctx ip
+                   | _ -> ());
                   Lwt.return_unit)
                 (fun _ -> Lwt.return_unit))
             (fun () ->

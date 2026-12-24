@@ -46,7 +46,7 @@ type hs_job = {
   mutable proofs : string list; (* what each INTRODUCE1 carried, latest first *)
   mutable pow_notes : string list; (* the proof-of-work notes logged for the join, each once *)
   mutable last_rendezvous : string option; (* why the last rendezvous that was tried again failed *)
-  mutable forgotten : bool; (* its client is gone (forget_owner) *)
+  mutable forgotten : bool; (* what is remembered of its client was dropped while it ran (forget_owner) *)
 }
 
 (* Limits for a 96 MB unikernel, totals over all clients. *)
@@ -1685,15 +1685,19 @@ let sweep_hs t =
     (fun _ l -> match List.filter (asked_lately ~now) l with [] -> None | l -> Some l)
     t.hs_asked
 
-(* What is remembered of the onion services of [owner], a client that is
-   gone: its descriptors, its requests to HSDirs and its introduction
-   points' failures. A join of its under way leaves nothing either: it
-   calls this again when it ends. *)
-let forget_owner t owner =
+(* What is remembered of the onion services of [owner]: its descriptors,
+   its requests to HSDirs and its introduction points' failures *)
+let forget_onions t owner =
   let forget tbl = Hashtbl.filter_map_inplace (fun k v -> if String.starts_with ~prefix:(owner_key owner "") k then None else Some v) tbl in
   forget t.hs_descs;
   forget t.hs_asked;
-  forget t.hs_intro;
+  forget t.hs_intro
+
+(* The same for a client that is gone or sent a NEWNYM (C tor:
+   hs_client_purge_state). A join of its under way leaves nothing either:
+   it drops all this once more when it ends. *)
+let forget_owner t owner =
+  forget_onions t owner;
   Hashtbl.iter (fun _ (_, job) -> if job.j_owner = owner then job.forgotten <- true) t.hs_inflight
 
 let sweep t =
@@ -3042,7 +3046,7 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
                                after that goes too *)
                             Lwt.on_termination join (fun () ->
                                 if st.holding then (st.holding <- false; release_slot ~owner t);
-                                if job.forgotten then forget_owner t owner);
+                                if job.forgotten then forget_onions t owner);
                             let abandoned = ref false in
                             Lwt.on_success join (fun c -> if !abandoned then Lwt.async (fun () -> Circuit.destroy c));
                             let* c =

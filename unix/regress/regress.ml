@@ -8748,6 +8748,68 @@ let hs_forget () =
     (show before) (show dropped) (show joined_out) (show before_b) (show after_b) (has "o" 'f') (has "o" 'p') (has "o" 'h') (has "o" 'u')
     (has "q" 'u') (String.concat "," requests)
 
+(* A NEWNYM drops what is remembered of its client's onion services, as C
+   tor's does (hs_client_purge_state), at once or, rate limited, when it
+   takes effect; a join under way leaves nothing either, but does not take
+   along what one begun after the NEWNYM leaves. Another client's stay. *)
+let newnym_forgets () =
+  let t, r = eight_hsdirs () in
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(Lwt.return t) ~now:Mock.now ~sleep:Mock.sleep () in
+  let a = Raw.cli_ip and b = Ipaddr.V4.of_string_exn "10.137.0.77" in
+  Term.new_client ctx a;
+  Term.new_client ctx b;
+  let ida = Term.client_id ctx a and idb = Term.client_id ctx b in
+  let service c = String.make 32 c in
+  let desc owner c =
+    Hashtbl.replace t.hs_descs (owner ^ "\000" ^ service c)
+      { T.Client.hd_tp = T.Hs.current_period t.consensus;
+        hd_desc = { T.Hs.intro_points = []; single_onion = false; revision = 1L; pow = None };
+        hd_blinded = service 'B'; hd_at = Mock.now (); hd_failed = false; hd_pow_retry = 0. }
+  in
+  let left owner =
+    let mine tbl = Hashtbl.fold (fun k _ n -> if String.starts_with ~prefix:(owner ^ "\000") k then n + 1 else n) tbl 0 in
+    (mine t.hs_descs, mine (Compat.hs_asked t), mine t.hs_intro)
+  in
+  let join ip = ignore (outcome (T.Client.hs_circuit_for ~owner:(Term.client_id ctx ip) t ~isolation:(Term.isolation_id ctx ip) ~pubkey:(Lazy.force an_onion))) in
+  r.dir_delay <- 50.;
+  List.iter
+    (fun (ip, id) ->
+      desc id 'k';
+      desc id 'l';
+      T.Hs_pow.Intro_state.note_unreachable t.hs_intro ~now:(Mock.now ()) (id ^ "\000" ^ service 'k' ^ "\000" ^ service 'A');
+      join ip)
+    [ (a, ida); (b, idb) ];
+  run_wait 60.;
+  let before = left ida and before_b = left idb in
+  Term.newnym ctx a;
+  let at_once = left ida in
+  (* what the join under way still leaves goes when it ends *)
+  run_wait 45.;
+  let during = left ida in
+  run_wait 105.;
+  let ended = Hashtbl.length t.hs_inflight = 0 && left ida = (0, 0, 0) and after_b = left idb in
+  (* a second NEWNYM soon after another waits, and so does this *)
+  Term.newnym ctx a;
+  desc ida 'm';
+  Term.newnym ctx a;
+  let waits = left ida in
+  run_wait 12.;
+  let later = left ida in
+  (* one join under way at the NEWNYM, the next begun after it *)
+  join a;
+  run_wait 60.;
+  Term.newnym ctx a;
+  join a;
+  let two = Hashtbl.length t.hs_inflight in
+  run_wait 300.;
+  let after = left ida in
+  let show (d, q, i) = Printf.sprintf "%d/%d/%d" d q i in
+  check "newnym_forgets"
+    (before = (2, 1, 1) && at_once = (0, 0, 0) && during = (0, 1, 0) && ended && waits = (1, 0, 0) && later = (0, 0, 0) && two = 2
+     && after = (0, 1, 0) && before_b = (2, 1, 1) && after_b = before_b)
+    "descriptors/requests/introduction failures of a client: %s, after its NEWNYM %s, with the join going on %s, that one ended: none left %b; a NEWNYM that waits: %s, then %s; %d joins, one of them begun after a NEWNYM, leave %s; another client's: %s, then %s"
+    (show before) (show at_once) (show during) ended (show waits) (show later) two (show after) (show before_b) (show after_b)
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -8823,7 +8885,7 @@ let tests =
     ("control_listen", 1., control_listen); ("control_uplink", 1., control_uplink); ("control_caps", 1., control_caps);
     ("control_drop", 1., control_drop); ("control_slowloris", 10., control_slowloris);
     ("control_write_deadline", 10., control_write_deadline); ("control_reaper", 1., control_reaper); ("control_memory", 1., control_memory);
-    ("newnym_keys", 5., newnym_keys); ("newnym_rate", 5., newnym_rate); ("newnym_drop", 5., newnym_drop);
+    ("newnym_forgets", 5., newnym_forgets); ("newnym_keys", 5., newnym_keys); ("newnym_rate", 5., newnym_rate); ("newnym_drop", 5., newnym_drop);
     ("newnym_other", 1., newnym_other); ("newnym_spam", 20., newnym_spam);
     (* the control port's review (2026-12-17) *)
     ("control_inflight", 5., control_inflight); ("control_shared", 1., control_shared); ("newnym_drop_race", 5., newnym_drop_race);

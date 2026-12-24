@@ -911,9 +911,13 @@ once idle past the 10-minute dirtiness or when the client's share needs
 room (they count in its share until then). Its joined onion-service
 circuits likewise: at the client's 8 (or all clients' 32), the oldest
 one without streams is closed for a new onion key (since 2026-12-18;
-before, every new key was refused for up to 10 minutes). Its cached onion-service descriptors are kept (C tor
-purges them), and so are the record of the HSDirs it asked and its introduction points' recent failures, which
-raise a proof of work's effort for 2 minutes (C purges those too). Streams already open go on.
+before, every new key was refused for up to 10 minutes). Streams already
+open go on. What is remembered of the client's onion services goes when the
+NEWNYM takes effect, as in C tor (`hs_client_purge_state`; since
+2026-12-24, before it was kept): their descriptors, the record of the
+HSDirs asked, and the introduction points' recent failures, which raise a
+proof of work's effort for 2 minutes. A join under way then goes on (C
+cancels its descriptor fetch) and leaves nothing of these either.
 `drop_client` takes the epoch, a deferred NEWNYM's timer and all that is
 remembered of the client's onion services (`Tor.Client.forget_owner`) with
 it; a qube attached later with the address starts afresh.
@@ -985,8 +989,8 @@ circuit panel stays empty, as on Whonix workstations today); `GETINFO
 dormant`, `status/bootstrap-phase` and `circuit-status`, `SIGNAL
 ACTIVE`/`DORMANT`, onion client authorization, `ADD_ONION`, cookie and
 password authentication: all `510`, as from onion-grater. Closing a
-client's old circuits and purging its onion descriptors on NEWNYM, and a
-circuit-established latched on a probe circuit, come later.
+client's old circuits on NEWNYM, and a circuit-established latched on a
+probe circuit, come later.
 
 ## Evidence
 
