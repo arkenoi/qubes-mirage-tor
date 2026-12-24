@@ -188,22 +188,6 @@ module Xen = struct
   end
 end
 
-(* no xenstore here: netif reaches it only through its CONFIGURATION, which
-   the checks give it; this only has to have the type *)
-module Xs = Xs_client_lwt.Client (struct
-  type 'a t = 'a Lwt.t
-
-  let return = Lwt.return
-  let ( >>= ) = Lwt.bind
-
-  type backend = [ `xen | `unix ]
-
-  let backend = `unix
-
-  type channel = unit
-
-  let create () = Lwt.fail_with "Xen_os.Xs: no xenstore here"
-  let destroy () = Lwt.return_unit
-  let read () _ _ _ = Lwt.fail_with "Xen_os.Xs: no xenstore here"
-  let write () _ _ _ = Lwt.fail_with "Xen_os.Xs: no xenstore here"
-end)
+(* the client the libraries are given, over a xenstored in memory; empty
+   until a check writes into it *)
+module Xs = Xs_client_lwt.Client (Xr_store.IO)

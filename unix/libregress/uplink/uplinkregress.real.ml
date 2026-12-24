@@ -13,9 +13,12 @@
    The uplinks are made one after another in one process, as when the netvm
    is replaced, and the option can differ, which it cannot in the image.
 
-   Not run here: what the uplink asks of xenstore, of which there is none
-   (the log line on what the two ends offer; serve, which makes a new uplink
-   when the netvm goes), and TLS (connect_tls).
+   What the uplink asks of xenstore it asks of one in memory, where the
+   netvm's backend is played as Linux's netback behaves (Xr_dom0). The cases
+   after those run serve, which makes a new uplink when the netvm goes; its
+   time runs 60 times as fast there (Xr_clock).
+
+   Not run here: TLS (connect_tls).
 
      uplinkregress.exe [CASE...]     all of them, or those named *)
 
@@ -33,7 +36,7 @@ let bad fmt = Printf.ksprintf (fun m -> incr n_wrong; if !n_wrong <= 4 then wron
 let link = 1514 (* a frame of the link's 1,500-byte MTU *)
 let mss = 1460
 let max_frame = 65535 (* the longest aggregated one (max_tx_aggregated in the net-xen patch) *)
-let our_mac = Conf.mac
+let our_mac = Macaddr.of_string_exn "00:16:3e:00:00:01" (* Xr_dom0's *)
 let netvm_mac = Macaddr.of_string_exn "fe:ff:ff:ff:ff:ff"
 let relay_mac = Macaddr.of_string_exn "00:16:3e:00:00:77"
 let ip = Ipaddr.V4.of_string_exn
@@ -364,6 +367,8 @@ let transfers (t : Uplink.t) wire =
   let* () = Lwt.pick [ run (); late () ] in
   RT.disconnect rtcp
 
+let network = { Uplink_unix.Dao.from_cmdline = false; netvm_ip; our_ip; dns = netvm_ip; dns2 = netvm_ip }
+
 (* An uplink made with the option [on] or not, to a netvm whose backend
    [takes] aggregated frames or not: the Ethernet layer's limit; the two
    transfers, with a relay whose link carries [relay_mtu] bytes; the uplink
@@ -372,11 +377,12 @@ let transfers (t : Uplink.t) wire =
    (from_uplink). No warning, no exception, nothing netback calls fatal or
    drops, no frame the uplink drops; every page back after. *)
 let uplink name ~on ~takes ~relay_mtu () =
-  backend_gso := takes;
+  let u = Xr_dom0.attach ~gso:takes 1 in
+  Xr_dom0.start u;
   Uplink.tx_gso := on;
   let told0 = Mirage_net_xen.Netif.tx_aggregated () in
-  let* t = Uplink.connect { Uplink_unix.Dao.from_cmdline = false; netvm_ip; our_ip; dns = netvm_ip; dns2 = netvm_ip } in
-  let conf = Option.get !frontend_conf in
+  let* t = Uplink.connect network in
+  let conf = Option.get u.conf in
   let longest = if on && takes then max_frame else link in
   let from_relay = Queue.create () in
   let wire = Wire.connect relay_mtu (fun f -> Queue.push f from_relay) in
@@ -418,17 +424,95 @@ let uplink name ~on ~takes ~relay_mtu () =
   if Uplink.gate.held <> 0 then bad "%d bytes of frames still in flight" Uplink.gate.held;
   let left = Hashtbl.length Xg.Export.granted in
   if left > 0 then bad "%d pages still granted" left;
+  Xr_dom0.detach u;
   Lwt.return
     (Printf.sprintf
        "%s: Ethernet takes %d bytes; %d KB up: %d frames, %d of them aggregated, the longest %d bytes; %d KB down: %d frames, %d aggregated; %.1f s"
        name (longest - 14) (up_bytes / 1000) v.sent v.long v.longest (down_bytes / 1000) v.got v.got_long took)
+
+(* ---------- serve ---------- *)
+
+(* the warnings of a case that expects some; None: a warning is a fault *)
+let expected : string list option ref = ref None
+
+let until ?(for_ = 10.) what p =
+  let stop = Unix.gettimeofday () +. for_ in
+  let rec look () =
+    if p () then Lwt.return_unit
+    else if Unix.gettimeofday () > stop then (bad "after %.0f s still not: %s" for_ what; Lwt.return_unit)
+    else Lwt.bind (Lwt_unix.sleep 0.005) look
+  in
+  look ()
+
+let db () =
+  Uplink_unix.Qubes.DB.make
+    (("/qubes-ip", Ipaddr.V4.to_string our_ip)
+     :: List.map (fun k -> (k, Ipaddr.V4.to_string netvm_ip)) [ "/qubes-gateway"; "/qubes-primary-dns"; "/qubes-secondary-dns" ])
+
+(* The uplink made and served as the image does it, its clock 60 times as
+   fast, while [f holder] runs; taken down after it. The warnings logged. *)
+let served ?(tx_gso = false) f =
+  Xr_clock.set_speed 60.;
+  expected := Some [];
+  Uplink.tx_gso := tx_gso;
+  let holder = Uplink.holder () in
+  let* t = Uplink.connect network in
+  let serving = Uplink.serve holder (db ()) ~on_change:ignore (network, t) in
+  let* () = f holder in
+  let lines = List.rev (Option.get !expected) in
+  if Lwt.state serving <> Lwt.Sleep then bad "serve ended";
+  (* serve takes a cancel for the end of that uplink, or of that attempt;
+     it ends itself with one that comes while it waits for the next *)
+  let rec stop () =
+    if Lwt.state serving <> Lwt.Sleep then Lwt.return_unit
+    else begin
+      Lwt.cancel serving;
+      Lwt.bind (Lwt_unix.sleep 0.002) stop
+    end
+  in
+  let* () = stop () in
+  let left = Hashtbl.length Xg.Export.granted in
+  if left > 0 then bad "%d pages still granted" left;
+  Xr_clock.set_speed 1.;
+  expected := None;
+  Lwt.return lines
+
+(* The netvm is started again: its domain gone, and after 30 s another in
+   its place, whose backend is ready at once. *)
+let restarted what () =
+  let u1 = Xr_dom0.attach ~gso:true 1 in
+  Xr_dom0.start u1;
+  let on = ref None in
+  let u2 = ref None in
+  let* lines =
+    served ~tx_gso:true (fun holder ->
+        let longest () = match holder.current with Some t -> Uplink_unix.Netif.max_frame_size t.net | None -> 0 in
+        let* () = Lwt_unix.sleep 1.1 in
+        if longest () <> max_frame then bad "the first uplink's longest frame: %d bytes" (longest ());
+        Xr_dom0.netvm_gone u1;
+        let* () = until "the uplink given up" (fun () -> holder.current = None) in
+        let* () = Lwt_unix.sleep 0.5 in
+        Xr_dom0.detach u1;
+        let u = Xr_dom0.attach ~gso:true 2 in
+        u2 := Some u;
+        Xr_dom0.start u;
+        let t0 = Xr_clock.now () in
+        let* () = until "an uplink on the new netvm" (fun () -> holder.current <> None) in
+        on := Some (Xr_clock.now () -. t0, longest ());
+        Lwt.return_unit)
+  in
+  Option.iter Xr_dom0.detach !u2;
+  let after, longest = Option.value ~default:(-1., 0) !on in
+  if longest <> max_frame then bad "the new uplink's longest frame: %d bytes" longest;
+  Lwt.return (Printf.sprintf "%s: the uplink up %.0f s after the new netvm, frames of up to %d bytes; warnings: %s" what after longest (String.concat " | " lines))
 
 let cases =
   [ ("on", "the option on, a netvm that takes aggregated frames", uplink ~on:true ~takes:true ~relay_mtu:1500);
     ("no_feature", "the option on, a netvm that does not take them", uplink ~on:true ~takes:false ~relay_mtu:1500);
     ("off", "the option off, a netvm that takes them", uplink ~on:false ~takes:true ~relay_mtu:1500);
     ("small_mss", "the option on, a relay behind a link of 1,420 bytes", uplink ~on:true ~takes:true ~relay_mtu:1420);
-    ("on_again", "the option on, and a netvm that takes them again", uplink ~on:true ~takes:true ~relay_mtu:1500) ]
+    ("on_again", "the option on, and a netvm that takes them again", uplink ~on:true ~takes:true ~relay_mtu:1500);
+    ("restarted", "the netvm started again", restarted) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();
@@ -438,7 +522,14 @@ let () =
     { Logs.report =
         (fun src _ ~over k msgf ->
           msgf (fun ?header:_ ?tags:_ fmt ->
-              Format.kasprintf (fun m -> bad "logged by %s: %s" (Logs.Src.name src) m; over (); k ()) fmt)) };
+              Format.kasprintf
+                (fun m ->
+                  (match !expected with
+                   | Some l -> expected := Some (m :: l)
+                   | None -> bad "logged by %s: %s" (Logs.Src.name src) m);
+                  over ();
+                  k ())
+                fmt)) };
   let args = List.tl (Array.to_list Sys.argv) in
   List.iter (fun a -> if not (List.exists (fun (n, _, _) -> n = a) cases) then (prerr_endline ("no case " ^ a); exit 2)) args;
   let run = if args = [] then cases else List.filter (fun (n, _, _) -> List.mem n args) cases in

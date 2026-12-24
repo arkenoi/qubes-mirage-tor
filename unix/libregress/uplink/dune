@@ -10,5 +10,6 @@
   (select
    uplinkregress.ml
    from
-   (uplink_unix xr_netvm mirage_net_xen xen_os -> uplinkregress.real.ml)
+   (uplink_unix xr_netvm xr_dom0 xr_clock mirage_net_xen xen_os
+     -> uplinkregress.real.ml)
    (-> uplinkregress.none.ml))))

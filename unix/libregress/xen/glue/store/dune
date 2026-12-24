@@ -1,0 +1,6 @@
+; A xenstored in memory for the library checks, the transport of
+; glue/xen_os's Xs. Optional: it needs gen/ (vendor-xenlibs.sh).
+(library
+ (name xr_store)
+ (optional)
+ (libraries lwt xr_xenstore))
