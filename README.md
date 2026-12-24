@@ -4065,7 +4065,13 @@ image with the tls and asn1 patches has not been built).
     bash lq-mirage-tor.sh rollback    # fw-tor back on core-tor
 
 The script tries the unikernel behind `fw-tor`; without `fw-tor`, `switch`
-and `rollback` stop and say so. To give a qube circuits of its own, attach
+and `rollback` stop and say so. `switch` starts `core-tor-u` and waits until
+it is ready (up to 300 s, `LQ_MIRAGE_TOR_WAIT`) before it halts `fw-tor`; if
+`core-tor-u` does not get there, nothing has changed. If a step after that
+fails, or Ctrl-C stops it, `fw-tor` goes back to its old netvm and is
+started. Files in dom0 (the image, the policy, `dnf.conf`) are written under
+another name and renamed. `liteqube/test/run.sh` runs the script against
+fake dom0 tools that fail one step at a time. To give a qube circuits of its own, attach
 it directly: `qvm-prefs <qube> netvm core-tor-u`.
 
 The `install` step needs the image's sha256 (from `sha256sum` in the build
@@ -4244,7 +4250,8 @@ Nothing here has run on Xen yet.
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
     unikernel-virtio/    test unikernel: Tor + SOCKS over a solo5 virtio stack (QEMU); logs [mem] every 15 s
                          and forces a consensus refresh 25 s after bootstrap (test hook)
-    liteqube/            lq-mirage-tor.sh (dom0 install/switch/status/pin-guard/rollback)
+    liteqube/            lq-mirage-tor.sh (dom0 install/switch/status/pin-guard/rollback), test/run.sh (against
+                         fake dom0 tools)
     scripts/             toolchain bootstrap, env, pack-tor.sh, gen-dirs.py (authorities + fallbacks from tor's source),
                          patch-*.sh and vendor-*.sh (above); test-pin-guard.sh (the dom0 script's pin-guard, against
                          mocks); check-bounds.sh (every growth site's bound note),
