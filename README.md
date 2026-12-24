@@ -2559,6 +2559,14 @@ design, so 28 fail before:
     and its circuits are gone, as after a restart.
   - *Checks:* `uplinkregress` `client_returns`, `client_goes`,
     `client_breaks`.
+- **Every transmit request of a client is answered**, also one that makes
+  no sense (mirage-net-xen patch). One that begins past the end of its
+  page was skipped, so its sender never had the slot back, and what was
+  left of its frame was taken for the frame. Now the frame is dropped and
+  each of its slots answered with an error. A frame dropped for what the
+  peer wrote into its slots, sent to us or by us, is logged at the 1st,
+  10th, 100th and so on of the vif, with the reason; before, each was one
+  to three lines. Check: `netback_answers`.
 - **qrexec calls close their vchan** (new `patches/mirage-qubes-2.1.0.patch`).
   - *Change.* `RExec.Client_flow.close` is new. `signal_tor` closes its
     call's vchan without waiting: dom0 unmaps on its own time.
@@ -3991,7 +3999,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
     ./_build/default/unix/regress/regress.exe   # the regression checks (213; about 18 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (34; a few seconds)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (41; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes

@@ -1,22 +1,57 @@
 diff -ruN a/lib/assemble.ml b/lib/assemble.ml
 --- a/lib/assemble.ml
 +++ b/lib/assemble.ml
-@@ -39,9 +39,11 @@
+@@ -39,9 +39,12 @@
    extra_ids: int list;
  }
  
 -(* [Error frags] reports the fragments of a packet that could not be assembled,
 -   so the caller can release their pages and grants rather than leak them. *)
 -type assembled = (packet, fragment list) result
-+(* [Error (frags, extra_ids)] reports the fragments of a packet that could not
-+   be assembled, so the caller can release their pages and grants rather than
-+   leak them, and (PATCH, qubes-mirage-tor) the slots its extra_info
-+   descriptors took, which cost as much (see [extra_ids]). *)
-+type assembled = (packet, fragment list * int list) result
++(* [Error (frags, extra_ids, why)] reports the fragments of a packet that could
++   not be assembled, so the caller can release their pages and grants rather
++   than leak them, and (PATCH, qubes-mirage-tor) the slots its extra_info
++   descriptors took, which cost as much (see [extra_ids]), and what was wrong:
++   the caller logs it, since only it knows how often it has. *)
++type assembled = (packet, fragment list * int list * string) result
  
  (* The rings differ in the first message only. A transmit request announces the
     whole packet, since the sender knows it; a receive response cannot, being
-@@ -177,6 +179,15 @@
+@@ -52,6 +55,7 @@
+   type error
+ 
+   val name : string
++  val bad_size : string (* what an error of [size] says *)
+ 
+   val compute_sizes_read :
+     declared_size:int -> rest_sizes:int list -> (int * int)
+@@ -71,6 +75,7 @@
+   type t = RX.Response.t and type error = int = struct
+ 
+   let name = "RX"
++  let bad_size = "a piece with an error status"
+ 
+ (* Every response reports the bytes written in its own page, the first one
+    included, so the packet is their sum.
+@@ -98,6 +103,7 @@
+   type t = TX.Request.t and type error = TX.Request.error = struct
+ 
+   let name = "TX"
++  let bad_size = "a piece that begins past its page"
+ 
+ (* Here declared_size is the whole packet and the following requests carry only
+    their own fragment, so the first fragment is what remains. Same subtraction
+@@ -168,7 +174,8 @@
+     if with_extras then (
+       match !pending_msg with
+       | Some base_msg ->
+-          Log.warn (fun f -> f "[%s] Orphan message recovered" C.name);
++          (* PATCH (qubes-mirage-tor): not a warning, the peer can have one each time it signals *)
++          Log.debug (fun f -> f "[%s] Orphan message recovered" C.name);
+           messages := C.set_extras base_msg (List.rev !pending_extras) :: !messages
+       | None -> ());
+     List.rev !messages
+@@ -177,6 +184,17 @@
    let fragment_of_msg msg =
      { id = C.id msg; offset = C.offset msg; size = 0; gref = C.gref msg }
  
@@ -29,25 +64,35 @@ diff -ruN a/lib/assemble.ml b/lib/assemble.ml
 +      (fun msg -> List.mapi (fun k _ -> (C.id msg + k + 1) land 0xffff) (C.extras msg))
 +      msgs
 +
++  let dropped why msgs = Error (List.map fragment_of_msg msgs, extra_ids_of msgs, why)
++
    let rec group_into_packets = function
      | [] -> []
      | msg :: rest ->
-@@ -188,7 +199,7 @@
+@@ -186,9 +204,7 @@
+               make_packet msg frags :: group_into_packets remaining
+           | Error frags ->
                (* Nothing left to resynchronise on: report what we hold and stop. *)
-               Log.warn (fun f -> f "[%s] Truncated fragment chain, dropping %d messages"
-                 C.name (1 + List.length frags));
+-              Log.warn (fun f -> f "[%s] Truncated fragment chain, dropping %d messages"
+-                C.name (1 + List.length frags));
 -              [ Error (List.map fragment_of_msg (msg :: frags)) ]
-+              [ Error (List.map fragment_of_msg (msg :: frags), extra_ids_of (msg :: frags)) ]
++              [ dropped "a last piece that never came" (msg :: frags) ]
          end else
            make_packet msg [] :: group_into_packets rest
  
-@@ -212,13 +223,10 @@
-         C.name
-         (List.length es + if Result.is_error declared_size then 1 else 0)
-         (List.length rest_sizes + 1));
+@@ -206,28 +222,17 @@
+     let rest_sizes = List.map C.size continuation_msgs in
+     (* A non-positive status is a normal outcome, not a reason to abort the poll. *)
+     match declared_size, List.partition_map (function Ok x -> Left x | Error e -> Right e) rest_sizes with
+-    | Ok _, (_, (_ :: _ as es))
+-    | Error _, (_, es) ->
+-      Log.warn (fun f -> f "[%s] Dropping packet: %d/%d messages carry an error status"
+-        C.name
+-        (List.length es + if Result.is_error declared_size then 1 else 0)
+-        (List.length rest_sizes + 1));
 -      Error (List.map fragment_of_msg (first_msg :: continuation_msgs))
-+      Error (List.map fragment_of_msg (first_msg :: continuation_msgs),
-+             extra_ids_of (first_msg :: continuation_msgs))
++    | Ok _, (_, _ :: _)
++    | Error _, _ -> dropped C.bad_size (first_msg :: continuation_msgs)
      | Ok declared_size, (rest_sizes, []) ->
 -      let extra_ids =
 -        List.mapi
@@ -58,30 +103,34 @@ diff -ruN a/lib/assemble.ml b/lib/assemble.ml
        let total_size, first_fragment_size =
          C.compute_sizes_read ~declared_size ~rest_sizes in
        (* The TX subtraction goes negative if the peer announces sizes that do
-@@ -226,7 +234,7 @@
-       if total_size < 0 || first_fragment_size < 0 then begin
-         Log.warn (fun f -> f "[%s] Dropping packet with inconsistent sizes (total=%d first=%d)"
-           C.name total_size first_fragment_size);
+          not add up. *)
+-      if total_size < 0 || first_fragment_size < 0 then begin
+-        Log.warn (fun f -> f "[%s] Dropping packet with inconsistent sizes (total=%d first=%d)"
+-          C.name total_size first_fragment_size);
 -        Error (List.map fragment_of_msg (first_msg :: continuation_msgs))
-+        Error (List.map fragment_of_msg (first_msg :: continuation_msgs), extra_ids)
-       end else
+-      end else
++      if total_size < 0 || first_fragment_size < 0 then
++        dropped "pieces of more bytes than the frame" (first_msg :: continuation_msgs)
++      else
          let first_fragment = {
            id = C.id first_msg;
+           offset = C.offset first_msg;
 diff -ruN a/lib/assemble.mli b/lib/assemble.mli
 --- a/lib/assemble.mli
 +++ b/lib/assemble.mli
-@@ -39,9 +39,11 @@
+@@ -39,9 +39,12 @@
            for a backend reading ids its peer chose. *)
  }
  
 -type assembled = (packet, fragment list) result
 -(** [Error frags] reports the fragments of a packet that could not be assembled,
 -    so the caller can release their pages and grants rather than leak them.
-+type assembled = (packet, fragment list * int list) result
-+(** [Error (frags, extra_ids)] reports the fragments of a packet that could not
++type assembled = (packet, fragment list * int list * string) result
++(** [Error (frags, extra_ids, why)] reports the fragments of a packet that could not
 +    be assembled, so the caller can release their pages and grants rather than
 +    leak them, and (PATCH, qubes-mirage-tor) the slots its extra_info
-+    descriptors took, as [packet.extra_ids].
++    descriptors took, as [packet.extra_ids], and what was wrong, for the
++    caller to log.
      Reading never raises on peer-controlled data. *)
  
  module type IO = sig
@@ -230,7 +279,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        tx_ring : (TX.Response.t, int) Ring.Rpc.Back.t ;
        rx_ring : (RX.Response.t, int) Ring.Rpc.Back.t ;
        (* Page aligned scratch for the transmit path. A grant copy names each
-@@ -74,6 +195,21 @@
+@@ -74,6 +195,23 @@
  
    evtchn: Xen_os.Eventchn.t;
    stats: Mirage_net.stats;
@@ -249,10 +298,12 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +     answered OKAY, and its frames answered otherwise ([tx_answers]) *)
 +  mutable tx_accepted: int;
 +  mutable tx_refused: int;
++  (* PATCH (qubes-mirage-tor): see [bad_slots] *)
++  mutable bad_slots: int;
    (* Set once the rings have been unmapped. The backend rings are the peer's
       pages and touching them after that is a use after free. *)
    mutable closed: bool;
-@@ -95,15 +231,38 @@
+@@ -95,15 +233,53 @@
    (* Only the frontend has anything to do here: it owns the pages behind the
       receive ring and grants fresh ones as the ring is refilled. *)
    get_rx_grants: transport -> int -> (Xen_os.Xen.Gntref.t * Io_page.t) list Lwt.t;
@@ -272,6 +323,21 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +  given_back: unit Lwt.t;
  }
  
++(* PATCH (qubes-mirage-tor): what can happen as often as the peer likes is
++   logged for the 1st, the 10th, the 100th time and so on *)
++let rec power_of_ten n = n = 1 || (n mod 10 = 0 && power_of_ten (n / 10))
++
++(* PATCH (qubes-mirage-tor): what the peer wrote into its slots lost a frame,
++   one it sent or one it was sent. 2.1.9 logged each time, up to three lines
++   a frame. *)
++let bad_slots t why =
++  t.bad_slots <- t.bad_slots + 1;
++  if power_of_ten t.bad_slots then
++    Log.warn (fun f -> f "[%s] dom%d vif %d: frame dropped for what its slots say (%d so far): %s"
++      (match t.ending with Front _ -> "Frontend" | Back _ -> "Backend") t.peer_domid t.vif_id t.bad_slots why)
++
++let no_page id = Printf.sprintf "no receive page is out for id %d" id
++
  (* Whether this end may hand the peer a frame larger than the link, which needs
     both that the peer agreed to segment it and that we are the side attaching the
     descriptor saying how. Everything that promises an oversized frame and
@@ -295,7 +361,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  let check_open t = if t.closed then raise Netback_shutdown
  
  module Cleanup : sig
-@@ -129,16 +288,55 @@
+@@ -129,16 +305,55 @@
      if Stack.is_empty t then Lwt.return_unit
      else (
        let fn = Stack.pop t in
@@ -352,7 +418,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
    Xen_os.Xen.Export.get () >>= fun gnt ->
    Cstruct.memset x 0;
    Xen_os.Xen.Export.grant_access ~domid ~writable:true gnt page;
-@@ -159,8 +357,15 @@
+@@ -159,8 +374,15 @@
    let bring = Ring.Rpc.Back.init ~sring in
    Lwt.return (bring, mapping)
  
@@ -370,7 +436,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  let backend_get_n_grefs t rx_ring rx_grants n =
    (* Bind the head before recursing. OCaml evaluates the arguments of a
       constructor right to left, so [take_l seq :: take seq (n - 1)] drains the
-@@ -172,22 +377,21 @@
+@@ -172,22 +394,21 @@
          let head = Lwt_dllist.take_l seq in
          head :: take seq (n - 1)
    in
@@ -401,7 +467,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
  module Unified_TX_Ops = struct
    (* Frame lengths count this, mtu does not. The two are not interchangeable. *)
-@@ -228,7 +432,11 @@
+@@ -228,7 +449,11 @@
      match ending with
      | Front { tx_ring = fring, _ ; _ } ->
          let slot_id = Ring.Rpc.Front.next_req_id fring in
@@ -414,7 +480,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      | Back { rx_ring ; _ } ->
          let slot_id = Ring.Rpc.Back.next_res_id rx_ring in
          Extra.write extra (Ring.Rpc.Back.slot rx_ring slot_id)
-@@ -255,10 +463,12 @@
+@@ -255,10 +480,12 @@
         always does. [size] is a frame length and [mtu] a payload length, hence
         the header between them.
  
@@ -431,7 +497,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      let gso_mss =
        if may_aggregate t && size > t.mtu + ethernet_header_size then
          tcpv4_mss ~mtu:t.mtu data
-@@ -266,6 +476,77 @@
+@@ -266,6 +493,77 @@
      in
      let use_gso = gso_mss <> None in
      match t.ending with
@@ -509,7 +575,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      | Front { tx_pool ; tx_ring = (_, client) ; _ } -> (* Frontend *)
          let nfrags = Shared_page_pool.blocks_needed size in
          Lwt_ring.Front.wait_for_free client nfrags >>= fun () ->
-@@ -319,7 +600,9 @@
+@@ -319,7 +617,9 @@
             Writing one more response than we consume requests is what puts the
             two streams permanently out of step. *)
          let slots_needed = if use_gso then pages_needed + 1 else pages_needed in
@@ -520,7 +586,18 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          (* The descriptor follows the first response, so the second consumed
             request is the one spent on it. *)
          let reqs =
-@@ -425,6 +708,124 @@
+@@ -351,9 +651,7 @@
+                 match copied with
+                 | Ok () -> Ok to_copy
+                 | Error (`Msg m) ->
+-                    Log.err (fun f ->
+-                        f "[Backend-TX] grant copy failed for id %d: %s"
+-                          req.RX.Request.id m);
++                    bad_slots t m;
+                     Error netif_rsp_error
+               in
+ 
+@@ -425,6 +723,124 @@
  
  end
  
@@ -645,7 +722,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  module Unified_RX_Ops = struct
    let read_packets nf =
      check_open nf.t;
-@@ -444,13 +845,22 @@
+@@ -444,22 +860,30 @@
      unsafe_fill_bigstring page 0 Io_page.page_size 0;
      nf.t.free_pages <- page :: nf.t.free_pages
  
@@ -668,7 +745,8 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          let id = frag.Assemble.id in
          match Hashtbl.find_opt rx_map id with
          | None ->
-@@ -458,8 +868,7 @@
+-          Log.warn (fun f -> f "[Frontend-RX] No page registered for id %d" id);
++          bad_slots nf.t (no_page id);
            Lwt.return_unit
          | Some (gref, page) ->
            Hashtbl.remove rx_map id;
@@ -678,7 +756,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      | Back { tx_ring ; _ } -> (* Backend: answer so the peer can reuse its blocks *)
        List.iter (fun frag ->
            let slot = Ring.Rpc.Back.(slot tx_ring (next_res_id tx_ring)) in
-@@ -481,17 +890,18 @@
+@@ -481,17 +905,18 @@
       undone and the peer's transmit ring fills up and it stops sending. A NULL
       status is what says "nothing here". *)
    let release_extra_slots nf ids =
@@ -689,7 +767,8 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +        check_open nf.t;
          match Hashtbl.find_opt rx_map id with
          | None ->
-           Log.warn (fun f -> f "[Frontend-RX] no page for descriptor slot %d" id);
+-          Log.warn (fun f -> f "[Frontend-RX] no page for descriptor slot %d" id);
++          bad_slots nf.t (no_page id);
            Lwt.return_unit
          | Some (gref, page) ->
            Hashtbl.remove rx_map id;
@@ -699,7 +778,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      | Back { tx_ring ; _ } -> (* Backend: only the slot, answered so the peer reclaims it *)
        List.iter (fun _id ->
          let slot = Ring.Rpc.Back.(slot tx_ring (next_res_id tx_ring)) in
-@@ -504,6 +914,7 @@
+@@ -504,18 +929,20 @@
       torn down straight after. That is what keeps the fragment from having to be
       copied to a buffer of its own first. *)
    let with_page nf frag read =
@@ -707,9 +786,11 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      match nf.t.ending with
      | Front { rx_map ; _ } -> (* Frontend: the page is ours, found from the id *)
        let id = frag.Assemble.id in
-@@ -512,10 +923,12 @@
-          Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
-          Lwt.fail_with (Printf.sprintf "Netif: no RX page registered for id %d" id)
+       (match Hashtbl.find_opt rx_map id with
+        | None ->
+-         Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
+-         Lwt.fail_with (Printf.sprintf "Netif: no RX page registered for id %d" id)
++         Lwt.fail_with (no_page id)
         | Some (gref, page) ->
 -         read (Io_page.to_cstruct page);
 +         (* PATCH (qubes-mirage-tor): the page goes back even if [read]
@@ -723,7 +804,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
      | Back { tx_ring ; rx_scratch ; _ } -> (* Backend: the page is the peer's, reached through its grant *)
        (* Only frag.size bytes move, where the mapping cost a whole page plus the
-@@ -541,6 +954,7 @@
+@@ -541,6 +968,7 @@
          | Ok () -> Lwt.return_unit)
  
    let notify_if_needed nf =
@@ -731,7 +812,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      match nf.t.ending with
      | Front _ -> ()   (* post_receive pushes, it knows if anything was added *)
      | Back { tx_ring ; _ } -> (* Backend pushes the TX responses it just wrote *)
-@@ -550,6 +964,7 @@
+@@ -550,6 +978,7 @@
    (* Frontend: hand the peer more pages to fill. Backend: bank the requests the
       peer has posted, so a later write has grants to copy into. *)
    let post_receive nf =
@@ -739,7 +820,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      match nf.t.ending with
      | Front { rx_map ; rx_ring = ring, _ ; _ } ->
        let free_slots = Ring.Rpc.Front.get_free_requests ring in
-@@ -585,6 +1000,8 @@
+@@ -585,6 +1014,8 @@
        Lwt.return_unit
  end
  
@@ -748,7 +829,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  module Make(C: S.CONFIGURATION) = struct
    type error = Mirage_net.Net.error
    let pp_error = Mirage_net.Net.pp_error
-@@ -594,21 +1011,120 @@
+@@ -594,21 +1025,120 @@
    (** Set of active block devices *)
    let devices : (int, t) Hashtbl.t = Hashtbl.create 1
  
@@ -874,13 +955,13 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      Lwt.return {
        vif_id; peer_domid = backend_id;
        mac; mtu;
-@@ -616,9 +1132,12 @@
+@@ -616,9 +1146,12 @@
        rx_gnt;
        rx_id = 0;
        free_pages = Io_page.to_pages (Io_page.get 256);
 -      evtchn; stats = Mirage_net.Stats.create (); closed = false;
 +      evtchn; stats = Mirage_net.Stats.create (); closed = false; starved = 0; released = false; rx_ending = 0; rx_block_held = false;
-+      tx_accepted = 0; tx_refused = 0;
++      tx_accepted = 0; tx_refused = 0; bad_slots = 0;
        ending;
 -      peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
 +      (* PATCH (qubes-mirage-tor): kept for this device's life, so what its
@@ -889,7 +970,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        accepts_gso_v4 = Features.supported.gso_tcpv4;
      }
  
-@@ -639,6 +1158,7 @@
+@@ -639,6 +1172,7 @@
      Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
      Xen_os.Eventchn.unmask h channel;
      let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
@@ -897,17 +978,17 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
                          tx_scratch = Io_page.get 1 ; rx_scratch = Io_page.get 1 } in
      Lwt.return {
        vif_id = device_id; peer_domid = domid;
-@@ -648,7 +1168,8 @@
+@@ -648,7 +1182,8 @@
        rx_gnt = Xen_os.Xen.Gntref.of_int32 rx_ring_ref;
        rx_id = 0;
        free_pages = [];
 -      evtchn = channel; stats = Mirage_net.Stats.create (); closed = false;
 +      evtchn = channel; stats = Mirage_net.Stats.create (); closed = false; starved = 0; released = false; rx_ending = 0; rx_block_held = false;
-+      tx_accepted = 0; tx_refused = 0;
++      tx_accepted = 0; tx_refused = 0; bad_slots = 0;
        ending;
        peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
        accepts_gso_v4;
-@@ -656,11 +1177,19 @@
+@@ -656,11 +1191,19 @@
  
    let plug_frontend vif_id =
      let id = `Client vif_id in
@@ -928,7 +1009,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        ~peer_accepts_gso_v4:backend_conf.S.features_available.gso_tcpv4
      >>= fun transport ->
      let front_conf = { S.
-@@ -669,9 +1198,25 @@
+@@ -669,9 +1212,25 @@
        event_channel = string_of_int (Xen_os.Eventchn.to_int transport.evtchn);
        feature_requests = Features.supported;
      } in
@@ -957,7 +1038,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      (* packets are dropped until listen is called *)
      Log.info (fun f -> f "[Frontend] Connected to backend dom:%d/vif:%d"
        backend_id vif_id);
-@@ -683,17 +1228,31 @@
+@@ -683,17 +1242,31 @@
        in
        let to_grant, remaining = take [] n t.free_pages in
        t.free_pages <- remaining;
@@ -994,7 +1075,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      }
  
    let connect id =
-@@ -703,6 +1262,15 @@
+@@ -703,6 +1276,15 @@
      | Some id' -> begin
          if Hashtbl.mem devices id' then
            Lwt.return (Hashtbl.find devices id')
@@ -1010,7 +1091,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          else begin
            Log.info (fun f -> f "connect %d" id');
            plug_frontend id' >>= fun dev ->
-@@ -722,7 +1290,14 @@
+@@ -722,7 +1304,14 @@
      let id = `Server (domid, device_id) in
      let cleanup = Cleanup.create () in
      Lwt_switch.add_hook (Some switch) (fun () -> Cleanup.perform cleanup);
@@ -1025,7 +1106,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      C.read_backend_mac id >>= fun mac ->
      C.read_frontend_mac id >>= fun frontend_mac ->
      (* Do not invite the peer to send what we could not pass on. Only a backend
-@@ -740,8 +1315,15 @@
+@@ -740,8 +1329,15 @@
        ~peer_accepts_gso_v4:f.S.feature_requests.gso_tcpv4
        ~accepts_gso_v4:backend_features.Features.gso_tcpv4
      >>= fun transport ->
@@ -1041,7 +1122,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
      (* The backend owns no shared pages: the peer grants them and we copy into
         them, so the ring is never refilled from this side. *)
      let dev = {
-@@ -749,14 +1331,40 @@
+@@ -749,14 +1345,40 @@
        l = Lwt_mutex.create ();
        c = Lwt_condition.create ();
        get_rx_grants = (fun _t _n -> Lwt.return []);
@@ -1086,7 +1167,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
        Lwt_switch.turn_off switch
      );
      Lwt.return dev
-@@ -767,13 +1375,17 @@
+@@ -767,13 +1389,17 @@
        (fun () -> create_backend_device ~switch ~domid ~device_id)
        (fun ex -> Lwt_switch.turn_off switch >>= fun () -> Lwt.fail ex)
  
@@ -1110,7 +1191,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
           Unified_TX_Ops.write_single_block nf.t ~size fillf
         | _ ->
           (* Several blocks, or the backend, which writes into the peer's pages:
-@@ -800,11 +1412,79 @@
+@@ -800,11 +1426,78 @@
           in
           let len = fillf data in
           if len > size then failwith "length exceeds total size";
@@ -1184,7 +1265,6 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +     it at Lwt's async hook. *)
 +  let refused t ex =
 +    t.tx_refused <- t.tx_refused + 1;
-+    let rec power_of_ten n = n = 1 || (n mod 10 = 0 && power_of_ten (n / 10)) in
 +    if power_of_ten t.tx_refused then
 +      Log.warn (fun f -> f "[Frontend-TX] dom%d vif %d refused a frame, which is lost (%d so far, %d requests accepted): %s"
 +        t.peer_domid t.vif_id t.tx_refused t.tx_accepted
@@ -1194,7 +1274,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
    let rec write nf ~size fillf =
      match nf.t.ending with
-@@ -815,30 +1495,69 @@
+@@ -815,30 +1508,69 @@
          (fun () -> write_locked nf ~size fillf >|= fun _released -> Ok ())
          (function
            | Netback_shutdown -> Lwt.return (Error `Disconnected)
@@ -1276,7 +1356,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  
    let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
  
-@@ -847,27 +1566,62 @@
+@@ -847,27 +1579,64 @@
         data the peer controls. *)
      match Unified_RX_Ops.read_packets nf with
      | exception Netback_shutdown -> Lwt.fail Netback_shutdown
@@ -1293,10 +1373,11 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +       end with Netback_shutdown (check_open) *)
      packets |> Lwt_list.iter_s (function
 -      | Error frags ->
-+      | Error (frags, extra_ids) ->
-         Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
-           (direction nf) (List.length frags));
+-        Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+-          (direction nf) (List.length frags));
 -        Unified_RX_Ops.discard_fragments nf frags
++      | Error (frags, extra_ids, why) ->
++        bad_slots nf.t why;
 +        (* PATCH (qubes-mirage-tor): its descriptor slots too *)
 +        Unified_RX_Ops.discard_fragments nf frags >>= fun () ->
 +        Unified_RX_Ops.release_extra_slots nf extra_ids
@@ -1320,8 +1401,11 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
 +          (function
 +           | (Netback_shutdown | Lwt.Canceled) as ex -> Lwt.fail ex
 +           | ex ->
-+             Log.err (fun f -> f "[%s-RX] Dropping a packet that failed to assemble: %s"
-+               (direction nf) (Printexc.to_string ex));
++             (match ex with
++              | Failure m -> bad_slots nf.t m
++              | ex -> (* ours, not the peer's *)
++                Log.err (fun f -> f "[%s-RX] Dropping a packet that failed to assemble: %s"
++                  (direction nf) (Printexc.to_string ex)));
 +             Lwt.return_none)
 +        >>= fun data ->
 +        Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids >>= fun () ->
@@ -1345,7 +1429,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
            Log.err (fun f -> f "[%s-RX] Callback FAILED with exception: %s"
              (direction nf) (Printexc.to_string ex));
            Lwt.return_unit))
-@@ -877,11 +1631,29 @@
+@@ -877,11 +1646,29 @@
        rx_poll nf callback >>= fun () ->
        Unified_RX_Ops.post_receive nf >>= fun () ->
        Unified_RX_Ops.notify_if_needed nf;
@@ -1377,7 +1461,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
         | _ -> ());
        Xen_os.Activations.after nf.t.evtchn after >>= loop
      in
-@@ -889,6 +1661,11 @@
+@@ -889,6 +1676,11 @@
        (fun () -> loop Xen_os.Activations.program_start)
        (function
          | Netback_shutdown -> Lwt.return (Ok ())
@@ -1389,7 +1473,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
          | ex -> Lwt.fail ex)
  
    let frontend_mac nf =
-@@ -899,32 +1676,34 @@
+@@ -899,32 +1691,34 @@
    let mac nf = nf.t.mac
    let mtu nf = nf.t.mtu
  
@@ -1438,7 +1522,7 @@ diff -ruN a/lib/netif.ml b/lib/netif.ml
  end
  
  (* Mirage's [network] device emits Netif (and uses connect), so exposes it as
-@@ -942,3 +1721,4 @@
+@@ -942,3 +1736,4 @@
  let get_stats_counters = Root.get_stats_counters
  let reset_stats_counters = Root.reset_stats_counters
  let max_frame_size = Root.max_frame_size
@@ -1837,7 +1921,45 @@ diff -ruN a/lib/shared_page_pool.mli b/lib/shared_page_pool.mli
 diff -ruN a/lib/tX.ml b/lib/tX.ml
 --- a/lib/tX.ml
 +++ b/lib/tX.ml
-@@ -85,12 +85,14 @@
+@@ -16,7 +16,7 @@
+  *)
+ 
+ module Request = struct
+-  type error = { impossible : 'a. 'a }
++  type error = Past_its_page
+ 
+   type t = {
+     gref: int32;
+@@ -52,16 +52,12 @@
+     set_req_id slot t.id;
+     set_req_size slot t.size
+ 
+-  let within_page name x =
+-    if x < 0 || x > 4096
+-    then Error (Printf.sprintf "%s is corrupt: expected 0 <= %s <= 4096 but got %d" name name x)
+-    else Ok x
+-
++  (* PATCH (qubes-mirage-tor): a request that begins past the end of its page
++     is an error of its [size], as in RX.Response, not a slot refused here:
++     that one was never answered, and its sender never had it back. *)
+   let read slot =
+-    let ( let* ) = Result.bind in
+     let gref = get_req_gref slot in
+     let offset = get_req_offset slot in
+-    let* offset = within_page "TX.Request.offset" offset in
+     let flags = Flags.of_int (get_req_flags slot) in
+     let id = get_req_id slot in
+     let size = get_req_size slot in
+@@ -69,7 +65,7 @@
+ 
+   let flags t = t.flags
+ 
+-  let size t = Ok t.size
++  let size t = if t.offset > 4096 then Error Past_its_page else Ok t.size
+ end
+ 
+ module Response = struct
+@@ -85,12 +81,14 @@
      | OKAY -> 0
      | NULL -> 1
  
@@ -1857,7 +1979,7 @@ diff -ruN a/lib/tX.ml b/lib/tX.ml
  
    type t = {
      id: int;
-@@ -109,10 +111,7 @@
+@@ -109,10 +107,7 @@
  
    let read slot =
      let id = get_resp_id slot in
@@ -1869,6 +1991,27 @@ diff -ruN a/lib/tX.ml b/lib/tX.ml
  end
  
  let total_size = max Request.sizeof_req Response.sizeof_resp
+diff -ruN a/lib/tX.mli b/lib/tX.mli
+--- a/lib/tX.mli
++++ b/lib/tX.mli
+@@ -16,7 +16,7 @@
+  *)
+ 
+ module Request : sig
+-  type error = { impossible : 'a. 'a }  (* No errors *)
++  type error = Past_its_page
+ 
+   type t = {
+     gref: int32;
+@@ -34,6 +34,8 @@
+   val flags: t -> Flags.t
+ 
+   val size: t -> (int, error) result
++  (** PATCH (qubes-mirage-tor): an error for a request that begins past the
++      end of its page. [read] refuses no slot: it has to be answered. *)
+ end
+ 
+ module Response : sig
 diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 --- a/lib/xenstore.ml
 +++ b/lib/xenstore.ml

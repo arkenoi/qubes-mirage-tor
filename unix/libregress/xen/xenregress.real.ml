@@ -505,6 +505,127 @@ let () =
 
 let () = add [ ("netback_norx", netback_norx); ("netback_burst", netback_burst); ("netback_backlog_bound", netback_backlog_bound) ]
 
+(* What a client writes into its transmit requests is its own affair, the
+   slots are not: each is answered, once and in its place, also one that
+   makes no sense, or its sender never has it back (2.1.9 skipped a request
+   that begins past the end of its page, and took what was left of its frame
+   for the frame). The next frame is read, and a client that does nothing
+   else does not fill the log. Then pushes at random, their answers and
+   frames worked out here as well. *)
+let netback_answers () =
+  let c = client () in
+  let got = ref [] in
+  let l = N.listen c.dev ~header_size:14 (fun f -> got := Cstruct.to_string f :: !got; Lwt.return_unit) in
+  settle ();
+  let refused = 420 in (* a grant that cannot be copied; 400 to 407 can *)
+  for g = 400 to 407 do
+    let p = page () in
+    let b = Io_page.to_cstruct p in
+    for i = 0 to 4095 do Cstruct.set_uint8 b i (((g * 31) + (i * 7) + (i lsr 8)) land 0xff) done;
+    Hashtbl.replace Xg.Import.pages g p
+  done;
+  let sent = ref 0 and answers = ref 0 in
+  let more = Nx.Flags.more_data in
+  let one ?(flags = Nx.Flags.empty) ?(size = 100) ?(gref = 400) offset = (gref, offset, size, flags) in
+  (* the slots pushed at once; the ids and statuses answered *)
+  let push slots =
+    let ids = List.map (fun (gref, offset, size, flags) ->
+        let id = Ring.Rpc.Front.next_req_id c.tx_front in
+        Nx.TX.Request.write
+          { Nx.TX.Request.id = id land 0xffff; gref = Int32.of_int gref; offset; flags; size; extras = [] }
+          (Ring.Rpc.Front.slot c.tx_front id);
+        id land 0xffff) slots in
+    ignore (Ring.Rpc.Front.push_requests_and_check_notify c.tx_front);
+    sent := !sent + List.length slots;
+    Xen_os.Activations.fire c.evtchn;
+    settle ();
+    let r = ref [] in
+    Ring.Rpc.Front.ack_responses c.tx_front (fun slot ->
+        let a = Nx.TX.Response.read slot in
+        r := (a.Nx.TX.Response.id, a.Nx.TX.Response.status = Nx.TX.Response.OKAY) :: !r);
+    answers := !answers + List.length !r;
+    (ids, List.rev !r)
+  in
+  let bad = ref [] in
+  let expect name slots ok frames =
+    got := [];
+    let ids, r = push slots in
+    if not (r = List.map2 (fun id ok -> (id, ok)) ids ok && List.length !got = frames) then bad := name :: !bad;
+    got := [];
+    let ids, r = push [ one 0 ] in
+    if not (r = List.map (fun id -> (id, true)) ids && List.length !got = 1) then bad := (name ^ ", the frame behind it") :: !bad
+  in
+  expect "a request at 4097" [ one 4097 ] [ false ] 0;
+  expect "one at 65535" [ one 65535 ] [ false ] 0;
+  expect "a first piece" [ one 4097 ~size:300 ~flags:more; one 0 ~flags:more; one 0 ] [ false; false; false ] 0;
+  expect "a middle piece" [ one 0 ~size:300 ~flags:more; one 5000 ~flags:more; one 0 ] [ false; false; false ] 0;
+  expect "a last piece" [ one 0 ~size:200 ~flags:more; one 4097 ] [ false; false ] 0;
+  (* a page's very end holds no bytes, and none are asked for *)
+  expect "no bytes at 4096" [ one 0 ~flags:more; one 4096 ~size:0 ] [ true; true ] 1;
+  let lost = !sent - !answers in
+  let lines = ref 0 and rx_lines = ref 0 and pushes = 3000 in
+  let wrong = ref 0 and taken = ref 0 and dropped = ref 0 and past = ref 0 in
+  if lost = 0 then begin (* a ring that lost slots would only be found broken *)
+    let w0 = !warnings in
+    for _ = 1 to 500 do ignore (push [ one 4097 ]) done;
+    for _ = 1 to 500 do ignore (push [ one 0 ~gref:refused ]) done;
+    for _ = 1 to 500 do ignore (push [ one 0 ~flags:more ]) done;
+    lines := !warnings - w0;
+    expect "1500 bad frames" [ one 0 ] [ true ] 1;
+    (* and the other way: receive requests whose page cannot be copied to *)
+    let w0 = !warnings in
+    for _ = 1 to 500 do
+      let id = Ring.Rpc.Front.next_req_id c.rx_front in
+      Nx.RX.Request.write { Nx.RX.Request.id = id land 0xffff; gref = Int32.of_int refused } (Ring.Rpc.Front.slot c.rx_front id);
+      ignore (Ring.Rpc.Front.push_requests_and_check_notify c.rx_front);
+      ignore (Lwt_main.run (N.write c.dev ~size:60 (frame 60)));
+      ignore (take_rx c)
+    done;
+    rx_lines := !warnings - w0;
+    let rnd = Random.State.make [| 0x0ff5 |] in
+    let int n = Random.State.int rnd n in
+    let content (gref, offset, _, _) len = Cstruct.to_string (Cstruct.sub (Io_page.to_cstruct (Hashtbl.find Xg.Import.pages gref)) offset len) in
+    for _ = 1 to pushes do
+      let slots = List.init (1 + int 30) (fun _ ->
+          one ~gref:(if int 12 = 0 then refused else 400 + int 8)
+            ~size:(match int 6 with 0 -> 0 | 1 -> int 65536 | 2 -> 3000 + int 1600 | _ -> 1 + int 1600)
+            ~flags:(if int 3 = 0 then more else Nx.Flags.empty)
+            (match int 16 with 0 -> 4097 + int 61439 | 1 -> 4096 | 2 -> 4000 + int 96 | _ -> int 2048)) in
+      let rec frames acc = function (* the slots of each, and whether its last one came *)
+        | [] -> if acc = [] then [] else [ (List.rev acc, false) ]
+        | ((_, _, _, flags) as s) :: rest when flags = more -> frames (s :: acc) rest
+        | s :: rest -> (List.rev (s :: acc), true) :: frames [] rest in
+      let want = List.map (fun (slots, whole) ->
+          let sizes = List.map (fun (_, _, size, _) -> size) slots in
+          let first = (2 * List.hd sizes) - List.fold_left ( + ) 0 sizes in
+          let sizes = first :: List.tl sizes in
+          if List.exists (fun (_, offset, _, _) -> offset > 4096) slots then incr past;
+          if (not whole) || first < 0 || List.exists (fun (_, offset, _, _) -> offset > 4096) slots then (List.map (fun _ -> false) slots, None)
+          else begin
+            (* the first copy that fails ends the frame *)
+            let failed = ref false in
+            let ok = List.map2 (fun (gref, offset, _, _) size ->
+                if gref = refused || offset + size > 4096 then failed := true;
+                not !failed) slots sizes in
+            (ok, if !failed then None else Some (String.concat "" (List.map2 content slots sizes)))
+          end) (frames [] slots) in
+      got := [];
+      let ids, r = push slots in
+      let passed = List.filter_map snd want in
+      if r <> List.combine ids (List.concat_map fst want) || List.rev !got <> passed then incr wrong;
+      taken := !taken + List.length passed;
+      dropped := !dropped + List.length want - List.length passed
+    done
+  end;
+  check "netback_answers"
+    (!bad = [] && !answers = !sent && !lines <= 4 && !rx_lines <= 3 && !wrong = 0 && !taken > 1000 && !past > 1000
+     && Lwt.state l = Lwt.Sleep)
+    "transmit requests that begin past their page, alone and as a frame's first, middle and last piece: %s, %d slots never answered; 1500 bad frames one after another %d log line(s), 500 frames into pages that cannot be copied to %d; %d pushes at random: %d frames handed up, %d dropped (%d for a piece past its page), %d pushes read or answered otherwise than they should; %d slots sent, %d answered; listen %s"
+    (match !bad with [] -> "each slot answered, the next frame read" | l -> "WRONG: " ^ String.concat "; " (List.rev l))
+    lost !lines !rx_lines pushes !taken !dropped !past !wrong !sent !answers (state l)
+
+let () = add [ ("netback_answers", netback_answers) ]
+
 (* netback's transmit path to an honest client that refills: 256 receive
    buffers posted, 256 frames of 1514 bytes written, the responses taken *)
 let bench_netback frames =

@@ -175,8 +175,12 @@ module Xen = struct
       | Some p -> incr mapped; page_mapped p true; p
       | None -> failwith (Printf.sprintf "map_exn: no page for grant %d" g.ref)
 
+    (* as the real ones: a range that leaves its page is an error *)
+    let in_page off len = off >= 0 && len >= 0 && off + len <= Io_page.page_size
+
     let copy_from ~domid:_ ~gref ~src_off ~dst ~dst_off ~len =
       match Hashtbl.find_opt pages gref with
+      | Some _ when not (in_page src_off len) -> Error (`Msg "past the page")
       | Some p ->
           Cstruct.blit (Io_page.to_cstruct p) src_off (Io_page.to_cstruct dst) dst_off len;
           Ok ()
@@ -184,6 +188,7 @@ module Xen = struct
 
     let copy_to ~src ~src_off ~domid:_ ~gref ~dst_off ~len =
       match Hashtbl.find_opt pages gref with
+      | Some _ when not (in_page dst_off len) -> Error (`Msg "past the page")
       | Some p ->
           Cstruct.blit (Io_page.to_cstruct src) src_off (Io_page.to_cstruct p) dst_off len;
           Ok ()
