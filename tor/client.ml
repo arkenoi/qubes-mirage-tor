@@ -601,6 +601,7 @@ let guard_channel ?(dir = false) t =
           | Some c when Channel.alive c && matches c ->
               t.guard_failures <- 0;
               t.guard_down_since <- 0.;
+              t.offline <- false;
               Lwt.return c
           | old -> (
               (match old with Some c when Channel.alive c -> Channel.close c "guard changed or identity mismatch" | _ -> ());
@@ -1335,6 +1336,9 @@ let switch_guard ?(retire = false) t (g : Netdoc.relay) ~chan =
       t.gmd_next <- 0.;
       t.guard_failures <- 0;
       t.guard_down_since <- 0.;
+      (* it answered, or is taken because something else did; if it does not
+         answer after all, check_guard finds out as for any guard *)
+      t.offline <- false;
       (* bound: added only when absent, and a new guard is picked only while fewer than max_guards (3) were tried *)
       if not (List.mem g.rsa_id t.tried_guards) then t.tried_guards <- g.rsa_id :: t.tried_guards;
       Lwt.return_unit)
@@ -1410,7 +1414,9 @@ let check_guard t =
             Lwt.return_true)
           (fun _ -> Lwt.return_false)
       in
-      if not net_up then begin
+      (* a directory request reached the guard in the meantime *)
+      if t.guard_failures < guard_down_after then Lwt.return_unit
+      else if not net_up then begin
         if not t.offline then Log.warn (fun m -> m "no relay answers, not even a fallback directory: the network is down; keeping the guard");
         t.offline <- true;
         (* the guard's 10 minutes start again when the network is back *)
