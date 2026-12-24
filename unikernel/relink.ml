@@ -1,8 +1,9 @@
 (* The uplink's decisions that need no Xen, so that unix/regress can check
    them (unix/regress/relink.ml is a link to this file): how long to wait
    before rebuilding an uplink that went, the rebuild's attempts and their
-   deadline, and the bookkeeping of Tor's connections to relays on one
-   uplink (Uplink.connect_tls). *)
+   deadline, when a netvm that refuses frames is one to leave, and the
+   bookkeeping of Tor's connections to relays on one uplink
+   (Uplink.connect_tls). *)
 
 (* ---- rebuilding the uplink ---- *)
 
@@ -107,6 +108,26 @@ let rebuild ~config ~connect ~deadline ~late ~sleep ~warn =
             Lwt.bind (sleep (min 60 (5 * n))) (fun () -> again (n + 1)))
   in
   again 1
+
+(* The netvm answers a frame it cannot take with an error, and the frame is
+   lost. A few are nothing: TCP sends the segment again. A netvm that
+   refuses all of them stays Connected, so nothing else says that this
+   uplink is dead. [refuses_all] resolves then, and the uplink is made
+   again: at a look, one every [look] seconds, that finds [refusals] frames
+   or more refused and none accepted since a look that found one accepted.
+   So an uplink is given up for this once a minute at most, an idle one
+   never. [answers ()] is what the netvm accepted and refused since the
+   uplink was made. *)
+let look = 60
+let refusals = 10
+
+let refuses_all ~sleep ~answers =
+  let rec again (accepted, refused) =
+    Lwt.bind (sleep look) (fun () ->
+        let (a, r) as now = answers () in
+        if a > accepted then again now else if r - refused >= refusals then Lwt.return_unit else again (accepted, refused))
+  in
+  again (0, 0)
 
 (* ---- relay connections on one uplink ---- *)
 

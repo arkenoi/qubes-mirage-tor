@@ -435,6 +435,11 @@ let uplink name ~on ~takes ~relay_mtu () =
 (* the warnings of a case that expects some; None: a warning is a fault *)
 let expected : string list option ref = ref None
 
+let has part s =
+  let n = String.length part in
+  let rec at i = i + n <= String.length s && (String.sub s i n = part || at (i + 1)) in
+  at 0
+
 let until ?(for_ = 10.) what p =
   let stop = Unix.gettimeofday () +. for_ in
   let rec look () =
@@ -477,6 +482,73 @@ let served ?(tx_gso = false) f =
   expected := None;
   Lwt.return lines
 
+(* A netvm that answers every transmit request with an error, or, with
+   [but], takes one in [but]. Something is sent all the time (the ARP
+   requests of connections to a relay that never come about). *)
+let answered_with_errors ?but what () =
+  let u = Xr_dom0.attach 1 in
+  Xr_dom0.start u;
+  let answered = ref 0 and stop = ref false in
+  let rec netvm conf v =
+    if !stop then Lwt.return_unit
+    else
+      let conf, v =
+        match u.Xr_dom0.conf with
+        | Some c when Some c <> conf || v = None -> (Some c, Some (txvm c))
+        | _ -> (conf, v)
+      in
+      (match v with
+       | Some v when Hashtbl.length Xg.Export.granted > 0 && Uplink_unix.Netif.held_after_disconnect () = 0 ->
+           take_tx v;
+           Queue.iter
+             (fun ((r : Mirage_net_xen.TX.Request.t), _) ->
+               incr answered;
+               let ok = match but with Some n -> !answered mod n = 0 | None -> false in
+               tx_answer v ~id:r.id (if ok then Mirage_net_xen.TX.Response.OKAY else ERROR))
+             v.treqs;
+           Queue.clear v.treqs;
+           tx_push v
+       | _ -> ());
+      let* () = Lwt_unix.sleep 0.002 in
+      netvm conf v
+  in
+  Lwt.async (fun () -> netvm None None);
+  let minutes = ref 0. and rebuilt = ref 0 in
+  let* lines =
+    served (fun holder ->
+        let t0 = Xr_clock.now () in
+        let rec talk () =
+          if !stop then Lwt.return_unit
+          else begin
+            (match holder.current with
+             | Some t ->
+                 Lwt.async (fun () ->
+                     Lwt.catch
+                       (fun () -> Lwt.map ignore (Uplink.Eth.write t.eth netvm_mac `IPv4 ~size:100 (fun b -> Cstruct.memset b 0; 100)))
+                       (fun _ -> Lwt.return_unit))
+             | None -> ());
+            let* () = Lwt_unix.sleep 0.02 in
+            talk ()
+          end
+        in
+        Lwt.async talk;
+        let* () = Lwt_unix.sleep 5.5 in
+        stop := true;
+        minutes := (Xr_clock.now () -. t0) /. 60.;
+        rebuilt := u.Xr_dom0.connects - 1;
+        Lwt.return_unit)
+  in
+  Xr_dom0.detach u;
+  let minutes = !minutes and rebuilt = !rebuilt in
+  let lost = List.length (List.filter (has "the netvm refused every frame") lines) in
+  let others = List.filter (fun l -> not (has "the netvm refused every frame" l || has "refused a frame" l)) lines in
+  let most = int_of_float minutes in
+  (match but with
+   | None -> if rebuilt < 3 || rebuilt > most || lost <> rebuilt then bad "rebuilt %d times in %.1f minutes, %d lines that say so" rebuilt minutes lost
+   | Some _ -> if rebuilt <> 0 || lost <> 0 then bad "rebuilt %d times, though the netvm takes frames: %s" rebuilt (String.concat " | " lines));
+  if others <> [] then bad "other warnings: %s" (String.concat " | " others);
+  Lwt.return (Printf.sprintf "%s: %d requests answered in %.1f minutes, the uplink rebuilt %d times, %d warnings" what !answered minutes rebuilt (List.length lines))
+
 (* The netvm is started again: its domain gone, and after 30 s another in
    its place, whose backend is ready at once. *)
 let restarted what () =
@@ -512,6 +584,8 @@ let cases =
     ("off", "the option off, a netvm that takes them", uplink ~on:false ~takes:true ~relay_mtu:1500);
     ("small_mss", "the option on, a relay behind a link of 1,420 bytes", uplink ~on:true ~takes:true ~relay_mtu:1420);
     ("on_again", "the option on, and a netvm that takes them again", uplink ~on:true ~takes:true ~relay_mtu:1500);
+    ("refused", "a netvm that answers every frame with an error", answered_with_errors ?but:None);
+    ("refused_some", "a netvm that answers nine frames of ten with an error", answered_with_errors ~but:10);
     ("restarted", "the netvm started again", restarted) ]
 
 let () =

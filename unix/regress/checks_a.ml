@@ -42,6 +42,33 @@ let uplink_backoff () =
     Printf.sprintf "uplinks lasting 5,5,30,5,5,5,5,5,59,3600,5 s: waits %s s; rebuilds counted %d"
       (String.concat "," (List.map (fun w -> Printf.sprintf "%.0f" w) waits)) b.Relink.rebuilds )
 
+(* When an uplink is given up because its netvm refuses the frames sent
+   (Relink.refuses_all): what the netvm accepted and refused so far, as
+   each look of a minute finds it, and at which look it is given up *)
+let uplink_refused () =
+  let run looks =
+    let left = ref looks and n = ref 0 and slept = ref [] in
+    let sleep s =
+      slept := s :: !slept;
+      if !left = [] then fst (Lwt.wait ()) else Lwt.return_unit
+    in
+    let answers () = let a = List.hd !left in left := List.tl !left; incr n; a in
+    let p = Relink.refuses_all ~sleep ~answers in
+    ((if Lwt.is_sleeping p then 0 else !n), List.for_all (( = ) 60) !slept)
+  in
+  let cases =
+    [ ("all refused", [ (0, 12); (0, 24) ], 1);
+      ("a trickle, all refused", [ (0, 4); (0, 8); (0, 12) ], 3);
+      ("nothing sent", [ (0, 0); (0, 0); (0, 0) ], 0);
+      ("one in a thousand taken", [ (1, 999); (2, 1998); (3, 2997) ], 0);
+      ("refused from the third minute on", [ (50, 0); (90, 0); (90, 30) ], 3);
+      ("refused for a while", [ (50, 0); (50, 9); (80, 40); (80, 49) ], 0) ]
+  in
+  let bad = List.filter (fun (_, looks, want) -> run looks <> (want, true)) cases in
+  ( bad = [],
+    Printf.sprintf "%d netvms that refuse frames, looked at once a minute; wrong: %s" (List.length cases)
+      (if bad = [] then "none" else String.concat ", " (List.map (fun (n, looks, _) -> Printf.sprintf "%s (look %d)" n (fst (run looks))) bad)) )
+
 (* UK17/CR-S3: a TLS handshake that raises leaves no flow behind, and no
    more than 32 relay connections are in progress or open at once *)
 let uplink_flows_raise () =

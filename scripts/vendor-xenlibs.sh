@@ -124,4 +124,5 @@ if grep -q 'backlogged' "$x/gen/netxen/netif.ml"; then marker xr_netif_backlog; 
 if grep -q 'rx_oversize' "$x/gen/netxen/netif.ml"; then marker xr_rx_oversize; fi
 if grep -q 'tx_aggregated' "$x/gen/netxen/netif.ml"; then marker xr_tx_gso; fi
 if grep -q 'set_frontend_tx_gso' "$x/gen/netxen/netif.ml"; then marker xr_tx_gso_switch; fi
+if grep -q 'tx_answers' "$x/gen/netxen/netif.ml"; then marker xr_tx_answers; fi
 echo "vendor-xenlibs: $x/gen ready; dune build ./$x/xenregress.exe ./unix/libregress/uplink/uplinkregress.exe"

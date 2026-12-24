@@ -56,4 +56,9 @@
    api_backlog.ml
    from
    (xr_netif_backlog mirage_net_xen -> api_backlog.patched.ml)
-   (-> api_backlog.pristine.ml))))
+   (-> api_backlog.pristine.ml))
+  (select
+   api_answers.ml
+   from
+   (xr_tx_answers xr_netvm -> api_answers.patched.ml)
+   (-> api_answers.pristine.ml))))

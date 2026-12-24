@@ -352,6 +352,9 @@ let rec serve holder qubesDB ~on_change (config, t) =
         Lwt.pick
           [ Lwt.map (fun () -> "the netvm's network device went away") (backend_gone t);
             Lwt.map (fun () -> "the netvm changed") (config_changed qubesDB config);
+            (* bound: one sleeper per uplink served, a minute at a time *)
+            Lwt.map (fun () -> "the netvm refused every frame sent for a minute or more")
+              (Relink.refuses_all ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_sec s)) ~answers:(fun () -> Netif.tx_answers t.net));
             Lwt.map (fun () -> "the uplink listener ended") (listen t) ])
       (fun e -> Lwt.return (Printexc.to_string e))
   in

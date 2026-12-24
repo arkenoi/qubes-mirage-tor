@@ -51,8 +51,15 @@
 # netfront that fails to connect, or whose caller gives up waiting for the
 # backend (the uplink's rebuild has a deadline), gives back what it made.
 # A grant that cannot be had (Export.get fails with the mirage-xen patch)
-# drops a frame or fails the connect, never waits. See the patch's PATCH
-# comments and README "GSO".
+# drops a frame or fails the connect, never waits.
+#
+# A frame the netvm answers with an error is lost, and no more than that:
+# it is counted (Netif.tx_answers) and logged at the first, 10th, 100th, ..
+# (2.1.9 raised at the async hook for each one), and a response's status
+# may have any value (one that has no name ended 2.1.9's listen). A backend
+# closed in the middle of its client's frames is left alone at once, and a
+# cancelled listen leaves what the netvm still maps to be freed later. See
+# the patch's PATCH comments and README "GSO".
 set -euo pipefail
 dir=${1:?usage: patch-netxen.sh MIRAGE_NET_XEN_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-net-xen-2.1.9.patch")

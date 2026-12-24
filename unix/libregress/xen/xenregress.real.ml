@@ -1718,6 +1718,54 @@ let netfront_tx_null () =
 
 let () = add [ ("netfront_tx_null", netfront_tx_null) ]
 
+(* The netvm answers a frame with a status other than OKAY (Linux's netback:
+   an error, when it has no memory for the frame or its copy fails), any of
+   the 65,536 there are but NULL (above): the frame is lost, as on a wire,
+   and counted, and that is all. 65,534 of them, then the frames after them
+   answered OKAY: nothing at Lwt's async hook (which ends the unikernel at
+   more than 100 a minute), a warning at 1, 10, 100, ... frames, the listen
+   goes on, every page back in the pool. *)
+let netfront_tx_error () =
+  count_async ();
+  let dev, listener, conf = frontend () in
+  let v = txvm conf in
+  let w0 = !warnings in
+  let grants0 = ref 0 in
+  let bad_writes = ref 0 and unanswered = ref 0 in
+  (* a frame, answered with the status [st] *)
+  let one st =
+    if Lwt_main.run (N.write dev ~size:60 (frame 60)) <> Ok () then incr bad_writes;
+    take_tx v;
+    match Queue.take_opt v.treqs with
+    | None -> incr unanswered
+    | Some (r, _) ->
+        let slot = Ring.Rpc.Back.slot v.tback (Ring.Rpc.Back.next_res_id v.tback) in
+        Nx.TX.Response.write { Nx.TX.Response.id = r.Nx.TX.Request.id; status = Nx.TX.Response.OKAY } slot;
+        Cstruct.LE.set_uint16 slot 2 st;
+        tx_push v;
+        settle ()
+  in
+  let frames sts =
+    try List.iter (fun st -> if Lwt.state listener = Lwt.Sleep then one st else incr unanswered) sts; ""
+    with e -> Printexc.to_string e
+  in
+  let ended = frames [ 0 ] in
+  grants0 := Hashtbl.length Xg.Export.granted;
+  let ended = ended ^ frames (List.filter (fun st -> st > 1) (List.init 0x10000 (fun i -> 0xffff - i))) in
+  let warned = !warnings - w0 in
+  let refused = Api_answers.answers dev in
+  let ended = ended ^ frames [ 0; 0 ] in
+  let answers = Api_answers.answers dev in
+  let grants = Hashtbl.length Xg.Export.granted in
+  check "netfront_tx_error"
+    (ended = "" && !bad_writes = 0 && !unanswered = 0 && !async_exns = [] && warned = 5
+     && refused = (1, 65534) && answers = (3, 65534) && grants = !grants0 && Lwt.state listener = Lwt.Sleep)
+    "a frame for each status but OKAY and NULL, and one before and two after them answered OKAY: %d exceptions at Lwt's async hook%s, %d warnings, %d writes failed, %d frames not sent; %d answered OKAY and %d refused counted; %d pages granted, %d at the first; listen %s%s"
+    (List.length !async_exns) (match !async_exns with [] -> "" | e :: _ -> " (" ^ e ^ ")") warned !bad_writes !unanswered
+    (fst answers) (snd answers) grants !grants0 (state listener) (if ended = "" then "" else "; ended by " ^ ended)
+
+let () = add [ ("netfront_tx_error", netfront_tx_error) ]
+
 (* A TCP/IPv4 frame of [size] bytes (Ethernet, IPv4 and TCP headers of 20
    bytes each, DF set, both checksums complete, then a payload from [k]),
    as the uplink's stack writes one. [proto]: another protocol's number in
@@ -1879,8 +1927,8 @@ let netfront_tx_gso_ooo () =
 
 (* An aggregated frame the netvm refuses (NETIF_RSP_ERROR for each of its
    requests, NETIF_RSP_NULL for its descriptor's slot, as netback answers a
-   grant copy that failed): one exception for the frame, as for any other,
-   its pages used again by the next. Then the netvm goes with two frames of
+   grant copy that failed): one frame refused, whatever its slots, and its
+   pages used again by the next. Then the netvm goes with two frames of
    64,294 bytes in flight and a third waiting for their pages: the third
    fails (disconnected), the pages stay until the netvm unmaps them, and
    none after. *)
@@ -1893,7 +1941,7 @@ let netfront_tx_gso_error () =
   List.iter (fun a -> answer_first l a; answer_rest l a) refused;
   tx_push l.lv;
   settle ();
-  let raised = List.length !async_exns in
+  let refused_frames = snd (Api_answers.answers dev) in
   let sent = Queue.create () in
   l.frames <- [];
   let after = List.map (fun k -> let f = tcp_frame k 64294 in Queue.push f sent; try_write dev f) [ 4; 5 ] in
@@ -1913,10 +1961,10 @@ let netfront_tx_gso_error () =
   settle (); settle (); settle ();
   let held_end = held () in
   check "netfront_tx_gso_error"
-    (first = `Ok && List.length refused = 1 && raised = 1 && after = [ `Ok; `Ok ] && n = 2 && wrong = 0 && unmarked = 0 && was_waiting
-     && given_up && later = `Error && held_gone >= 32 * 4096 && held_end = 0 && List.length !async_exns = 1)
-    "a 64,294-byte frame answered ERROR in every slot: %d exception at Lwt's async hook (1 wanted); two more: %d received, %d wrong; a third %s; the netvm gone: it %s, a write after it %s, %d bytes held until the netvm unmaps them, %d after; %d exceptions in all; listen %s"
-    raised n wrong
+    (first = `Ok && List.length refused = 1 && refused_frames = 1 && after = [ `Ok; `Ok ] && n = 2 && wrong = 0 && unmarked = 0 && was_waiting
+     && given_up && later = `Error && held_gone >= 32 * 4096 && held_end = 0 && !async_exns = [])
+    "a 64,294-byte frame answered ERROR in every slot: %d frame counted as refused (1 wanted); two more: %d received, %d wrong; a third %s; the netvm gone: it %s, a write after it %s, %d bytes held until the netvm unmaps them, %d after; %d exceptions at Lwt's async hook; listen %s"
+    refused_frames n wrong
     (if was_waiting then "waiting for their pages" else "NOT waiting")
     (if given_up then "fails" else "is " ^ state (Lwt.map ignore waiting))
     (if later = `Error then "fails" else "does NOT fail") held_gone held_end (List.length !async_exns) (state listener)
