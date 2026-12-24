@@ -5,4 +5,7 @@
 (library
  (name xen_os)
  (optional)
+ (foreign_stubs
+  (language c)
+  (names mapping_stubs))
  (libraries lwt cstruct logs xr_io_page xr_xenstore))

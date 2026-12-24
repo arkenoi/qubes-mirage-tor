@@ -24,7 +24,9 @@
 #
 # It also closes a vif, or ends the uplink's listen, when the peer breaks
 # the ring protocol (Ring.Ring_overflow: it needs the shared-memory-ring
-# patch, scripts/patch-ring.sh).
+# patch, scripts/patch-ring.sh). A device that is closed while its listen
+# loop is in the middle of the client's frames is not touched any more: its
+# rings are unmapped at once, and 2.1.9 looked only when it read them.
 #
 # A backend no longer waits, holding tx_mutex, for its client to post
 # receive requests (a client that stopped posting held every later writer,

@@ -8,6 +8,7 @@ module Eventchn = struct
   let next = ref 10
   let bound : (int, unit) Hashtbl.t = Hashtbl.create 8
   let notified = ref 0
+  let notified_unbound = ref 0
   let init () = ()
   let to_int t = t
   let of_int t = t
@@ -22,7 +23,7 @@ module Eventchn = struct
   let bind_unbound_port () _domid = fresh ()
   let unbind () t = Hashtbl.remove bound t
   let unmask () _ = ()
-  let notify () _ = incr notified
+  let notify () t = incr notified; if not (Hashtbl.mem bound t) then incr notified_unbound
   let is_valid t = Hashtbl.mem bound t
 end
 
@@ -153,16 +154,22 @@ module Xen = struct
     let pages : (int, Io_page.t) Hashtbl.t = Hashtbl.create 8
     let mapped = ref 0
 
+    (* A page of the peer's that is unmapped again cannot be read or written
+       (the check dies of it), by the peer played here neither, whose page
+       it is. Kept: its memory is not to be freed so. *)
+    external page_mapped : Io_page.t -> bool -> unit = "xr_page_mapped"
+    let unmapped : Io_page.t list ref = ref []
+
     module Local_mapping = struct
       type t = Io_page.t
 
       let to_buf t = t
-      let unmap_exn _ = decr mapped
+      let unmap_exn t = decr mapped; unmapped := t :: !unmapped; page_mapped t false
     end
 
     let map_exn g ~writable:_ =
       match Hashtbl.find_opt pages g.ref with
-      | Some p -> incr mapped; p
+      | Some p -> incr mapped; page_mapped p true; p
       | None -> failwith (Printf.sprintf "map_exn: no page for grant %d" g.ref)
 
     let copy_from ~domid:_ ~gref ~src_off ~dst ~dst_off ~len =

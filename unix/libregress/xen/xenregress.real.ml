@@ -456,6 +456,53 @@ let netback_backlog_bound () =
     (match got3 with [] -> "none" | a :: _ -> Printf.sprintf "%d to %d" a (List.hd (List.rev got3)))
     drained closed after
 
+(* the client sends frames: a transmit request each, from a page of its own *)
+let post_tx ?(flags = Nx.Flags.empty) ?(offset = 0) c n =
+  for _ = 1 to n do
+    let id = Ring.Rpc.Front.next_req_id c.tx_front in
+    let gref = 400 + (id land 255) in
+    if not (Hashtbl.mem Xg.Import.pages gref) then Hashtbl.replace Xg.Import.pages gref (page ());
+    ignore (frame_k id 60 (Io_page.to_cstruct (Hashtbl.find Xg.Import.pages gref)));
+    Nx.TX.Request.write
+      { Nx.TX.Request.id = id land 0xffff; gref = Int32.of_int gref; offset; flags; size = 60; extras = [] }
+      (Ring.Rpc.Front.slot c.tx_front id)
+  done;
+  ignore (Ring.Rpc.Front.push_requests_and_check_notify c.tx_front)
+
+(* A client whose receive ring's producer index is wild sends a frame that
+   is answered while it is handled, as an ARP request is: the write finds
+   the ring broken and the device is closed, its rings unmapped, with the
+   listen loop still in the middle of the client's frames. Whatever the
+   loop touches of the rings then is a page fault: on Xen the whole
+   unikernel's, here this check's process'. *)
+let netback_closed name ~what ~wait frames () =
+  let c = client () in
+  let closed0 = !backend_closed in
+  let got = ref 0 and answers = ref [] in
+  let answer () = Lwt.map (fun r -> answers := r :: !answers) (N.write c.dev ~size:60 (frame 60)) in
+  let go, wakeup = Lwt.wait () in
+  let l = N.listen c.dev ~header_size:14 (fun _ -> incr got; if wait then go else answer ()) in
+  settle ();
+  Ring.unsafe_save_uint32 c.rx_buf 0 0x8000_0000;
+  frames c;
+  Xen_os.Activations.fire c.evtchn;
+  settle ();
+  if wait then begin Lwt_main.run (answer ()); Lwt.wakeup wakeup (); settle () end;
+  check name
+    (!got = 1 && !answers = [ Error `Disconnected ] && Lwt.state l = Lwt.Return (Ok ()) && !backend_closed - closed0 = 1
+     && !Xen_os.Eventchn.notified_unbound = 0 && !Xg.Import.mapped = 0)
+    "a client's frame whose answer finds its receive ring broken, %s: %d handed up, listen %s, torn down %d time(s), %d ring pages mapped, %d notifications on its closed event channel"
+    what !got (state l) (!backend_closed - closed0) !Xg.Import.mapped !Xen_os.Eventchn.notified_unbound
+
+let () =
+  add
+    (List.map
+       (fun (name, what, wait, frames) -> (name, netback_closed name ~what ~wait frames))
+       [ ("netback_closed_alone", "no other behind it", false, fun c -> post_tx c 1);
+         ("netback_closed_more", "two more behind it", false, fun c -> post_tx c 3);
+         ("netback_closed_cut", "a chain cut short behind it", false, fun c -> post_tx c 1; post_tx ~flags:Nx.Flags.more_data c 1);
+         ("netback_closed_wait", "while its handler waits, two more behind it", true, fun c -> post_tx c 3) ])
+
 let () = add [ ("netback_norx", netback_norx); ("netback_burst", netback_burst); ("netback_backlog_bound", netback_backlog_bound) ]
 
 (* netback's transmit path to an honest client that refills: 256 receive
@@ -2131,7 +2178,12 @@ let main () =
         List.filter
           (fun n ->
             let pid = Unix.create_process Sys.executable_name [| Sys.executable_name; n |] Unix.stdin Unix.stdout Unix.stderr in
-            match snd (Unix.waitpid [] pid) with Unix.WEXITED 0 -> false | _ -> true)
+            match snd (Unix.waitpid [] pid) with
+            | Unix.WEXITED 0 -> false
+            | Unix.WSIGNALED s when s = Sys.sigsegv || s = Sys.sigbus ->
+                Printf.printf "FAIL %s: died of a page fault: memory that is not mapped any more was used\n%!" n;
+                true
+            | _ -> true)
           names
       in
       Printf.printf "%d of %d checks failed%s\n%!" (List.length bad) (List.length names)
