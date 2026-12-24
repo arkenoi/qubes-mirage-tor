@@ -3406,7 +3406,7 @@ Neither has run on Xen yet.
 
 Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
 
-- `tor/hs.ml`: onion addresses (version, checksum, and no torsion
+- `tor/hs.ml`: onion addresses (version, checksum, not the identity, and no torsion
   component, as C tor), key blinding (`tor/keccak.ml` adds SHAKE-256),
   time periods and the shared random value from the consensus, the HSDir
   hash ring as C tor builds it, the descriptor (its signing key certified
