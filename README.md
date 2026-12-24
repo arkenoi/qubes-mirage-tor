@@ -4066,8 +4066,10 @@ calls it. Retiring it completely needs an answer for time sync.
 Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
 `~/.local`, no sudo.
 
-    scripts/bootstrap-toolchain.sh   # opam 2.4.1 + switch "mtor" (OCaml 5.3.0), pinned opam-repository
+    scripts/bootstrap-toolchain.sh   # opam 2.4.1 + switch "mtor" (OCaml 5.3.0), opam-repository at a fixed commit
     scripts/build-libseccomp.sh      # gperf + libseccomp into ~/.local (solo5 needs them; GCC 16 needs -std=gnu17)
+                                     #   both compare what they download with a sha256 (fetch.sh; what else is
+                                     #   checked and what is not: the comment in bootstrap-toolchain.sh)
     . scripts/env.sh
     scripts/vendor-tcpip.sh          # vendor/mirage-tcpip: tcpip 9.0.1 + patches/, used instead of the installed one
     scripts/vendor-tls.sh            # vendor/ocaml-tls (tls, tls-lwt, tls-mirage 2.0.3), vendor/ocaml-x509 (1.0.6),
@@ -4392,6 +4394,7 @@ Nothing here has run on Xen yet.
     liteqube/            lq-mirage-tor.sh (dom0 install/switch/status/pin-guard/rollback/uninstall),
                          test/run.sh (against fake dom0 tools)
     scripts/             toolchain bootstrap, env, pack-tor.sh, gen-dirs.py (authorities + fallbacks from tor's source),
+                         fetch.sh and test-fetch.sh (the pinned downloads),
                          patch-*.sh, apply-patch.sh and vendor-*.sh (above), test-patch-libs.sh (their test);
                          test-pin-guard.sh (what the dom0 script's pin-guard keeps of kernelopts, against
                          mocks); check-bounds.sh (every growth site's bound note),
