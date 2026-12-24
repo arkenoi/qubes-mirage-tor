@@ -3,8 +3,8 @@
 # Debian core-tor and the qubes-mirage-tor unikernel, without touching core-tor.
 #
 #   lq-mirage-tor.sh install BUILD_QUBE PATH/TO/qubes-tor.xen SHA256|--no-hash
-#   lq-mirage-tor.sh switch       # fw-tor -> core-tor-u (only a liteqube with fw-tor:
-#                                 #   without it, attach qubes to core-tor-u directly)
+#   lq-mirage-tor.sh switch       # fw-tor -> core-tor-u, once that is ready (only a liteqube
+#                                 #   with fw-tor: without it, attach qubes to core-tor-u directly)
 #   lq-mirage-tor.sh status       # qrexec liteqube.TorStatus
 #   lq-mirage-tor.sh pin-guard    # persist the current guard via kernelopts
 #   lq-mirage-tor.sh rollback     # fw-tor -> core-tor
@@ -13,15 +13,39 @@
 set -euo pipefail
 
 KERNEL=mirage-tor
-KDIR=/var/lib/qubes/vm-kernels/${KERNEL}
+KDIR=${LQ_MIRAGE_TOR_KDIR:-/var/lib/qubes/vm-kernels/${KERNEL}}   # (another one for tests)
 VM=${LQ_MIRAGE_TOR_VM:-core-tor-u}
 OLD=${LQ_TOR_VM:-core-tor}
 FW_TOR=${LQ_FW_TOR_VM:-fw-tor}
 UPLINK=${LQ_FW_NET_VM:-fw-net}
 MEM=${LQ_MIRAGE_TOR_MEM:-96}
 LABEL=${LQ_LABEL:-gray}
+WAIT=${LQ_MIRAGE_TOR_WAIT:-300}   # seconds switch gives ${VM} to become ready
 
 die() { echo "lq-mirage-tor: $*" >&2; exit 1; }
+[[ "${WAIT}" =~ ^[0-9]{1,5}$ ]] || die "LQ_MIRAGE_TOR_WAIT=${WAIT}: seconds"
+
+# FILE's content into DEST in dom0: written beside it, then renamed, so that
+# nothing reads a half-written file (a policy file cut short makes dom0 refuse
+# every qrexec call). DEST keeps the owner and mode it had, else 0644.
+put_file() {
+    local file=$1 dest=$2
+    if [ -e "${dest}" ]; then
+        dest=$(readlink -f -- "${dest}") && sudo cp -p -- "${dest}" "${dest}.new"
+    else
+        sudo install -m 0644 /dev/null "${dest}.new"
+    fi && sudo tee "${dest}.new" < "${file}" > /dev/null && sudo mv -f -- "${dest}.new" "${dest}" && return 0
+    sudo rm -f -- "${dest}.new"
+    echo "could not write ${dest}: it is as it was" >&2
+    return 1
+}
+
+# ${1}'s address in Qubes. Checked: it goes into dom0's dnf.conf.
+ip_of() {
+    local ip; ip=$(qvm-prefs "$1" ip) || return 1
+    [[ "${ip}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    echo "${ip}"
+}
 
 # switch and rollback move fw-tor. liteqube creates it only with USE_FW_TOR; without it,
 # each torified qube is attached to a Tor qube itself.
@@ -46,7 +70,7 @@ install_policy() {
     if command -v qubes-policy-lint >/dev/null 2>&1; then
         qubes-policy-lint "${tmp}" || { rm -f -- "${tmp}"; die "qubes-policy-lint refused the policy line"; }
     fi
-    sudo install -m 0644 "${tmp}" "${POLICY}"
+    put_file "${tmp}" "${POLICY}" || { rm -f -- "${tmp}"; die "no policy for ${VM}'s notices: install again"; }
     rm -f -- "${tmp}"
 }
 
@@ -74,8 +98,11 @@ set_dnf_proxy() {
     else
         { cat "${DNF_CONF}"; echo "${want}"; } > "${tmp}"
     fi
-    # the file keeps its owner and mode (written through, not replaced)
-    sudo tee "${DNF_CONF}" < "${tmp}" > /dev/null
+    put_file "${tmp}" "${DNF_CONF}" || {
+        rm -f -- "${tmp}"
+        echo "dom0 updates go nowhere until ${DNF_CONF} says ${want}" >&2
+        return 1
+    }
     rm -f -- "${tmp}"
     echo "${DNF_CONF}: ${old:-no proxy=socks5h:// line }-> ${want}"
 }
@@ -106,7 +133,7 @@ cmd_install() {
         echo "image sha256 ${got} matches"
     fi
     sudo mkdir -p "${KDIR}"
-    sudo install -m 0644 "${tmp}" "${KDIR}/vmlinuz"
+    put_file "${tmp}" "${KDIR}/vmlinuz" || die "the image is not installed"
     gzip -n9 < /dev/null | sudo tee "${KDIR}/initramfs" > /dev/null
     sudo touch "${KDIR}/modules.img"
 
@@ -129,35 +156,99 @@ cmd_install() {
     echo "next: $0 switch"
 }
 
+# Until ${VM} says it is ready (a Tor client that has a guard and circuits),
+# at most ${WAIT} seconds; 1 at once if it stops running.
+wait_ready() {
+    local deadline=$((SECONDS + WAIT)) s=""
+    echo "waiting for ${VM} to be ready (up to ${WAIT} s)"
+    while :; do
+        s=$(tor_status | head -n 1)
+        case "${s}" in "ready guard="*) echo "${VM}: ${s}"; return 0 ;; esac
+        qvm-check --quiet --running "${VM}" 2>/dev/null || { echo "${VM} is not running" >&2; return 1; }
+        [ "${SECONDS}" -lt "${deadline}" ] || break
+        sleep 3
+    done
+    echo "${VM}: not ready after ${WAIT} s; last status: ${s:-none}" >&2
+    return 1
+}
+
+# ${FW_TOR} goes to netvm $1, halted meanwhile: its netvm must not change
+# while it runs (a mirage firewall stops serving until it is restarted).
+# When a step fails or is interrupted, it goes to netvm $2 and is started,
+# so that the qubes behind it are not left without a network.
+move_fw_tor() {
+    local to=$1 back=$2
+    trap 'fw_tor_back "interrupted"' INT TERM HUP PIPE
+    FW_BACK=${back}
+    qvm-shutdown --quiet --wait --force "${FW_TOR}" || true
+    ! qvm-check --quiet --running "${FW_TOR}" 2>/dev/null || fw_tor_back "${FW_TOR} did not halt"
+    qvm-prefs --quiet --set "${FW_TOR}" netvm "${to}" || fw_tor_back "${FW_TOR}'s netvm could not be set"
+    qvm-start --quiet --skip-if-running "${FW_TOR}" || fw_tor_back "${FW_TOR} did not start"
+    trap - INT TERM HUP PIPE
+}
+
+# A second Ctrl-C, or a terminal that is gone, must not stop this half-way.
+fw_tor_back() {
+    trap '' INT TERM HUP PIPE
+    set +e
+    echo "$1: ${FW_TOR} goes to ${FW_BACK:-no netvm}" >&2
+    # it may still be going down, which qvm-start takes for running
+    qvm-shutdown --quiet --wait --force "${FW_TOR}"
+    if ! qvm-check --quiet --running "${FW_TOR}" 2>/dev/null; then
+        qvm-prefs --quiet --set "${FW_TOR}" netvm "${FW_BACK}"
+    fi
+    if [ "$(qvm-prefs "${FW_TOR}" netvm)" = "${FW_BACK}" ] && qvm-start --quiet --skip-if-running "${FW_TOR}"; then
+        echo "${FW_TOR} runs on ${FW_BACK:-no netvm}" >&2
+    else
+        echo "${FW_TOR} is NOT running on ${FW_BACK:-no netvm}: the qubes behind it have no network. By hand:" \
+             "qvm-shutdown --wait --force ${FW_TOR}; qvm-prefs ${FW_TOR} netvm '${FW_BACK}'; qvm-start ${FW_TOR}" >&2
+    fi
+    exit 1
+}
+
 cmd_switch() {
     qvm-check --quiet "${VM}" || die "${VM} does not exist; run install first"
     need_fw_tor "${VM}"
-    qvm-shutdown --quiet --wait --force "${FW_TOR}" || true
-    qvm-start --quiet --skip-if-running "${VM}"
-    qvm-prefs --quiet --set "${FW_TOR}" netvm "${VM}"
-    qvm-start --quiet --skip-if-running "${FW_TOR}"
+    local ip was old_state dnf=0
+    ip=$(ip_of "${VM}") || die "${VM} has no address (qvm-prefs ${VM} ip); nothing was changed"
+    was=$(qvm-prefs "${FW_TOR}" netvm) || die "could not read ${FW_TOR}'s netvm; nothing was changed"
+    # before ${FW_TOR} is touched: an image that does not boot, or a Tor
+    # that does not get ready, costs no qube its network
+    qvm-start --quiet --skip-if-running "${VM}" || die "${VM} did not start; ${FW_TOR} stays on ${was:-no netvm}"
+    wait_ready || die "${FW_TOR} stays on ${was:-no netvm}. ${VM}'s console: /var/log/xen/console/guest-${VM}.log; to wait again: $0 switch"
+    move_fw_tor "${VM}" "${was}"
     qvm-shutdown --quiet --wait "${OLD}" || true
-    local ip old_state; ip=$(qvm-prefs "${VM}" ip)
     # qubes attached to ${OLD} directly (Whonix workstations) keep it running
     if qvm-check --quiet --running "${OLD}" 2>/dev/null; then old_state="still runs: qubes attached to it directly need it"; else old_state="is shut down"; fi
-    set_dnf_proxy "${ip}"
+    set_dnf_proxy "${ip}" || dnf=1
     cat <<EOT
 fw-tor now uses ${VM} (${ip}). ${OLD} ${old_state}; it is kept for rollback.
-Watch it boot:    sudo xl console ${VM}    (or /var/log/xen/console/guest-${VM}.log)
+Watch it:         sudo xl console ${VM}    (or /var/log/xen/console/guest-${VM}.log)
 clockvm (qubes-prefs clockvm) is still ${OLD}; a unikernel cannot be clockvm.
 EOT
+    return "${dnf}"
+}
+
+# The only way anything is read from ${VM}: text the qube chooses, so at most
+# 4096 bytes, 10 seconds, no control characters. It must not start a halted
+# qube, nor read this terminal (under timeout that would stop it).
+tor_status() {
+    { timeout 10 qvm-run --no-autostart --pass-io --no-gui --service "${VM}" liteqube.TorStatus < /dev/null 2>/dev/null \
+        | head -c 4096 | LC_ALL=C tr -cd '[:print:]\n'; } || true
 }
 
 cmd_status() {
-    # untrusted output from the qube: escape characters filtered
-    qvm-run --pass-io --no-gui --filter-escape-chars --service "${VM}" liteqube.TorStatus; echo
+    qvm-check --quiet --running "${VM}" 2>/dev/null || die "${VM} is not running"
+    local s; s=$(tor_status)
+    [ -n "${s}" ] || die "${VM} gave no status within 10 s"
+    echo "${s}"
 }
 
 cmd_pin_guard() {
     local fp
     # only from a status that says ready, at its start, first line only: a
     # status of a failing bootstrap carries error text (RU5)
-    fp=$(cmd_status | head -c 4096 | head -n 1 | sed -n 's/^ready guard=\([0-9A-F]\{40\}\) .*/\1/p')
+    fp=$(tor_status | head -n 1 | sed -n 's/^ready guard=\([0-9A-F]\{40\}\) .*/\1/p')
     [ -n "${fp}" ] || die "${VM} is not ready (lq-mirage-tor.sh status): pin only a guard in use"
     # --uplink-tx-gso=on|off and the test option --pow-min-effort=N stay if
     # they are set (the last of each), spelled in any way the image takes: the
@@ -186,13 +277,18 @@ cmd_pin_guard() {
 
 cmd_rollback() {
     need_fw_tor "${OLD}"
-    qvm-shutdown --quiet --wait --force "${FW_TOR}" || true
-    qvm-start --quiet --skip-if-running "${OLD}"
-    qvm-prefs --quiet --set "${FW_TOR}" netvm "${OLD}"
-    qvm-start --quiet --skip-if-running "${FW_TOR}"
+    local ip dnf=0
+    qvm-start --quiet --skip-if-running "${OLD}" || die "${OLD} did not start; ${FW_TOR} was not touched"
+    move_fw_tor "${OLD}" "${OLD}"
     qvm-shutdown --quiet --wait "${VM}" || true
-    set_dnf_proxy "$(qvm-prefs "${OLD}" ip)"
+    if ip=$(ip_of "${OLD}"); then
+        set_dnf_proxy "${ip}" || dnf=1
+    else
+        dnf=1
+        echo "could not read ${OLD}'s address: ${DNF_CONF} not changed; dom0 updates go nowhere until its proxy= line has it" >&2
+    fi
     echo "fw-tor is back on ${OLD}"
+    return "${dnf}"
 }
 
 case "${1:-}" in
@@ -201,5 +297,5 @@ case "${1:-}" in
     status)    cmd_status ;;
     pin-guard) cmd_pin_guard ;;
     rollback)  cmd_rollback ;;
-    *) sed -n '2,12p' "$0"; exit 2 ;;
+    *) sed -n '2,/^set -euo/{/^#/p}' "$0"; exit 2 ;;
 esac

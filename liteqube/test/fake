@@ -1,0 +1,89 @@
+#!/bin/bash
+# Fake Qubes dom0 tools for liteqube/test/run.sh: linked under each tool's
+# name, state in $SIM. Just enough of each to exercise lq-mirage-tor.sh.
+# Flag files in $SIM: fail_start_QUBE, fail_shutdown_QUBE (it runs on),
+# fail_ip_QUBE, fail_netvm_QUBE (setting it, once), fail_lint, fail_tee (a file name:
+# sudo tee writes half of it and fails, as on a full disk), interrupt_on_start_QUBE
+# (Ctrl-C to the whole process group as QUBE starts; run.sh runs the script
+# under setsid), halt_on_status (the Tor qube stops as its status is read).
+# As the real ones: qvm-run starts a halted qube unless --no-autostart;
+# qvm-start starts a halted netvm first; qvm-shutdown without --force is
+# refused while a running qube is attached; qvm-prefs refuses a value that
+# starts with "-" unless "--" came before; a netvm changed while its qube
+# runs is logged as LIVE.
+cmd=$(basename "$0")
+log() { echo "$cmd $*" >> "$SIM/log"; }
+up() { [ -e "$SIM/running/$1" ]; }
+netvm() { cat "$SIM/prefs/$1/netvm" 2>/dev/null; }
+case "$cmd" in
+qvm-check)
+  running=0; vm=""
+  for a in "$@"; do case "$a" in --running) running=1 ;; --quiet) ;; *) vm=$a ;; esac; done
+  [ -e "$SIM/prefs/$vm" ] && { [ $running = 0 ] || up "$vm"; } ;;
+qvm-prefs)
+  args=(); dd=0; dflt=0
+  for a in "$@"; do
+    if [ $dd = 0 ]; then
+      case "$a" in
+        --) dd=1; continue ;;
+        --quiet|--set) continue ;;
+        --default) dflt=1; continue ;;
+        -*) echo "qvm-prefs: error: unrecognized arguments: $a" >&2; exit 2 ;;
+      esac
+    fi
+    args+=("$a")
+  done
+  vm=${args[0]} prop=${args[1]}
+  [ -e "$SIM/prefs/$vm" ] || { echo "fake: no $vm" >&2; exit 1; }
+  if [ $dflt = 1 ]; then log "--default $vm $prop"; rm -f "$SIM/prefs/$vm/$prop"; exit 0; fi
+  if [ ${#args[@]} -ge 3 ]; then
+    log "--set $vm $prop '${args[2]}'"
+    if [ -e "$SIM/fail_${prop}_$vm" ]; then rm -f "$SIM/fail_${prop}_$vm"; echo "fake: cannot set $prop of $vm" >&2; exit 1; fi
+    if [ "$prop" = netvm ] && up "$vm"; then log "LIVE netvm change of $vm"; fi
+    echo "${args[2]}" > "$SIM/prefs/$vm/$prop"; exit 0
+  fi
+  [ ! -e "$SIM/fail_${prop}_$vm" ] || { echo "fake: cannot read $prop of $vm" >&2; exit 1; }
+  cat "$SIM/prefs/$vm/$prop" 2>/dev/null || echo "" ;;
+qvm-start)
+  vm=${@: -1}; log "$*"
+  ! up "$vm" || { [ "$1" = --quiet ] && [ "${2-}" = --skip-if-running ]; exit $?; }
+  if [ -e "$SIM/interrupt_on_start_$vm" ]; then
+    rm -f "$SIM/interrupt_on_start_$vm"; kill -INT -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; exec /usr/bin/sleep 5; fi
+  [ ! -e "$SIM/fail_start_$vm" ] || { echo "fake: $vm failed to start" >&2; exit 1; }
+  nv=$(netvm "$vm"); [ -z "$nv" ] || up "$nv" || { log "autostart $nv"; touch "$SIM/running/$nv"; }
+  touch "$SIM/running/$vm" ;;
+qvm-shutdown)
+  vm=${@: -1}; log "$*"
+  [ ! -e "$SIM/fail_shutdown_$vm" ] || { echo "fake: $vm did not shut down" >&2; exit 1; }
+  case " $* " in *" --force "*) ;; *)
+    for d in "$SIM"/prefs/*; do n=$(basename "$d")
+      if [ "$(netvm "$n")" = "$vm" ] && up "$n"; then echo "fake: $n still connected to $vm" >&2; exit 1; fi
+    done ;;
+  esac
+  rm -f "$SIM/running/$vm" ;;
+qvm-create)
+  log "$*"; vm=${@: -1}; mkdir -p "$SIM/prefs/$vm"
+  prev=""; for a in "$@"; do [ "$prev" != --property ] || echo "${a#*=}" > "$SIM/prefs/$vm/${a%%=*}"; prev=$a; done ;;
+qvm-remove)
+  vm=${@: -1}; log "$*"; ! up "$vm" || { echo "fake: $vm runs" >&2; exit 1; }
+  rm -rf "$SIM/prefs/$vm" ;;
+qvm-features) log "$*" ;;
+qvm-run)
+  readlink "/proc/$$/fd/0" >> "$SIM/stdin"
+  case " $* " in *" --service "*) ;; *) exec bash -c "${@: -1}" ;; esac   # install's copy, in "the build qube"
+  vm=""; prev=""; auto=1
+  for a in "$@"; do [ "$prev" = --service ] && vm=$a; [ "$a" = --no-autostart ] && auto=0; prev=$a; done
+  if ! up "$vm"; then [ $auto = 1 ] || exit 1; log "autostart $vm"; touch "$SIM/running/$vm"; fi
+  if [ -e "$SIM/halt_on_status" ]; then rm -f "$SIM/running/$vm"; exit 1; fi
+  if [ -e "$SIM/status_flood" ]; then cat "$SIM/status"; head -c 50000000 /dev/zero | tr '\0' x; exit 0; fi
+  n=$(cat "$SIM/status_n" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$SIM/status_n"
+  line=$(sed -n "${n}p" "$SIM/status"); [ -n "$line" ] || line=$(tail -n 1 "$SIM/status")
+  printf '%b' "$line" ;;
+sudo)
+  if [ "${1-}" = tee ] && [ -e "$SIM/fail_tee" ] && [[ "${@: -1}" == *"$(cat "$SIM/fail_tee")"* ]]; then
+    head -c 10 > "${@: -1}"; echo "fake: tee: No space left on device" >&2; exit 1; fi
+  "$@" ;;
+qubes-policy-lint) [ ! -e "$SIM/fail_lint" ] || { echo "fake lint: refused"; exit 1; } ;;
+sleep) ;;
+*) echo "fake: unknown $cmd" >&2; exit 99 ;;
+esac
