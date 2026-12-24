@@ -25,3 +25,25 @@ diff -ruN a/client_lwt/xs_client_lwt.ml b/client_lwt/xs_client_lwt.ml
            | _ -> handle_exn t Malformed_watch_event)
            >>= fun () -> dispatcher t
        | _ -> (
+@@ -452,7 +458,20 @@
+         Request.Transaction_start Unmarshal.int32
+       >>= fun tid ->
+       let h = Xs_handle.transaction client tid in
+-      f h >>= fun result ->
++      (* PATCH (qubes-mirage-tor): a body that raised ended here without a
++         word to xenstored. It kept the transaction open, and refuses a guest
++         that has ten of them every further one. *)
++      Lwt.catch
++        (fun () -> f h)
++        (fun ex ->
++          Lwt.catch
++            (fun () ->
++              rpc "transaction_end" h (Request.Transaction_end false)
++                Unmarshal.string
++              >>= fun _ -> return ())
++            (fun _ -> return ())
++          >>= fun () -> Lwt.fail ex)
++      >>= fun result ->
+       Lwt.catch
+         (fun () ->
+           rpc "transaction_end" h (Request.Transaction_end true)

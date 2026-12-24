@@ -2661,6 +2661,15 @@ design, so 28 fail before:
     life.
   - *Now.* One loop per message.
   - *Check:* `xs_watch_leak`: 46.4 MB kept before, 32 bytes now.
+- **A failed xenstore transaction is ended** (xenstore patch).
+  - *Before.* When the body of a transaction raised or was given up, the
+    client said nothing more to xenstored, which keeps the transaction
+    open and refuses a domain that has ten of them the next. The
+    netback's own transactions return their errors and raise them later;
+    vchan's do not.
+  - *Now.* It is ended without its changes, and the caller gets the
+    body's exception.
+  - *Check:* `xs_transaction`.
 - **vchan ring orders** (new `patches/vchan-6.0.2.patch`).
   - *Before.* A server's order of 33 to 40 made a client allocate
     16 MB to 2 GB before any check.

@@ -1288,9 +1288,10 @@ module Xs_io = struct
 
   let backend = `unix
 
-  type channel = { inbuf : Buffer.t; mutable inpos : int; cond : unit Lwt_condition.t; mutable parser : P.Parser.parse; mutable watches : (string * string) list }
+  type channel = { inbuf : Buffer.t; mutable inpos : int; cond : unit Lwt_condition.t; mutable parser : P.Parser.parse; mutable watches : (string * string) list;
+    mutable last : int32; mutable transactions : int32 list (* the open ones *); mutable ends : bool list (* carried out, or not *) }
 
-  let the = { inbuf = Buffer.create 4096; inpos = 0; cond = Lwt_condition.create (); parser = P.Parser.start (); watches = [] }
+  let the = { inbuf = Buffer.create 4096; inpos = 0; cond = Lwt_condition.create (); parser = P.Parser.start (); watches = []; last = 0l; transactions = []; ends = [] }
   let create () = Lwt.return the
   let destroy _ = Lwt.return ()
 
@@ -1321,6 +1322,14 @@ module Xs_io = struct
     | Some (P.Request.Unwatch (path, token)) ->
         the.watches <- List.filter (fun w -> w <> (path, token)) the.watches;
         reply P.Response.Unwatch
+    | Some P.Request.Transaction_start ->
+        the.last <- Int32.succ the.last;
+        the.transactions <- the.last :: the.transactions;
+        reply (P.Response.Transaction_start the.last)
+    | Some (P.Request.Transaction_end commit) ->
+        the.transactions <- List.filter (( <> ) tid) the.transactions;
+        the.ends <- commit :: the.ends;
+        reply P.Response.Transaction_end
     | _ -> reply (P.Response.Error "EINVAL")
 
   let write c buf ofs len =
@@ -1361,7 +1370,34 @@ let xs_watch_leak () =
   check "xs_watch_leak" (kept < 65536) "%d watch events and as many stale ones: %d bytes kept (%.1f per event)" n kept
     (float kept /. float n)
 
-let () = add [ ("xs_watch_leak", xs_watch_leak) ]
+(* xenstored keeps a transaction open until it is told of its end, and refuses
+   a domain that has ten of them the next: one whose body fails, raises or is
+   given up is ended, not carried out. *)
+let xs_transaction () =
+  let c = Lwt_main.run (Xc.make ()) in
+  let run body =
+    Xs_io.the.ends <- [];
+    let t = Lwt.catch (fun () -> Xc.transaction c body) Lwt.fail in
+    settle ();
+    Lwt.cancel t; (* nothing to one that has ended *)
+    settle ();
+    let left = List.length Xs_io.the.transactions in
+    Xs_io.the.transactions <- [];
+    (Lwt.state t, Xs_io.the.ends, left)
+  in
+  let read h = Xc.read h "/local/domain/7/device/vif/0/state" in
+  let show (_, ends, left) =
+    Printf.sprintf "%s, %d open" (match ends with [ true ] -> "carried out" | [ false ] -> "ended" | _ -> "not ended") left in
+  let good = run read in
+  let fails = run (fun h -> Lwt.bind (read h) (fun _ -> Lwt.fail Exit)) in
+  let raises = run (fun _ -> raise Exit) in
+  let given_up = run (fun h -> Lwt.bind (read h) (fun _ -> fst (Lwt.task ()))) in
+  check "xs_transaction"
+    (good = (Lwt.Return "4", [ true ], 0) && fails = (Lwt.Fail Exit, [ false ], 0) && raises = (Lwt.Fail Exit, [ false ], 0)
+     && given_up = (Lwt.Fail Lwt.Canceled, [ false ], 0))
+    "a good one: %s; whose body fails: %s; raises: %s; given up: %s" (show good) (show fails) (show raises) (show given_up)
+
+let () = add [ ("xs_watch_leak", xs_watch_leak); ("xs_transaction", xs_transaction) ]
 
 (* ==== vchan ==== *)
 
