@@ -2027,7 +2027,7 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(
   let max_size = Hs.max_descriptor c and sendme_inc = Hs.sendme_inc c in
   let tp = Hs.current_period c in
   match Hs.blind_public ~param:(Hs.blind_param ~pubkey ~period:tp.num ~length:tp.length) pubkey with
-  | None -> Lwt.fail_with "onion address key is not a curve point"
+  | None -> Lwt.fail_with "onion address key is not usable"
   | Some blinded ->
       let dirs =
         Hs.responsible ~relays:(hsdir_ring t) ~srv:(Hs.srv_for_fetch c tp) ~tp ~blinded

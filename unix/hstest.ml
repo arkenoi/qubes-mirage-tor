@@ -511,25 +511,62 @@ let () =
    check "address with a bad checksum refused" (Result.is_error (Tor.Hs.parse_address (bad ^ ".onion")));
    check "v2-length address refused" (Result.is_error (Tor.Hs.parse_address "expyuzz4wqqyqhjn.onion"));
    check "not an onion" (Result.is_error (Tor.Hs.parse_address "example.com"));
-   (* A plus the point of order 2, (0, -1): same service, another key *)
+   (* keys C tor refuses (ed25519_validate_pubkey): the eight points of
+      small order, the identity among them, and A plus each of these, which
+      is the same service under another key *)
    let module P = Tor.Hs.Point in
-   match P.decode (unhex pub) with
-   | None -> fail "decode address key"
-   | Some a ->
-       let t = P.add a { P.x = Z.zero; y = Z.(sub P.p one) } in
-       let k = P.encode t in
-       let cks = String.sub (sha3 (".onion checksum" ^ k ^ "\003")) 0 2 in
-       let b32 =
-         let alphabet = "abcdefghijklmnopqrstuvwxyz234567" and raw = k ^ cks ^ "\003" in
-         String.init 56 (fun i ->
-             let bit = i * 5 in
-             let byte = bit / 8 and off = bit mod 8 in
-             let w = (Char.code raw.[byte] lsl 8) lor if byte + 1 < 35 then Char.code raw.[byte + 1] else 0 in
-             alphabet.[(w lsr (11 - off)) land 31])
+   let address k =
+     let cks = String.sub (sha3 (".onion checksum" ^ k ^ "\003")) 0 2 in
+     let alphabet = "abcdefghijklmnopqrstuvwxyz234567" and raw = k ^ cks ^ "\003" in
+     String.init 56 (fun i ->
+         let bit = i * 5 in
+         let byte = bit / 8 and off = bit mod 8 in
+         let w = (Char.code raw.[byte] lsl 8) lor if byte + 1 < 35 then Char.code raw.[byte + 1] else 0 in
+         alphabet.[(w lsr (11 - off)) land 31])
+     ^ ".onion"
+   in
+   let point h = Option.get (P.decode (unhex h)) in
+   let a = point pub in
+   check "base32 encoder of the test" (address (unhex pub) = addr ^ ".onion");
+   let t8 = point "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05" in
+   let small = List.init 8 (fun k -> P.mul (Z.of_int k) t8) in
+   check "eight points of small order" (List.length (List.sort_uniq compare (List.map P.encode small)) = 8 && P.is_zero (P.mul (Z.of_int 8) t8));
+   let identity = Error "onion address key is the identity" and torsion = Error "onion address key has a torsion component" in
+   let now = 1798000000. in
+   List.iteri
+     (fun k t ->
+       let key = P.encode t in
+       check (Printf.sprintf "address of the small-order key %d refused" k) (Tor.Hs.parse_address (address key) = if k = 0 then identity else torsion);
+       check (Printf.sprintf "address key plus the small-order point %d %s" k (if k = 0 then "(nothing) accepted" else "refused"))
+         (let key = P.encode (P.add a t) in
+          Tor.Hs.parse_address (address key) = if k = 0 then Ok key else torsion);
+       let param = Tor.Hs.blind_param ~pubkey:key ~period:20000 ~length:1440 in
+       check (Printf.sprintf "small-order key %d: no blinded key" k) (Tor.Hs.blind_public ~param key = None);
+       (* a signing-key cert whose signature holds under this key though
+          nobody has its secret: R = rB, S = r, and h a multiple of 8 *)
+       let body = "\001\008\000\255\255\255\001" ^ String.make 32 'K' ^ "\001\000\032\004\000" ^ key in
+       let base = point ("58" ^ String.concat "" (List.init 31 (fun _ -> "66"))) in
+       let rec forge r =
+         let sig_ = P.encode (P.mul (Z.of_int r) base) ^ P.le32 (Z.of_int r) in
+         if Tor.Crypto.Ed25519.verify_donna ~key ~msg:body sig_ then sig_ else forge (r + 1)
        in
-       check "base32 encoder of the test matches" (Tor.Hs.base32_decode b32 = Some (k ^ cks ^ "\003"));
-       check "address with a torsion component refused"
-         (Tor.Hs.parse_address (b32 ^ ".onion") = Error "onion address key has a torsion component"));
+       match Tor.Certs.parse_ed_opt (body ^ forge 2) with
+       | None -> fail "the test's cert"
+       | Some signing_cert ->
+           let o = { Tor.Hs.signing_key = ""; revision = ""; superencrypted = ""; blinded_included = key; signing_cert } in
+           check (Printf.sprintf "small-order key %d: its cert verifies, and is refused" k)
+             (Tor.Certs.checksig ~now:(Some 1798000000) ~key signing_cert = Ok ()
+             && Tor.Hs.check_blinded ~now ~blinded:key o
+                = Error (if k = 0 then "blinded key is the identity" else "blinded key has a torsion component")))
+     small;
+   (* C's test_crypto_ed25519_validation *)
+   List.iter
+     (fun (what, k, want) -> check ("C: ed25519_validate_pubkey, " ^ what) (Tor.Hs.parse_address (address (unhex k)) |> Result.is_ok = want))
+     [ ("order 8l", "300ef2e64e588e1df55b48e4da0416ffb64cc85d5b00af6463d5cc6c2b1c185e", false);
+       ("order 4l", "f43e3a046db8749164c6e69b193f1e942c7452e7d888736f40b98093d814d5e7", false);
+       ("order 2l", "c9fff3af0471c28e33e98c2043e44f779d0427b1e37c521a6bddc011ed1869af", false);
+       ("not on the curve", "e19c65de75c68cf3b7643ea732ba9eb1a3d20d6d57ba223c2ece1df66feb5af0", false);
+       ("a good key", "4ba2e44760dff4c559ef3c38768c1c14a8a54740c782c8d70803e9d6e3ad8794", true) ]);
   (* time periods: the spec's example, 2016-04-13 11:15:01 UTC is period 16903 *)
   let cons ?(params = []) ?prev ?cur va =
     { Tor.Netdoc.valid_after = va; fresh_until = va +. 3600.; valid_until = va +. 10800.; relays = [||]; weights = [];

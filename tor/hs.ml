@@ -103,11 +103,25 @@ let clamp param =
   Bytes.set b 31 (Char.chr (Char.code (Bytes.get b 31) land 63 lor 64));
   Bytes.unsafe_to_string b
 
-(* A' = h A, the clamped h as an unreduced scalar, as C tor's ref10 does *)
-let blind_public ~param pubkey =
+(* A service's key as C tor takes it (crypto_ed25519.c
+   ed25519_validate_pubkey): on the curve; not the identity, under which
+   anybody can sign; and without a torsion component (l A must be the
+   identity), or one service would have several addresses. Costs over 1 ms. *)
+let validate_pubkey pubkey =
   match Point.decode pubkey with
+  | None -> Error "is not a curve point"
+  | Some a when Point.is_zero a -> Error "is the identity"
+  | Some a when not (Point.is_zero (Point.mul Point.order a)) -> Error "has a torsion component"
+  | Some _ -> Ok ()
+
+(* A' = h A, the clamped h as an unreduced scalar, as C tor's ref10 does.
+   None: A is no point, or one of the eight of small order (h is a multiple
+   of 8, so A' is the identity for exactly these) *)
+let blind_public ~param pubkey =
+  match Option.map (Point.mul (Z.of_bits (clamp param))) (Point.decode pubkey) with
   | None -> None
-  | Some a -> Some (Point.encode (Point.mul (Z.of_bits (clamp param)) a))
+  | Some a when Point.is_zero a -> None
+  | Some a -> Some (Point.encode a)
 
 (* N_hs_subcred = H("subcredential" | H("credential" | A) | A') *)
 let subcredential ~pubkey ~blinded = sha3 ("subcredential" ^ sha3 ("credential" ^ pubkey) ^ blinded)
@@ -139,9 +153,8 @@ let is_onion host =
   h = "onion" || String.ends_with ~suffix:".onion" h
 
 (* The service's identity key A from "[subdomains.]<56 chars>.onion".
-   Refused: another version, a bad checksum, a key that is no point, or a
-   key with a torsion component (l A must be the identity: otherwise one
-   service would have several addresses). *)
+   Refused: another version, a bad checksum, a key validate_pubkey refuses
+   (hs_common.c hs_address_is_valid). *)
 let parse_address host =
   let h = String.lowercase_ascii host in
   let h = if String.ends_with ~suffix:"." h then String.sub h 0 (String.length h - 1) else h in
@@ -154,11 +167,7 @@ let parse_address host =
           if raw.[34] <> '\003' then Error "unsupported onion address version"
           else if not (Crypto.ct_equal cks (String.sub (sha3 (".onion checksum" ^ pubkey ^ "\003")) 0 2)) then
             Error "bad onion address checksum"
-          else (
-            match Point.decode pubkey with
-            | None -> Error "onion address key is not a curve point"
-            | Some a when not (Point.is_zero (Point.mul Point.order a)) -> Error "onion address key has a torsion component"
-            | Some _ -> Ok pubkey)
+          else (match validate_pubkey pubkey with Ok () -> Ok pubkey | Error why -> Error ("onion address key " ^ why))
       | _ -> Error "bad onion address")
   | "onion" :: _ -> Error "not a v3 onion address (56 characters)"
   | _ -> Error "not an onion address"
@@ -725,10 +734,12 @@ let decode_outer ~now ~max_size text =
     Ok { signing_key = cert.certified; revision; superencrypted; blinded_included; signing_cert = cert }
 
 (* hs_client_decode_descriptor: the signing-key cert must also verify under
-   the blinded key computed from the address, not expired at [now] *)
+   the blinded key computed from the address, not expired at [now]. A
+   signature proves nothing under a key of small order: refused here too,
+   whatever computed [blinded] *)
 let check_blinded ~now ~blinded o =
   match Certs.checksig ~now:(Some (seconds now)) ~key:blinded o.signing_cert with
-  | Ok () -> Ok ()
+  | Ok () -> Result.map_error (( ^ ) "blinded key ") (validate_pubkey blinded)
   | Error _ -> Error "signing key not certified by the blinded key"
 
 let guard f = try f () with Tok.Err m -> Error m | Failure m | Invalid_argument m -> Error m | e -> Error (Printexc.to_string e)
