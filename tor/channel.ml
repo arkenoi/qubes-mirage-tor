@@ -67,6 +67,28 @@ let netinfo_body peer =
   String.concat ""
     [ "\000\000\000\000"; "\004\004"; Ipaddr.V4.to_octets peer; "\000" ]
 
+(* What a relay's AUTH_CHALLENGE and NETINFO must look like, as C tor reads
+   them (channel_tls_process_auth_challenge_cell and _netinfo_cell,
+   channeltls.c): a client uses neither, but one cut short, or a NETINFO
+   that does not say at which IPv4 or IPv6 address it sees us, ends the
+   link. Bytes after the last field are ignored. *)
+let check_auth_challenge b =
+  (* CHALLENGE(32) N(2) METHODS(2 each) *)
+  Wire.check b 34 (2 * Wire.u16 b 32)
+
+let check_netinfo b =
+  (* TIME(4) OTHERADDR N(1) MYADDRS, an address TYPE(1) LEN(1) VALUE *)
+  let addr o =
+    let typ = Wire.u8 b o and len = Wire.u8 b (o + 1) in
+    Wire.check b (o + 2) len;
+    if (typ = 4 && len <> 4) || (typ = 6 && len <> 16) then failwith "an address of the wrong length";
+    (typ, o + 2 + len)
+  in
+  let typ, o = addr 4 in
+  if typ <> 4 && typ <> 6 then failwith "our address of an unknown type";
+  let next = ref (o + 1) in
+  for _ = 1 to Wire.u8 b o do next := snd (addr !next) done
+
 let alive t = t.closed = None
 
 (* A cell write that has not completed after this long means the link is
@@ -269,28 +291,37 @@ let connect (net : Io.net) ~addr ~port ~rsa_id ?ed_id () =
                 in
                 let* v = read_cell flow st ~circid_len:2 in
                 if v.cmd <> Cell.versions then Lwt.return (Error "expected VERSIONS")
+                else if String.length v.body land 1 = 1 then Lwt.return (Error "a VERSIONS cell of an odd length")
                 else
                   let version = link_version v.body in
                   if version < 4 then Lwt.return (Error "no common link protocol")
                   else
                     let rec handshake ident ~auth ~pads =
                       let* c = read_cell flow st ~circid_len:4 in
+                      let wrong name check = match check c.Cell.body with () -> None | exception Failure m -> Some (name ^ ": " ^ m) in
                       if c.cmd = Cell.vpadding || c.cmd = Cell.padding then
                         if pads >= 32 then Lwt.return (Error "too much padding in the handshake")
                         else handshake ident ~auth ~pads:(pads + 1)
                       else if c.cmd = Cell.certs then
                         if ident <> None then Lwt.return (Error "a second CERTS cell")
+                        else if c.circ <> 0l then Lwt.return (Error "a CERTS cell with a circuit id")
                         else
                           match Certs.validate ~now:(net.now ()) ~tls_cert_der c.body with
                           | Error e -> Lwt.return (Error ("CERTS: " ^ e))
                           | Ok id -> handshake (Some id) ~auth ~pads
                       else if c.cmd = Cell.auth_challenge then
                         if auth then Lwt.return (Error "a second AUTH_CHALLENGE cell")
-                        else handshake ident ~auth:true ~pads
+                        else if ident = None then Lwt.return (Error "AUTH_CHALLENGE before CERTS")
+                        else if c.circ <> 0l then Lwt.return (Error "an AUTH_CHALLENGE cell with a circuit id")
+                        else
+                          match wrong "AUTH_CHALLENGE" check_auth_challenge with
+                          | Some e -> Lwt.return (Error e)
+                          | None -> handshake ident ~auth:true ~pads
                       else if c.cmd = Cell.netinfo then
-                        match ident with
-                        | None -> Lwt.return (Error "NETINFO before CERTS")
-                        | Some id -> Lwt.return (Ok (id, version))
+                        match (ident, wrong "NETINFO" check_netinfo) with
+                        | None, _ -> Lwt.return (Error "NETINFO before CERTS")
+                        | Some _, Some e -> Lwt.return (Error e)
+                        | Some id, None -> Lwt.return (Ok (id, version))
                       else Lwt.return (Error (Printf.sprintf "unexpected cell %d in handshake" c.cmd))
                     in
                     handshake None ~auth:false ~pads:0
