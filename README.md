@@ -657,13 +657,12 @@ they are sent.
   partial ACK trims the segment it lands in, and any ACK that moves ends
   the timeout's backoff, in fast recovery too: with each doubling kept,
   a long segment and what follows it, both lost, ran out of timeouts.
-- That is for a connection that has sent an aggregated segment. Any other
-  one, and so every connection without the option, retransmits as before: a
-  partial ACK leaves the segment whole, and it is sent again from its first
-  byte. A fault of 9.0.1's stays there with it: in fast recovery, an ACK
-  that falls inside the segment just resent brings that segment's first
-  bytes under the sequence number of the ACK. A peer that acknowledges
-  whole segments never meets it.
+- That is so on every connection, aggregated segments or not. Without
+  them it is one segment for each ACK, as in 9.0.1; what differs from it is
+  the partial ACK. 9.0.1 leaves the segment whole and sends it again from
+  its first byte, and in fast recovery under the sequence number of the
+  ACK: a peer that acknowledged a part of the segment just resent got its
+  first bytes in place of the ones it lacked (`regress rexmit_inside`).
 - `Static_ipv4.set_tso`: a TCP packet past the MTU that may not be
   fragmented is written as one frame, DF set (default: `Would_fragment`).
 - `uplink.ml`: the ethernet package refuses a frame longer than the link,
@@ -679,12 +678,13 @@ checks hold that to digests recorded from the code before any of this
 (`39f880a`): `libregress/xen netfront_tx_gso_off_wire`, every request and
 every byte the netfront writes for 2,010 frames to a backend that takes
 aggregated ones; `regress stack_off_wire`, every packet of a scripted
-connection (records of one cell, flights of many MSS, an ACK inside a
-segment, timeouts, a fast retransmission and what follows it, a FIN sent
-again: 243 packets at MSS 1,460, 283 at 1,220). One thing differs, which
-nothing here does: a frame longer than the link given to the netfront is
-refused, where 2.1.9 wrote it as a chain of half pages without a
-descriptor; the ethernet layer above refuses such a frame first.
+connection (records of one cell, flights of many MSS, timeouts, a fast
+retransmission and what follows it, a FIN sent again: 243 packets at MSS
+1,460, 283 at 1,220). What differs is the answer to an ACK inside a
+segment (above), and, which nothing here does, that a frame longer than
+the link given to the netfront is refused, where 2.1.9 wrote it as a chain
+of half pages without a descriptor; the ethernet layer above refuses such
+a frame first.
 
 **The checks** ("before": without what the row's change brought).
 
@@ -697,10 +697,11 @@ descriptor; the ethernet layer above refuses such a frame first.
 | `libregress/xen netfront_tx_gso_hol` | 64,294, 64,294, 16,438, 60, 64,294 and 60 bytes, nothing answered yet: only the third long one waits | **fails**: everything after the second waited |
 | `libregress/xen netfront_tx_nogso` | to a backend without GSO, the switch on: 1,515, 1,683, 9,014 and 65,535 bytes refused, nothing longer than 1,514 on the ring | **fails** (a 9,014-byte chain of 5 slots) |
 | `libregress/xen netfront_tx_gso_off` | to a backend that takes GSO, the switch untouched, and once more turned on with the netfront up: the same refusals | **fails**: frames of up to 65,535 bytes on the ring |
-| `libregress/xen netfront_tx_gso_off_wire`, `regress stack_off_wire` | with the option off, the digests of the code before (above) | the first passes on every version; the second **fails** where the trim was for every connection (344,024 bytes for 344,724) |
+| `libregress/xen netfront_tx_gso_off_wire`, `regress stack_off_wire` | with the option off, the digests of the code before (above) | both pass on every version |
 | `libregress/uplink` (5) | the image's `uplink.ml` itself (`connect`, `Eth`, `listen`, `teardown`) over the patched netfront and TCP; at the rings a netvm that reads them as Linux's netback does, cuts what is aggregated and sends it on to a relay, a second stack, whose segments it merges on the way back; 2 MB up and 1 MB down, every byte. With the option, to a backend that takes GSO: 101 of 721 frames up aggregated, the longest 16,114 bytes, with a descriptor of 1,460 each, 75 of 160 down; `Eth.write` takes a packet of 65,521 bytes, one frame on the ring, and none a byte longer. No frame longer than the link without the option, to a backend without GSO (1,500 bytes the most `Eth.write` takes in both), or to a relay with an MSS of 1,380. The same again on a new uplink | new; **fails** without each of the steps above: the netfront, IPv4 or TCP not told, the ethernet package's limit left in the way, the frame's header not counted, the option not read |
 | `regress bootopts`, `uplink_tx_gso_arg` | what the option takes: `on`, `off`, neither, given twice, without a value, any other text (off, one warning, the text not repeated) | new |
-| `regress tcp_partial_ack` | not told to aggregate, or told to and no such segment sent yet, 700 bytes of a segment acknowledged, then nothing: the timeout resends it whole, as 9.0.1 | **fails** where the trim was for every connection (700 to 1,460) |
+| `regress tcp_partial_ack` | not told to aggregate, or told to and no such segment sent yet, 700 bytes of a segment acknowledged, then nothing: the timeout resends it from 700 | **fails** (the whole segment again, from 0) |
+| `regress rexmit_inside` | not told to aggregate, a segment lost and resent, 500 bytes of it acknowledged: nothing at once, at the timeout the 960 bytes from 500 | **fails**: 1,460 bytes at 500 at once, the segment's from its first |
 | `regress tso_rexmit` | a flight of one 5,840-byte segment (4 MSS), 2,000 bytes of it acknowledged: one MSS retransmitted from there; to a relay with an MSS of 1,400 no segment is longer | fails with `set_tso` compiled out (one MSS a segment) |
 | `regress tso_frame_loss` | a flight of 36,500 bytes whose first segment (16,060 bytes, 11 MSS) is lost whole: 1, 2, 4 and 4 MSS sent again, each for the ACK of the last; the same with one 10,220-byte segment in flight: 1, 2, 3 and 1; then new data | **fails**: one MSS for each ACK |
 | `regress tso_backoff` | one MSS more acknowledged after each timeout of one recovery, all that follows it lost: nine timeouts answered in under 30 s | **fails**: each wait twice the last, six answered in 167 s, then the connection was given up |
@@ -1908,9 +1909,9 @@ and counts in this README (the logs of the runs kept with the work):
   case is relabelled, and a real one added: a download's last segments
   unacknowledged, the output stalled, three duplicates (fast recovery and
   its retransmission), then 20,000 partial ACKs, one byte into the first
-  unacknowledged segment (which mirage-tcpip keeps whole, so each such ACK
-  retransmits again): 2 writes left waiting on the stalled output, and
-  20,002 with the patch's one-fast-retransmission guard taken out.
+  unacknowledged segment (which the stack then kept whole, so each such
+  ACK retransmitted again): 2 writes left waiting on the stalled output,
+  and 20,002 with the patch's one-fast-retransmission guard taken out.
 - **Comments and a log line**: `stall_note` had come between `splice`
   and its comment; the memory credit's log line printed the 30 s quiet
   time where the wait near the top is 600 s; the keep-alive's bound note

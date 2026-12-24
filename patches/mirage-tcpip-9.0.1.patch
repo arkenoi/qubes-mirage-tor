@@ -682,7 +682,21 @@ diff -ruN a/src/tcp/keepalive.mli b/src/tcp/keepalive.mli
 diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
 --- a/src/tcp/segment.ml
 +++ b/src/tcp/segment.ml
-@@ -72,10 +72,17 @@
+@@ -34,13 +34,6 @@
+     lwt_sequence_add_l s seq;
+     Some s
+ 
+-let peek_l seq =
+-  match Lwt_dllist.take_opt_l seq with
+-  | None -> assert false
+-  | Some s ->
+-    let _ = Lwt_dllist.add_l s seq in
+-    s
+-
+ let rec reset_seq segs =
+   match Lwt_dllist.take_opt_l segs with
+   | None -> ()
+@@ -72,10 +65,17 @@
      (if seg.header.fin then 1 else 0) +
      (if seg.header.syn then 1 else 0))
  
@@ -701,7 +715,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
      end)
  
    type t = {
-@@ -85,11 +92,98 @@
+@@ -85,11 +85,98 @@
      tx_ack: (Sequence.t * int) Lwt_mvar.t; (* Acks of our transmitted segs *)
      wnd: Window.t;
      state: State.t;
@@ -801,7 +815,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
  
    let pp fmt t =
      let pp_v fmt seg =
-@@ -133,7 +227,10 @@
+@@ -133,7 +220,10 @@
  
    let send_challenge_ack q =
      (* TODO:  rfc5961 ACK Throttling *)
@@ -813,7 +827,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
  
    (* Given an input segment, the window information, and a receive
       queue, update the window, extract any ready segments into the
-@@ -142,11 +239,40 @@
+@@ -142,11 +232,40 @@
      match check_valid_segment q seg with
      | `Ok ->
        let force_ack = ref false in
@@ -856,7 +870,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
            | (-1) ->
              (* Sequence number is in the past, probably an overlapping
                 segment. Drop it for now, but TODO segment
-@@ -167,6 +293,10 @@
+@@ -167,6 +286,10 @@
            | _ -> assert false
          ) segs (S.empty, S.empty) in
        q.segs <- waiting;
@@ -867,7 +881,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        (* If the segment has an ACK, tell the transmit side *)
        let tx_ack =
          if seg.header.ack && (Sequence.geq seg.header.ack_number (Window.ack_seq q.wnd)) then begin
-@@ -178,7 +308,15 @@
+@@ -178,7 +301,15 @@
                (not data_in_flight && win_has_changed)) then begin
              Window.set_ack_serviced q.wnd false;
              Window.set_ack_seq_win q.wnd seg.header.ack_number seg.header.window;
@@ -884,7 +898,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
            end else begin
              Window.set_ack_seq_win q.wnd seg.header.ack_number seg.header.window;
              Lwt.return_unit
-@@ -195,14 +333,25 @@
+@@ -195,14 +326,25 @@
          let elems = List.rev elems_r in
          let w = if !force_ack || Sequence.(gt winadv zero)
            then Some winadv else None in
@@ -918,7 +932,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        in
        tx_ack <&> urx_inform
      | `ChallengeAck ->
-@@ -212,11 +361,13 @@
+@@ -212,11 +354,13 @@
      | `Reset ->
        State.tick q.state State.Recv_rst;
        (* Abandon our current segments *)
@@ -934,7 +948,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        in
        txalert (Window.ack_serviced q.wnd) >>= fun () ->
        (* Use the fin path to inform the application of end of stream *)
-@@ -243,6 +394,7 @@
+@@ -243,6 +387,7 @@
    type seg = {
      data: Cstruct.t;
      flags: tx_flags;
@@ -942,20 +956,17 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
      seq: Sequence.t;
    }
  
-@@ -254,6 +406,21 @@
+@@ -254,6 +399,18 @@
       | Syn | Fin -> 1) +
      (Cstruct.length seg.data))
  
-+  (* PATCH: what is sent again after a loss, for a connection that sends
-+     aggregated segments (set_tso). Such a segment is one frame up to
-+     the netvm or the NIC that cuts it, so a loss may take all of it (up
-+     to 16 KB) or only what one MSS of it became, and only the peer's
-+     ACKs tell which: see [missing] and [resend]. *)
++  (* PATCH: what is sent again after a loss. An aggregated segment
++     (set_tso) is one frame up to the netvm or the NIC that cuts it, so a
++     loss may take all of it (up to 16 KB) or only what one MSS of it
++     became, and only the peer's ACKs tell which: see [missing] and
++     [resend]. *)
 +  type recovery = {
-+    mutable aggregated: bool;      (* a segment longer than the MSS was sent;
-+                                      stays so. Until then nothing below is
-+                                      used but [rexmitting] *)
-+    mutable rexmitting: bool;      (* a fast retransmission is on its way *)
++    mutable rexmitting: bool;      (* a retransmission is on its way *)
 +    mutable resent: Sequence.t;    (* sent again up to here *)
 +    mutable until: Sequence.t;     (* to be sent again up to here *)
 +    mutable burst: int;            (* bytes the last ACK or timeout allowed *)
@@ -964,7 +975,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
    (* Queue of pre-transmission segments *)
    type ('a, 'b) q = {
      segs: seg Lwt_dllist.t;      (* Retransmitted segment queue *)
-@@ -265,6 +432,7 @@
+@@ -265,6 +422,7 @@
      tx_wnd_update: int Lwt_mvar.t; (* Received updates to the transmit window *)
      rexmit_timer: Tcptimer.t;      (* Retransmission timer for this connection *)
      mutable dup_acks: int;         (* dup ack count for re-xmits *)
@@ -972,13 +983,13 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
    }
  
    type t = T: ('a, 'b) q -> t
-@@ -273,9 +441,69 @@
+@@ -273,9 +431,69 @@
    (* Take any action to the user transmit queue due to this being
       successfully ACKed *)
  
 +  (* PATCH: the peer misses what the head of the queue starts with: how
 +     much of the head to send again. [`Lost]: a third duplicate ACK or a
-+     timeout says so: one MSS, as 9.0.1 sends one segment. [`Acked]: an
++     timeout says so: one MSS (one segment, in 9.0.1). [`Acked]: an
 +     ACK in fast recovery took the queue to here. Short of what was
 +     sent again: the rest of that is on its way. Past it: the peer had
 +     what follows, and misses another MSS. Just to its end: the peer
@@ -1007,7 +1018,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
 +  (* PATCH: send again what [missing] said, one MSS a segment (whatever
 +     takes aggregated frames may be what loses them), one after the
 +     other; the queue is read anew for each, as ACKs come in meanwhile. A
-+     FIN only with its segment's last byte. *)
++     FIN only with its segment's last byte, and a SYN with its options. *)
 +  let rec resend xmit wnd segs r =
 +    match peek_opt_l segs with
 +    | None -> Lwt.return_unit
@@ -1021,7 +1032,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
 +        let flags = match head.flags with Fin when n < left -> Psh | f -> f in
 +        r.resent <- Sequence.add from
 +            (len { head with data = Cstruct.sub head.data skip n; flags });
-+        xmit ~flags ~wnd ~options:[] ~seq:from (Cstruct.sub head.data skip n)
++        xmit ~flags ~wnd ~options:head.options ~seq:from (Cstruct.sub head.data skip n)
 +        >>= fun (_: ('a,'b) result) ->
 +        resend xmit wnd segs r
 +      end
@@ -1043,38 +1054,42 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
      match State.state st with
      | State.Syn_rcvd _ | State.Established | State.Fin_wait_1 _
      | State.Close_wait | State.Closing _ | State.Last_ack _ ->
-@@ -300,10 +528,14 @@
+@@ -299,16 +517,13 @@
+               State.tick st State.Timeout;
                Lwt.return Tcptimer.Stoptimer
              ) else (
-               let flags = rexmit_seg.flags in
+-              let flags = rexmit_seg.flags in
 -              let options = [] in (* TODO: put the right options *)
-+              let options = rexmit_seg.options in
                Log.debug (fun fmt ->
                    fmt "TCP retransmission triggered by timer! seq = %d"
                      (Sequence.to_int rexmit_seg.seq));
-+              if recovery.aggregated then begin (* PATCH *)
-+                missing recovery wnd segs `Lost;
-+                start_resend xmit wnd segs recovery
-+              end else
-               Lwt.async
-                 (fun () ->
-                    xmit ~flags ~wnd ~options ~seq rexmit_seg.data
-@@ -337,9 +569,23 @@
+-              Lwt.async
+-                (fun () ->
+-                   xmit ~flags ~wnd ~options ~seq rexmit_seg.data
+-                   (* TODO should this return value really be ignored? *)
+-                   >|= fun (_: ('a,'b) result) -> () );
++              (* PATCH: one MSS, and at most one retransmission on its
++                 way (was: a thread for each timeout) *)
++              missing recovery wnd segs `Lost;
++              start_resend xmit wnd segs recovery;
+               Window.alert_fast_rexmit wnd rexmit_seg.seq;
+               Window.backoff_rto wnd;
+               Log.debug (fun fmt -> fmt "Backed off! %a" Window.pp wnd);
+@@ -337,9 +552,22 @@
          match Sequence.lt ack_remaining seg_len with
          | true ->
            Log.debug (fun f -> f "Partial ACK received");
 -          (* return uncleared segment to the sequence *)
 -          lwt_sequence_add_l s segs;
 -          ack_remaining
-+          (* PATCH: of a connection that sends aggregated segments
-+             (set_tso), where an ACK lands inside a segment most of the
-+             time, the acknowledged front is trimmed and the rest put
-+             back; a FIN stays with the last byte. Any other connection
-+             does what 9.0.1 did: the segment goes back whole, and what
-+             was acknowledged of it stays unacknowledged (tx_una at its
-+             start, its retransmission sends it all again). *)
++          (* PATCH: the acknowledged front is trimmed and the rest put
++             back; a FIN stays with the last byte. 9.0.1 put the segment
++             back whole and, in fast recovery, sent its first bytes again
++             under the sequence number of the ACK, which the peer then
++             took for the ones it lacked. (Of an aggregated segment most
++             ACKs are partial ones.) *)
 +          let n = Sequence.to_int32 ack_remaining |> Int32.to_int in
-+          if q.recovery.aggregated && n > 0 && n <= Cstruct.length s.data && s.flags <> Syn then begin
++          if n > 0 && n <= Cstruct.length s.data && s.flags <> Syn then begin
 +            lwt_sequence_add_l
 +              { s with data = Cstruct.shift s.data n; seq = Sequence.add s.seq ack_remaining } segs;
 +            Sequence.zero
@@ -1086,57 +1101,52 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
          | false ->
            ack_segment q s;
            clearsegs q (Sequence.sub ack_remaining seg_len) segs
-@@ -350,6 +596,13 @@
+@@ -350,6 +578,13 @@
      let rec tx_ack_t () =
        let serviceack dupack ack_len seq win =
          let partleft = clearsegs q ack_len q.segs in
 +        let r = q.recovery in
 +        (* PATCH: an ACK that moves ends the backoff in fast recovery
-+           too, where a connection with aggregated segments may need a
-+           timeout more than once: 9.0.1 counts them all until the
-+           recovery ends, and gives the connection up at the seventh *)
-+        if r.aggregated && Sequence.gt (Sequence.sub ack_len partleft) Sequence.zero then
++           too, which may need a timeout more than once: 9.0.1 counts
++           them all until the recovery ends, and gives the connection up
++           at the seventh *)
++        if Sequence.gt (Sequence.sub ack_len partleft) Sequence.zero then
 +          Window.reset_backoff q.wnd;
          Window.tx_ack q.wnd (Sequence.sub seq partleft) win;
          match dupack || Window.fast_rec q.wnd with
          | true ->
-@@ -365,11 +618,24 @@
-                   Sequence.pp rexmit_seg.seq Sequence.pp seq);
-             let { wnd; _ } = q in
-             let flags=rexmit_seg.flags in
+@@ -359,17 +594,14 @@
+             (* alert window module to fall into fast recovery *)
+             Window.alert_fast_rexmit q.wnd seq;
+             (* retransmit the bottom of the unacked list of packets *)
+-            let rexmit_seg = peek_l q.segs in
+             Log.debug (fun fmt ->
+-                fmt "TCP fast retransmission seq=%a, dupack=%a"
+-                  Sequence.pp rexmit_seg.seq Sequence.pp seq);
+-            let { wnd; _ } = q in
+-            let flags=rexmit_seg.flags in
 -            let options=[] in (* TODO: put the right options *)
 -            Lwt.async (fun () ->
 -                q.xmit ~flags ~wnd ~options ~seq rexmit_seg.data
 -                (* TODO should this return value really be ignored? *)
 -                >|= fun (_: ('a,'b) result) -> () );
-+            let options=rexmit_seg.options in
++                fmt "TCP fast retransmission, ack=%a" Sequence.pp seq);
 +            (* PATCH: at most one on its way: each partial ACK in fast
 +               recovery started one, and with the peer's output stalled
 +               every one of them waited, outside any bound *)
-+            if r.aggregated then begin
-+              missing r wnd q.segs
-+                (if Sequence.gt ack_len Sequence.zero then `Acked else `Lost);
-+              start_resend q.xmit wnd q.segs r
-+            end else if not r.rexmitting then begin
-+              r.rexmitting <- true;
-+              (* bound: one per connection (rexmitting), ended by the write's end *)
-+              Lwt.async (fun () ->
-+                  Lwt.finalize (fun () ->
-+                      q.xmit ~flags ~wnd ~options ~seq rexmit_seg.data
-+                      (* TODO should this return value really be ignored? *)
-+                      >|= fun (_: ('a,'b) result) -> () )
-+                    (fun () -> r.rexmitting <- false; Lwt.return_unit))
-+            end;
++            missing r q.wnd q.segs
++              (if Sequence.gt ack_len Sequence.zero then `Acked else `Lost);
++            start_resend q.xmit q.wnd q.segs r;
              Lwt.return_unit
            end else
              Lwt.return_unit
-@@ -406,16 +672,34 @@
+@@ -406,16 +638,34 @@
    let create ~xmit ~wnd ~state ~rx_ack ~tx_ack ~tx_wnd_update =
      let segs = Lwt_dllist.create () in
      let dup_acks = 0 in
 -    let expire = ontimer xmit state segs wnd in
 +    let una = Window.tx_una wnd in
-+    let recovery = { aggregated = false; rexmitting = false; resent = una; until = una; burst = 0 } in
++    let recovery = { rexmitting = false; resent = una; until = una; burst = 0 } in
 +    let expire = ontimer xmit state segs wnd recovery in
      let period_ns = Window.rto wnd in
      let rexmit_timer = Tcptimer.t ~period_ns ~expire in
@@ -1167,22 +1177,15 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
    (* Queue a segment for transmission. May block if:
         - There is no transmit window available.
         - The wire transmit function blocks.
-@@ -428,8 +712,14 @@
+@@ -428,7 +678,7 @@
      let { wnd; _ } = q in
      let ack = Window.rx_nxt wnd in
      let seq = Window.tx_nxt wnd in
 -    let seg = { data; flags; seq } in
 +    let seg = { data; flags; options; seq } in
      let seq_len = len seg in
-+    let r = q.recovery in
-+    if not r.aggregated && Cstruct.length data > Window.tx_mss wnd then begin (* PATCH *)
-+      r.aggregated <- true;
-+      r.resent <- Window.tx_una wnd;
-+      r.until <- r.resent
-+    end;
      Window.tx_advance q.wnd seq_len;
      (* Queue up segment just sent for retransmission if needed *)
-     let q_rexmit () =
 diff -ruN a/src/tcp/segment.mli b/src/tcp/segment.mli
 --- a/src/tcp/segment.mli
 +++ b/src/tcp/segment.mli
