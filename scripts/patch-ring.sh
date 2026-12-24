@@ -2,7 +2,7 @@
 # Apply patches/shared-memory-ring-3.2.1.patch to a shared-memory-ring
 # 3.2.1 source tree (the Xen build's unikernel/duniverse/shared-memory-ring).
 # Idempotent: a tree patched with this version of the patch is left alone
-# (.qubes-mirage-tor-patch in it holds the patch's sha256). A tree that
+# (.qubes-mirage-tor-patch in it holds its hash and the patched files'). A tree that
 # carries another version of the patch is refused, never built half
 # patched: start again from a pristine one (reverse the old
 # version with patch -R -p1 and delete the stamp, or an opam monorepo pull
@@ -26,27 +26,6 @@
 set -euo pipefail
 dir=${1:?usage: patch-ring.sh SHARED_MEMORY_RING_DIR}
 p=$(realpath "$(dirname "$0")/../patches/shared-memory-ring-3.2.1.patch")
-stamp=$dir/.qubes-mirage-tor-patch
-want=$(sha256sum < "$p" | cut -d' ' -f1)
 grep -q '^(version v3.2.1)' "$dir/dune-project" || { echo "patch-ring: $dir is not shared-memory-ring 3.2.1" >&2; exit 1; }
-pristine="start again from a pristine shared-memory-ring 3.2.1 (patch -R -p1 the old version and delete the stamp; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or the release tarball)"
-if [ -e "$stamp" ]; then
-    if [ "$(cat "$stamp")" = "$want" ]; then
-        echo "patch-ring: $dir already patched"
-        exit 0
-    fi
-    echo "patch-ring: $dir carries another version of the patch: $pristine" >&2
-    exit 1
-fi
-if patch -d "$dir" -p1 -R --dry-run -s -f < "$p" >/dev/null 2>&1; then
-    # patched with this version before the stamp existed
-    echo "$want" > "$stamp"
-    echo "patch-ring: $dir already patched"
-elif patch -d "$dir" -p1 -N --dry-run -s -f < "$p" >/dev/null 2>&1; then
-    patch -d "$dir" -p1 -N -s -f < "$p"
-    echo "$want" > "$stamp"
-    echo "patch-ring: patched $dir"
-else
-    echo "patch-ring: the patch does not apply to $dir (another version of it, or local changes): $pristine" >&2
-    exit 1
-fi
+how="Start again from a pristine shared-memory-ring 3.2.1 (patch -R -p1 the old version and delete $dir/.qubes-mirage-tor-patch; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or the release tarball)"
+exec "$(dirname "$0")/apply-patch.sh" patch-ring "$dir" "$p" "$how"
