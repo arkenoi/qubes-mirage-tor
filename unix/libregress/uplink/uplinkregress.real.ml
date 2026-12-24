@@ -1106,6 +1106,33 @@ let two_vifs what () =
   if lines <> [] then bad "%d warnings, the first: %s" (List.length lines) (List.hd lines);
   Lwt.return what
 
+(* dom0 takes the vif away, removes our directory itself [after] seconds
+   after our Closed, and at once makes the vif again with another address *)
+let made_again what () =
+  let* lines =
+    from_one (fun clients c ~one ~none:_ ->
+        let once c (after, address') =
+          let what = Printf.sprintf "%.1f s after Closed, %s" after address' in
+          Xr_dom0.take_away c;
+          let* () = until (what ^ ": closed") (fun () -> Xr_dom0.state c.cback = Xr_dom0.closed) in
+          let* () = sleep after in
+          Xr_dom0.detach_client c;
+          let c = Xr_dom0.attach_client 5 address' in
+          attached := [ c ];
+          Xr_dom0.start_client c;
+          let* () = until (what ^ ": connected") (fun () -> Xr_dom0.state c.cback = Xr_dom0.connected) in
+          let* () = sleep 0.5 in
+          let has = List.map (fun (a, _) -> Ipaddr.V4.to_string a) (Ipaddr.V4.Map.bindings clients.Clients.clients) in
+          if has <> [ address' ] then bad "%s: the clients are %s" what (String.concat " " has);
+          same what one;
+          Lwt.return c
+        in
+        let* _ = Lwt_list.fold_left_s once c [ (0., address 55); (0.5, address 56); (0.9, address 57); (0.5, address 5) ] in
+        Lwt.return_unit)
+  in
+  if lines <> [] then bad "%d warnings, the first: %s" (List.length lines) (List.hd lines);
+  Lwt.return what
+
 let cases =
   [ ("on", "the option on, a netvm that takes aggregated frames", uplink ~on:true ~takes:true ~relay_mtu:1500);
     ("no_feature", "the option on, a netvm that does not take them", uplink ~on:true ~takes:false ~relay_mtu:1500);
@@ -1123,7 +1150,8 @@ let cases =
     ("client_goes", "a client's vif taken away and attached again", client_goes);
     ("client_breaks", "a client that breaks its ring each time", client_breaks);
     ("client_paused", "a client's vif in the pause after connections that failed", client_paused);
-    ("two_vifs", "two vifs with one address", two_vifs) ]
+    ("two_vifs", "two vifs with one address", two_vifs);
+    ("made_again", "a vif made again with another address", made_again) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();

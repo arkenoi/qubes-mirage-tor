@@ -2571,7 +2571,9 @@ design, so 28 fail before:
     as a new client. Before, both were served, and nobody had the address
     once the newer one was gone.
   - *Checks:* `uplinkregress` `client_returns`, `client_goes`,
-    `client_breaks`, `client_paused`, `two_vifs`.
+    `client_breaks`, `client_paused`, `two_vifs`, `made_again` (dom0 makes
+    the vif again at once, with another address: served with the old one
+    before).
 - **Every transmit request of a client is answered**, also one that makes
   no sense (mirage-net-xen patch). One that begins past the end of its
   page was skipped, so its sender never had the slot back, and what was

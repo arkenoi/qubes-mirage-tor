@@ -88,7 +88,7 @@ let wait_pause t pause =
   Lwt.pick [ Lwt.map (fun () -> `Over) (Mirage_sleep.ns pause); Lwt.map (fun () -> `Removed) t.gone; removed () ]
 
 (* [closes]: the connections in a row that their frontend closed, none of
-   them a long one *)
+   them a long one. Ends as [serve] does. *)
 let rec connections t run ~closes pause =
   let* ended, lasted = connection t run in
   let closes, pause = if lasted then (0, first_pause) else (closes, pause) in
@@ -96,12 +96,12 @@ let rec connections t run ~closes pause =
     let* pause_ended = wait_pause t pause in
     match pause_ended with
     | `Over -> connections t run ~closes (min longest_pause (Int64.mul 2L pause))
-    | `Removed -> removed t run
+    | `Removed -> removed t
   in
-  if is_gone t then Lwt.return_unit
+  if is_gone t then Lwt.return_false
   else
     match ended with
-    | `Removed -> removed t run
+    | `Removed -> removed t
     | `Closed when closes < closes_at_once ->
         Log.info (fun f -> f "client %a: closed" Dao.ClientVif.pp t.vif);
         connections t run ~closes:(closes + 1) pause
@@ -113,24 +113,25 @@ let rec connections t run ~closes pause =
             f "client %a: disconnected (%s), to be connected again in %a" Dao.ClientVif.pp t.vif why Duration.pp pause);
         after_pause ()
 
-and removed t run =
-  if is_gone t then Lwt.return_unit
+and removed t =
+  if is_gone t then Lwt.return_false
   else begin
     Log.info (fun f -> f "client %a: its vif is taken away" Dao.ClientVif.pp t.vif);
     (* Its directory goes a second later: that it goes before libxl has
        read Closed is an error to libxl *)
     (* bound: one sleeper per vif, at its end *)
     let* () = Lwt.pick [ Mirage_sleep.ns (Duration.of_sec 1); t.gone ] in
-    if is_gone t then Lwt.return_unit
+    if is_gone t then Lwt.return_false
     else
-      let* another = Dao.finish_removal t.vif in
-      if another && not (is_gone t) then connections t run ~closes:0 first_pause else Lwt.return_unit
+      let+ another = Dao.finish_removal t.vif in
+      another && not (is_gone t)
   end
 
 (* [run backend cleanup] is what is done with a connection: it ends with it,
    or fails if it cannot go on. What it registers with [cleanup] is done
    once, when the connection ends or the vif goes. The thread ends when the
-   vif is gone, and does not fail. *)
+   vif is gone, and does not fail: true if dom0 has made another vif in its
+   place, which is to be served as a new one. *)
 let serve vif run =
   (* bound: one per vif in xenstore (Clients.watch), woken when it goes *)
   let gone, take_away = Lwt.wait () in
@@ -140,7 +141,7 @@ let serve vif run =
       (fun () -> connections t run ~closes:0 first_pause)
       (fun ex ->
         Log.err (fun f -> f "client %a: %s: its vif is no longer served" Dao.ClientVif.pp vif (Printexc.to_string ex));
-        Lwt.return_unit)
+        Lwt.return_false)
   in
   (t, served)
 

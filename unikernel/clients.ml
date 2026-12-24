@@ -242,9 +242,10 @@ let gone_from t client =
 (* A client's vif is connected (Client_vif): one who comes back after it has
    closed is a new client, as a qube that is started again is. Ends with the
    connection. The cleanup is registered before anything is awaited, so a
-   vif that goes away meanwhile is not added afterwards. [came]: 0 until the
-   vif's first connection. *)
-let add_client t (vif : Dao.ClientVif.t) ip ~came backend cleanup =
+   vif that goes away meanwhile is not added afterwards. [ip]: the
+   vif's address as dom0 said last. [came]: 0 until the vif's first
+   connection. *)
+let add_client t (vif : Dao.ClientVif.t) ~ip ~came backend cleanup =
   let gone = ref false and added = ref None and listener = ref None in
   (* bound: one per connection of a client vif, woken by its cleanup *)
   let gone_p, gone_u = Lwt.wait () in
@@ -277,8 +278,8 @@ let add_client t (vif : Dao.ClientVif.t) ip ~came backend cleanup =
       came := t.vifs_came
     end;
     let client =
-      { ip; came = !came; has_address = false; mac = Netback.frontend_mac backend; eth;
-        name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p; stats = Netback.get_stats_counters backend }
+      { ip = !ip; came = !came; has_address = false; mac = Netback.frontend_mac backend; eth;
+        name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp !ip; gate; gone = gone_p; stats = Netback.get_stats_counters backend }
     in
     connected_to t client;
     added := Some client;
@@ -335,24 +336,30 @@ let add_client t (vif : Dao.ClientVif.t) ip ~came backend cleanup =
   end
 
 let watch t =
-  let known : Client_vif.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
+  (* the vifs served, each with its address *)
+  let known : (Client_vif.t * Ipaddr.V4.t ref) Dao.VifMap.t ref = ref Dao.VifMap.empty in
+  let rec serve k ip =
+    let c, served = Client_vif.serve k (add_client t k ~ip ~came:(ref 0)) in
+    (* bound: one entry per vif in xenstore (dom0's, trusted); removed when it goes *)
+    known := Dao.VifMap.add k (c, ip) !known;
+    Lwt.on_success served (fun made_again ->
+        match Dao.VifMap.find k !known with
+        | Some (now, ip) when now == c ->
+            (* dom0 can make the vif again before we have seen that it was
+               gone: with the address last seen, not the old one *)
+            if made_again then serve k ip else known := Dao.VifMap.remove k !known
+        | _ -> ())
+  in
   Dao.watch_clients @@ fun ~unsure current ->
   Dao.VifMap.iter
-    (fun (k : Dao.ClientVif.t) c ->
+    (fun (k : Dao.ClientVif.t) (c, _) ->
       if not (Dao.VifMap.mem k current || unsure k.domid) then (known := Dao.VifMap.remove k !known; Client_vif.stop c))
     !known;
   Dao.VifMap.iter
-    (fun k ip ->
-      if not (Dao.VifMap.mem k !known) then begin
-        let c, served = Client_vif.serve k (add_client t k ip ~came:(ref 0)) in
-        (* bound: one entry per vif in xenstore (dom0's, trusted); removed above when it goes, or below *)
-        known := Dao.VifMap.add k c !known;
-        (* dom0 can make the vif again before we have seen that it was gone *)
-        Lwt.on_termination served (fun () ->
-            match Dao.VifMap.find k !known with
-            | Some now when now == c -> known := Dao.VifMap.remove k !known
-            | _ -> ())
-      end)
+    (fun k address ->
+      match Dao.VifMap.find k !known with
+      | Some (_, ip) -> ip := address
+      | None -> serve k (ref address))
     current;
   Lwt.return_unit
 
