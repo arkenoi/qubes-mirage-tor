@@ -223,6 +223,8 @@ lq uninstall --yes; r=$?
 ok '[ $r = 0 ]' "uninstall again: nothing to do"
 installed un2; mkdir "$SIM/prefs/other"; echo mirage-tor > "$SIM/prefs/other/kernel"; lq uninstall --yes; r=$?
 ok '[ $r = 0 ] && gone && [ -e "$SIM/kdir/vmlinuz" ] && grep -q "kernel of other" "$SIM/out"' "uninstall, another qube on the image: it stays"
+installed undot; LQ_MIRAGE_TOR_VM=core.tor-u lq uninstall --yes; r=$?
+ok '[ $r = 0 ] && [ -d "$SIM/prefs/core-tor-u" ] && grep -q "^core.tor-u is uninstalled$" "$SIM/out"' "uninstall of core.tor-u, which is not there: core-tor-u is not taken for it"
 
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))

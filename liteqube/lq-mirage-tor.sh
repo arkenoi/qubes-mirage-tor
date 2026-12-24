@@ -357,7 +357,7 @@ list_unused() {
     users=$(awk -F'|' -v n="${VM}" '$2 == n {print $1}' <<<"${list}" | tr '\n' ' ')
     [ -z "${users}" ] || die "still on ${VM}: ${users}- $0 rollback, or give them another netvm; nothing was removed"
 }
-there() { grep -q "^${VM}|" <<<"${list}"; }
+there() { [[ $'\n'"${list}" == *$'\n'"${VM}|"* ]]; }   # quoted: the name as it is, no pattern
 
 # What install made, and nothing a qube still needs. Can be run again if it
 # stopped half-way.
