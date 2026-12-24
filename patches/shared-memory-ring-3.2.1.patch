@@ -93,7 +93,24 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
        let nr_free_requests = get_free_requests t in
        Printf.sprintf "Front { req_prod = %d; rsp_prod = %d; req_event = %d; rsp_event = %d; rsp_cons = %d; req_prod_pvt = %d; %s; %s }"
          (sring_req_prod t.sring)
-@@ -219,8 +248,8 @@
+@@ -209,18 +238,22 @@
+       sring: sring;
+     }
+ 
++    (* PATCH (qubes-mirage-tor): where the last backend stopped, as Linux's
++       (BACK_RING_ATTACH at the page's rsp_prod): a frontend that stayed
++       connected over the end of our last connection, as Windows' does, goes
++       on with the ring it has, and its indexes are not 0. What was taken and
++       not answered is taken again. A new ring begins at 0. *)
+     let init ~sring =
+-      let rsp_prod_pvt = 0 in
+-      let req_cons = 0 in
+-      { rsp_prod_pvt; req_cons; sring }
++      let at = sring_rsp_prod sring in
++      { rsp_prod_pvt = at; req_cons = at; sring }
+ 
+     let slot t idx = slot t.sring idx
+ 
      let nr_ents t = t.sring.nr_ents
  
      let has_unconsumed_requests t =
@@ -104,7 +121,7 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
        if req < rsp then (req > 0) else (rsp > 0)
  
      let push_responses t =
-@@ -230,19 +259,19 @@
+@@ -230,19 +263,19 @@
        let old_idx = sring_rsp_prod t.sring in
        let new_idx = t.rsp_prod_pvt in
        push_responses t;
@@ -127,7 +144,7 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
        s
  
      let _next_slot t =
-@@ -251,7 +280,7 @@
+@@ -251,7 +284,7 @@
      let final_check_for_requests t =
        has_unconsumed_requests t ||
        begin
@@ -136,7 +153,7 @@ diff -ruN a/lib/ring.ml b/lib/ring.ml
          has_unconsumed_requests t
        end
  
-@@ -268,12 +297,30 @@
+@@ -268,12 +301,30 @@
        let rsp_event = sring_rsp_event t.sring in
        Printf.sprintf "{ req_prod=%d rsp_prod=%d req_event=%d rsp_event=%d rsp_prod_pvt=%d req_cons=%d }" req_prod rsp_prod req_event rsp_event t.rsp_prod_pvt t.req_cons
  

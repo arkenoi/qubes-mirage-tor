@@ -183,6 +183,29 @@ let ring_wrap () =
     "Back from 2^32-5, 10 requests: %d callbacks, %s; 10 answers: rsp_prod %d, notify %b; Front from 2^32-5, 10 requests: req_prod %d, notify %b, %d slots free; 10 responses: %d callbacks, %s, then %d free"
     n1 o1 rsp_prod notify req_prod fnotify free_before n2 o2 free_after
 
+(* A backend that takes over a ring in use, its frontend having stayed
+   connected: ten requests, six of them answered by the last backend. It
+   takes the other four, and answers them where that one stopped; then the
+   next three. From 0, further on, and over 2^32. *)
+let ring_taken_over () =
+  let from start =
+    let at n = (start + n) land mask in
+    let buf, sring = mk_ring () in
+    Ring.unsafe_save_uint32 buf 0 (at 10);
+    Ring.unsafe_save_uint32 buf 8 (at 6);
+    let back = Ring.Rpc.Back.init ~sring in
+    let n, o = count_acks (Ring.Rpc.Back.ack_requests back) in
+    let first = Ring.Rpc.Back.next_res_id back in
+    Ring.Rpc.Back.push_responses back;
+    let rsp_prod = Ring.unsafe_load_uint32 buf 8 in
+    Ring.unsafe_save_uint32 buf 0 (at 13);
+    let n', o' = count_acks (Ring.Rpc.Back.ack_requests back) in
+    ( n = 4 && o = "returned" && first = at 6 && rsp_prod = at 7 && n' = 3 && o' = "returned",
+      Printf.sprintf "from %d: %d callbacks, %s; an answer in slot %d, rsp_prod %d; 3 more requests: %d, %s" start n o first rsp_prod n' o' )
+  in
+  let l = List.map from [ 0; 1000; mask - 7 ] in
+  check "ring_taken_over" (List.for_all fst l) "Back, 10 requests, 6 of them answered before it: %s" (String.concat "; " (List.map snd l))
+
 (* both ends of one 256-slot ring in this process: requests posted as fast
    as there are free slots, consumed, answered, the answers consumed *)
 let bench_ring slots =
@@ -205,7 +228,7 @@ let bench_ring slots =
   in
   Printf.printf "bench ring: %d slots in %.3f s: %.1f M slots/s (%d answers taken)\n%!" !done_ dt (float !done_ /. dt /. 1e6) !taken
 
-let () = add [ ("ring_index", ring_index); ("ring_wrap", ring_wrap) ]; benches := ("ring", bench_ring) :: !benches
+let () = add [ ("ring_index", ring_index); ("ring_wrap", ring_wrap); ("ring_taken_over", ring_taken_over) ]; benches := ("ring", bench_ring) :: !benches
 
 (* ==== netif ==== *)
 
