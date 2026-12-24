@@ -38,9 +38,10 @@
 # (Flow.lingering) and resets the oldest on request
 # (Flow.reset_oldest_lingering), for Term to cap; and nothing could end
 # the connections with one peer, those in their handshake included, when
-# it goes (Flow.drop_peer, for Term.drop_client); and TCP could send
-# nothing longer than the MSS, so a netvm that takes aggregated frames
-# got none (Flow.set_tso and Static_ipv4.set_tso, which
+# it goes (Flow.drop_peer, for Term.drop_client); and our own connections
+# were opened from ports that counted up by one (now drawn at random); and
+# TCP could send nothing longer than the MSS, so a netvm that takes
+# aggregated frames got none (Flow.set_tso and Static_ipv4.set_tso, which
 # the uplink calls with --uplink-tx-gso=on; a connection for which they do
 # nothing sends what it sent before them). See the patch's PATCH
 # comments, README "Audit", README "GSO" and README "Memory".

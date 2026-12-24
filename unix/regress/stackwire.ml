@@ -4,9 +4,9 @@
    packet whole, headers and payload, in order. The transcript is the same
    at every run, so its digest can be compared with the one an older
    library gave (regress stack_off_wire): what the stack draws at random
-   comes from a generator with a fixed seed, the relay's segments are
-   handed in at once, and each step waits for what it expects, not for a
-   time (only the retransmission timeouts take their 667 ms).
+   is taken out ([plain]), the relay's segments are handed in at once, and
+   each step waits for what it expects, not for a time (only the
+   retransmission timeouts take their 667 ms).
 
    The script: writes of one Tor cell's record and of many MSS; whole
    flights acknowledged; a retransmission timeout; duplicate ACKs, a fast
@@ -81,9 +81,23 @@ and ack_flag = 0x10
 
 let byte off = Char.chr (off * 7 mod 251)
 
+(* A packet of ours without what was drawn at random: the source port as
+   0, the sequence number counted from the connection's first, and the
+   checksum over both as 0 if it is right (left as it is if not) *)
+let plain p ~isn =
+  let q = Cstruct.of_string (Cstruct.to_string p) in
+  let s = Cstruct.shift q 20 in
+  let pseudo = Cstruct.create 12 in
+  Cstruct.blit q 12 pseudo 0 8;
+  Cstruct.BE.set_uint16 pseudo 8 6;
+  Cstruct.BE.set_uint16 pseudo 10 (Cstruct.length s);
+  if Tcpip_checksum.ones_complement_list [ pseudo; s ] = 0 then Cstruct.BE.set_uint16 s 16 0;
+  Cstruct.BE.set_uint16 s 0 0;
+  Cstruct.BE.set_uint32 s 4 (Int32.sub (Cstruct.BE.get_uint32 s 4) isn);
+  Cstruct.to_string q
+
 (* A connection to a relay whose MSS is [mss], and what [script] does with it *)
 let with_connection ~mss script =
-  Mirage_crypto_rng.set_default_generator (Mirage_crypto_rng.create ~seed:"stackwire" (module Mirage_crypto_rng.Fortuna));
   let r = { log = Buffer.create 65536; packets = 0; segs = []; top = 0; our_isn = 0l; our_port = 0 } in
   let eth = { Eth.on_packet = ignore } in
   let isn = 7000l in
@@ -107,12 +121,12 @@ let with_connection ~mss script =
      in
      eth.on_packet <-
        (fun p ->
-         Buffer.add_string r.log (Cstruct.to_string p);
-         r.packets <- r.packets + 1;
          let s = Cstruct.shift p 20 in
          let hl = (Cstruct.get_uint8 s 12 lsr 4) * 4 and flags = Cstruct.get_uint8 s 13 in
+         if flags land syn <> 0 then r.our_isn <- Cstruct.BE.get_uint32 s 4;
+         Buffer.add_string r.log (plain p ~isn:r.our_isn);
+         r.packets <- r.packets + 1;
          if flags land syn <> 0 then begin
-           r.our_isn <- Cstruct.BE.get_uint32 s 4;
            r.our_port <- Cstruct.BE.get_uint16 s 0;
            (* the relay's MSS, window scale 7 *)
            to_us ~opts:(Printf.sprintf "\002\004%c%c\001\003\003\007" (Char.chr (mss lsr 8)) (Char.chr (mss land 0xff))) (syn lor ack_flag) 0
@@ -237,3 +251,17 @@ let inside_recovery ~inside =
   in
   let _ : run = with_connection ~mss:1460 script in
   (!at_once, !later)
+
+(* The source ports of [n] connections opened one after the other to a
+   relay that does not answer; None for one that got no port *)
+let dialled n =
+  let eth = { Eth.on_packet = ignore } in
+  Lwt_main.run
+    (let* ip = I.connect ~no_init:true ~cidr:(Ipaddr.V4.Prefix.make 24 us) eth () in
+     let* tcp = T.connect ip in
+     Lwt.return
+       (List.init n (fun _ ->
+            let port = ref None in
+            eth.on_packet <- (fun p -> port := Some (Cstruct.BE.get_uint16 p 20));
+            Lwt.async (fun () -> Lwt.map ignore (T.create_connection tcp (relay, 9001)));
+            !port)))
