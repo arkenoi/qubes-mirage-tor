@@ -5824,14 +5824,13 @@ let tcp_partial_ack () =
    before it could send them, as long as the peer acknowledges whole
    segments. One scripted connection (stackwire.ml: a cell's records and
    long writes, a timeout, duplicate ACKs and a fast recovery, a FIN sent
-   again), every packet whole, to a relay with an MSS of 1,460 and to one
-   with 1,220. The
-   digests are those of the same script over the library as it was before
+   again), every packet whole but for what is drawn at random, to a relay
+   with an MSS of 1,460 and to one with 1,220. The digests are those of the same script over the library as it was before
    set_tso (this patch of commit 39f880a). A run in which this process
    was held up for most of a second sees a timer too early, so three may
    be tried. *)
 let stack_off_wire () =
-  let want = [ (1460, "5fdfd5336877f743d46cd151fcd27ff6"); (1220, "44be44ec2102a409793226c99e2e1f73") ] in
+  let want = [ (1460, "4a5a7bf2d38dc74f42364e7ed1bc7708"); (1220, "6be428f09033141158a9fdcda6e9bded") ] in
   let one (mss, digest) =
     let rec go left =
       let r = Stackwire.transcript ~mss in
@@ -7143,6 +7142,25 @@ let log_names () =
   check "log_names" (bad = []) "%d kinds of failed connection, at info the client, the port and the reason, where to at debug only; wrong: %s"
     (List.length kinds) (match bad with [] -> "none" | l -> String.concat "; " l)
 
+(* Our source ports on the uplink are drawn at random: they counted up by
+   one, so that the netvm, and a relay we call twice, knew how many
+   connections came in between. When this relay has a connection from every
+   port, all of them are in use and the next one gets an error (it looked
+   for a port for ever, and that with the one thread there is). *)
+let uplink_ports () =
+  let first = Stackwire.dialled 40 in
+  let next = List.fold_left (fun (n, prev) p -> ((if Option.is_some prev && p = Option.map succ prev then n + 1 else n), p)) (0, None) first |> fst in
+  let l = List.filter_map Fun.id first in
+  let low = List.fold_left min 65535 l and high = List.fold_left max 0 l in
+  let drawn = List.length l = 40 && next <= 3 && low >= 10000 && high - low > 10000 in
+  (* not without the first: a stack that counts never comes back here *)
+  let total = 65536 - 10000 in
+  let all = if drawn then Stackwire.dialled (total + 1) else [] in
+  let used = List.sort_uniq compare (List.filter_map Fun.id all) in
+  check "uplink_ports" (drawn && List.length used = total && List.nth all total = None)
+    "40 connections to one relay: %d from the port after the last one's (at most 3 wanted), ports %d to %d; then of %d connections to one relay %d have a port of their own, the last none"
+    next low high (List.length all) (List.length used)
+
 (* A DNS query as it goes over the wire: [labels] for the name, then the
    type, class IN, and [more] behind the question ([ar] records, says the
    header) *)
@@ -8166,7 +8184,7 @@ let tests =
     ("syn_again", 50., syn_again); ("syn_lost_answer", 50., syn_lost_answer); ("syn_new_seq", 50., syn_new_seq);
     ("syn_rate1", 50., syn_rate 1); ("syn_rate2", 50., syn_rate 2);
     ("drop_half_open", 40., drop_half_open); ("vif_same_address", 40., vif_same_address);
-    ("log_names", 10., log_names);
+    ("log_names", 10., log_names); ("uplink_ports", 1., uplink_ports);
     ("dns_cost", 1., dns_cost); ("dns_same", 1., dns_same); ("dns_onion_key", 10., dns_onion_key);
     (* proof-of-work diagnostics and the test option pow-min-effort (2026-12-18) *)
     ("pow_min_effort", 1., pow_min_effort); ("pow_note_once", 1., pow_note_once); ("pow_min_effort_opt", 1., pow_min_effort_opt);

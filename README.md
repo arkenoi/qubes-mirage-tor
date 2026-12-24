@@ -682,8 +682,9 @@ every byte the netfront writes for 2,010 frames to a backend that takes
 aggregated ones; `regress stack_off_wire`, every packet of a scripted
 connection (records of one cell, flights of many MSS, timeouts, a fast
 retransmission and what follows it, a FIN sent again: 243 packets at MSS
-1,460, 283 at 1,220). What differs is the answer to an ACK inside a
-segment (above), and, which nothing here does, that a frame longer than
+1,460, 283 at 1,220), but for what is drawn at random (our port and first
+sequence number). What differs is the answer to an ACK inside a segment
+(above), and, which nothing here does, that a frame longer than
 the link given to the netfront is refused, where 2.1.9 wrote it as a chain
 of half pages without a descriptor; the ethernet layer above refuses such
 a frame first.
@@ -2816,6 +2817,10 @@ design, so 28 fail before:
     more is sent to it. A new vif with the address of one still there ends
     that one first (`Term.new_client`).
   - *Checks:* `drop_half_open`, `vif_same_address`, `control_drop`.
+- **Our source ports on the uplink** (tcpip patch, 2026-12-24) are drawn
+  at random (10000 to 65535, eight tries, then the next free one). They
+  counted up by one, which told the netvm, and a relay called twice, how
+  many connections came between two of ours. *Check:* `uplink_ports`.
 - **Connections closed but not let go** (tcpip patch, `Term`).
   - *Before.* A client that never acknowledged our FIN left about 1,400
     connections, 7.6 KB each, after 2 minutes, counted nowhere.
