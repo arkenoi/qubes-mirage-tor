@@ -180,10 +180,11 @@ netvm of the torified qubes:
     address type is 0 there too). What a qube looks up, and where a
     connection of it that failed was to go, is logged at debug level only:
     the console's log has the qube's address, the port and the reason
-    (check `log_names`), and of an onion service's failure not what each
-    directory and introduction point said, for which ones were asked
-    tells the service to who knows its address. The Tor client's own
-    lines about these name no qube.
+    (check `log_names`), and of an onion service's failure not which
+    directories and introduction points were asked, for these tell the
+    service to who knows its address (C tor scrubs them, too). What each
+    of them said is there in the Tor client's own lines, without its name
+    and without the qube's; the names are at debug.
   - Differences:
     - a `.onion` name is answered with the client's own virtual IPv4
       address from `10.192.0.0/10` (the DNS responder's map, which a SOCKS
@@ -3903,8 +3904,8 @@ not say why. Now it says, and a test option makes the unikernel solve.
 **The log lines** (Info, from `tor.client`; the console reporter's rate
 limit applies as to every line):
 
-    onion descriptor from HSDir NICK: 12 introduction points; pow-params v1: suggested effort 0, seed expires 2026-12-18 11:27:42 UTC
-    onion descriptor from HSDir NICK: 3 introduction points; no pow-params
+    HSDir: a descriptor with 12 introduction points; pow-params v1: suggested effort 0, seed expires 2026-12-18 11:27:42 UTC
+    HSDir: a descriptor with 3 introduction points; no pow-params
     proof of work: none (the descriptor has no pow-params)
     proof of work: none (suggested effort 0)
     proof of work: effort 64 (suggested effort 64)

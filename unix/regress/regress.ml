@@ -7108,9 +7108,9 @@ let vif_same_address () =
    away to who knows it: the request with its blinded key, the directories
    and introduction points asked. *)
 let log_names () =
-  let lines = ref [] in
-  Logs.set_reporter { Logs.report = (fun src level ~over k msgf -> msgf (fun ?header:_ ?tags:_ fmt -> Format.kasprintf (fun m -> if Logs.Src.name src = "term" then lines := (level, m) :: !lines; over (); k ()) fmt)) };
-  Logs.Src.list () |> List.iter (fun src -> if Logs.Src.name src = "term" then Logs.Src.set_level src (Some Logs.Debug));
+  let lines = ref [] and others = ref [] in
+  Logs.set_reporter { Logs.report = (fun src level ~over k msgf -> msgf (fun ?header:_ ?tags:_ fmt -> Format.kasprintf (fun m -> if Logs.Src.name src = "term" then lines := (level, m) :: !lines else others := m :: !others; over (); k ()) fmt)) };
+  Logs.Src.list () |> List.iter (fun src -> Logs.Src.set_level src (Some (if Logs.Src.name src = "term" then Logs.Debug else Logs.Info)));
   let flow, r = Mock.mk_link () in
   r.on_begin <- (fun ~circ:_ ~n:_ -> `End 3 (* CONNECTREFUSED *));
   (* directories for onion services that have no descriptor: 404 *)
@@ -7166,7 +7166,10 @@ let log_names () =
         else None)
       kinds
   in
-  check "log_names" (bad = []) "%d kinds of failed connection, at info the client, the port and the reason, where to at debug only; wrong: %s"
+  (* nor does a line of the Tor client's own, which names no qube, have the
+     key or a directory's name *)
+  let bad = bad @ List.filter (fun l -> List.exists (contains l) telling) !others in
+  check "log_names" (bad = [] && List.exists (fun l -> contains l "HTTP status 404") !others) "%d kinds of failed connection, at info the client, the port and the reason, where to at debug only; wrong: %s"
     (List.length kinds) (match bad with [] -> "none" | l -> String.concat "; " l)
 
 (* Our source ports on the uplink are drawn at random: they counted up by

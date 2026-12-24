@@ -447,7 +447,9 @@ end
    the body up to its first NUL, so only that much is kept, and at most
    [keep] bytes of it: a body without a NUL in its first [keep] bytes is
    past the size cap anyway (and fails at once when no Content-Length can
-   cut it shorter). Returns the body as kept. *)
+   cut it shorter). Returns the body as kept. A failure does not name
+   [path], whose blinded key tells the service to who knows its address:
+   the text goes into the log at info. *)
 let http_get_hsdesc ~keep ?(deadline = 60.) circ path =
   let net = circ.Circuit.net in
   let* s = Circuit.begin_dir circ in
@@ -462,10 +464,10 @@ let http_get_hsdesc ~keep ?(deadline = 60.) circ path =
            let* d = guard (Circuit.read s) in
            match d with
            | None -> Lwt.return_unit
-           | Some d -> ( match Desc_reply.feed st d with Ok () -> loop () | Error m -> Lwt.fail_with (path ^ ": " ^ m))
+           | Some d -> ( match Desc_reply.feed st d with Ok () -> loop () | Error m -> Lwt.fail_with m)
          in
          let* () = loop () in
-         match Desc_reply.finish st with Ok body -> Lwt.return body | Error m -> Lwt.fail_with (path ^ ": " ^ m)))
+         match Desc_reply.finish st with Ok body -> Lwt.return body | Error m -> Lwt.fail_with m))
     (fun () -> stop (); Circuit.finish s)
 
 (* ---------- Path selection (path-spec) ---------- *)
@@ -2010,7 +2012,7 @@ let internal_circuit ?(avoid = []) t =
    destroyed afterwards. *)
 let with_circuit_to t (r : Netdoc.relay) f =
   match md_of t r with
-  | None -> Lwt.fail_with ("no microdescriptor for " ^ r.nickname)
+  | None -> Lwt.fail_with "no microdescriptor for it"
   | Some m ->
       let* circ, _, _ = internal_circuit ~avoid:[ kin t r ] t in
       Lwt.finalize
@@ -2046,6 +2048,14 @@ let shuffle l =
    show it: escaped (the console is read in dom0) and at most 200 bytes
    of it *)
 let printable s = String.escaped (if String.length s > 200 then String.sub s 0 200 ^ "..." else s)
+
+(* What [who], an HSDir or introduction point asked for a service, said:
+   [who] at debug only, for which ones are asked tells the service to who
+   knows its address (C tor scrubs them, too: directory_launch_v3_desc_fetch
+   and handle_introduce_ack_bad in hs_client.c) *)
+let log_said what who said =
+  Log.debug (fun m -> m "%s %s: %s" what who said);
+  Log.info (fun m -> m "%s: %s" what said)
 
 (* A time as "YYYY-MM-DD HH:MM:SS UTC" (a descriptor's may lie past what
    Ptime takes, year 9999) *)
@@ -2136,23 +2146,24 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(
             in
             match r with
             | Ok desc ->
-                Log.info (fun m ->
-                    m "onion descriptor from HSDir %s: %d introduction points; %s" (printable d.nickname)
-                      (List.length desc.Hs.intro_points) (pow_params_note desc.pow));
+                log_said "HSDir" (printable d.nickname)
+                  (Printf.sprintf "a descriptor with %d introduction points; %s" (List.length desc.Hs.intro_points) (pow_params_note desc.pow));
                 Lwt.return (desc, blinded)
             | Error e when e = Hs.need_client_auth ->
                 (* C tor stores such a descriptor and asks no other HSDir *)
-                Log.info (fun m -> m "HSDir %s: %s" (printable d.nickname) e);
+                log_said "HSDir" (printable d.nickname) e;
                 Lwt.fail_with e
             | Error e ->
-                let e = printable d.nickname ^ ": " ^ printable e in
-                Log.info (fun m -> m "HSDir %s" e);
-                go (e :: errs) rest)
+                let who = printable d.nickname and e = printable e in
+                log_said "HSDir" who e;
+                go ((who ^ ": " ^ e) :: errs) rest)
       in
       if dirs = [] then Lwt.fail_with "no HSDirs known"
       else
         match (match key with Some key -> hsdirs_left t key dirs | None -> dirs) with
-        | [] -> go [ "each HSDir was asked in the last 15 minutes" ] []
+        | [] ->
+            none_left ();
+            Lwt.fail_with "no usable descriptor: each HSDir was asked in the last 15 minutes"
         | left -> go [] (shuffle left)
 
 (* ---------- Proof of work for onion services (hs_pow.c, hs_client.c) ----------
@@ -2616,7 +2627,7 @@ let hs_rendezvous ?(late = fun () -> false) t ~job ~pubkey ~(desc : Hs.descripto
               | Ok st -> Lwt.return st
               | Error e ->
                   let who = Ipaddr.V4.to_string ip.ip in
-                  Log.info (fun m -> m "introduction point %s: %s" who e);
+                  log_said "introduction point" who e;
                   introduce ((who ^ ": " ^ e) :: errs) rest)
         in
         let* st = introduce [] ips in
