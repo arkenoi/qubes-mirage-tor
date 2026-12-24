@@ -75,17 +75,21 @@ let connection t run =
    does not shorten the pause. *)
 let wait_pause t pause =
   let { Dao.ClientVif.domid; device_id } = t.vif in
+  let taken_away = ref false in
   let rec removed () =
     Lwt.try_bind
       (fun () -> Store.wait_removed (`Server (domid, device_id)))
-      (fun () -> Lwt.return `Removed)
+      (fun () -> taken_away := true; Lwt.return_unit)
       (function
         | Lwt.Canceled -> Lwt.fail Lwt.Canceled
         (* bound: one sleeper, cancelled at the end of the pause *)
         | _ -> Lwt.bind (Mirage_sleep.ns (Duration.of_sec 1)) removed)
   in
-  (* bound: one per vif, before its next connection; gone with the vif *)
-  Lwt.pick [ Lwt.map (fun () -> `Over) (Mirage_sleep.ns pause); Lwt.map (fun () -> `Removed) t.gone; removed () ]
+  (* bound: one per vif, before its next connection; gone with the vif.
+     [t.gone] itself, no promise made of it: that would stay with it until
+     the vif goes, one of each pause. *)
+  let+ () = Lwt.pick [ Mirage_sleep.ns pause; t.gone; removed () ] in
+  if !taken_away || is_gone t then `Removed else `Over
 
 (* [closes]: the connections in a row that their frontend closed, none of
    them a long one. Ends as [serve] does. *)

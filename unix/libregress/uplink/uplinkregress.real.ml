@@ -1119,6 +1119,35 @@ let client_paused what () =
   if List.length lines <> 24 then bad "%d lines logged: %s" (List.length lines) (String.concat " | " lines);
   Lwt.return what
 
+(* A client can have its vif in the pause for as long as it likes: what one
+   leaves behind would stay until the vif goes *)
+let pauses_leave_nothing what () =
+  let module V = Uplink_unix.Client_vif in
+  let live () = Gc.compact (); (Gc.stat ()).live_words in
+  let left = ref 0 in
+  let* _ =
+    from_one (fun _ _ ~one:_ ~none:_ ->
+        let gone, take_away = Lwt.wait () in
+        let t = { V.vif = { Uplink_unix.Dao.ClientVif.domid = 5; device_id = 0 }; gone; take_away } in
+        let rec pauses n =
+          if n = 0 then Lwt.return_unit
+          else
+            let* ended = V.wait_pause t 60_000_000L (* a millisecond of ours *) in
+            if ended <> `Over then bad "a pause ended by itself";
+            pauses (n - 1)
+        in
+        let* () = pauses 500 in
+        let* () = sleep 1. in
+        let before = live () in
+        let* () = pauses 2000 in
+        let* () = sleep 1. in
+        left := live () - before;
+        V.stop t;
+        Lwt.return_unit)
+  in
+  if !left > 4000 then bad "2000 pauses leave %d words" !left;
+  Lwt.return what
+
 (* a connection's first segment, as the client [k] sends it from [sport] *)
 let syn k sport =
   let b = Bytes.make 54 '\000' in
@@ -1281,6 +1310,7 @@ let cases =
     ("client_goes", "a client's vif taken away and attached again", client_goes);
     ("client_breaks", "a client that breaks its ring each time", client_breaks);
     ("client_paused", "a client's vif in the pause after connections that failed", client_paused);
+    ("pauses_leave_nothing", "2000 pauses of one vif", pauses_leave_nothing);
     ("two_vifs", "two vifs with one address", two_vifs);
     ("made_again", "a vif made again with another address", made_again);
     ("each_refused", "each request of an attach refused once", each_request `Refuse);
