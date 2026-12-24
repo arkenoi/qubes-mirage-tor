@@ -1108,6 +1108,14 @@ let splice ?(leftover = "") ?next ctx flow s =
    escapes it) *)
 let clip ?(n = 64) s = if String.length s > n then String.sub s 0 n ^ "..." else s
 
+(* A client's connection that was refused or failed: whose, to which port
+   and why. Where it was to go is its own business and printed at Debug
+   only, for dom0 keeps the console's log and its lines go into reports. *)
+let note_failed ?(socks = false) ctx ~cli_ip ~host ~port how why =
+  let who = (if socks then "socks " else "") ^ Ipaddr.V4.to_string cli_ip in
+  Log.debug (fun f -> f "%s -> %S:%d %s: %s" who (clip host) port how why);
+  note ctx (fun f -> f "%s: a connection to port %d %s: %s" who port how why)
+
 (* The answer to a RESOLVE or RESOLVE_PTR, as C tor's client gives it
    (connection_ap_handshake_rewrite and _rewrite_and_attach, then the exit's
    RESOLVED): Ok reply, or Error why for [Socks.resolve_failed]. Answered
@@ -1250,7 +1258,7 @@ let socks_flow ?(on_handshake = ignore) ?charge ?(listener = Option.get (Socks.l
     close_within ctx reply_timeout flow
   in
   let refuse host port why =
-    note ctx (fun f -> f "socks %a -> %S:%d refused: %s" Ipaddr.V4.pp cli_ip host port why);
+    note_failed ~socks:true ctx ~cli_ip ~host ~port "refused" why;
     reply_and_close Socks.reply_fail
   in
   let* hs =
@@ -1580,7 +1588,7 @@ let on_flow ctx flow =
             in
             match host with
             | Error why ->
-                note ctx (fun f -> f "%a -> %a:%d refused: %s" Ipaddr.V4.pp cli_ip Ipaddr.V4.pp dst_ip dst_port why);
+                note_failed ctx ~cli_ip ~host:(Ipaddr.V4.to_string dst_ip) ~port:dst_port "refused" why;
                 TT.abort flow;
                 Lwt.return_unit
             | Ok host -> (
@@ -1595,7 +1603,7 @@ let on_flow ctx flow =
                 in
                 match r with
                 | Error e ->
-                    note ctx (fun f -> f "%a -> %S:%d failed: %s" Ipaddr.V4.pp cli_ip host dst_port (Printexc.to_string e));
+                    note_failed ctx ~cli_ip ~host ~port:dst_port "failed" (Printexc.to_string e);
                     TT.abort flow;
                     Lwt.return_unit
                 | Ok s ->
