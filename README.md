@@ -3443,7 +3443,12 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
 - Weaker than C tor: no vanguards-lite. C tor (0.4.7 on) picks the second
   hop of onion-service circuits from a small, slowly rotating set, against
   guard discovery through many onion circuits; here every middle is chosen
-  anew, as for exit circuits.
+  anew, as for exit circuits. The last hop before the service's or the
+  HSDir's relay, and the rendezvous point, are chosen as in C tor: first,
+  among all relays by their weight, the guard's /16 and family with them
+  (what a service never sees there would point at the guard). Never the
+  guard itself: C tor may choose it, but the relay before it does not
+  extend back to it, so that circuit fails and another one is made.
 - The SRV used for fetching is the previous one from 00:00 to 12:00 UTC,
   the current one after (checked offline in `unix/hstest`); tested live
   after 12:00 UTC (2026-12-16) and before (2026-12-17, 00:28 and 00:53

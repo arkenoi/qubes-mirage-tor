@@ -92,6 +92,7 @@ type relay = {
      DESTROY after a delay (a hop that is black-holed, or refuses) *)
   mutable answer : create:bool -> n:int -> hop:int -> [ `Now | `After of float | `Destroy_after of float ];
   mutable extends : int;
+  mutable extended : (int32 * string) list; (* EXTEND2s: circuit id and the RSA identity named, newest first *)
   mutable handshakes_at : (float * bool * int) list; (* CREATEs (true) and EXTEND2s: when, at which hop; newest first *)
   mutable dir_delay : float; (* each directory reply waits this long *)
   dir_out : (int32 * int, string array * int ref * int ref) Hashtbl.t; (* with [windowed]: a directory reply's parts, and how far each was sent *)
@@ -255,6 +256,9 @@ let on_cell r (c : T.Cell.t) =
                   let n = String.length m.data in
                   let layer, rep = ntor_server (String.sub m.data (n - 84) 84) in
                   r.extends <- r.extends + 1;
+                  (* the link specifier of type 2 *)
+                  let rec rsa i = if i + 2 > n then "" else if m.data.[i] = '\002' then String.sub m.data (i + 2) 20 else rsa (i + 2 + Char.code m.data.[i + 1]) in
+                  r.extended <- (c.circ, rsa 1) :: r.extended;
                   ci.layers <- Array.append ci.layers [| layer |];
                   answering r ~create:false ~n:r.extends ~hop c.circ (fun () ->
                       reply r c.circ ci ~hop { R.rcmd = R.extended2; stream = 0; data = T.Wire.be16 64 ^ rep })
@@ -349,7 +353,7 @@ let mk_link ?(stall = ref false) ?(gate = fun () -> Lwt.return_unit) () =
       begins_per_circ = Hashtbl.create 7; fill = 0; sent_cells = Hashtbl.create 7; fill_end = false; last_begin = None; serve = (fun ~hop:_ _ -> None); dir_requests = [];
       trickle = None; error_status = "HTTP/1.0 404 Not found"; not_modified = false; dir_bytes = 0; dir_heads = [];
       on_resolve = (fun ~circ:_ ~name:_ -> `Silent); resolves = []; resolve_data = 0; windowed = false; credit = Hashtbl.create 7;
-      circ_sendmes = 0; sendme_bad = 0; stream_sendmes = 0; answer = (fun ~create:_ ~n:_ ~hop:_ -> `Now); extends = 0;
+      circ_sendmes = 0; sendme_bad = 0; stream_sendmes = 0; answer = (fun ~create:_ ~n:_ ~hop:_ -> `Now); extends = 0; extended = [];
       handshakes_at = []; dir_delay = 0.; dir_at = []; dir_out = Hashtbl.create 7 }
   in
   let buf = ref "" in

@@ -524,6 +524,19 @@ let related (ma : Netdoc.microdesc) (a : Netdoc.relay) (mb : Netdoc.microdesc) (
 
 let md_of t (r : Netdoc.relay) = Hashtbl.find_opt t.mds r.md_digest
 
+(* [r] itself, its /16 and its family (C tor's nodes_in_same_family) *)
+let kin t (r : Netdoc.relay) =
+  match md_of t r with
+  | Some mr when mr.family <> "" || mr.family_ids <> [] ->
+      fun x -> not_ r x || (match md_of t x with Some mx -> related mr r mx x | None -> false)
+  | _ -> not_ r
+
+(* The same of the relay with identity [id], if the consensus has it *)
+let kin_of_id t id =
+  match Array.find_opt (fun (r : Netdoc.relay) -> r.rsa_id = id) t.consensus.relays with
+  | Some r -> kin t r
+  | None -> fun (x : Netdoc.relay) -> x.rsa_id = id
+
 (* no microdescriptor a path may use: none, or one whose family line is
    past Netdoc.max_family (the relay is not used) *)
 let no_md t = fun (r : Netdoc.relay) -> match Hashtbl.find_opt t.mds r.md_digest with Some m -> m.Netdoc.crowded | None -> true
@@ -1130,13 +1143,14 @@ let guard_fingerprint t = Wire.hex t.guard.rsa_id
 
 (* guard -> [mid] -> [last], with every microdescriptor already held. None,
    without building anything, when one is missing, [last_ok] rejects the
-   last hop's, or two of the three hops are in one family. *)
-let three_hops t ?(last_ok = fun _ -> true) (mid : Netdoc.relay) (last : Netdoc.relay) =
+   last hop's, or two of the three hops are in one family. [internal]: the
+   first and the last may be (see internal_circuit). *)
+let three_hops t ?(last_ok = fun _ -> true) ?(internal = false) (mid : Netdoc.relay) (last : Netdoc.relay) =
   let g = t.guard in
   match md_of t g, md_of t mid, md_of t last with
   | Some mg, Some mm, Some ml
     when last_ok ml && (not (mm.crowded || ml.crowded))
-         && not (related mg g mm mid || related mg g ml last || related mm mid ml last) ->
+         && not (related mg g mm mid || ((not internal) && related mg g ml last) || related mm mid ml last) ->
       let* ch = guard_channel t in
       let* circ = Circuit.create t.net ch ~rsa_id:g.rsa_id ~ntor_key:mg.ntor_key in
       let* circ =
@@ -1883,10 +1897,6 @@ let retry_reasons =
    BEGIN cell (tor-spec 6.2: 1 IPv6 okay, 4 IPv6 preferred). *)
 (* ---------- Onion services v3 (rend-spec-v3), client side ---------- *)
 
-(* guard -> m1 -> m2, all three ours: m2 is a rendezvous point, or the
-   circuit is extended to a hop someone else chose (an HSDir the ring
-   names, an introduction point the service names), as C tor's internal
-   circuits. [avoid]: relays not to use as m1 or m2. *)
 (* Our own failure to build an internal circuit at all: not ready (see
    ready), or no path. C launches no circuit then, so nothing is noted
    against the relay the circuit was for. Shown as the Failure it was. *)
@@ -1894,24 +1904,38 @@ exception Not_ready of string
 
 let () = Printexc.register_printer (function Not_ready m -> Some (Printf.sprintf "Failure(%S)" m) | _ -> None)
 
+(* guard -> m1 -> m2, all three ours: m2 is a rendezvous point, or the
+   circuit is extended to a hop someone else chose (an HSDir the ring
+   names, an introduction point the service names), as C tor's internal
+   circuits. [avoid]: relays not to use as m1 or m2.
+   m2 is chosen first, and by its weight alone, as C tor does for its
+   onion-service circuits (choose_good_exit_server): a service that makes
+   us build many circuits learns which relays are never its rendezvous
+   point, so the guard's /16 and family must be among those that are (C
+   leaves the guard unrestricted there, guards_choose_guard). Not the guard
+   itself: a relay does not extend back to the one before it (C chooses it
+   now and then, and that circuit fails). Nor a MiddleOnly relay
+   (router_can_choose_node with CRN_FOR_HS). m1 is unrelated to both its
+   neighbours. *)
 let internal_circuit ?(avoid = []) t =
   match ready t with
   | Error why -> Lwt.fail (Not_ready why)
   | Ok () ->
       let c = t.consensus and g = t.guard in
+      let not_last (x : Netdoc.relay) = x.rsa_id = g.rsa_id || Netdoc.has_flag x "MiddleOnly" in
       let rec attempt n =
-        if n = 0 then Lwt.fail (Not_ready "could not find a path")
-        else
-          match pick c `Middle ~exclude:([ not_ g; no_md t ] @ avoid) with
-          | None -> Lwt.fail (Not_ready "no middle candidates")
-          | Some m1 -> (
-              match pick c `Middle ~exclude:([ not_ g; not_ m1; no_md t ] @ avoid) with
-              | None -> Lwt.fail (Not_ready "no middle candidates")
-              | Some m2 -> (
-                  let* r = three_hops t m1 m2 in
-                  match r with
-                  | Some (circ, md2) -> Lwt.return (circ, m2, md2)
-                  | None -> attempt (n - 1)))
+        match pick c `Middle ~exclude:([ not_last; no_md t ] @ avoid) with
+        | None -> Lwt.fail (Not_ready "no middle candidates")
+        | Some m2 -> (
+            match pick c `Middle ~exclude:([ no_md t; kin t g; kin t m2 ] @ avoid) with
+            | None when n > 1 -> attempt (n - 1)
+            | None -> Lwt.fail (Not_ready "no middle candidates")
+            | Some m1 -> (
+                let* r = three_hops t ~internal:true m1 m2 in
+                match r with
+                | Some (circ, md2) -> Lwt.return (circ, m2, md2)
+                | None when n > 1 -> attempt (n - 1)
+                | None -> Lwt.fail (Not_ready "could not find a path")))
       in
       attempt 8
 
@@ -1921,7 +1945,7 @@ let with_circuit_to t (r : Netdoc.relay) f =
   match md_of t r with
   | None -> Lwt.fail_with ("no microdescriptor for " ^ r.nickname)
   | Some m ->
-      let* circ, _, _ = internal_circuit ~avoid:[ not_ r ] t in
+      let* circ, _, _ = internal_circuit ~avoid:[ kin t r ] t in
       Lwt.finalize
         (fun () ->
           let* circ = Circuit.extend circ ~ip:r.ip ~port:r.or_port ~rsa_id:r.rsa_id ?ed_id:m.ed_id ~ntor_key:m.ntor_key () in
@@ -2435,7 +2459,7 @@ let hs_rendezvous ?(late = fun () -> false) t ~job ~pubkey ~(desc : Hs.descripto
         let try_intro (ip : Hs.intro_point) =
           let* pow = proof t ~job ~pubkey ~blinded desc ip in
           introduce_through t ~owner ~pubkey ip (fun ~sent ->
-              let* icirc, _, _ = internal_circuit ~avoid:[ (fun (x : Netdoc.relay) -> x.rsa_id = ip.rsa_id) ] t in
+              let* icirc, _, _ = internal_circuit ~avoid:[ kin_of_id t ip.rsa_id ] t in
               Lwt.finalize
                 (fun () ->
                   (* not the published specifiers: as C tor
