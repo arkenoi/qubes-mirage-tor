@@ -1,8 +1,8 @@
 #!/bin/bash
 # test-pin-guard.sh [SCRIPT]: what liteqube/lq-mirage-tor.sh pin-guard makes
 # of a kernelopts string, and what it says it drops. Runs anywhere qubesadmin
-# is installed (an AppVM has it): qvm-prefs and qvm-run are stand-ins on PATH,
-# made here in a temporary directory, and nothing reaches dom0. The one for
+# is installed (an AppVM has it): qvm-prefs, qvm-run and sudo are stand-ins on
+# PATH, made here in a temporary directory, and nothing reaches dom0. The one for
 # qvm-prefs reads its arguments with qubesadmin's own parser, which is what
 # refused a lone "--guard=FP" (the value goes after "--").
 set -u
@@ -27,7 +27,9 @@ cat > "${dir}/bin/qvm-run" <<'SH'
 #!/bin/sh
 printf '%s' "${MOCK_STATUS}"
 SH
-chmod +x "${dir}/bin/qvm-prefs" "${dir}/bin/qvm-run"
+printf '#!/bin/sh\nexec "$@"\n' > "${dir}/bin/sudo"
+chmod +x "${dir}/bin/qvm-prefs" "${dir}/bin/qvm-run" "${dir}/bin/sudo"
+export LQ_MIRAGE_TOR_STATE="${dir}/state"
 
 FP=0123456789ABCDEF0123456789ABCDEF01234567
 OLD=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
@@ -38,7 +40,7 @@ pass=0; fail=0
 check() {
     local out got said
     printf '%s' "$3" > "${dir}/opts"
-    out=$(cd "${dir}" && PATH="${dir}/bin:/usr/bin:/bin" MOCK_OPTS="${dir}/opts" MOCK_STATUS="$2" bash "${script}" pin-guard 2>&1)
+    out=$(cd "${dir}" && PATH="${dir}/bin:/usr/bin:/bin" MOCK_OPTS="${dir}/opts" MOCK_STATUS="$2" bash "${script}" pin-guard --yes 2>&1 < /dev/null)
     got=$(cat "${dir}/opts")
     said=$(sed -n 's/^dropped from kernelopts: \(.*\) (pin-guard keeps .*/\1/p' <<<"${out}")
     if [ "${got}" = "$4" ] && [ "${said}" = "$5" ]; then
