@@ -1399,16 +1399,22 @@ is in use less the estimated kept pools (the heap's high-water mark less
 the heap now, from
 `Gc.quick_stat`; at most what is in use less the heap) is under the
 level's exit mark, those pools count as free (a line says so, and
-`kept-pools-credit` shows it), until the arena in use grows by
-arena / 32 past where it was; the credit shrinks as the heap grows back
-into the pools, and is brought up again when they have been enough for
-30 s (`regress mem_swings`: critical lasted for hours without either).
+`kept-pools-credit` shows it), until the arena in use passes a mark:
+arena / 32 past the 90% where critical begins otherwise (93.1%), or past
+where it was when the pools were first counted, if that is more. The
+credit shrinks as the heap grows back into the pools, and is brought up
+again when they have been enough for 30 s (`regress mem_swings`: critical
+lasted for hours without either).
 Levels and the pacing go by what is in use less the
 credit. The pools are free for OCaml only, not for Cstructs (malloc
 hands those out from what is left), which is why the credit lapses on
 growth. The estimate can count freed large blocks too (malloc took
 those back), so it errs towards ending a level; the lapse on growth
-bounds the error to arena / 32. After 10 minutes with no growth the mark
+bounds the error: critical comes at most arena / 32 later than without
+the credit, or arena / 32 past a use that was above 90% already and did
+not grow for 30 s. A peak that is over does not count for the mark, and a
+mark set at a high use comes down 10 to 20 minutes after the use has
+(`regress mem_after_peak`). After 10 minutes with no growth the mark
 is set again where use is then, so a lapsed credit cannot leave a level
 for good either (it did: no new credit came until use fell under 65%,
 which with the pools kept may be never); with less than arena / 32 left

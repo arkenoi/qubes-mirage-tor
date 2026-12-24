@@ -7655,6 +7655,22 @@ let refresh_peak () =
 
 (* ---------- the Tor side: memory levels, onion services, the guard's link (2026-12-24) ---------- *)
 
+(* A memory budget of 88 MB whose arena in use and OCaml heap are given:
+   [at u h]: the level a second later, with them at [u] and [h] bytes; the
+   heap's highest so far. 6 MB are in use at boot, 1 MB of them the heap. *)
+let mem_arena () =
+  let arena = 88 lsl 20 in
+  let pct p = int_of_float (p /. 100. *. float arena) in
+  let mb n = n lsl 20 in
+  let budget () =
+    let used = ref (mb 6) and heap = ref (mb 1) and top = ref (mb 1) and now = ref 0. in
+    let look = Memshim.levels ~arena ~used:(fun () -> !used) ~heap:(fun () -> top := max !top !heap; (!heap, !top)) ~now:(fun () -> !now) in
+    let at u h = now := !now +. 1.; used := u; heap := h; look () in
+    ignore (look ());
+    (at, fun () -> !top)
+  in
+  (arena, pct, mb, budget)
+
 (* The level ends when the memory in use is really down, also while what is
    in use swings. After a peak at 92% of the arena, 60 MB of it the OCaml
    heap, the heap falls to 10 MB: 50 MB are OCaml's free pools. Growth was
@@ -7667,16 +7683,7 @@ let refresh_peak () =
    with less than an eighth of the arena left to malloc, and critical again
    when the use grows by an arena/32 past its highest. *)
 let mem_swings () =
-  let arena = 88 lsl 20 in
-  let pct p = int_of_float (p /. 100. *. float arena) in
-  let mb n = n lsl 20 in
-  let budget () =
-    let used = ref (mb 6) and heap = ref (mb 1) and top = ref (mb 1) and now = ref 0. in
-    let look = Memshim.levels ~arena ~used:(fun () -> !used) ~heap:(fun () -> top := max !top !heap; (!heap, !top)) ~now:(fun () -> !now) in
-    let at u h = now := !now +. 1.; used := u; heap := h; look () in
-    ignore (look ());
-    (at, fun () -> !top)
-  in
+  let arena, pct, mb, budget = mem_arena () in
   let peak () =
     let at, top = budget () in
     ignore (at (pct 92.) (mb 60));
@@ -7747,6 +7754,52 @@ let mem_swings () =
      && share "critical" > 0 && share "high" > 0 && share "normal" > 0)
     "at 92%% of the arena, 50 MB of it OCaml's free pools: critical for %d s of an hour; with the use swinging, at worst for %d s (by %.1f%%, every %d s); after the heap filled its pools for 10 s: %d s; use that climbs again: critical past %.1f%%; %d random steps (%d%% normal, %d%% high, %d%% critical): %d times not critical with 90%% taken, %d times normal with less than an eighth left"
     flat worst worst_dip worst_period refilled (100. *. float highest_admitted /. float arena) !steps (share "normal") (share "high") (share "critical") !late !low
+
+(* A peak that is over does not say how far the use may grow later: what
+   the pools left free is OCaml's, and Cstructs take what is left of the
+   arena. After the use came down, critical comes with a sixteenth of the
+   arena left at the least (at 93.1% of it); it came at 97% when the mark
+   was set from the peak, however long that was ago. And a peak past that
+   mark is critical itself, each time, and for 30 s after. *)
+let mem_after_peak () =
+  let arena, pct, mb, budget = mem_arena () in
+  (* [secs] at [peak]%, [rest] s at [low]%, then 0.25% more a second: the
+     use at which it becomes critical *)
+  let climb (peak, secs, low, rest) =
+    let at, _ = budget () in
+    for s = 1 to secs do ignore (at (pct peak) (if s = 1 then mb 60 else mb 10)) done;
+    let l = ref "" in
+    for _ = 1 to rest do l := at (pct low) (mb 10) done;
+    let ended = !l <> "critical" in
+    let rec go u = if u > 100. || at (pct u) (mb 10) = "critical" then u else go (u +. 0.25) in
+    (ended, go (low +. 0.25))
+  in
+  (* the last two: 96% for as long as it takes to count as where the use is *)
+  let cases = [ (94., 20, 88., 120); (96., 20, 88., 120); (96., 20, 80., 120); (96., 20, 88., 7200); (96., 100, 88., 1300); (96., 100, 80., 1300) ] in
+  let climbs = List.map (fun c -> (c, climb c)) cases in
+  let right (_, (ended, u)) = ended && u > 90. && pct u <= (arena * 15 / 16) in
+  (* 20 s at 96% every minute *)
+  let at, _ = budget () in
+  ignore (at (pct 96.) (mb 60));
+  let top = ref 0 in
+  for s = 1 to 3600 do
+    let burst = s mod 60 < 20 in
+    if at (pct (if burst then 96. else 88.)) (mb 10) = "critical" && burst then incr top
+  done;
+  (* one second of it, after a while at rest *)
+  for _ = 1 to 120 do ignore (at (pct 88.) (mb 10)) done;
+  let after = ref 0 in
+  if at (pct 96.) (mb 10) = "critical" then
+    for _ = 1 to 120 do if at (pct 88.) (mb 10) = "critical" then incr after done;
+  check "mem_after_peak"
+    (List.for_all right climbs && !top = 1200 && !after >= 28 && !after <= 35)
+    "%s; 20 s at 96%% every minute: critical in %d of 1200 s of them; one second of it: critical for %d s more"
+    (String.concat "; "
+       (List.map
+          (fun ((peak, secs, low, rest), (ended, u)) ->
+            Printf.sprintf "%d s at %.0f%%, %d s at %.0f%% (the level ended: %b), then growth: critical at %.2f%%" secs peak rest low ended u)
+          climbs))
+    !top !after
 
 (* The relay an onion service is told (the rendezvous point) and the one an
    introduction point or an HSDir sees before it: chosen among all relays
@@ -8161,7 +8214,7 @@ let tests =
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the Tor side: memory levels, onion services, the guard's link (2026-12-24) *)
-    ("mem_swings", 1., mem_swings); ("onion_middles", 1., onion_middles); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale); ("hs_requery", 100., hs_requery); ("hs_requery_end", 100., hs_requery_end); ("hs_forget", 100., hs_forget); ("link_certs", 1., fun () -> let ok, m = Checks_link.link_certs () in check "link_certs" ok "%s" m); ("link_handshake", 10., fun () -> let ok, m = Checks_link.link_handshake () in check "link_handshake" ok "%s" m);
+    ("mem_swings", 1., mem_swings); ("mem_after_peak", 1., mem_after_peak); ("onion_middles", 1., onion_middles); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale); ("hs_requery", 100., hs_requery); ("hs_requery_end", 100., hs_requery_end); ("hs_forget", 100., hs_forget); ("link_certs", 1., fun () -> let ok, m = Checks_link.link_certs () in check "link_certs" ok "%s" m); ("link_handshake", 10., fun () -> let ok, m = Checks_link.link_handshake () in check "link_handshake" ok "%s" m);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
