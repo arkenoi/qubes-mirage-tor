@@ -8286,13 +8286,16 @@ let mem_after_peak () =
           climbs))
     !top !after
 
+let an_onion = lazy (Result.get_ok (T.Hs.parse_address "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion"))
+
 (* The relay an onion service is told (the rendezvous point) and the one an
    introduction point or an HSDir sees before it: chosen among all relays
    by their weight as a middle, the guard's /16 and its family with them,
    as C tor does. What never shows up there names the guard to a service
    that makes a client join again and again. Only the guard itself does not:
    the relay before it would not extend back to it. And the middle next to
-   the guard is no relative of either neighbour, wherever the last hop is. *)
+   the guard is no relative of either neighbour, wherever the last hop is.
+   The relay before an introduction point is no relative of it either. *)
 let onion_middles () =
   let base = Mock.relays ~middles:14 () in
   let g = base.(0) in
@@ -8352,12 +8355,45 @@ let onion_middles () =
         (d, missing, bad l + List.length (List.filter wrong l)))
       [ "r9"; "r1"; "r4" ]
   in
+  (* the hop before an introduction point, one with a relative that is not
+     the guard's and one of the guard's /16: a join each, by a client of its
+     own, whose request to extend to it fails *)
+  let pubkey = Lazy.force an_onion in
+  m.answer <- (fun ~create ~n:_ ~hop -> if (not create) && hop = 2 then `Destroy_after 0. else `Now);
+  let intros =
+    List.map
+      (fun d ->
+        let r = find d in
+        let ip =
+          { T.Hs.lspecs = ""; ip = r.ip; port = r.or_port; rsa_id = r.rsa_id; ed_id = None; onion_key = Mock.b_pub;
+            auth_key = String.make 32 'A'; enc_key = Mock.b_pub }
+        in
+        let desc = { T.Hs.intro_points = [ ip ]; single_onion = false; revision = 1L; pow = None } in
+        let l =
+          List.init 150 (fun i ->
+              m.extended <- [];
+              ignore
+                (Lwt_main.run
+                   (outcome
+                      (let* _ = T.Client.hs_rendezvous t ~job:(T.Client.new_job (string_of_int i)) ~pubkey ~desc ~blinded:(String.make 32 'b') in
+                       Lwt.return_unit)));
+              (* the circuit that was to end at it *)
+              match List.find_opt (fun (_, id) -> id = r.rsa_id) m.extended with
+              | Some (c, _) when List.length (List.filter (fun (c', _) -> c' = c) m.extended) = 3 ->
+                  List.rev (List.filter_map (fun (c', id) -> if c' = c then Some (by_id id) else None) m.extended)
+              | _ -> [])
+        in
+        let wrong = function [ m1; m2; x ] -> x.T.Netdoc.nickname <> d || kin g m1 || kin m1 m2 || m2.nickname = d || kin m2 r | _ -> true in
+        (d, List.length (List.filter wrong l)))
+      [ "r6"; "r2" ]
+  in
   check "onion_middles"
-    (least >= 12 && most <= 95 && ca "r1" = 0 && ca "r8" = 0 && bad a = 0 && List.for_all (fun (_, miss, b) -> miss = [] && b = 0) dirs)
-    "%d rendezvous circuits: each of the %d relays the rendezvous point %d to %d times (the guard's /16: %d and %d, its family: %d and %d), the guard itself %d, a MiddleOnly relay %d; a middle related to its neighbour: %d; the hop before an HSDir, 300 circuits: %s"
+    (List.for_all (fun (_, w) -> w = 0) intros && least >= 12 && most <= 95 && ca "r1" = 0 && ca "r8" = 0 && bad a = 0 && List.for_all (fun (_, miss, b) -> miss = [] && b = 0) dirs)
+    "%d rendezvous circuits: each of the %d relays the rendezvous point %d to %d times (the guard's /16: %d and %d, its family: %d and %d), the guard itself %d, a MiddleOnly relay %d; a middle related to its neighbour: %d; the hop before an HSDir, 300 circuits: %s; before an introduction point, 150 circuits: %s"
     n (List.length names) least most (ca "r2") (ca "r3") (ca "r4") (ca "r5") (ca "r1") (ca "r8") (bad a)
     (String.concat "; "
        (List.map (fun (d, miss, b) -> Printf.sprintf "to %s never %s, bad paths %d" d (if miss = [] then "(none missing)" else String.concat "," miss) b) dirs))
+    (String.concat "; " (List.map (fun (d, w) -> Printf.sprintf "to %s bad paths %d" d w) intros))
 
 (* "Network down" ends with the first sign that it is not: after the first
    guard was taken back, after a consensus refreshed through a fallback
@@ -8423,28 +8459,56 @@ let offline_ends () =
     "the first guard taken back after an outage (%b, %b, %s): %S, a connect: %s; another guard from a new consensus (%b): %S, a connect: %s; the guard reached while a fallback is asked (%s, %s): %S, a connect: %s"
     moved off1 back r1 (String.concat "," o1) off2 r2 (String.concat "," o2) g3 t.guard.nickname r3 (String.concat "," o3)
 
+(* A consensus without relays, signed for five of the directory
+   authorities with a key of our own, and the certificates that say the key
+   is theirs *)
+let signed_consensus ~valid_after ~fresh_until ~valid_until =
+  let key = Lazy.force Checks_link.rsa in
+  let pub = T.Crypto.Rsa.of_pub (Mirage_crypto_pk.Rsa.pub_of_priv key) in
+  let time t =
+    let (y, mo, d), ((h, mi, s), _) = Ptime.to_date_time (Option.get (Ptime.of_float_s t)) in
+    Printf.sprintf "%04d-%02d-%02d %02d:%02d:%02d" y mo d h mi s
+  in
+  let signed =
+    Printf.sprintf "network-status-version 3 microdesc\nvalid-after %s\nfresh-until %s\nvalid-until %s\ndirectory-footer\n" (time valid_after)
+      (time fresh_until) (time valid_until)
+  in
+  let sg = Base64.encode_string (Mirage_crypto_pk.Rsa.PKCS1.sig_encode ~key (T.Crypto.sha256 (signed ^ "directory-signature "))) in
+  let five = List.filteri (fun i _ -> i < 5) T.Client.trusted in
+  let signature id =
+    Printf.sprintf "directory-signature sha256 %s %s\n-----BEGIN SIGNATURE-----\n%s\n-----END SIGNATURE-----\n" id
+      (T.Wire.hex (T.Crypto.Rsa.digest pub)) sg
+  in
+  ( signed ^ String.concat "" (List.map signature five),
+    List.map (fun id -> { T.Netdoc.fingerprint = id; identity_key = pub; signing_key = pub; expires = Mock.now () +. 1e6; text = "" }) five )
+
 (* A directory with nothing newer than a consensus that is out of date
    cannot help, though another one may: it is asked, as after a failure.
    Its 304 passed for "nothing new yet" before, however old the consensus;
    past its day of grace no circuit can be built and the guard was asked
-   for ever, while no connection was made. *)
+   for ever, while no connection was made. The same consensus sent once
+   more, by a directory that does not look at If-Modified-Since, is nothing
+   newer either. *)
 let refresh_stale () =
   let relays = Mock.relays () in
   (* the refresher for [minutes] with a consensus out of date for [age] s,
-     every relay answering 304 and a fallback failing: who was asked for a
-     consensus, when (s) *)
-  let run ~age ~minutes =
+     every relay answering 304 (or, with [resend], sending the consensus
+     held) and a fallback failing: who was asked for a consensus, when (s) *)
+  let run ?(resend = false) ~age ~minutes () =
+    let start = Mock.now () in
+    let until = Float.floor (start -. age) in
+    let text, certs = if resend then signed_consensus ~valid_after:(until -. 10800.) ~fresh_until:(until -. 7200.) ~valid_until:until else ("", []) in
     let links = ref [] in
     let connect ~addr ~port:_ ~rsa_id ~ed_id:_ =
       let relay = Array.find_opt (fun (r : T.Netdoc.relay) -> Ipaddr.V4.compare r.ip addr = 0) relays in
       let flow, r = Mock.mk_link () in
-      r.not_modified <- relay <> None;
+      r.not_modified <- relay <> None && not resend;
+      if resend && relay <> None then r.serve <- (fun ~hop:_ _ -> Some text);
       links := (relay <> None, r) :: !links;
       Lwt.return (Ok (Compat.mk_chan ~rsa_id ?ed_id:(Option.bind relay (fun r -> (Mock.md_of_relay r).ed_id)) flow))
     in
     let t = Compat.mk_client ~relays ~connect () in
-    let start = Mock.now () in
-    let until = start -. age in
+    t.certs <- certs;
     t.consensus <- { t.consensus with valid_after = until -. 10800.; fresh_until = until -. 7200.; valid_until = until };
     Lwt_main.run (Lwt.pick [ T.Client.refresher t; wait (60. *. minutes) ]);
     let asked =
@@ -8464,22 +8528,24 @@ let refresh_stale () =
   let show l = String.concat " " (List.map (fun (at, k) -> Printf.sprintf "%s@%.0f" k at) l) in
   (* its first day out of date: caches over three hops and the guard, with
      the pauses after a failure, then fallbacks *)
-  let a, ra = run ~age:7200. ~minutes:30. in
+  let a, ra = run ~age:7200. ~minutes:30. () in
   (* later: no circuit can be built any more *)
-  let b, rb = run ~age:108000. ~minutes:15. in
+  let b, rb = run ~age:108000. ~minutes:15. () in
   (* still valid: nothing new yet, and nobody else is asked *)
-  let c, rc = run ~age:(-3600.) ~minutes:15. in
-  let pauses = match a with (_, _) :: (g1, _) :: (c2, _) :: (g2, _) :: (c3, _) :: _ -> c2 -. g1 >= 29. && c3 -. g2 >= 59. | _ -> false in
+  let c, rc = run ~age:(-3600.) ~minutes:15. () in
+  (* the same, sent once more: half an hour out of date, or it would be
+     refused as expired (an hour after its end) *)
+  let d, rd = run ~resend:true ~age:1800. ~minutes:15. () in
+  let pauses a = match a with (_, _) :: (g1, _) :: (c2, _) :: (g2, _) :: (c3, _) :: _ -> c2 -. g1 >= 29. && c3 -. g2 >= 59. | _ -> false in
   check "refresh_stale"
-    (starts [ "cache"; "guard"; "cache"; "guard"; "cache"; "guard"; "fallback" ] (kinds a)
-     && pauses && ra = `Failed
+    (List.for_all
+       (fun (l, res) -> starts [ "cache"; "guard"; "cache"; "guard"; "cache"; "guard"; "fallback" ] (kinds l) && pauses l && res = `Failed)
+       [ (a, ra); (d, rd) ]
      && starts [ "guard"; "fallback" ] (kinds b) && rb = `Failed
      && c <> [] && List.for_all (( = ) "cache") (kinds c) && rc = `Same)
-    "every relay answers 304; asked for a consensus two hours out of date: %s; 30 hours: %s; one that is valid: %s" (show a) (show b) (show c)
+    "every relay answers 304; asked for a consensus two hours out of date: %s; 30 hours: %s; one that is valid: %s; the consensus held sent once more: %s" (show a) (show b) (show c) (show d)
 
 (* ---------- What is remembered of a client's onion services ---------- *)
-
-let an_onion = lazy (Result.get_ok (T.Hs.parse_address "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion"))
 
 (* a client with eight HSDirs, every one of them responsible *)
 let eight_hsdirs () =
@@ -8550,10 +8616,40 @@ let hs_requery () =
   run_wait 900.;
   let d9, _ = tried () in
   let later = List.length d8 < 8 && distinct d9 = 8 in
-  check "hs_requery" (dead && shared && cut && later)
-    "eight HSDirs without the descriptor: %d asked (%s), by the next connection %d; two connections at once: %d requests, %s and %s; answers after the deadline: %d asked (%s), then another client %d, the same one %d, %d of them again (%s), then %d; %d asked, 15 minutes later %d"
+  (* the deadline while the last one that is left answers: that was all of
+     them, and the next connection asks all again. As many are left as were
+     asked by then before; fewer the next time, if it took longer. *)
+  r.dir_delay <- 50.;
+  let d10, _ = tried ~owner:"e" ~wait:200. () in
+  let asked = Compat.hs_asked t in
+  let key = List.find (String.starts_with ~prefix:"e\000") (Hashtbl.fold (fun k _ l -> k :: l) asked []) in
+  let rec leaving n tries =
+    Hashtbl.replace asked key (List.filteri (fun i _ -> i < 8 - n) d1 |> List.map (fun id -> (id, Mock.now ())));
+    let d, s = tried ~owner:"e" ~wait:200. () in
+    if List.length d < n && tries > 1 then leaving (List.length d) (tries - 1) else (n, d, s)
+  in
+  let left, d11, s11 = leaving (List.length d10) 3 in
+  r.dir_delay <- 0.;
+  let d12, _ = tried ~owner:"e" () in
+  let last = List.length d11 = left && (not (contains s11 "no usable descriptor")) && distinct d12 = 8 in
+  (* the fetch two share ends with the deadline of the one that began it:
+     the other goes on, with the HSDirs that are left *)
+  r.dir_delay <- 50.;
+  let p3 = join "s" "i" in
+  run_wait 60.;
+  let p4 = join "s" "j" in
+  run_wait 100.;
+  let d13 = hsdirs_asked r in
+  r.dir_delay <- 0.;
+  run_wait 75.;
+  let d14 = hsdirs_asked r in
+  let s13 = state p3 and s14 = state p4 in
+  let taken_over = List.length d13 < 8 && List.length d13 + List.length d14 = 8 && distinct (d13 @ d14) = 8 && s13 <> s14 && contains s14 "no usable descriptor" in
+  check "hs_requery" (dead && shared && cut && later && last && taken_over)
+    "eight HSDirs without the descriptor: %d asked (%s), by the next connection %d; two connections at once: %d requests, %s and %s; answers after the deadline: %d asked (%s), then another client %d, the same one %d, %d of them again (%s), then %d; %d asked, 15 minutes later %d; the deadline at number %d of %d left (%s), then %d; two connections, the first one's deadline after %d (%s), %d more for the second (%s)"
     (List.length d1) (short s1) (List.length d2) both (short s3) (short s4) n5 s5 (List.length other) (List.length d6)
-    (count (fun d -> List.mem d d5) d6) (short s6) (List.length d7) (List.length d8) (List.length d9)
+    (count (fun d -> List.mem d d5) d6) (short s6) (List.length d7) (List.length d8) (List.length d9) (List.length d11) left s11 (List.length d12)
+    (List.length d13) s13 (List.length d14) (short s14)
 
 (* What a new descriptor leaves of its service's requests: nothing when no
    introduction point in it answers (the next connection may ask any HSDir
@@ -8635,13 +8731,19 @@ let hs_forget () =
   desc "o" 'h' ~age:3700.;
   desc "o" 'u' ~age:3700.;
   desc "q" 'u' ~age:3700.;
+  (* requests to HSDirs count for 15 minutes *)
+  let asked = Compat.hs_asked t and now = Mock.now () in
+  Hashtbl.reset asked;
+  Hashtbl.replace asked "o\000some" [ ("new", now -. 800.); ("old", now -. 901.) ];
+  Hashtbl.replace asked "o\000none" [ ("old", now -. 901.) ];
   T.Client.sweep_hs t;
+  let requests = List.sort compare (Hashtbl.fold (fun k l acc -> List.map (fun (d, _) -> String.sub k 2 4 ^ ":" ^ d) l @ acc) asked []) in
   let has o c = Hashtbl.mem t.hs_descs (o ^ "\000" ^ service c) in
-  let swept = has "o" 'f' && (not (has "o" 'p')) && (not (has "o" 'h')) && has "o" 'u' && not (has "q" 'u') in
+  let swept = has "o" 'f' && (not (has "o" 'p')) && (not (has "o" 'h')) && has "o" 'u' && (not (has "q" 'u')) && requests = [ "some:new" ] && Hashtbl.length asked = 1 in
   check "hs_forget" (gone && swept)
-    "descriptors/requests/introduction failures of a client, with a join under way: %s, it goes: %s, its join ended: %s; another client's: %s, then %s; the janitor's sweep keeps a descriptor of 50 minutes %b, one of the last time period %b, one of 62 minutes %b, the same of a service connected to %b (of another client %b)"
+    "descriptors/requests/introduction failures of a client, with a join under way: %s, it goes: %s, its join ended: %s; another client's: %s, then %s; the janitor's sweep keeps a descriptor of 50 minutes %b, one of the last time period %b, one of 62 minutes %b, the same of a service connected to %b (of another client %b); of requests 800 and 901 s old: %s"
     (show before) (show dropped) (show joined_out) (show before_b) (show after_b) (has "o" 'f') (has "o" 'p') (has "o" 'h') (has "o" 'u')
-    (has "q" 'u')
+    (has "q" 'u') (String.concat "," requests)
 
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
