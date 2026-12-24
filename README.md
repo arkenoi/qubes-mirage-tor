@@ -180,7 +180,10 @@ netvm of the torified qubes:
     address type is 0 there too). What a qube looks up, and where a
     connection of it that failed was to go, is logged at debug level only:
     the console's log has the qube's address, the port and the reason
-    (check `log_names`).
+    (check `log_names`), and of an onion service's failure not what each
+    directory and introduction point said, for which ones were asked
+    tells the service to who knows its address. The Tor client's own
+    lines about these name no qube.
   - Differences:
     - a `.onion` name is answered with the client's own virtual IPv4
       address from `10.192.0.0/10` (the DNS responder's map, which a SOCKS
