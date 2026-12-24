@@ -146,17 +146,18 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
          Log.debug (fun f -> f "error in removing %a - no such connection" WIRE.pp id)
  
    let pcb_allocs = ref 0
-@@ -326,14 +342,71 @@
+@@ -326,14 +342,72 @@
  
    let pcb_id = ref (-1)
  
-+  (* PATCH: a reset now (as [abort], below) *)
-+  let reset_pcb pcb =
++  (* PATCH: a reset now (as [abort], below); without a word to the peer if
++     not [tell] *)
++  let reset_pcb ?(tell = true) pcb =
 +    (match State.state pcb.state with
 +     | State.Closed | State.Reset | State.Time_wait -> ()
 +     | _ ->
 +       (* PATCH bound: one RST per pcb reset: the state is Reset at once, and a reset pcb is left alone (above) *)
-+       Lwt.async (fun () -> TXS.send_rst pcb.txq);
++       if tell then Lwt.async (fun () -> TXS.send_rst pcb.txq);
 +       State.tick pcb.state State.Recv_rst);
 +    State.on_close pcb.state
 +
@@ -219,7 +220,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        | _ -> a
      ) mtu_mss options
      in
-@@ -344,8 +417,8 @@
+@@ -344,8 +418,8 @@
      let rx_isn = sequence in
      (* Initialise the window handler *)
      let wnd =
@@ -230,7 +231,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      in
      (* When we transmit an ACK for a received segment, rx_ack is written to *)
      let rx_ack = Lwt_mvar.create_empty () in
-@@ -361,18 +434,43 @@
+@@ -361,18 +435,43 @@
      (* The window handling thread *)
      let tx_wnd_update = Lwt_mvar.create_empty () in
      (* Set up transmit and receive queues *)
@@ -279,7 +280,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let rxq = RXS.create ~rx_data ~ack ~wnd ~state ~tx_ack in
      (* Set up the keepalive state if requested *)
      let keepalive = match keepalive with
-@@ -385,7 +483,14 @@
+@@ -385,7 +484,14 @@
          end;
          Some (KEEPALIVE.create config (keepalive_cb t id wnd state urx)) in
      (* Construct basic PCB in Syn_received state *)
@@ -295,7 +296,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      (* Compose the overall thread from the various tx/rx threads
         and the main listener function *)
      let tx_thread = (Tx.thread t pcb ~send_ack ~rx_ack) in
-@@ -412,18 +517,26 @@
+@@ -412,18 +518,26 @@
      Gc.finalise fnth th;
      Lwt.return (pcb, th, opts)
  
@@ -328,7 +329,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      Hashtbl.add t.listens id (params.tx_isn, (pushf, (pcb, th)));
      Stats.incr_listen ();
      (* Queue a SYN ACK for transmission *)
-@@ -442,6 +555,11 @@
+@@ -442,6 +556,11 @@
      Hashtbl.add t.channels id (pcb, th);
      Stats.incr_channel ();
      State.tick pcb.state (State.Recv_synack ack_number);
@@ -340,7 +341,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      (* xmit ACK *)
      TXS.output pcb.txq (Cstruct.create 0) >>= fun () ->
      Lwt.return (pcb, th)
-@@ -464,11 +582,8 @@
+@@ -464,11 +583,8 @@
              Lwt.return_unit
          | None ->
            match hashtbl_find t.listens id with
@@ -354,7 +355,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
              Lwt.return_unit
            | None ->
              (* Incoming RST possibly to listen port - ignore per RFC793 pg65 *)
-@@ -484,10 +599,9 @@
+@@ -484,10 +600,9 @@
        if is_correct_ack ~tx_isn ~ack_number then (
          Hashtbl.remove t.connects id;
          Stats.decr_connect ();
@@ -368,7 +369,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
          new_client_connection t
            { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
            id ack_number keepalive
-@@ -509,15 +623,28 @@
+@@ -509,15 +624,28 @@
      log_with_stats "process-syn" t;
      match Hashtbl.find_opt t.listeners (WIRE.src_port id) with
      | Some (keepalive, process) ->
@@ -406,7 +407,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      | None ->
        Tx.send_rst t id ~sequence ~ack_number ~syn ~fin
        >>= fun _ -> Lwt.return_unit (* discard errors; we won't retry *)
-@@ -607,7 +734,7 @@
+@@ -607,7 +735,7 @@
    let rec writefn pcb wfn data =
      match State.state pcb.state with
      (* but it's only appropriate to send data if the connection is ready for it *)
@@ -415,7 +416,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        let len = Cstruct.length data in
        match write_available pcb with
        | 0 -> (* no room at all; we must wait *)
-@@ -621,6 +748,7 @@
+@@ -621,6 +749,7 @@
          | Ok () -> writefn pcb wfn @@ Cstruct.sub data av_len (len - av_len)
          | Error _ as e -> Lwt.return e
        end
@@ -423,7 +424,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      | _ -> Lwt.return (Error `Not_ready)
  
    let rec iter_s f = function
-@@ -639,7 +767,79 @@
+@@ -639,7 +768,88 @@
    let writev_nodelay pcb data = iter_s (write_nodelay pcb) data |> cast
  
    (* Close *)
@@ -501,10 +502,19 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +    match from with
 +    | None -> Hashtbl.length t.listens
 +    | Some from -> Hashtbl.fold (fun id _ n -> if from (WIRE.dst id) then n + 1 else n) t.listens 0
++
++  (* PATCH: every connection with the peers [from] ends now, half open or
++     open, and nothing is sent to them: for a peer that is gone, whose
++     address may be another's by the time a reset, or a SYN-ACK sent again,
++     gets there. (Not those [connect] waits for: they have no pcb yet.) *)
++  let drop_peer ~from t =
++    let mine tbl conn = Hashtbl.fold (fun id v l -> if from (WIRE.dst id) then (id, conn v) :: l else l) tbl [] in
++    List.iter (fun (id, conn) -> end_half_open t id conn) (mine t.listens (fun (_, (_, conn)) -> conn));
++    List.iter (fun (_, (pcb, th)) -> reset_pcb ~tell:false pcb; Lwt.cancel th) (mine t.channels Fun.id)
  
    let shutdown pcb mode =
      let wr, rd = match mode with | `read -> false, true | `write -> true, false | `read_write -> true, true in
-@@ -703,8 +903,8 @@
+@@ -703,8 +913,8 @@
    let connect ?keepalive t ~dst ~dst_port =
      let id = getid t dst dst_port in
      let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -515,7 +525,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let options =
        Options.MSS (Ip.mtu t.ip ~dst - Tcp_wire.sizeof_tcp) :: Options.Window_size_shift rx_wnd_scaleoffer :: []
      in
-@@ -758,7 +958,8 @@
+@@ -758,7 +968,8 @@
      Log.info (fun f -> f "TCP layer connected on %a"
                   Fmt.(list ~sep:(any ", ") Ip.pp_prefix)
                   (Ip.configured_ips ip));
@@ -528,7 +538,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 --- a/src/tcp/flow.mli
 +++ b/src/tcp/flow.mli
-@@ -23,4 +23,68 @@
+@@ -23,4 +23,73 @@
    val num_open_channels : t -> int
    (**/**)
  
@@ -577,6 +587,11 @@ diff -ruN a/src/tcp/flow.mli b/src/tcp/flow.mli
 +  val half_open : ?from:(ipaddr -> bool) -> t -> int
 +  (** PATCH: [half_open t] counts the connections whose SYN-ACK was sent and
 +      whose handshake has not completed ([from]: of those peers only). *)
++
++  val drop_peer : from:(ipaddr -> bool) -> t -> unit
++  (** PATCH: [drop_peer ~from t] ends every connection with those peers now,
++      half open or open, and sends them nothing: for a peer that is gone,
++      whose address may belong to another by now. *)
 +
 +  val lingering : ?from:(ipaddr -> bool) -> flow -> int * int
 +  (** PATCH: [lingering flow] is the count of the connections of [flow]'s

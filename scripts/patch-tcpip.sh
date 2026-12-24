@@ -33,12 +33,14 @@
 # addresses and ports out of the table (now the same SYN gets the same
 # SYN-ACK, and another one ends the old connection); and a connection the
 # application closed was counted nowhere while it waited for the peer to
-# acknowledge its FIN
-# (about 3 minutes for a peer that acknowledges nothing), so the patch
-# counts those and the bytes they hold (Flow.lingering) and resets the
-# oldest on request (Flow.reset_oldest_lingering), for Term to cap; and
-# TCP could send nothing longer than the MSS, so a netvm that takes
-# aggregated frames got none (Flow.set_tso and Static_ipv4.set_tso, which
+# acknowledge its FIN (about 3 minutes for a peer that acknowledges
+# nothing), so the patch counts those and the bytes they hold
+# (Flow.lingering) and resets the oldest on request
+# (Flow.reset_oldest_lingering), for Term to cap; and nothing could end
+# the connections with one peer, those in their handshake included, when
+# it goes (Flow.drop_peer, for Term.drop_client); and TCP could send
+# nothing longer than the MSS, so a netvm that takes aggregated frames
+# got none (Flow.set_tso and Static_ipv4.set_tso, which
 # the uplink calls with --uplink-tx-gso=on; a connection for which they do
 # nothing sends what it sent before them). See the patch's PATCH
 # comments, README "Audit", README "GSO" and README "Memory".

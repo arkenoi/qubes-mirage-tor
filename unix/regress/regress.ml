@@ -3786,22 +3786,25 @@ let control_caps () =
     "a 9th session of one client: refused with a FIN %b; 4 clients x 8: %b; a 5th client: the longest idle session of the first reset, the newcomer answered %b; 8 clients x 4 (their share): %b, one asks for a 5th: refused %b, a 9th client: answered %b"
     refused_ninth full evicted even at_share_refused ninth_in
 
-(* drop_client: that client's sessions go (reset), others stay *)
+(* drop_client: that client's sessions go, and their connections, without
+   a word to its address (another qube's, maybe, by then); others stay *)
 let control_drop () =
   let t = Raw.create ~dport:Control.port () in
   let a = qube 80 and b = qube 81 in
   let mk cli sport = let c = conn ~cli t ~sport in send t c "AUTHENTICATE\r\n"; ignore (wait_for t c 8); c in
   let ca = List.map (mk a) [ 48001; 48002; 48003 ] and cb = mk b 48004 in
   let before = (sessions ~cli:a t, sessions ~cli:b t) in
-  Lwt_main.run (Term.drop_client t.ctx a);
+  let sent_a () = List.fold_left (fun n c -> n + List.length (Raw.outs t c.sport)) 0 ca in
+  let conns_before = Raw.channels t and sent_before = sent_a () in
+  Lwt_main.run (let* () = wait 0.01 in Term.drop_client t.ctx a);
   Raw.settle 0.3;
-  let reset c = let _, _, r = server_bytes t c.sport in r in
+  let conns = Raw.channels t and more = sent_a () - sent_before in
   send t cb "GETINFO version\r\n";
   let b_after = wait_for t cb (8 + String.length ctl_vinfo) in
-  let ok = before = (3, 1) && List.for_all reset ca && sessions ~cli:a t = 0 && sessions ~cli:b t = 1
+  let ok = before = (3, 1) && conns_before = 4 && conns = 1 && more = 0 && sessions ~cli:a t = 0 && sessions ~cli:b t = 1
            && answered ("250 OK\r\n" ^ ctl_vinfo) b_after in
-  check "control_drop" ok "sessions before (a, b): (%d, %d); after drop_client a: a's reset %b, a %d, b %d, b still answers %b"
-    (fst before) (snd before) (List.for_all reset ca) (sessions ~cli:a t) (sessions ~cli:b t) (answered ("250 OK\r\n" ^ ctl_vinfo) b_after)
+  check "control_drop" ok "sessions before (a, b): (%d, %d); after drop_client a: a %d, b %d, connections in the stack %d -> %d, %d segments more to a, b still answers %b"
+    (fst before) (snd before) (sessions ~cli:a t) (sessions ~cli:b t) conns_before conns more (answered ("250 OK\r\n" ^ ctl_vinfo) b_after)
 
 (* A partial line has Control.line_timeout from its first byte, more
    bytes of it or not; an idle session between lines has no timeout *)
@@ -7028,6 +7031,72 @@ let syn_rate n () =
     "%d client(s), SYNs on one 4-tuple each for 175 s: %d admitted, %d half-open, %d KB of heap held; SYN-ACKs sent again in the next 70 s for %d of them"
     n !made (Term.TT.half_open t.tcp) held alive
 
+(* A client goes in the middle of handshakes: its half-open connections
+   were in no table of the terminator, so their SYN-ACKs were sent for 3
+   minutes more to whoever had the address by then, each showing an
+   address, a port and the port it was dialled from. All its connections
+   end now, and nothing more is sent to the address; another client's
+   handshake goes on. *)
+let drop_half_open () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) ~dst:web ~dport:80 () in
+  let a = qube 90 and b = qube 91 in
+  Term.new_client t.ctx a;
+  Term.new_client t.ctx b;
+  let syn cli p = Raw.seg ~cli t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "" in
+  let ca = conn ~cli:a t ~sport:43000 in
+  send t ca "GET / HTTP/1.0\r\n\r\n";
+  List.iter (syn a) [ 43001; 43002; 43003 ];
+  syn b 43010;
+  Raw.settle 0.05;
+  let before = (Term.TT.half_open t.tcp, Raw.channels t) in
+  let isn_b = Raw.isn t 43010 in
+  Hashtbl.reset t.sent;
+  (* from a thread that has waited, as Clients' (here and below): what it
+     wakes runs after it *)
+  Lwt_main.run (let* () = wait 0.01 in Term.drop_client t.ctx a);
+  let after = (Term.TT.half_open t.tcp, Raw.channels t) in
+  run_wait 10.;
+  let to_a = List.fold_left (fun n p -> n + List.length (Raw.outs t p)) 0 [ 43000; 43001; 43002; 43003 ] in
+  let to_b = List.length (synacks t 43010) in
+  Raw.seg ~cli:b t ~sport:43010 ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn_b) ~flags:(Raw.ack lor Raw.psh) "GET / HTTP/1.0\r\n\r\n";
+  Raw.settle 0.3;
+  let b_up = Raw.channels t = 1 && Raw.any t 43010 (fun o -> o.flags land Raw.syn = 0 && o.data = "" && o.ack <> Int32.succ Raw.c0) in
+  check "drop_half_open" (before = (4, 1) && after = (1, 0) && to_a = 0 && to_b > 0 && b_up && r.ends_from_client = 1)
+    "a client with 3 handshakes under way and 1 connection goes, another has 1 handshake under way: half-open %d -> %d, connections %d -> %d; in the next 10 s %d segments sent to the address of the first, %d SYN-ACKs to the other, whose handshake is then done and its request acknowledged: %b"
+    (fst before) (fst after) (snd before) (snd after) to_a to_b b_up
+
+(* A second vif with an address comes before the first is seen to go (a
+   qube started again at once): Clients keeps the newer one and does not
+   call drop_client for the older, whose connections then wrote to the
+   newer, and whose names answered it. The new attachment ends the old. *)
+let vif_same_address () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) ~dst:web ~dport:80 () in
+  let a = qube 92 and b = qube 93 in
+  Term.new_client t.ctx a;
+  Term.new_client t.ctx b;
+  let name ip = Option.get (Term.Automap.map t.ctx.automap ~client:ip "example.com") in
+  let na = name a and nb = name b in
+  let ca = conn ~cli:a t ~sport:43100 and cb = conn ~cli:b t ~sport:43110 in
+  List.iter (fun c -> send t c "GET / HTTP/1.0\r\n\r\n") [ ca; cb ];
+  Raw.seg ~cli:a t ~sport:43101 ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "";
+  Raw.settle 0.05;
+  let before = (Term.TT.half_open t.tcp, Raw.channels t, t.ctx.n_flows) in
+  Hashtbl.reset t.sent;
+  Lwt_main.run (let* () = wait 0.01 in Term.new_client t.ctx a; Lwt.return_unit);
+  run_wait 10.;
+  let after = (Term.TT.half_open t.tcp, Raw.channels t, t.ctx.n_flows) in
+  let to_a = List.length (Raw.outs t 43100) + List.length (Raw.outs t 43101) in
+  let known ip n = Term.Automap.lookup t.ctx.automap ~client:ip n <> None in
+  let ka = known a na and kb = known b nb in
+  let p (h, c, f) = Printf.sprintf "%d half-open, %d connections, %d flows" h c f in
+  check "vif_same_address" (before = (1, 2, 2) && after = (0, 1, 1) && to_a = 0 && (not ka) && kb && r.ends_from_client = 1)
+    "a second vif comes with a client's address: %s before, 10 s after: %s (another client's 1), %d segments sent to the address, RELAY_END sent %d; the first one's names still answer: %b, the other client's: %b"
+    (p before) (p after) to_a r.ends_from_client ka kb
+
 (* A DNS query as it goes over the wire: [labels] for the name, then the
    type, class IN, and [more] behind the question ([ar] records, says the
    header) *)
@@ -8049,6 +8118,7 @@ let tests =
     (* the clients' SYNs, names and logs (2026-12-24) *)
     ("syn_again", 50., syn_again); ("syn_lost_answer", 50., syn_lost_answer); ("syn_new_seq", 50., syn_new_seq);
     ("syn_rate1", 50., syn_rate 1); ("syn_rate2", 50., syn_rate 2);
+    ("drop_half_open", 40., drop_half_open); ("vif_same_address", 40., vif_same_address);
     ("dns_cost", 1., dns_cost); ("dns_same", 1., dns_same); ("dns_onion_key", 10., dns_onion_key);
     (* proof-of-work diagnostics and the test option pow-min-effort (2026-12-18) *)
     ("pow_min_effort", 1., pow_min_effort); ("pow_note_once", 1., pow_note_once); ("pow_min_effort_opt", 1., pow_min_effort_opt);

@@ -2741,6 +2741,16 @@ design, so 28 fail before:
     has the options of the first (it had none).
   - *Checks:* `syn_again`, `syn_lost_answer`, `syn_new_seq`, `syn_rate1`,
     `syn_rate2`.
+- **The connections of a client that goes** (tcpip patch, `Term`,
+  2026-12-24).
+  - *Before.* `drop_client` ended the flows and forgot the half-open
+    connections, whose SYN-ACKs went on for 3 minutes to whoever had the
+    address by then. A second vif with an address still in use took it
+    over with the older one's connections and names.
+  - *Now.* All connections with the address end in the stack, and nothing
+    more is sent to it. A new vif with the address of one still there ends
+    that one first (`Term.new_client`).
+  - *Checks:* `drop_half_open`, `vif_same_address`, `control_drop`.
 - **Connections closed but not let go** (tcpip patch, `Term`).
   - *Before.* A client that never acknowledged our FIN left about 1,400
     connections, 7.6 KB each, after 2 minutes, counted nowhere.
