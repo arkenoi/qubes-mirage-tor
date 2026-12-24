@@ -19,10 +19,13 @@ module Log = (val Logs.src_log src : Logs.LOG)
    its ring: a client can make each of them end so, and each costs us memory,
    hypercalls and xenstore requests. Twice as long each time up to a minute;
    as at first after a connection of a minute. After one that its frontend
-   closed, the next is made at once. *)
+   closed, the next is made at once, but only so many times in a row: a
+   client that starts, or loads its driver again, closes a few times, and
+   each connection costs as much as one that fails. *)
 let first_pause = Duration.of_sec 1
 let longest_pause = Duration.of_sec 60
 let long_enough = Duration.of_sec 60
+let closes_at_once = 5
 
 type t = {
   vif : Dao.ClientVif.t;
@@ -64,6 +67,7 @@ let connection t run =
       | None, `Closed -> (`Closed, lasted))
     (function
       | Netif.Vif_removed -> Lwt.return (`Removed, false)
+      | Netif.Frontend_closed -> Lwt.return (`Closed, false)
       | ex -> Lwt.return (`Failed (Printexc.to_string ex), false))
 
 (* The pause: over, or the vif is taken away in it. libxl gives a detach
@@ -83,23 +87,31 @@ let wait_pause t pause =
   (* bound: one per vif, before its next connection; gone with the vif *)
   Lwt.pick [ Lwt.map (fun () -> `Over) (Mirage_sleep.ns pause); Lwt.map (fun () -> `Removed) t.gone; removed () ]
 
-let rec connections t run pause =
+(* [closes]: the connections in a row that their frontend closed, none of
+   them a long one *)
+let rec connections t run ~closes pause =
   let* ended, lasted = connection t run in
-  let pause = if lasted then first_pause else pause in
+  let closes, pause = if lasted then (0, first_pause) else (closes, pause) in
+  let after_pause () =
+    let* pause_ended = wait_pause t pause in
+    match pause_ended with
+    | `Over -> connections t run ~closes (min longest_pause (Int64.mul 2L pause))
+    | `Removed -> removed t run
+  in
   if is_gone t then Lwt.return_unit
   else
     match ended with
     | `Removed -> removed t run
-    | `Closed ->
+    | `Closed when closes < closes_at_once ->
         Log.info (fun f -> f "client %a: closed" Dao.ClientVif.pp t.vif);
-        connections t run pause
+        connections t run ~closes:(closes + 1) pause
+    | `Closed ->
+        Log.info (fun f -> f "client %a: closed, to be connected again in %a" Dao.ClientVif.pp t.vif Duration.pp pause);
+        after_pause ()
     | `Failed why ->
         Log.warn (fun f ->
             f "client %a: disconnected (%s), to be connected again in %a" Dao.ClientVif.pp t.vif why Duration.pp pause);
-        let* pause_ended = wait_pause t pause in
-        match pause_ended with
-        | `Over -> connections t run (min longest_pause (Int64.mul 2L pause))
-        | `Removed -> removed t run
+        after_pause ()
 
 and removed t run =
   if is_gone t then Lwt.return_unit
@@ -112,7 +124,7 @@ and removed t run =
     if is_gone t then Lwt.return_unit
     else
       let* another = Dao.finish_removal t.vif in
-      if another && not (is_gone t) then connections t run first_pause else Lwt.return_unit
+      if another && not (is_gone t) then connections t run ~closes:0 first_pause else Lwt.return_unit
   end
 
 (* [run backend cleanup] is what is done with a connection: it ends with it,
@@ -125,7 +137,7 @@ let serve vif run =
   let t = { vif; gone; take_away } in
   let served =
     Lwt.catch
-      (fun () -> connections t run first_pause)
+      (fun () -> connections t run ~closes:0 first_pause)
       (fun ex ->
         Log.err (fun f -> f "client %a: %s: its vif is no longer served" Dao.ClientVif.pp vif (Printexc.to_string ex));
         Lwt.return_unit)

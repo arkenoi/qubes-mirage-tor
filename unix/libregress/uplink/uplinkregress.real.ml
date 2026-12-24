@@ -816,20 +816,56 @@ let directory_removed what (c : Xr_dom0.client) since =
 
 (* A client's driver is loaded again: its frontend closes and comes back,
    and dom0 does nothing. Served each time, each time as a new client, and
-   what the last connection held is given back. Then it is shut down. *)
+   what the last connection held is given back: at once the first five
+   times, then after pauses; a connection of a minute starts the count
+   again. Then it is shut down. *)
 let client_returns what () =
   let* lines =
     from_one (fun clients c ~one ~none ->
-        let rec again n =
-          if n = 0 || !n_wrong > 0 then Lwt.return_unit
+        (* the seconds until it is served again, each time *)
+        let rec again n l =
+          if n = 0 || !n_wrong > 0 then Lwt.return (List.rev l)
           else
-            let* () = if n mod 2 = 0 then Lwt_unix.sleep 0.02 else Lwt.return_unit in
+            let* () = if n mod 2 = 0 then sleep 1.2 else Lwt.return_unit in
+            let since = Xr_clock.now () in
             Xr_dom0.reload_client c;
+            let* () = until ~for_:3. "offered again" (fun () -> Xr_dom0.state c.cback = Xr_dom0.connected && not c.again) in
             let* () = connected (Printf.sprintf "%d times more" n) clients c in
             same "connected again" one;
-            again (n - 1)
+            again (n - 1) ((Xr_clock.now () -. since) :: l)
         in
-        let* () = again 20 in
+        let pauses what n =
+          let* l = again n [] in
+          let want = List.filteri (fun i _ -> i < n) [ 0.; 0.; 0.; 0.; 0.; 1.; 2.; 4.; 8.; 16.; 32.; 60.; 60. ] in
+          if List.length l < n || not (List.for_all2 (fun p want -> p >= want && p < want +. 5.) l want) then
+            bad "%s: served again after %s s" what (String.concat " " (List.map (Printf.sprintf "%.1f") l));
+          Lwt.return_unit
+        in
+        let* () = pauses "closed one time after the other" 13 in
+        let* () = sleep 61. in
+        let* () = pauses "after a connection of a minute" 7 in
+        (* one that closes before it has connected, each time: it counts too *)
+        let* () = sleep 61. in
+        c.runs <- false;
+        let rec early n l =
+          if n = 0 || !n_wrong > 0 then Lwt.return (List.rev l)
+          else
+            let state what theirs ours =
+              St.write (c.cfront ^ "/state") theirs;
+              until ~for_:3. (what ^ " before it connects") (fun () -> Xr_dom0.state c.cback = ours)
+            in
+            let* () = state "closing" Xr_dom0.closing Xr_dom0.closing in
+            let* () = state "closed" Xr_dom0.closed Xr_dom0.closed in
+            let since = Xr_clock.now () in
+            let* () = state "back" Xr_dom0.initialising Xr_dom0.init_wait in
+            early (n - 1) ((Xr_clock.now () -. since) :: l)
+        in
+        let* l = early 8 [] in
+        if List.length l < 8 || List.nth l 4 > 0.9 || List.nth l 6 < 1.5 || List.nth l 7 < 3.5 then
+          bad "closes before it connects: offered again after %s s" (String.concat " " (List.map (Printf.sprintf "%.1f") l));
+        c.runs <- true;
+        Xr_dom0.answer_back c;
+        let* () = connected "connects at last" clients c in
         St.write (c.cfront ^ "/state") Xr_dom0.closing;
         let* () = until "closed for good" (fun () -> Xr_dom0.state c.cback = Xr_dom0.closed && up clients = "") in
         let* () = sleep 5. in

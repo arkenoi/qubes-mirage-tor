@@ -2559,7 +2559,9 @@ design, so 28 fail before:
     domain), a second after our `Closed`. A client whose connection
     failed, or that broke its ring, waits 1 s for the next, then twice as
     long each time up to 60 s; 1 s again after a connection of a minute.
-    The pause ends when dom0 takes the vif away: libxl gives us 10 s for
+    So does one that closes more than five times in a row, none of its
+    connections a minute long: the first five are answered at once. The
+    pause ends when dom0 takes the vif away: libxl gives us 10 s for
     that. One that comes back is a new client: its flows, its names' addresses
     and its circuits are gone, as after a restart.
   - *Checks:* `uplinkregress` `client_returns`, `client_goes`,
