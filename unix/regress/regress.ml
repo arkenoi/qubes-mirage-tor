@@ -7748,6 +7748,79 @@ let mem_swings () =
     "at 92%% of the arena, 50 MB of it OCaml's free pools: critical for %d s of an hour; with the use swinging, at worst for %d s (by %.1f%%, every %d s); after the heap filled its pools for 10 s: %d s; use that climbs again: critical past %.1f%%; %d random steps (%d%% normal, %d%% high, %d%% critical): %d times not critical with 90%% taken, %d times normal with less than an eighth left"
     flat worst worst_dip worst_period refilled (100. *. float highest_admitted /. float arena) !steps (share "normal") (share "high") (share "critical") !late !low
 
+(* The relay an onion service is told (the rendezvous point) and the one an
+   introduction point or an HSDir sees before it: chosen among all relays
+   by their weight as a middle, the guard's /16 and its family with them,
+   as C tor does. What never shows up there names the guard to a service
+   that makes a client join again and again. Only the guard itself does not:
+   the relay before it would not extend back to it. And the middle next to
+   the guard is no relative of either neighbour, wherever the last hop is. *)
+let onion_middles () =
+  let base = Mock.relays ~middles:14 () in
+  let g = base.(0) in
+  (* r2 and r3: the guard's /16; r4 and r5: its family; r6 and r7: one
+     family, not the guard's; r8: for middle positions only *)
+  let ip b = Ipaddr.V4.of_octets_exn (String.sub (Ipaddr.V4.to_octets g.ip) 0 2 ^ b) in
+  let relays =
+    Array.map
+      (fun (r : T.Netdoc.relay) ->
+        match r.nickname with
+        | "r2" -> { r with ip = ip "\002\002" }
+        | "r3" -> { r with ip = ip "\003\003" }
+        | "r8" -> { r with flags = "MiddleOnly" :: r.flags }
+        | _ -> r)
+      base
+  in
+  let family (r : T.Netdoc.relay) = match r.nickname with "r1" | "r4" | "r5" -> [ "ed25519:G" ] | "r6" | "r7" -> [ "ed25519:M" ] | _ -> [] in
+  let flow, m = Mock.mk_link () in
+  let t = Compat.mk_client ~chan:(Compat.mk_chan flow) ~relays () in
+  Array.iter (fun (r : T.Netdoc.relay) -> Hashtbl.replace t.mds r.md_digest { (Mock.md_of_relay r) with family_ids = family r }) relays;
+  let by_id id = List.find (fun (r : T.Netdoc.relay) -> r.rsa_id = id) (Array.to_list relays) in
+  let kin (a : T.Netdoc.relay) (b : T.Netdoc.relay) =
+    T.Client.same_16 a b || List.exists (fun f -> List.mem f (family b)) (family a)
+  in
+  (* the paths of [n] circuits, each the relays after the guard *)
+  let paths n build =
+    List.init n (fun _ ->
+        m.extended <- [];
+        Lwt_main.run (build ());
+        List.rev_map (fun (_, id) -> by_id id) m.extended)
+  in
+  let rend n = paths n (fun () -> let* c, _, _ = T.Client.internal_circuit t in T.Circuit.destroy c) in
+  let to_ r n = paths n (fun () -> T.Client.with_circuit_to t r (fun _ -> Lwt.return_unit)) in
+  let count_last l =
+    let h = Hashtbl.create 32 in
+    List.iter (fun p -> let (r : T.Netdoc.relay) = List.nth p 1 in Hashtbl.replace h r.nickname (1 + Option.value ~default:0 (Hashtbl.find_opt h r.nickname))) l;
+    fun n -> Option.value ~default:0 (Hashtbl.find_opt h n)
+  in
+  let bad l = List.length (List.filter (function m1 :: m2 :: _ -> kin g m1 || kin m1 m2 | _ -> true) l) in
+  (* 20 relays of one weight, 18 of them possible: 50 of 900 each (12 is
+     five standard deviations off) *)
+  let n = 900 in
+  let names = List.filter (fun n -> n <> "r1" && n <> "r8") (List.map (fun (r : T.Netdoc.relay) -> r.nickname) (Array.to_list relays)) in
+  let a = rend n in
+  let ca = count_last a in
+  let least = List.fold_left (fun x n -> min x (ca n)) n names and most = List.fold_left (fun x n -> max x (ca n)) 0 names in
+  (* the hop before an HSDir: one unrelated, the guard itself, one of its family *)
+  let find n = List.find (fun (r : T.Netdoc.relay) -> r.nickname = n) (Array.to_list relays) in
+  let dirs =
+    List.map
+      (fun d ->
+        let l = to_ (find d) 300 in
+        let c = count_last l in
+        let related n = n = d || kin (find n) (find d) in
+        let missing = List.filter (fun n -> (not (related n)) && c n = 0) names in
+        let wrong = function [ (m1 : T.Netdoc.relay); (m2 : T.Netdoc.relay); (x : T.Netdoc.relay) ] -> related m1.nickname || related m2.nickname || x.nickname <> d | _ -> true in
+        (d, missing, bad l + List.length (List.filter wrong l)))
+      [ "r9"; "r1"; "r4" ]
+  in
+  check "onion_middles"
+    (least >= 12 && most <= 95 && ca "r1" = 0 && ca "r8" = 0 && bad a = 0 && List.for_all (fun (_, miss, b) -> miss = [] && b = 0) dirs)
+    "%d rendezvous circuits: each of the %d relays the rendezvous point %d to %d times (the guard's /16: %d and %d, its family: %d and %d), the guard itself %d, a MiddleOnly relay %d; a middle related to its neighbour: %d; the hop before an HSDir, 300 circuits: %s"
+    n (List.length names) least most (ca "r2") (ca "r3") (ca "r4") (ca "r5") (ca "r1") (ca "r8") (bad a)
+    (String.concat "; "
+       (List.map (fun (d, miss, b) -> Printf.sprintf "to %s never %s, bad paths %d" d (if miss = [] then "(none missing)" else String.concat "," miss) b) dirs))
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -7804,7 +7877,7 @@ let tests =
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the Tor side: memory levels, onion services, the guard's link (2026-12-24) *)
-    ("mem_swings", 1., mem_swings);
+    ("mem_swings", 1., mem_swings); ("onion_middles", 1., onion_middles);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

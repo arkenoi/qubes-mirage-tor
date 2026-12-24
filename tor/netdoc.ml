@@ -125,7 +125,7 @@ type consensus = {
    shared constant strings (a list per combination, made once a reader):
    nothing a directory chose is hashed or kept for them. Asking for any
    other flag is a programming error, not a relay without it. *)
-let known_flags = [| "BadExit"; "Exit"; "Fast"; "Guard"; "HSDir"; "Running"; "Stable"; "V2Dir"; "Valid" |]
+let known_flags = [| "BadExit"; "Exit"; "Fast"; "Guard"; "HSDir"; "MiddleOnly"; "Running"; "Stable"; "V2Dir"; "Valid" |]
 
 let flag_bit f =
   let rec go i = if i = Array.length known_flags then None else if known_flags.(i) = f then Some i else go (i + 1) in
@@ -228,7 +228,7 @@ let consensus_reader () =
   (* the body *)
   let va = ref 0. and fu = ref 0. and vu = ref 0. in
   let relays = ref [] and n = ref 0 and weights = ref [] and params = ref [] in
-  (* bound: one list per combination of known_flags (512), each charged once *)
+  (* bound: one list per combination of known_flags (1024), each charged once *)
   let flag_sets = Array.make (1 lsl Array.length known_flags) None in
   let srv_prev = ref None and srv_cur = ref None in
   let srv v = match Base64.decode v with Ok d when String.length d = 32 -> Some d | _ -> None in
