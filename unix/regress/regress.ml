@@ -7939,6 +7939,172 @@ let refresh_stale () =
      && c <> [] && List.for_all (( = ) "cache") (kinds c) && rc = `Same)
     "every relay answers 304; asked for a consensus two hours out of date: %s; 30 hours: %s; one that is valid: %s" (show a) (show b) (show c)
 
+(* ---------- What is remembered of a client's onion services ---------- *)
+
+let an_onion = lazy (Result.get_ok (T.Hs.parse_address "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion"))
+
+(* a client with eight HSDirs, every one of them responsible *)
+let eight_hsdirs () =
+  let flow, r = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let relays =
+    Array.of_list
+      ((Mock.relay_rec 1 [ "Guard"; "Stable"; "V2Dir" ] :: List.init 8 (fun i -> Mock.relay_rec (2 + i) [ "V2Dir"; "HSDir" ]))
+      @ List.init 5 (fun i -> Mock.relay_rec (1000 + i) [ "Exit"; "V2Dir" ]))
+  in
+  let t = Compat.mk_client ~chan ~relays () in
+  t.consensus <- { t.consensus with params = [ ("hsdir_n_replicas", 4) ] };
+  (t, r)
+
+(* The HSDirs asked since this was called last: the last hop of every
+   four-hop circuit *)
+let hsdirs_asked (r : Mock.relay) =
+  let l =
+    List.filter_map
+      (fun c -> match List.filter (fun (c', _) -> c' = c) r.extended with (_, id) :: _ :: _ :: _ -> Some id | _ -> None)
+      (List.sort_uniq compare (List.map fst r.extended))
+  in
+  r.extended <- [];
+  l
+
+(* As C tor (hs_pick_hsdir), an HSDir is asked for a service's descriptor
+   once in 15 minutes: a connection after one that was cut off asks the
+   others, and two at once share one fetch. When none is left the record
+   is dropped, so that the next connection asks them all, as C tor's does
+   (hs_client_refetch_hsdesc). Before, every connection asked all of them. *)
+let hs_requery () =
+  let pubkey = Lazy.force an_onion in
+  let t, r = eight_hsdirs () in
+  let join owner i = outcome (T.Client.hs_circuit_for ~owner t ~isolation:(owner ^ i) ~pubkey) in
+  let distinct l = List.length (List.sort_uniq compare l) in
+  let short s = if String.length s > 40 then String.sub s 0 40 ^ "..." else s in
+  let tried ?(wait = 30.) ?(owner = "o") () =
+    let p = join owner "i" in
+    run_wait wait;
+    (hsdirs_asked r, state p)
+  in
+  (* no HSDir has it: each asked once, by each connection *)
+  let d1, s1 = tried () in
+  let d2, _ = tried () in
+  let dead = List.length d1 = 8 && distinct d1 = 8 && contains s1 "no usable descriptor" && distinct d2 = 8 in
+  (* two isolation keys at once *)
+  let p1 = join "o" "i" and p2 = join "o" "j" in
+  run_wait 30.;
+  let both = List.length (hsdirs_asked r) and s3 = state p1 and s4 = state p2 in
+  let shared = both = 8 && s3 = s4 && contains s3 "no usable descriptor" in
+  (* they answer too late: the deadline after some of them, then the others
+     only, then all again *)
+  r.dir_delay <- 50.;
+  let d5, s5 = tried ~wait:200. () in
+  r.dir_delay <- 0.;
+  let other, _ = tried ~owner:"p" () in
+  let d6, s6 = tried () in
+  let d7, _ = tried () in
+  let n5 = List.length d5 in
+  let cut =
+    n5 > 0 && n5 < 8 && distinct other = 8 && List.length d6 = 8 - n5 && distinct (d5 @ d6) = 8
+    && contains s6 "no usable descriptor" && distinct d7 = 8
+  in
+  (* ... and all once 15 minutes have gone since *)
+  r.dir_delay <- 50.;
+  let d8, _ = tried ~wait:200. () in
+  r.dir_delay <- 0.;
+  run_wait 900.;
+  let d9, _ = tried () in
+  let later = List.length d8 < 8 && distinct d9 = 8 in
+  check "hs_requery" (dead && shared && cut && later)
+    "eight HSDirs without the descriptor: %d asked (%s), by the next connection %d; two connections at once: %d requests, %s and %s; answers after the deadline: %d asked (%s), then another client %d, the same one %d, %d of them again (%s), then %d; %d asked, 15 minutes later %d"
+    (List.length d1) (short s1) (List.length d2) both (short s3) (short s4) n5 s5 (List.length other) (List.length d6)
+    (count (fun d -> List.mem d d5) d6) (short s6) (List.length d7) (List.length d8) (List.length d9)
+
+(* What a new descriptor leaves of its service's requests: nothing when no
+   introduction point in it answers (the next connection may ask any HSDir
+   again, as in C tor), all of them when the rendezvous side failed. The
+   descriptor comes from another join's fetch, which this one waits for. *)
+let hs_requery_end () =
+  let pubkey = Lazy.force an_onion in
+  let blinded = String.make 32 'b' in
+  let run ~last_hop =
+    let t, r = eight_hsdirs () in
+    r.answer <- (fun ~create ~n:_ ~hop -> if (not create) && hop = last_hop then `Destroy_after 0.1 else `Now);
+    let under_way, u = Lwt.wait () in
+    Hashtbl.replace t.hs_fetching ("o\000" ^ pubkey) under_way;
+    Hashtbl.replace t.hs_asked ("o\000" ^ blinded) [ (String.make 20 'h', Mock.now ()) ];
+    let p = outcome (T.Client.hs_circuit_for ~owner:"o" t ~isolation:"i" ~pubkey) in
+    run_wait 5.;
+    let waits = Lwt.is_sleeping p && hsdirs_asked r = [] in
+    let ip =
+      { T.Hs.lspecs = ""; ip = Ipaddr.V4.of_string_exn "10.99.1.1"; port = 9001; rsa_id = String.make 20 'i'; ed_id = None;
+        onion_key = Mock.b_pub; auth_key = String.make 32 'A'; enc_key = Mock.b_pub }
+    in
+    Hashtbl.remove t.hs_fetching ("o\000" ^ pubkey);
+    Lwt.wakeup_later u (Ok ({ T.Hs.intro_points = [ ip ]; single_onion = false; revision = 1L; pow = None }, blinded));
+    run_wait 100.;
+    (waits, state p, Hashtbl.length t.hs_asked)
+  in
+  let w1, s1, n1 = run ~last_hop:2 in
+  let w2, s2, n2 = run ~last_hop:1 in
+  check "hs_requery_end" (w1 && w2 && contains s1 "no introduction point took the request" && contains s2 "rendezvous" && n1 = 0 && n2 = 1)
+    "a join waits for another's fetch %b %b; the introduction point fails: %s, requests kept %d; the rendezvous circuit fails: %s, requests kept %d"
+    w1 w2 s1 n1 s2 n2
+
+(* Descriptors, requests and introduction failures go with their client
+   (Term.drop_client), also those of a join under way, and descriptors go
+   when their time period is over or when they are more than an hour old
+   and not in use. Before, only a 65th descriptor pushed the oldest out. *)
+let hs_forget () =
+  let pubkey = Lazy.force an_onion in
+  let t, r = eight_hsdirs () in
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(Lwt.return t) ~now:Mock.now ~sleep:Mock.sleep () in
+  let a = Raw.cli_ip and b = Ipaddr.V4.of_string_exn "10.137.0.77" in
+  Term.new_client ctx a;
+  Term.new_client ctx b;
+  let ida = Term.client_id ctx a and idb = Term.client_id ctx b in
+  let service c = String.make 32 c in
+  let desc ?(tp = T.Hs.current_period t.consensus) ?(age = 0.) owner c =
+    Hashtbl.replace t.hs_descs (owner ^ "\000" ^ service c)
+      { T.Client.hd_tp = tp; hd_desc = { T.Hs.intro_points = []; single_onion = false; revision = 1L; pow = None };
+        hd_blinded = service 'B'; hd_at = Mock.now () -. age; hd_failed = false; hd_pow_retry = 0. }
+  in
+  let left owner =
+    let mine tbl = Hashtbl.fold (fun k _ n -> if String.starts_with ~prefix:(owner ^ "\000") k then n + 1 else n) tbl 0 in
+    (mine t.hs_descs, mine (Compat.hs_asked t), mine t.hs_intro)
+  in
+  r.dir_delay <- 50.;
+  List.iter
+    (fun id ->
+      desc id 'k';
+      desc id 'l';
+      T.Hs_pow.Intro_state.note_unreachable t.hs_intro ~now:(Mock.now ()) (id ^ "\000" ^ service 'k' ^ "\000" ^ service 'A');
+      ignore (outcome (T.Client.hs_circuit_for ~owner:id t ~isolation:id ~pubkey)))
+    [ ida; idb ];
+  run_wait 60.;
+  let before = left ida and before_b = left idb in
+  Lwt_main.run (Term.drop_client ctx a);
+  let dropped = left ida in
+  run_wait 150.;
+  let joined_out = left ida and after_b = left idb in
+  let show (d, q, i) = Printf.sprintf "%d/%d/%d" d q i in
+  let gone = before = (2, 1, 1) && dropped = (0, 0, 0) && joined_out = (0, 0, 0) && before_b = (2, 1, 1) && after_b = before_b in
+  (* by age *)
+  let flow, _ = Mock.mk_link () in
+  let chan = Compat.mk_chan flow in
+  let circ = Lwt_main.run (T.Circuit.create_fast Mock.net chan) in
+  ignore (T.Client.hs_hold t ~key:("iso\000onion\000" ^ service 'u') ~owner:"o" circ);
+  let tp = T.Hs.current_period t.consensus in
+  desc "o" 'f' ~age:3000.;
+  desc "o" 'p' ~tp:{ tp with num = tp.num - 1 };
+  desc "o" 'h' ~age:3700.;
+  desc "o" 'u' ~age:3700.;
+  desc "q" 'u' ~age:3700.;
+  T.Client.sweep_hs t;
+  let has o c = Hashtbl.mem t.hs_descs (o ^ "\000" ^ service c) in
+  let swept = has "o" 'f' && (not (has "o" 'p')) && (not (has "o" 'h')) && has "o" 'u' && not (has "q" 'u') in
+  check "hs_forget" (gone && swept)
+    "descriptors/requests/introduction failures of a client, with a join under way: %s, it goes: %s, its join ended: %s; another client's: %s, then %s; the janitor's sweep keeps a descriptor of 50 minutes %b, one of the last time period %b, one of 62 minutes %b, the same of a service connected to %b (of another client %b)"
+    (show before) (show dropped) (show joined_out) (show before_b) (show after_b) (has "o" 'f') (has "o" 'p') (has "o" 'h') (has "o" 'u')
+    (has "q" 'u')
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -7995,7 +8161,7 @@ let tests =
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the Tor side: memory levels, onion services, the guard's link (2026-12-24) *)
-    ("mem_swings", 1., mem_swings); ("onion_middles", 1., onion_middles); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale);
+    ("mem_swings", 1., mem_swings); ("onion_middles", 1., onion_middles); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale); ("hs_requery", 100., hs_requery); ("hs_requery_end", 100., hs_requery_end); ("hs_forget", 100., hs_forget);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

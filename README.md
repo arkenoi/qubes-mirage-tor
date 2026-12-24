@@ -897,10 +897,11 @@ room (they count in its share until then). Its joined onion-service
 circuits likewise: at the client's 8 (or all clients' 32), the oldest
 one without streams is closed for a new onion key (since 2026-12-18;
 before, every new key was refused for up to 10 minutes). Its cached onion-service descriptors are kept (C tor
-purges them), and so are its introduction points' recent failures, which
+purges them), and so are the record of the HSDirs it asked and its introduction points' recent failures, which
 raise a proof of work's effort for 2 minutes (C purges those too). Streams already open go on.
-`drop_client` takes the epoch and a deferred NEWNYM's timer with it; a
-qube attached later with the address starts afresh.
+`drop_client` takes the epoch, a deferred NEWNYM's timer and all that is
+remembered of the client's onion services (`Tor.Client.forget_owner`) with
+it; a qube attached later with the address starts afresh.
 
 **Caps.** 8 sessions per client and 32 in all (`Control.max_sessions_per_client`,
 `Control.max_sessions`). Real use is Tor Browser's one session for the
@@ -3317,12 +3318,21 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   until one acknowledges; RENDEZVOUS2; then a hop to the service with
   SHA3-256 digests and AES-256, and BEGIN `:port`. Descriptors are cached
   per client (a shared cache would let one qube time another's visits) for
-  the time period, an hour at most, 64 in all. As in C tor's cache, a
+  the time period, an hour at most, 64 in all; the janitor drops one when
+  its time period is over, or when it is older than an hour and its client
+  has no joined circuit to the service (C tor keeps one until its period
+  is over, up to a day; what follows about revisions holds while it is
+  kept). As in C tor's cache, a
   descriptor is never replaced by one with a lower revision counter for the
   same time period: after a failed rendezvous the retry takes a descriptor
   from an HSDir only if its revision is at least the failed one's (each
   HSDir is asked once), and a refetch after the hour that finds nothing as
-  new keeps the cached descriptor. A joined circuit is reused for the
+  new keeps the cached descriptor. As in C tor (`hs_pick_hsdir`), an HSDir
+  asked for a client's service is not asked again for 15 minutes; the
+  record goes when the service was connected to, when a new descriptor had
+  no introduction point that answers, and when no HSDir is left to ask:
+  that connection fails, and the next one asks them all again. A client's
+  joins to one service share one fetch. A joined circuit is reused for the
   same isolation key and service while it is younger than 10 minutes, as
   exit circuits are, and every joined circuit stays tracked (and counted)
   until the janitor destroys it once its streams are done, or until a

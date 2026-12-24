@@ -46,6 +46,7 @@ type hs_job = {
   mutable proofs : string list; (* what each INTRODUCE1 carried, latest first *)
   mutable pow_notes : string list; (* the proof-of-work notes logged for the join, each once *)
   mutable last_rendezvous : string option; (* why the last rendezvous that was tried again failed *)
+  mutable forgotten : bool; (* its client is gone (forget_owner) *)
 }
 
 (* Limits for a 96 MB unikernel, totals over all clients. *)
@@ -120,6 +121,8 @@ type t = {
      rendezvous circuits by isolation key and service (circuit, first used
      at, owner), every one tracked until destroyed; setups under way *)
   hs_descs : (string, hs_desc) Hashtbl.t; (* by owner and service key *)
+  hs_asked : (string, (string * float) list) Hashtbl.t; (* by owner and blinded key: the HSDirs asked lately, and when, the last first *)
+  hs_fetching : (string, (Hs.descriptor * string, exn) result Lwt.t) Hashtbl.t; (* by owner and service key: the fetches under way *)
   hs_circs : (string, (Circuit.t * float * string) list) Hashtbl.t;
   hs_inflight : (string, Circuit.t Lwt.t * hs_job) Hashtbl.t;
   (* proof of work: introduction-circuit failures per client, service and
@@ -1121,7 +1124,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       client_building = Hashtbl.create 7; attached = (fun () -> []);
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
       md_failures = 0; md_retry_at = 0.; gmd_asked = 0; gmd_rounds = 0; gmd_next = 0.; gmd_pos = 0;
-      hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
+      hs_descs = Hashtbl.create 7; hs_asked = Hashtbl.create 7; hs_fetching = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
       pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false; dir_busy = 0;
       pow_min_effort = max 0 pow_min_effort }
@@ -1621,11 +1624,36 @@ let owned t owner =
         acc ps)
     t.pool (0, 0)
 
+(* Descriptors are kept for the time period, an hour at most before they
+   are fetched again, and for 64 services at most: a joined circuit needs
+   one only to be built. *)
+let hs_desc_ttl = 3600.
+let max_hs_descs = 64
+
+(* An HSDir asked for a descriptor is not asked for it again for this long
+   (C's REND_HID_SERV_DIR_REQUERY_PERIOD); see fetch_hs_descriptor *)
+let hsdir_requery = 900.
+let asked_lately ~now (_, at) = now -. at < hsdir_requery && now >= at
+
+(* A client's tables here have its name first in their keys (hs_descs,
+   hs_asked, hs_fetching, hs_intro) *)
+let owner_key owner k = owner ^ "\000" ^ k
+
+(* The client of [key] in hs_descs has a joined circuit to its service, or
+   a join under way *)
+let hs_desc_in_use t key =
+  (* hs_circs and hs_inflight: the service's key is the last 32 bytes *)
+  let its owner k = String.length k > 32 && key = owner_key owner (String.sub k (String.length k - 32) 32) in
+  Hashtbl.fold (fun k l used -> used || List.exists (fun (_, _, owner) -> its owner k) l) t.hs_circs false
+  || Hashtbl.fold (fun k (_, job) used -> used || its job.j_owner k) t.hs_inflight false
+
 (* Destroy circuits past max_dirtiness that carry no streams, and drop dead
    ones, across all isolation keys. *)
 (* Joined rendezvous circuits: the dead go, and one past max_dirtiness
    goes once its streams have; until then it stays here, so nothing is left
-   open untracked. Run by the janitor every minute. *)
+   open untracked. Descriptors go when their time period is over, or when
+   they are older than hs_desc_ttl and not in use; the requests to HSDirs
+   once they no longer count. Run by the janitor every minute. *)
 (* A solve drops the solver's context when no other waits (solve_proof);
    one left idle anyway goes after this long unused *)
 let pow_ctx_idle = 300.
@@ -1646,7 +1674,25 @@ let sweep_hs t =
       (* bound: one destroy per circuit dropped (this line and the next); the onion-service circuits are max_hs_circuits (32), the table's keys only shrink here *)
       List.iter (fun (c, _, _) -> Lwt.async (fun () -> Circuit.destroy c)) drop;
       if keep = [] then Hashtbl.remove t.hs_circs k else Hashtbl.replace t.hs_circs k keep)
-    keys
+    keys;
+  let tp = Hs.current_period t.consensus in
+  Hashtbl.filter_map_inplace
+    (fun k d -> if d.hd_tp = tp && (now -. d.hd_at < hs_desc_ttl || hs_desc_in_use t k) then Some d else None)
+    t.hs_descs;
+  Hashtbl.filter_map_inplace
+    (fun _ l -> match List.filter (asked_lately ~now) l with [] -> None | l -> Some l)
+    t.hs_asked
+
+(* What is remembered of the onion services of [owner], a client that is
+   gone: its descriptors, its requests to HSDirs and its introduction
+   points' failures. A join of its under way leaves nothing either: it
+   calls this again when it ends. *)
+let forget_owner t owner =
+  let forget tbl = Hashtbl.filter_map_inplace (fun k v -> if String.starts_with ~prefix:(owner_key owner "") k then None else Some v) tbl in
+  forget t.hs_descs;
+  forget t.hs_asked;
+  forget t.hs_intro;
+  Hashtbl.iter (fun _ (_, job) -> if job.j_owner = owner then job.forgotten <- true) t.hs_inflight
 
 let sweep t =
   sweep_hs t;
@@ -2022,7 +2068,33 @@ let pow_params_note = function
    hs_rendezvous, join_rounds): nothing more is begun for it *)
 exception Late
 
-let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(late = fun () -> false) t ~pubkey =
+(* As C tor (hs_pick_hsdir), an HSDir asked for a blinded key in the last
+   15 minutes is not asked for it again, whatever it answered. C tor
+   forgets a service's requests, and so do we, when none of its HSDirs is
+   left to ask (hs_client_refetch_hsdesc: this connection fails, the next
+   one asks them all again), when it was connected to, and when a new
+   descriptor had no introduction point that answers
+   (note_connection_attempt_succeeded: hs_join). [key]: owner_key of the
+   client and the blinded key. *)
+let hsdirs_left t key dirs =
+  let now = t.net.now () in
+  let asked = List.filter (asked_lately ~now) (Option.value ~default:[] (Hashtbl.find_opt t.hs_asked key)) in
+  List.filter (fun (d : Netdoc.relay) -> not (List.mem_assoc d.rsa_id asked)) dirs
+
+let note_asked t key (d : Netdoc.relay) =
+  let l = Option.value ~default:[] (Hashtbl.find_opt t.hs_asked key) in
+  let last = function (_, at) :: _ -> at | [] -> 0. in
+  if l = [] && Hashtbl.length t.hs_asked >= max_hs_descs then begin
+    match Hashtbl.fold (fun k l acc -> match acc with Some (_, at) when at <= last l -> acc | _ -> Some (k, last l)) t.hs_asked None with
+    | Some (k, _) -> Hashtbl.remove t.hs_asked k
+    | None -> ()
+  end;
+  (* bound: max_hs_descs (64) keys, the one asked for longest ago evicted just above; each the service's responsible HSDirs (6 with the consensus's usual parameters), once each (hsdirs_left); swept after hsdir_requery *)
+  Hashtbl.replace t.hs_asked key ((d.rsa_id, t.net.now ()) :: List.remove_assoc d.rsa_id l)
+
+(* [owner]: the client it is for, whose requests are remembered; without
+   one, every HSDir is asked *)
+let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(late = fun () -> false) ?owner t ~pubkey =
   let c = t.consensus in
   let max_size = Hs.max_descriptor c and sendme_inc = Hs.sendme_inc c in
   let tp = Hs.current_period c in
@@ -2035,10 +2107,15 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(
           ~spread:(Hs.param c "hsdir_spread_fetch" ~default:3 ~min:1 ~max:128)
       in
       let path = "/tor/hs/3/" ^ Wire.b64_encode_nopad blinded in
+      let key = Option.map (fun owner -> owner_key owner blinded) owner in
+      let none_left () = Option.iter (Hashtbl.remove t.hs_asked) key in
       let rec go errs = function
-        | [] -> Lwt.fail_with ("no usable descriptor (" ^ String.concat "; " (List.rev errs) ^ ")")
+        | [] ->
+            none_left ();
+            Lwt.fail_with ("no usable descriptor (" ^ String.concat "; " (List.rev errs) ^ ")")
         | _ when late () -> Lwt.fail Late
         | (d : Netdoc.relay) :: rest -> (
+            Option.iter (fun key -> note_asked t key d) key;
             let* r =
               Lwt.catch
                 (fun () ->
@@ -2051,7 +2128,11 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(
                   Lwt.return
                     (Result.bind (Hs.decrypt_descriptor ~max_size ~sendme_inc ~now:(t.net.now ()) ~pubkey ~blinded text) (fun d ->
                          Result.map (fun () -> d) (accept d))))
-                (function Lwt.Canceled | Late as e -> Lwt.fail e | e -> Lwt.return (Error (Printexc.to_string e)))
+                (function
+                  | (Lwt.Canceled | Late) as e ->
+                      if rest = [] then none_left ();
+                      Lwt.fail e
+                  | e -> Lwt.return (Error (Printexc.to_string e)))
             in
             match r with
             | Ok desc ->
@@ -2068,7 +2149,11 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(
                 Log.info (fun m -> m "HSDir %s" e);
                 go (e :: errs) rest)
       in
-      if dirs = [] then Lwt.fail_with "no HSDirs known" else go [] (shuffle dirs)
+      if dirs = [] then Lwt.fail_with "no HSDirs known"
+      else
+        match (match key with Some key -> hsdirs_left t key dirs | None -> dirs) with
+        | [] -> go [ "each HSDir was asked in the last 15 minutes" ] []
+        | left -> go [] (shuffle left)
 
 (* ---------- Proof of work for onion services (hs_pow.c, hs_client.c) ----------
 
@@ -2117,7 +2202,7 @@ let new_job owner =
   (* bound: one per onion setup (hs_inflight: max_waiting), dropped with its job *)
   let abandoned, abandon = Lwt.wait () in
   { j_owner = owner; waiters = 0; abandoned; abandon; pow_left = pow_budget; spare = None; off_slot = (fun f -> f ()); proofs = [];
-    pow_notes = []; last_rendezvous = None }
+    pow_notes = []; last_rendezvous = None; forgotten = false }
 
 (* A proof-of-work note for a join, at info: each one once per join (the
    console reporter rate-limits them further) *)
@@ -2546,12 +2631,6 @@ let hs_rendezvous ?(late = fun () -> false) t ~job ~pubkey ~(desc : Hs.descripto
             Lwt.return rcirc)
       (fun () -> if !joined then Lwt.return_unit else Circuit.destroy rcirc)
 
-(* Descriptors are kept for the time period, an hour at most before they
-   are fetched again, and for 64 services at most: a joined circuit needs
-   one only to be built. *)
-let hs_desc_ttl = 3600.
-let max_hs_descs = 64
-
 (* A descriptor whose PoW parameters have expired is fetched again, as C
    does; when that brings nothing newer, not again for 15 minutes (C asks
    each HSDir at most once in that time, REND_HID_SERV_DIR_REQUERY_PERIOD),
@@ -2625,12 +2704,34 @@ let hs_descriptor_failed tbl key =
   (* bound: replaces the entry found for [key]: the table keeps max_hs_descs (64) *)
   match Hashtbl.find_opt tbl key with Some e -> Hashtbl.replace tbl key { e with hd_failed = true } | None -> ()
 
-let hs_descriptor ?(fresh = false) ?late t ~owner ~pubkey =
+let hs_descriptor ?(fresh = false) ?(late = fun () -> false) t ~owner ~pubkey =
   (* per client: a shared cache would let one qube time whether another
      visited a service lately *)
-  hs_cached_descriptor ~now:(t.net.now ()) ~tp:(Hs.current_period t.consensus) ~fresh
-    ~fetch:(fun ~accept -> fetch_hs_descriptor ~accept ?late t ~pubkey)
-    t.hs_descs (owner ^ "\000" ^ pubkey)
+  let key = owner_key owner pubkey in
+  (* one fetch at a time for a client and service, as C tor
+     (directory_request_is_pending): joins of other isolation keys wait for
+     its result, or they would find its HSDirs asked already and fail while
+     it goes on. One that ended with its own join (its deadline) is no
+     result: the next takes over. *)
+  let rec fetch ~accept =
+    match Hashtbl.find_opt t.hs_fetching key with
+    | Some under_way -> (
+        let* r = Lwt.protected under_way in
+        match r with
+        | Ok d -> Lwt.return d
+        | Error e when not (final_failure e) -> Lwt.fail e
+        | Error _ -> if late () then Lwt.fail Late else fetch ~accept)
+    | None ->
+        (* bound: this and the next: one per client and service, removed when the fetch ends: at most one per join under way (hs_inflight: max_waiting) *)
+        let under_way, u = Lwt.wait () in
+        Hashtbl.replace t.hs_fetching key under_way;
+        let ended r = Hashtbl.remove t.hs_fetching key; Lwt.wakeup_later u r in
+        Lwt.try_bind
+          (fun () -> fetch_hs_descriptor ~accept ~late ~owner t ~pubkey)
+          (fun d -> ended (Ok d); Lwt.return d)
+          (fun e -> ended (Error e); Lwt.fail e)
+  in
+  hs_cached_descriptor ~now:(t.net.now ()) ~tp:(Hs.current_period t.consensus) ~fresh ~fetch t.hs_descs key
 
 (* Rendezvous attempts with one descriptor: C tor never gives a stream up
    for a failed rendezvous circuit, it builds another (within its
@@ -2687,15 +2788,25 @@ let shown_failure job e =
 
 let hs_join ?late t ~job ~pubkey =
   let owner = job.j_owner in
-  let* d, b, cached = hs_descriptor ?late t ~owner ~pubkey in
+  let* ((_, _, cached) as d) = hs_descriptor ?late t ~owner ~pubkey in
   let shown = shown_failure job in
+  let attempt (desc, blinded, cached) =
+    let forget_requests () = Hashtbl.remove t.hs_asked (owner_key owner blinded) in
+    Lwt.try_bind
+      (fun () -> hs_rendezvous ?late t ~job ~pubkey ~desc ~blinded)
+      (fun c -> forget_requests (); Lwt.return c)
+      (fun e ->
+        (match e with
+        | Not_ready _ | Rendezvous_failed _ -> ()
+        | e -> if not (cached || final_failure e) then forget_requests ());
+        Lwt.fail e)
+  in
   Lwt.catch
     (fun () ->
       join_rounds ~on_retry:(fun why -> job.last_rendezvous <- Some why) ?late ~cached
-        ~failed:(fun () -> hs_descriptor_failed t.hs_descs (owner ^ "\000" ^ pubkey))
-        ~fresh:(fun () -> let* d, b, _ = hs_descriptor ~fresh:true ?late t ~owner ~pubkey in Lwt.return (d, b))
-        (fun (desc, blinded) -> hs_rendezvous ?late t ~job ~pubkey ~desc ~blinded)
-        (d, b))
+        ~failed:(fun () -> hs_descriptor_failed t.hs_descs (owner_key owner pubkey))
+        ~fresh:(fun () -> hs_descriptor ~fresh:true ?late t ~owner ~pubkey)
+        attempt d)
     (fun e -> Lwt.fail (shown e))
 
 let max_hs_circuits = 32 (* joined rendezvous circuits held *)
@@ -2918,7 +3029,9 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
                             (* the slot goes when the join ends, not when
                                its waiter stops waiting; a circuit joined
                                after that goes too *)
-                            Lwt.on_termination join (fun () -> if st.holding then (st.holding <- false; release_slot ~owner t));
+                            Lwt.on_termination join (fun () ->
+                                if st.holding then (st.holding <- false; release_slot ~owner t);
+                                if job.forgotten then forget_owner t owner);
                             let abandoned = ref false in
                             Lwt.on_success join (fun c -> if !abandoned then Lwt.async (fun () -> Circuit.destroy c));
                             let* c =
