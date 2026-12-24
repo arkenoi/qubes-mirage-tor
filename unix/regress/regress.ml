@@ -7100,15 +7100,30 @@ let vif_same_address () =
 (* The console's log, which dom0 keeps and people send with a report, says
    of a connection that failed whose it was, its port and the reason, and
    nothing of where it was to go: neither the name nor the address. At the
-   debug level both are there. *)
+   debug level both are there. Nor what an onion service's address gives
+   away to who knows it: the request with its blinded key, the directories
+   and introduction points asked. *)
 let log_names () =
   let lines = ref [] in
   Logs.set_reporter { Logs.report = (fun src level ~over k msgf -> msgf (fun ?header:_ ?tags:_ fmt -> Format.kasprintf (fun m -> if Logs.Src.name src = "term" then lines := (level, m) :: !lines; over (); k ()) fmt)) };
   Logs.Src.list () |> List.iter (fun src -> if Logs.Src.name src = "term" then Logs.Src.set_level src (Some Logs.Debug));
   let flow, r = Mock.mk_link () in
   r.on_begin <- (fun ~circ:_ ~n:_ -> `End 3 (* CONNECTREFUSED *));
-  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  (* directories for onion services that have no descriptor: 404 *)
+  let relays =
+    Array.of_list
+      ((Mock.relay_rec 1 [ "Guard"; "Stable"; "V2Dir" ] :: List.init 4 (fun i -> Mock.relay_rec (2 + i) [ "V2Dir"; "HSDir" ]))
+      @ List.init 5 (fun i -> Mock.relay_rec (1000 + i) [ "Exit"; "V2Dir" ]))
+  in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) ~relays () in
   let t = Raw.create ~tor:(Lwt.return tor) () in
+  let onion = "dds6qkxpwdeubwucdiaord2xgbbeyds25rbsgr73tbfpqpt4a6vjwsyd.onion" in
+  let key =
+    let tp = T.Hs.current_period tor.consensus and pubkey = Result.get_ok (T.Hs.parse_address onion) in
+    T.Wire.b64_encode_nopad (Option.get (T.Hs.blind_public ~param:(T.Hs.blind_param ~pubkey ~period:tp.num ~length:tp.length) pubkey))
+  in
+  (* what stands for a destination, in no line at info; [Mock]'s relays are r2, r3 ... *)
+  let telling = key :: "10.9.8.7" :: List.init 4 (fun i -> Printf.sprintf "r%d:" (2 + i)) in
   let sport = ref 44000 in
   let dial dst dport say =
     t.dst <- dst;
@@ -7124,7 +7139,14 @@ let log_names () =
       "an internal address", "192.168.7.7", 8003, "internal address", (fun () -> dial (Ipaddr.V4.of_string_exn "192.168.7.7") 8003 []);
       "SOCKS", "four.example", 8004, "END CONNECTREFUSED", (fun () -> dial Raw.gw Socks.port (socks '\001' "four.example" 8004));
       "SOCKS, a refused name", "five.exit", 8005, ".exit names are not supported", (fun () -> dial Raw.gw Socks.port (socks '\001' "five.exit" 8005));
-      "SOCKS RESOLVE", "six.exit", 0, ".exit names are not supported", (fun () -> dial Raw.gw Socks.port (socks '\240' "six.exit" 0)) ]
+      "SOCKS RESOLVE", "six.exit", 0, ".exit names are not supported", (fun () -> dial Raw.gw Socks.port (socks '\240' "six.exit" 0));
+      "SOCKS, an onion service", onion, 8007, "no usable descriptor", (fun () -> dial Raw.gw Socks.port (socks '\001' onion 8007));
+      "a mapped onion name", onion, 8008, "no usable descriptor", (fun () -> dial (Option.get (Term.Automap.map t.ctx.automap ~client:Raw.cli_ip onion)) 8008 []);
+      (* no service with introduction points here: the text of Tor.Client.hs_rendezvous *)
+      "an onion service's introduction points", onion, 8009, "no introduction point took the request",
+      (fun () ->
+        Term.note_failed t.ctx ~cli_ip:Raw.cli_ip ~host:onion ~port:8009 "failed"
+          "no introduction point took the request (10.9.8.7: Failure(\"timeout\")) (proof of work sent: effort 12)") ]
   in
   let bad =
     List.filter_map
@@ -7134,7 +7156,7 @@ let log_names () =
         run_wait 1.;
         let debug, console = List.partition (fun (l, _) -> l = Logs.Debug) !lines in
         let tells l = contains l (Ipaddr.V4.to_string Raw.cli_ip) && contains l why && (port = 0 || contains l (string_of_int port)) in
-        if List.exists (fun (_, l) -> contains l host) console then Some (Printf.sprintf "%s: the log has %s" what (String.concat " | " (List.map snd console)))
+        if List.exists (fun (_, l) -> List.exists (contains l) (host :: telling)) console then Some (Printf.sprintf "%s: the log has %s" what (String.concat " | " (List.map snd console)))
         else if not (List.exists (fun (_, l) -> tells l) console) then Some (what ^ ": client, port and reason not in the log")
         else if not (List.exists (fun (_, l) -> contains l host) debug) then Some (what ^ ": not at debug either")
         else None)

@@ -1110,10 +1110,19 @@ let clip ?(n = 64) s = if String.length s > n then String.sub s 0 n ^ "..." else
 
 (* A client's connection that was refused or failed: whose, to which port
    and why. Where it was to go is its own business and printed at Debug
-   only, for dom0 keeps the console's log and its lines go into reports. *)
+   only, for dom0 keeps the console's log and its lines go into reports.
+   An onion service's failure has in brackets what each directory or
+   introduction point asked for it said: these, and the request with the
+   blinded key, follow from the service's address, so whoever knows the
+   address finds it by them. At Debug only, too. *)
 let note_failed ?(socks = false) ctx ~cli_ip ~host ~port how why =
   let who = (if socks then "socks " else "") ^ Ipaddr.V4.to_string cli_ip in
   Log.debug (fun f -> f "%s -> %S:%d %s: %s" who (clip host) port how why);
+  let why =
+    match if Tor.Hs.is_onion host then Tor.Netdoc.find_after why ~from:0 " (" else None with
+    | Some i -> String.sub why 0 (i - 2)
+    | None -> why
+  in
   note ctx (fun f -> f "%s: a connection to port %d %s: %s" who port how why)
 
 (* The answer to a RESOLVE or RESOLVE_PTR, as C tor's client gives it
@@ -1324,7 +1333,7 @@ let socks_flow ?(on_handshake = ignore) ?charge ?(listener = Option.get (Socks.l
               (fun e -> Lwt.return (Error e))
           in
           match r with
-          | Error e -> refuse host port (Printexc.to_string e)
+          | Error e -> refuse host port (Tor.Client.reason e)
           | Ok s ->
               (* after the success reply, a failure ends the stream and the flow, nothing more is written *)
               let* ok =
@@ -1603,7 +1612,7 @@ let on_flow ctx flow =
                 in
                 match r with
                 | Error e ->
-                    note_failed ctx ~cli_ip ~host ~port:dst_port "failed" (Printexc.to_string e);
+                    note_failed ctx ~cli_ip ~host ~port:dst_port "failed" (Tor.Client.reason e);
                     TT.abort flow;
                     Lwt.return_unit
                 | Ok s ->
