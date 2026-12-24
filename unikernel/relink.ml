@@ -82,9 +82,9 @@ let within ~deadline ~late attempt =
 
 (* An uplink again, after one went: [config ()] (the netvm's addresses,
    which may wait for a vif, and for QubesDB to give them), then [connect
-   config] within [deadline config], until one gives an uplink. Each failure or timeout is a
-   [warn] line, and a wait of 5 s, 10 s, ... up to 60 s ([sleep] seconds)
-   before the next. *)
+   config] within [deadline config], until one gives an uplink. Each
+   failure or timeout is a [warn] line, and a wait of 5 s, 10 s, ... up to
+   60 s ([sleep] seconds) before the next. *)
 let rebuild ~config ~connect ~deadline ~late ~sleep ~warn =
   let rec again n =
     Lwt.bind

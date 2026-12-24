@@ -2561,9 +2561,8 @@ design, so 28 fail before:
     removed them: dom0 then has to attach it again). A client whose
     connection failed, or that broke its ring, waits 1 s for the next, then
     twice as long each time up to 60 s; 1 s again after a connection of a
-    minute.
-    So does one that closes more than five times in a row, none of its
-    connections a minute long: the first five are answered at once. The
+    minute. So does one that closes more than five times in a row, none of
+    its connections a minute long: the first five are answered at once. The
     pause ends when dom0 takes the vif away: libxl gives us 10 s for
     that. One that comes back is a new client: its flows, its names'
     addresses and its circuits are gone, as after a restart.
@@ -2634,8 +2633,8 @@ design, so 28 fail before:
 - **The attempts to connect end** (`Relink.rebuild`). One that
   waited for a backend that never became `Connected` waited for good, the
   uplink down with nothing in the log. Each attempt now has 60 s, and
-  ends sooner once the vif is gone or names another backend (a watch that
-  fails counts as the deadline come); it is cancelled (the
+  ends sooner once the vif is gone or names another backend (if the watch
+  for that fails, a line says so and the 60 s remain); it is cancelled (the
   netfront gives back what it made), a line says why, and the next
   one looks for the vif again after 5 s, 10 s, ... up to 60 s. One that
   could not be cancelled and makes an uplink late is taken down. Check:
