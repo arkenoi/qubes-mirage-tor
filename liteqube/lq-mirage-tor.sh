@@ -12,6 +12,7 @@
 #
 # EXPERIMENTAL. Written in an AppVM; NOT YET RUN on a real dom0.
 set -euo pipefail
+CMD=${1:-}      # for the messages: "$0 ${CMD} again"
 
 KERNEL=mirage-tor
 KDIR=${LQ_MIRAGE_TOR_KDIR:-/var/lib/qubes/vm-kernels/${KERNEL}}   # (another one for tests)
@@ -27,6 +28,40 @@ GUARDS=${STATE}/guards            # the guards ${VM} named, each on a line with 
 
 die() { echo "lq-mirage-tor: $*" >&2; exit 1; }
 [[ "${WAIT}" =~ ^[0-9]{1,5}$ ]] || die "LQ_MIRAGE_TOR_WAIT=${WAIT}: seconds"
+
+# Questions to qubesd. One that fails is no answer: qvm-check exits 1 for a
+# "no" and for a qubesd that does not answer (restarted by a dom0 update,
+# say) alike, and qvm-ls prints "-" for what it was not told, as for "none".
+# So they are asked up to 3 times, a second apart, and what is not known
+# then is told from a "no".
+
+# What COMMAND... prints; 1 if it failed each time
+ask() {
+    local i out
+    for i in 1 2 3; do
+        [ "${i}" = 1 ] || sleep 1
+        if out=$("$@" 2>/dev/null); then printf '%s\n' "${out}"; return 0; fi
+    done
+    return 1
+}
+# QUBE's state, in Q_NOW, from one answer: what qvm-ls calls it (Running,
+# Halted, Halting, Paused, ...), "gone" (there is no such qube), "unknown"
+# (qubesd lists it, but says no state), or "" (no answer)
+Q_NOW=""
+ask_state() {
+    local i list
+    for i in 1 2 3; do
+        [ "${i}" = 1 ] || sleep 1
+        Q_NOW=""
+        list=$(qvm-ls --raw-data --fields NAME,STATE 2>/dev/null) && [ -n "${list}" ] || continue
+        Q_NOW=$(awk -F'|' -v n="$1" '($1 "") == n {s = $2; f = 1} END {print (f ? s : "gone")}' <<<"${list}")
+        case "${Q_NOW}" in ""|-|NA) Q_NOW=unknown ;; *) return 0 ;; esac
+    done
+    return 0
+}
+# Does QUBE run (a qube going down does)? Is there such a qube? 0 yes, 1 no, 2 not known
+is_running() { ask_state "$1"; case "${Q_NOW}" in ""|unknown) return 2 ;; Halted|gone) return 1 ;; esac; }
+is_there() { ask_state "$1"; case "${Q_NOW}" in "") return 2 ;; gone) return 1 ;; esac; }
 
 # FILE's content into DEST in dom0: written beside it, then renamed, so that
 # nothing reads a half-written file (a policy file cut short makes dom0 refuse
@@ -45,7 +80,7 @@ put_file() {
 
 # ${1}'s address in Qubes. Checked: it goes into dom0's dnf.conf.
 ip_of() {
-    local ip; ip=$(qvm-prefs "$1" ip) || return 1
+    local ip; ip=$(ask qvm-prefs "$1" ip) || return 1
     [[ "${ip}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
     echo "${ip}"
 }
@@ -53,7 +88,9 @@ ip_of() {
 # switch and rollback move fw-tor. liteqube creates it only with USE_FW_TOR; without it,
 # each torified qube is attached to a Tor qube itself.
 need_fw_tor() {
-    qvm-check --quiet "${FW_TOR}" 2>/dev/null ||
+    local r=0; is_there "${FW_TOR}" || r=$?
+    [ "${r}" != 2 ] || die "qubesd does not say whether there is a ${FW_TOR}: nothing was changed; $0 ${CMD} again"
+    [ "${r}" = 0 ] ||
         die "there is no ${FW_TOR}: torified qubes are attached to the Tor qube directly; move one with: qvm-prefs <qube> netvm ${1}"
 }
 
@@ -146,7 +183,9 @@ cmd_install() {
     gzip -n9 < /dev/null | sudo tee "${KDIR}/initramfs" > /dev/null
     sudo touch "${KDIR}/modules.img"
 
-    if ! qvm-check --quiet "${VM}" 2>/dev/null; then
+    local r=0; is_there "${VM}" || r=$?
+    [ "${r}" != 2 ] || die "qubesd does not say whether ${VM} exists: the image is in place, the rest as it was; run the same install again"
+    if [ "${r}" = 1 ]; then
         qvm-create --class StandaloneVM --label "${LABEL}" \
             --property kernel="${KERNEL}" --property kernelopts='' \
             --property memory="${MEM}" --property maxmem="${MEM}" \
@@ -190,14 +229,17 @@ note_guard() {
 }
 
 # Until ${VM} says it is ready (a Tor client that has a guard and circuits),
-# at most ${WAIT} seconds; 1 at once if it stops running.
+# at most ${WAIT} seconds; 1 at once if it stops running: if qubesd says so
+# twice in a row (no answer says nothing, and the time ends the waiting).
 wait_ready() {
-    local deadline=$((SECONDS + WAIT)) s=""
+    local deadline=$((SECONDS + WAIT)) s="" r down=0
     echo "waiting for ${VM} to be ready (up to ${WAIT} s)"
     while :; do
         s=$(tor_status | head -n 1)
         case "${s}" in "ready guard="*) echo "${VM}: ${s}"; note_guard "${s}"; return 0 ;; esac
-        qvm-check --quiet --running "${VM}" 2>/dev/null || { echo "${VM} is not running" >&2; return 1; }
+        r=0; is_running "${VM}" || r=$?
+        if [ "${r}" = 1 ]; then down=$((down + 1)); else down=0; fi
+        [ "${down}" -lt 2 ] || { echo "${VM} is not running" >&2; return 1; }
         [ "${SECONDS}" -lt "${deadline}" ] || break
         sleep 3
     done
@@ -210,11 +252,15 @@ wait_ready() {
 # When a step fails or is interrupted, it goes to netvm $2 and is started,
 # so that the qubes behind it are not left without a network.
 move_fw_tor() {
-    local to=$1 back=$2
+    local to=$1 back=$2 r=0
     trap 'fw_tor_back "interrupted"' INT TERM HUP PIPE
     FW_BACK=${back}
     qvm-shutdown --quiet --wait --force "${FW_TOR}" || true
-    ! qvm-check --quiet --running "${FW_TOR}" 2>/dev/null || fw_tor_back "${FW_TOR} did not halt"
+    is_running "${FW_TOR}" || r=$?
+    case "${r}" in
+        0) fw_tor_back "${FW_TOR} did not halt" ;;
+        2) fw_tor_back "qubesd does not say whether ${FW_TOR} halted" ;;
+    esac
     qvm-prefs --quiet --set "${FW_TOR}" netvm "${to}" || fw_tor_back "${FW_TOR}'s netvm could not be set"
     qvm-start --quiet --skip-if-running "${FW_TOR}" || fw_tor_back "${FW_TOR} did not start"
     trap - INT TERM HUP PIPE
@@ -222,15 +268,16 @@ move_fw_tor() {
 
 # A second Ctrl-C, or a terminal that is gone, must not stop this half-way.
 fw_tor_back() {
+    local r=0 now
     trap '' INT TERM HUP PIPE
     set +e
     echo "$1: ${FW_TOR} goes to ${FW_BACK:-no netvm}" >&2
     # it may still be going down, which qvm-start takes for running
     qvm-shutdown --quiet --wait --force "${FW_TOR}"
-    if ! qvm-check --quiet --running "${FW_TOR}" 2>/dev/null; then
-        qvm-prefs --quiet --set "${FW_TOR}" netvm "${FW_BACK}"
-    fi
-    if [ "$(qvm-prefs "${FW_TOR}" netvm)" = "${FW_BACK}" ] && qvm-start --quiet --skip-if-running "${FW_TOR}"; then
+    is_running "${FW_TOR}" || r=$?
+    [ "${r}" != 1 ] || qvm-prefs --quiet --set "${FW_TOR}" netvm "${FW_BACK}"
+    # (one that cannot be read is not "no netvm")
+    if now=$(ask qvm-prefs "${FW_TOR}" netvm) && [ "${now}" = "${FW_BACK}" ] && qvm-start --quiet --skip-if-running "${FW_TOR}"; then
         echo "${FW_TOR} runs on ${FW_BACK:-no netvm}" >&2
     else
         echo "${FW_TOR} is NOT running on ${FW_BACK:-no netvm}: the qubes behind it have no network. By hand:" \
@@ -240,11 +287,13 @@ fw_tor_back() {
 }
 
 cmd_switch() {
-    qvm-check --quiet "${VM}" || die "${VM} does not exist; run install first"
+    local ip was old_state dnf=0 r=0
+    is_there "${VM}" || r=$?
+    [ "${r}" != 2 ] || die "qubesd does not say whether ${VM} exists: nothing was changed; $0 switch again"
+    [ "${r}" = 0 ] || die "${VM} does not exist; run install first"
     need_fw_tor "${VM}"
-    local ip was old_state dnf=0
-    ip=$(ip_of "${VM}") || die "${VM} has no address (qvm-prefs ${VM} ip); nothing was changed"
-    was=$(qvm-prefs "${FW_TOR}" netvm) || die "could not read ${FW_TOR}'s netvm; nothing was changed"
+    ip=$(ip_of "${VM}") || die "no address could be read for ${VM} (qvm-prefs ${VM} ip): nothing was changed; $0 switch again"
+    was=$(ask qvm-prefs "${FW_TOR}" netvm) || die "could not read ${FW_TOR}'s netvm: nothing was changed; $0 switch again"
     # before ${FW_TOR} is touched: an image that does not boot, or a Tor
     # that does not get ready, costs no qube its network
     qvm-start --quiet --skip-if-running "${VM}" || die "${VM} did not start; ${FW_TOR} stays on ${was:-no netvm}"
@@ -255,7 +304,12 @@ cmd_switch() {
     set_dnf_proxy "${ip}" || dnf=1
     qvm-shutdown --quiet --wait "${OLD}" || true
     # qubes attached to ${OLD} directly (Whonix workstations) keep it running
-    if qvm-check --quiet --running "${OLD}" 2>/dev/null; then old_state="still runs: qubes attached to it directly need it"; else old_state="is shut down"; fi
+    r=0; is_running "${OLD}" || r=$?
+    case "${r}" in
+        0) old_state="still runs: qubes attached to it directly need it" ;;
+        1) old_state="is shut down" ;;
+        *) old_state="may still run (qubesd does not say)" ;;
+    esac
     cat <<EOT
 fw-tor now uses ${VM} (${ip}). ${OLD} ${old_state}; it is kept for rollback.
 Watch it:         sudo xl console ${VM}    (or /var/log/xen/console/guest-${VM}.log)
@@ -273,9 +327,10 @@ tor_status() {
 }
 
 cmd_status() {
-    qvm-check --quiet --running "${VM}" 2>/dev/null || die "${VM} is not running"
-    local s; s=$(tor_status)
-    [ -n "${s}" ] || die "${VM} gave no status within 10 s"
+    local s r=0; is_running "${VM}" || r=$?
+    [ "${r}" != 1 ] || die "${VM} is not running"
+    s=$(tor_status)
+    [ -n "${s}" ] || die "${VM} gave no status within 10 s$([ "${r}" = 0 ] || echo ", and qubesd does not say whether it runs")"
     # marked, so that no line can pass for one of this script's
     sed "s/^/${VM}: /" <<<"${s}"
     note_guard "${s}"
@@ -296,8 +351,10 @@ cmd_pin_guard() {
     # they are set (the last of each), spelled in any way the image takes: the
     # value after = or after a space, in quotes or not, on and off in any case.
     # Any other option goes, and is named.
-    local opts opt gso="" pow="" gone="" keep
-    opts=$(qvm-prefs "${VM}" kernelopts | tr -d '"' |
+    local raw opts opt gso="" pow="" gone="" keep
+    raw=$(ask qvm-prefs "${VM}" kernelopts) ||
+        die "could not read ${VM}'s kernelopts (does qubesd answer?): nothing was changed; $0 pin-guard again"
+    opts=$(tr -d '"' <<<"${raw}" |
         sed -E 's/(^| )(--guard|--uplink-tx-gso|--pow-min-effort) +([^ -])/\1\2=\3/g' | tr ' ' '\n')
     old=$(sed -n 's/^--guard=//p' <<<"${opts}" | tail -n 1)
     while read -r opt; do
@@ -326,7 +383,12 @@ EOT
     [ -z "${others}" ] ||
         printf 'WARNING: %s named another guard before:\n%s\nWithout a pin it chooses one at each start; within one run it should not change.\n' \
             "${VM}" "$(tail -n 5 <<<"${others}" | sed 's/^/    /')" >&2
-    [ -n "${yes}" ] || confirm "Pin ${fp}?" || die "nothing was changed (without a terminal: pin-guard --yes)"
+    if [ -z "${yes}" ]; then
+        confirm "Pin ${fp}?" || die "nothing was changed (without a terminal: pin-guard --yes)"
+        # the question may have stood for long, and ${raw} is written over
+        opts=$(ask qvm-prefs "${VM}" kernelopts) && [ "${opts}" = "${raw}" ] ||
+            die "${VM}'s kernelopts changed while the question stood, or cannot be read: nothing was changed; $0 pin-guard again"
+    fi
     # "--": a value that starts with "--" and has no space is otherwise
     # taken by qvm-prefs for an option of its own, and refused
     qvm-prefs --quiet --set "${VM}" kernelopts -- "--guard=${fp}${keep}"
@@ -351,32 +413,56 @@ cmd_rollback() {
     return "${dnf}"
 }
 
-# For uninstall: the qubes there are, in its ${list}; none may be on ${VM}.
+# For uninstall: every qube there is, in its ${list}, a line each:
+# NAME|NETVM|KERNEL|STATE|PROVIDES_NETWORK|CLASS. None may be on ${VM}, nor
+# may dom0's updates go through it. For a qube that qubesd says nothing about,
+# qvm-ls prints "-" in every property's column, as for "none":
+# PROVIDES_NETWORK tells the two apart, True or False in every answer (dom0
+# and a RemoteVM have none).
 list_unused() {
-    list=$(qvm-ls --raw-data --fields NAME,NETVM,KERNEL) || die "could not list the qubes; nothing was removed"
+    local i q k ip unread=""
+    for i in 1 2 3; do
+        [ "${i}" = 1 ] || sleep 1
+        unread=""
+        list=$(qvm-ls --raw-data --fields NAME,NETVM,KERNEL,STATE,PROVIDES_NETWORK,CLASS 2>/dev/null) || list=""
+        [ -n "${list}" ] || continue
+        unread=$(awk -F'|' '$5 != "True" && $5 != "False" && $6 != "AdminVM" && $6 != "RemoteVM" {printf "%s ", $1}' <<<"${list}")
+        [ -n "${unread}" ] || break
+    done
+    [ -n "${list}" ] || die "could not list the qubes (does qubesd answer?): nothing was removed; $0 uninstall again"
+    [ -z "${unread}" ] ||
+        die "qubesd gives no answer about ${unread% } (qvm-prefs ${unread%% *} tells more): nothing was removed; $0 uninstall again"
+    # A netvm or a kernel can be missing alone. qubesd itself refuses to remove
+    # the netvm of another qube; but nobody else keeps a kernel in use
+    for q in $(awk -F'|' -v n="${VM}" '$3 == "-" && $5 != "-" && $1 != n {print $1}' <<<"${list}"); do
+        k=$(ask qvm-prefs -- "${q}" kernel) ||
+            die "qubesd does not say which kernel ${q} has: nothing was removed; $0 uninstall again"
+        [ "${k}" != "${KERNEL}" ] || list=$(awk -F'|' -v OFS='|' -v n="${q}" -v k="${k}" '($1 "") == n {$3 = k} 1' <<<"${list}")
+    done
     users=$(awk -F'|' -v n="${VM}" '$2 == n {print $1}' <<<"${list}" | tr '\n' ' ')
     [ -z "${users}" ] || die "still on ${VM}: ${users}- $0 rollback, or give them another netvm; nothing was removed"
+    there || return 0
+    ip=$(ip_of "${VM}") || die "could not read ${VM}'s address: nothing was removed; $0 uninstall again"
+    ! grep -qxF "proxy=socks5h://${ip}:9050" "${DNF_CONF}" 2>/dev/null ||
+        die "dom0's updates still go through ${VM} (${DNF_CONF}): $0 rollback first; nothing was removed"
 }
 there() { [[ $'\n'"${list}" == *$'\n'"${VM}|"* ]]; }   # quoted: the name as it is, no pattern
 
 # What install made, and nothing a qube still needs. Can be run again if it
 # stopped half-way.
 cmd_uninstall() {
-    local yes="" list users ip
+    local yes="" list users
     case "${1:-}" in "") ;; --yes) yes=1 ;; *) die "uninstall [--yes]" ;; esac
     # every "no" here is read from a list that was got: a tool that fails
     # (qubesd restarting) must not read as "no such qube" or "none"
     list_unused
-    if there; then
-        ip=$(ip_of "${VM}") || die "could not read ${VM}'s address; nothing was removed"
-        ! grep -qxF "proxy=socks5h://${ip}:9050" "${DNF_CONF}" 2>/dev/null ||
-            die "dom0's updates still go through ${VM} (${DNF_CONF}): $0 rollback first; nothing was removed"
-    fi
     echo "to remove: qube ${VM} (its kernelopts too, a pinned guard among them), ${KDIR}, ${POLICY}, ${STATE}"
-    [ -n "${yes}" ] || confirm "Remove them?" || die "nothing was removed (without a terminal: uninstall --yes)"
-    list_unused   # the question may have stood for long
+    if [ -z "${yes}" ]; then
+        confirm "Remove them?" || die "nothing was removed (without a terminal: uninstall --yes)"
+        list_unused   # all of it again: the question may have stood for long
+    fi
     if there; then
-        ! qvm-check --quiet --running "${VM}" 2>/dev/null || qvm-shutdown --quiet --wait "${VM}" ||
+        [ "$(awk -F'|' -v n="${VM}" '($1 "") == n {print $4}' <<<"${list}")" = Halted ] || qvm-shutdown --quiet --wait "${VM}" ||
             die "${VM} did not shut down; nothing was removed"
         qvm-remove --quiet --force "${VM}" || die "${VM} could not be removed; the rest was left as it is"
     fi

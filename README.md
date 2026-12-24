@@ -4273,7 +4273,12 @@ it is ready (up to 300 s, `LQ_MIRAGE_TOR_WAIT`) before it halts `fw-tor`; if
 `core-tor-u` does not get there, nothing has changed. If `fw-tor` then
 cannot be halted, moved or started, or Ctrl-C stops that, it goes back to its
 old netvm and is started. Once it runs, dom0's dnf proxy (below) follows, and
-`core-tor` is halted last. Files in dom0 (the image, the policy, `dnf.conf`) are written under
+`core-tor` is halted last. A question to qubesd that fails (dom0 restarts it
+in an update) is asked again, up to 3 times, a second apart, and never taken
+for a "no": without an answer nothing is changed, and one line says what is
+not known and what to type next. `uninstall` also stops, and names the qube,
+if qubesd says nothing about one (its netvm may be `core-tor-u`, or its
+kernel this image). Files in dom0 (the image, the policy, `dnf.conf`) are written under
 another name and renamed. `liteqube/test/run.sh` runs the script against
 fake dom0 tools that fail one step at a time. To give a qube circuits of its own, attach
 it directly: `qvm-prefs <qube> netvm core-tor-u`.

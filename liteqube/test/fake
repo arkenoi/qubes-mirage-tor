@@ -2,13 +2,22 @@
 # Fake Qubes dom0 tools for liteqube/test/run.sh: linked under each tool's
 # name, state in $SIM. Just enough of each to exercise lq-mirage-tor.sh.
 # Flag files in $SIM: fail_start_QUBE, fail_shutdown_QUBE (it runs on),
-# fail_ip_QUBE, fail_netvm_QUBE (setting it, once), fail_ls, fail_lint, fail_tee (a file name:
+# fail_ip_QUBE, fail_netvm_QUBE (setting it, once), fail_get_QUBE_PROP
+# (reading it), fail_ls, fail_lint, fail_tee (a file name:
 # sudo tee writes half of it and fails, as on a full disk), interrupt_on_start_QUBE
 # (Ctrl-C to the whole process group as QUBE starts; run.sh runs the script
 # under setsid), interrupt_on_shutdown_QUBE (the same before QUBE halts),
 # halt_on_status (the Tor qube stops as its status is read), qubesd_down (every
-# tool fails).
-# As the real ones: qvm-run starts a halted qube unless --no-autostart;
+# tool fails: always, or with a count in the file that many calls),
+# down_on_start_QUBE (a count: qvm-start QUBE fails, and that many calls after
+# it), no_answers ("SKIP N": after SKIP more calls of qvm-check and qvm-ls, N
+# fail), mute_QUBE (qubesd says nothing about QUBE: qvm-ls prints "-" for all
+# but NAME, STATE and CLASS, which come with the list of qubes, and exits 0;
+# reading a property of QUBE fails) and mute_kernel_QUBE (the same for its
+# kernel alone, in qvm-ls): always, or with a count for that many qvm-ls.
+# As the real ones: qvm-ls prints "-" for none too; qvm-create refuses a name
+# that is there, and qvm-remove a qube that runs or is another's netvm;
+# qvm-run starts a halted qube unless --no-autostart;
 # qvm-start starts a halted netvm first; qvm-shutdown without --force is
 # refused while a running qube is attached; qvm-prefs refuses a value that
 # starts with "-" unless "--" came before; a netvm changed while its qube
@@ -21,7 +30,21 @@ log() { echo "$cmd $*" >> "$SIM/log"; }
 up() { [ -e "$SIM/running/$1" ]; }
 netvm() { cat "$SIM/prefs/$1/netvm" 2>/dev/null; }
 interrupt() { kill -INT -- "-$(ps -o sid= -p $$ | tr -d ' ')"; }   # the script's group, also from under timeout
-case "$cmd" in qvm-*) [ ! -e "$SIM/qubesd_down" ] || { echo "fake: $cmd: no answer from qubesd" >&2; exit 1; } ;; esac
+no_answer() { log "$* FAILED"; echo "fake: $cmd: no answer from qubesd" >&2; exit 1; }
+# FLAG is there: always, or with a count in it, that many times
+still() {
+  [ -e "$1" ] || return 1; [ -s "$1" ] || return 0
+  local n; n=$(cat "$1"); [ "$n" -gt 0 ] || return 1; echo $((n - 1)) > "$1"
+}
+mute() { [ -e "$SIM/mute_$1" ] && { [ ! -s "$SIM/mute_$1" ] || [ "$(cat "$SIM/mute_$1")" -gt 0 ]; }; }
+case "$cmd" in qvm-*) ! still "$SIM/qubesd_down" || no_answer "$@" ;; esac
+case "$cmd" in qvm-check|qvm-ls)
+  if [ -s "$SIM/no_answers" ]; then
+    read -r skip b < "$SIM/no_answers"
+    if [ "$skip" -gt 0 ]; then echo "$((skip - 1)) $b" > "$SIM/no_answers"
+    elif [ "$b" -gt 0 ]; then echo "0 $((b - 1))" > "$SIM/no_answers"; no_answer "$@"; fi
+  fi ;;
+esac
 case "$cmd" in
 qvm-check)
   running=0; vm=""
@@ -49,13 +72,15 @@ qvm-prefs)
     if [ "$prop" = netvm ] && up "$vm"; then log "LIVE netvm change of $vm"; fi
     echo "${args[2]}" > "$SIM/prefs/$vm/$prop"; exit 0
   fi
-  [ ! -e "$SIM/fail_${prop}_$vm" ] || { echo "fake: cannot read $prop of $vm" >&2; exit 1; }
+  { [ "$prop" = netvm ] || [ ! -e "$SIM/fail_${prop}_$vm" ]; } && [ ! -e "$SIM/fail_get_${vm}_$prop" ] && ! mute "$vm" ||
+    { echo "fake: cannot read $prop of $vm" >&2; exit 1; }
   cat "$SIM/prefs/$vm/$prop" 2>/dev/null || echo "" ;;
 qvm-start)
   vm=${@: -1}; log "$*"
   ! up "$vm" || { [ "$1" = --quiet ] && [ "${2-}" = --skip-if-running ]; exit $?; }
   if [ -e "$SIM/interrupt_on_start_$vm" ]; then
     rm -f "$SIM/interrupt_on_start_$vm"; interrupt; exec /usr/bin/sleep 5; fi
+  if [ -e "$SIM/down_on_start_$vm" ]; then mv "$SIM/down_on_start_$vm" "$SIM/qubesd_down"; no_answer "$@"; fi
   [ ! -e "$SIM/fail_start_$vm" ] || { echo "fake: $vm failed to start" >&2; exit 1; }
   nv=$(netvm "$vm"); [ -z "$nv" ] || up "$nv" || { log "autostart $nv"; touch "$SIM/running/$nv"; }
   touch "$SIM/running/$vm" ;;
@@ -71,14 +96,39 @@ qvm-shutdown)
   esac
   rm -f "$SIM/running/$vm" ;;
 qvm-create)
-  log "$*"; vm=${@: -1}; mkdir -p "$SIM/prefs/$vm"
+  log "$*"; vm=${@: -1}
+  [ ! -e "$SIM/prefs/$vm" ] || { echo "fake: $vm exists" >&2; exit 1; }
+  mkdir -p "$SIM/prefs/$vm"
   prev=""; for a in "$@"; do [ "$prev" != --property ] || echo "${a#*=}" > "$SIM/prefs/$vm/${a%%=*}"; prev=$a; done ;;
 qvm-remove)
   vm=${@: -1}; log "$*"; ! up "$vm" || { echo "fake: $vm runs" >&2; exit 1; }
+  for d in "$SIM"/prefs/*; do n=$(basename "$d"); [ "$(netvm "$n")" != "$vm" ] || { echo "fake: $vm is in use as: netvm for $n" >&2; exit 1; }; done
   rm -rf "$SIM/prefs/$vm" ;;
-qvm-ls)   # only as uninstall calls it
-  [ "$*" = "--raw-data --fields NAME,NETVM,KERNEL" ] && [ ! -e "$SIM/fail_ls" ] || { echo "fake: qvm-ls $*" >&2; exit 1; }
-  for d in "$SIM"/prefs/*; do n=$(basename "$d"); v=$(netvm "$n"); k=$(cat "$d/kernel" 2>/dev/null); echo "$n|${v:--}|${k:--}"; done ;;
+qvm-ls)   # --raw-data --fields ...
+  [ ! -e "$SIM/fail_ls" ] || { echo "fake: qvm-ls $*" >&2; exit 1; }
+  fields=NAME; prev=""; for a in "$@"; do [ "$prev" != --fields ] || fields=$a; prev=$a; done
+  for d in dom0 "$SIM"/prefs/*; do
+    n=$(basename "$d"); line=""; quiet=""
+    case ",$fields," in *,KERNEL,*|*,PROVIDES_NETWORK,*|*,NETVM,*)
+      ! still "$SIM/mute_kernel_$n" || quiet=KERNEL
+      ! still "$SIM/mute_$n" || quiet=all ;;
+    esac
+    for p in ${fields//,/ }; do
+      case "$n $p" in
+        *" NAME") v=$n ;;
+        "dom0 STATE") v=Running ;;
+        "dom0 CLASS") v=AdminVM ;;
+        "dom0 "*) v="" ;;
+        *" STATE") v=Halted; ! up "$n" || v=Running ;;
+        *" CLASS") v=AppVM ;;
+        *" PROVIDES_NETWORK") case "$n" in core-tor|core-tor-u|fw-*) v=True ;; *) v=False ;; esac ;;
+        *) v=$(cat "$d/${p,,}" 2>/dev/null) ;;
+      esac
+      case "$quiet $p" in *" NAME"|*" STATE"|*" CLASS") ;; "all "*|"KERNEL KERNEL") v="" ;; esac
+      line+="|${v:--}"
+    done
+    echo "${line#|}"
+  done ;;
 qvm-features) log "$*" ;;
 qvm-run)
   readlink "/proc/$$/fd/0" >> "$SIM/stdin"

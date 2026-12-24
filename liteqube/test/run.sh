@@ -40,6 +40,9 @@ on() { [ "$(cat "$SIM/prefs/fw-tor/netvm")" = "$1" ] && up fw-tor; }
 proxy() { [ "$(sed -n 's/^proxy=//p' "$SIM/dnf.conf")" = "socks5h://$1:9050" ] && [ "$(stat -c %a "$SIM/dnf.conf")" = 640 ] && grep -q ^gpgcheck=1 "$SIM/dnf.conf"; }
 # alive PID: still there a second later (what ends it has only just been sent)
 alive() { local i; for i in {1..10}; do kill -0 "$1" 2>/dev/null || return 1; /usr/bin/sleep 0.1; done; }
+# late QUESTION COMMAND...: a y to $W/late once QUESTION stands and COMMAND has run
+late() { local q=$1 i; shift; : > "$SIM/out"; { exec 3> "$W/late"; for i in {1..50}; do ! grep -q "$q" "$SIM/out" 2>/dev/null || break; /usr/bin/sleep 0.1; done; "$@"; echo y >&3; } & }
+mkfifo "$W/late"
 touched() { grep -q "fw-tor" <(grep -v "^qvm-check" "$SIM/log"); }
 before() { [ "$(grep -n -m1 -F -- "$1" "$SIM/log" | cut -d: -f1)" -lt "$(grep -n -m1 -F -- "$2" "$SIM/log" | cut -d: -f1)" ]; }
 
@@ -74,6 +77,15 @@ touch "$SIM/interrupt_in_copy"; t=$SECONDS
 lq install build "$W/image" "$sum"; r=$?
 ok '[ $r != 0 ] && [ $((SECONDS - t)) -lt 10 ] && ! alive "$(cat "$SIM/client")" && [ ! -e "$SIM/kdir/vmlinuz" ]' \
    "install: Ctrl-C while the build qube sends nothing: ended at once, and the copy too"
+fresh instblip; printf '\x7fELF Solo5 image' > "$W/image"
+echo "0 1" > "$SIM/no_answers"
+lq install build "$W/image" "$sum"; r=$?
+ok '[ $r = 0 ] && ! grep -q qvm-create "$SIM/log" && [ "$(cat "$SIM/prefs/core-tor-u/kernel")" = mirage-tor ] && [ -e "$SIM/policy.d/39-liteqube-mirage-tor.policy" ]' \
+   "install again, qubesd silent once: the qube that is there is not taken for a new one"
+echo "0 3" > "$SIM/no_answers"
+lq install build "$W/image" "$sum"; r=$?
+ok '[ $r = 1 ] && ! grep -q qvm-create "$SIM/log" && grep -q "qubesd does not say whether core-tor-u exists: .*install again" "$SIM/out"' \
+   "install again, qubesd silent: stops, and says what to type"
 
 # switch
 fresh switch "connecting" "NOT READY (no circuit yet)" "$READY"
@@ -101,7 +113,8 @@ ok '[ $r = 1 ] && on core-tor && ! grep -q LIVE "$SIM/log" && grep -q "fw-tor di
 fresh nonetvm "$READY"
 touch "$SIM/fail_netvm_fw-tor"
 lq switch; r=$?
-ok '[ $r = 1 ] && ! grep -q "NOT running" "$SIM/out" && on core-tor && up core-tor && proxy 10.137.0.7' "switch: fw-tor's netvm cannot be set: fw-tor runs on core-tor again"
+ok '[ $r = 1 ] && grep -q "fw-tor.s netvm could not be set: fw-tor goes to core-tor" "$SIM/out" && ! grep -q "NOT running" "$SIM/out" && on core-tor && up core-tor && proxy 10.137.0.7' \
+   "switch: fw-tor's netvm cannot be set: fw-tor runs on core-tor again"
 fresh fwint "$READY"
 touch "$SIM/interrupt_on_start_fw-tor"
 lq switch; r=$?
@@ -132,6 +145,52 @@ touch "$SIM/interrupt_on_shutdown_core-tor"
 lq switch; r=$?
 ok '[ $r != 0 ] && on core-tor-u && proxy 10.137.0.9' "switch: Ctrl-C while core-tor halts, the last step: dom0's updates go through core-tor-u already"
 
+# A question to qubesd that fails (while it restarts, say) is no "no": it is
+# asked again, and without an answer nothing is done on a guess. switch asks
+# with qvm-check or qvm-ls: is there core-tor-u, is there fw-tor, (does
+# core-tor-u run, until it is ready), has fw-tor halted, has core-tor
+for skip in 0 1 2 3; do
+    fresh blip$skip "$READY"
+    echo "$skip 1" > "$SIM/no_answers"
+    lq switch; r=$?
+    ok '[ $r = 0 ] && on core-tor-u && ! up core-tor && proxy 10.137.0.9 && ! grep -q LIVE "$SIM/log" && grep -q "core-tor is shut down" "$SIM/out" && [ "$(cat "$SIM/no_answers")" = "0 0" ]' \
+       "switch, qubesd silent once (question $((skip + 1))): asked again, and switched"
+done
+fresh silent1 "$READY"
+echo "0 3" > "$SIM/no_answers"
+lq switch; r=$?
+ok '[ $r = 1 ] && on core-tor && ! touched && proxy 10.137.0.7 && ! grep -q "run install" "$SIM/out" && grep -q "qubesd does not say whether core-tor-u exists: nothing was changed; .* switch again" "$SIM/out"' \
+   "switch, qubesd silent: nothing changed, and not \"does not exist; run install first\""
+fresh silent2 "$READY"
+echo "1 3" > "$SIM/no_answers"
+lq switch; r=$?
+ok '[ $r = 1 ] && on core-tor && ! touched && proxy 10.137.0.7 && ! grep -q "there is no fw-tor" "$SIM/out" && grep -q "qubesd does not say whether there is a fw-tor: nothing was changed; .* switch again" "$SIM/out"' \
+   "switch, qubesd silent about fw-tor: nothing changed, and not \"there is no fw-tor\""
+fresh silentwait "connecting" "connecting" "connecting" "$READY"
+echo "2 6" > "$SIM/no_answers"
+lq switch; r=$?
+ok '[ $r = 0 ] && on core-tor-u && ! grep -q "is not running" "$SIM/out" && [ "$(cat "$SIM/status_n")" = 4 ]' \
+   "switch, qubesd silent while core-tor-u gets ready: not taken for stopped"
+fresh nohalt1 "$READY"
+touch "$SIM/fail_shutdown_fw-tor"; echo "2 1" > "$SIM/no_answers"
+lq switch; r=$?
+ok '[ $r = 1 ] && on core-tor && ! grep -q LIVE "$SIM/log" && grep -q "fw-tor did not halt: fw-tor goes to core-tor" "$SIM/out"' \
+   "switch: fw-tor does not halt, and qubesd is silent just then: its netvm not changed under it"
+fresh nohalt3 "$READY"
+touch "$SIM/fail_shutdown_fw-tor"; echo "2 3" > "$SIM/no_answers"
+lq switch; r=$?
+ok '[ $r = 1 ] && on core-tor && ! grep -q LIVE "$SIM/log" && grep -q "qubesd does not say whether fw-tor halted: fw-tor goes to core-tor" "$SIM/out"' \
+   "the same, and no answer at all: it stays on core-tor"
+fresh nonet "$READY"
+: > "$SIM/prefs/fw-tor/netvm"; echo 4 > "$SIM/down_on_start_fw-tor"
+lq switch; r=$?
+ok '[ $r = 1 ] && [ "$(cat "$SIM/prefs/fw-tor/netvm")" = core-tor-u ] && ! grep -q "fw-tor runs on" "$SIM/out" && grep -q "NOT running on no netvm.*By hand: .* fw-tor netvm ..; qvm-start fw-tor" "$SIM/out"' \
+   "switch of a fw-tor without a netvm, qubesd gone as it starts: a netvm that cannot be read is not taken for none"
+fresh silentold "$READY"
+echo "3 3" > "$SIM/no_answers"
+lq switch; r=$?
+ok '[ $r = 0 ] && on core-tor-u && grep -q "core-tor may still run (qubesd does not say)" "$SIM/out"' "switch, qubesd silent about core-tor at the end: not said to be shut down"
+
 # rollback
 fresh back "$READY"
 lq switch; lq rollback; r=$?
@@ -152,6 +211,15 @@ fresh backint "$READY"
 lq switch; touch "$SIM/interrupt_on_shutdown_core-tor-u"
 lq rollback; r=$?
 ok '[ $r != 0 ] && on core-tor && proxy 10.137.0.7' "rollback: Ctrl-C while core-tor-u halts, the last step: dom0's updates go through core-tor already"
+fresh backblip "$READY"
+lq switch; echo "0 1" > "$SIM/no_answers"
+lq rollback; r=$?
+ok '[ $r = 0 ] && on core-tor && proxy 10.137.0.7' "rollback, qubesd silent once: asked again"
+fresh backsilent "$READY"
+lq switch; echo "0 3" > "$SIM/no_answers"; : > "$SIM/log"
+lq rollback; r=$?
+ok '[ $r = 1 ] && on core-tor-u && ! touched && grep -q "qubesd does not say whether there is a fw-tor: nothing was changed; .* rollback again" "$SIM/out"' \
+   "rollback, qubesd silent: nothing changed, and not \"there is no fw-tor\""
 
 # pin-guard
 opts() { cat "$SIM/prefs/core-tor-u/kernelopts" 2>/dev/null; }
@@ -192,13 +260,26 @@ done
 fresh pinnot "NOT READY (guard=$FP)"; touch "$SIM/running/core-tor-u"
 lq pin-guard --yes; r=$?
 ok '[ $r = 1 ] && [ -z "$(opts)" ] && grep -q "is not ready" "$SIM/out"' "pin-guard --yes while core-tor-u is not ready: refused"
+fresh pinlate "$READY"; touch "$SIM/running/core-tor-u"; echo "--uplink-tx-gso=on" > "$SIM/prefs/core-tor-u/kernelopts"
+newopts() { echo "--uplink-tx-gso=off" > "$SIM/prefs/core-tor-u/kernelopts"; }
+late "^Pin " newopts; IN=$W/late lq pin-guard; r=$?; wait
+ok '[ $r = 1 ] && [ "$(opts)" = "--uplink-tx-gso=off" ] && grep -q "kernelopts changed while the question stood.*nothing was changed; .* pin-guard again" "$SIM/out"' \
+   "pin-guard, kernelopts set to something else while the question stood: not written over"
+touch "$SIM/fail_get_core-tor-u_kernelopts"
+lq pin-guard --yes; r=$?
+ok '[ $r = 1 ] && [ "$(opts)" = "--uplink-tx-gso=off" ] && grep -q "could not read core-tor-u.s kernelopts .*: nothing was changed; .* pin-guard again" "$SIM/out"' \
+   "pin-guard, kernelopts cannot be read: nothing changed, and it says so"
+for n in 1 3; do
+    fresh statblip$n "$READY"; touch "$SIM/running/core-tor-u"; echo "0 $n" > "$SIM/no_answers"
+    lq status; r=$?
+    ok '[ $r = 0 ] && grep -q "^core-tor-u: ready guard=$FP" "$SIM/out"' "status, qubesd silent $n times: core-tor-u not taken for stopped"
+done
 
 # uninstall
 P=policy.d/39-liteqube-mirage-tor.policy
 installed() { fresh "$1" "$READY"; rm -rf -- "${SIM:?}/prefs/core-tor-u"; lq install build "$W/image" "$sum"; echo 10.137.0.9 > "$SIM/prefs/core-tor-u/ip"; }
 whole() { [ -d "$SIM/prefs/core-tor-u" ] && [ -e "$SIM/$P" ] && [ -e "$SIM/kdir/vmlinuz" ]; }
 gone() { [ ! -e "$SIM/prefs/core-tor-u" ] && [ ! -e "$SIM/$P" ] && [ ! -e "$SIM/state" ]; }
-printf '\x7fELF Solo5 image' > "$W/image"
 installed un; lq switch; lq uninstall --yes; r=$?
 ok '[ $r = 1 ] && whole && up core-tor-u && grep -q "still on core-tor-u: fw-tor " "$SIM/out"' "uninstall while fw-tor uses core-tor-u: refused"
 lq rollback
@@ -212,17 +293,30 @@ ok '[ $r = 1 ] && whole && grep -q "updates still go through" "$SIM/out"' "unins
 touch "$SIM/fail_ip_core-tor-u"; lq uninstall --yes; r=$?; rm -f "$SIM/fail_ip_core-tor-u"
 ok '[ $r = 1 ] && whole' "uninstall, core-tor-u's address cannot be read: nothing removed"
 # qubesd goes away while the question stands
-mkfifo "$W/late"
-{ exec 3> "$W/late"; for i in {1..50}; do ! grep -q "Remove them" "$SIM/out" || break; /usr/bin/sleep 0.1; done; touch "$SIM/qubesd_down"; echo y >&3; } &
-IN=$W/late lq uninstall; r=$?; wait; rm "$SIM/qubesd_down"
-ok '[ $r = 1 ] && whole && grep -q "Remove them.*could not list the qubes; nothing was removed" <(tr "\n" " " < "$SIM/out")' \
+late "Remove them" touch "$SIM/qubesd_down"; IN=$W/late lq uninstall; r=$?; wait; rm "$SIM/qubesd_down"
+ok '[ $r = 1 ] && whole && grep -q "Remove them.*could not list the qubes (does qubesd answer?): nothing was removed; .* uninstall again" <(tr "\n" " " < "$SIM/out")' \
    "uninstall, qubesd gone while the question stood: nothing removed"
+late "Remove them" sed -i 's/10.137.0.7/10.137.0.9/' "$SIM/dnf.conf"; IN=$W/late lq uninstall; r=$?; wait
+ok '[ $r = 1 ] && whole && grep -q "updates still go through" "$SIM/out"' "uninstall, dom0's updates pointed at core-tor-u while the question stood: nothing removed"
+sed -i 's/10.137.0.9/10.137.0.7/' "$SIM/dnf.conf"
 touch "$SIM/running/core-tor-u"; IN=$W/yes lq uninstall; r=$?
 ok '[ $r = 0 ] && gone && [ ! -e "$SIM/kdir" ] && on core-tor && proxy 10.137.0.7 && [ -d "$SIM/prefs/core-tor" ]' "uninstall, yes: the qube, the policy, the image and the guards gone, core-tor as it was"
 lq uninstall --yes; r=$?
 ok '[ $r = 0 ]' "uninstall again: nothing to do"
 installed un2; mkdir "$SIM/prefs/other"; echo mirage-tor > "$SIM/prefs/other/kernel"; lq uninstall --yes; r=$?
 ok '[ $r = 0 ] && gone && [ -e "$SIM/kdir/vmlinuz" ] && grep -q "kernel of other" "$SIM/out"' "uninstall, another qube on the image: it stays"
+other() { installed "$1"; mkdir "$SIM/prefs/other"; echo mirage-tor > "$SIM/prefs/other/kernel"; }
+other unmute; touch "$SIM/mute_other"; lq uninstall --yes; r=$?
+ok '[ $r = 1 ] && whole && grep -q "qubesd gives no answer about other (qvm-prefs other tells more): nothing was removed; .* uninstall again" "$SIM/out"' \
+   "the same, and qubesd says nothing about that qube: nothing removed, the qube named"
+other unmute1; echo 1 > "$SIM/mute_other"; lq uninstall --yes; r=$?
+ok '[ $r = 0 ] && gone && [ -e "$SIM/kdir/vmlinuz" ] && grep -q "kernel of other" "$SIM/out"' "once only: asked again, and the image stays"
+other unkern; touch "$SIM/mute_kernel_other"; lq uninstall --yes; r=$?
+ok '[ $r = 0 ] && gone && [ -e "$SIM/kdir/vmlinuz" ] && grep -q "kernel of other" "$SIM/out"' "or nothing about its kernel alone: asked for by itself, and the image stays"
+other unkern2; touch "$SIM/mute_kernel_other" "$SIM/fail_get_other_kernel"; lq uninstall --yes; r=$?
+ok '[ $r = 1 ] && whole && grep -q "does not say which kernel other has: nothing was removed" "$SIM/out"' "no answer to that either: nothing removed"
+installed unhid; echo core-tor-u > "$SIM/prefs/fw-tor/netvm"; rm "$SIM/running/fw-tor"; touch "$SIM/mute_fw-tor"; lq uninstall --yes; r=$?
+ok '[ $r = 1 ] && whole && ! grep -q "^qvm-remove" "$SIM/log" && grep -q "no answer about fw-tor " "$SIM/out"' "uninstall, qubesd says nothing about a fw-tor on core-tor-u: nothing removed, fw-tor named"
 installed unmy; mv "$SIM/prefs/core-tor-u" "$SIM/prefs/my-core-tor-u"; lq uninstall --yes; r=$?
 ok '[ $r = 0 ] && gone && [ -d "$SIM/prefs/my-core-tor-u" ] && grep -q "^core-tor-u is uninstalled$" "$SIM/out"' "uninstall of core-tor-u, which is not there: my-core-tor-u is not taken for it"
 installed undot; LQ_MIRAGE_TOR_VM=core.tor-u lq uninstall --yes; r=$?
