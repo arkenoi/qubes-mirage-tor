@@ -3,4 +3,4 @@
 (library
  (name xr_dom0)
  (optional)
- (libraries lwt mirage_net_xen xen_os xr_store))
+ (libraries lwt cstruct mirage_net_xen xen_os xr_store xr_ring xr_io_page))

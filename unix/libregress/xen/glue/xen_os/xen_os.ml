@@ -19,7 +19,10 @@ module Eventchn = struct
     Hashtbl.replace bound p ();
     p
 
-  let bind_interdomain () _domid _remote = fresh ()
+  (* our end of the channel (domain, port there), so that the peer played
+     here can send an event on it *)
+  let ours : (int * int, int) Hashtbl.t = Hashtbl.create 8
+  let bind_interdomain () domid remote = let p = fresh () in Hashtbl.replace ours (domid, remote) p; p
   let bind_unbound_port () _domid = fresh ()
   let unbind () t = Hashtbl.remove bound t
   let unmask () _ = ()

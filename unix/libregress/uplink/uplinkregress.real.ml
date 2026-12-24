@@ -16,7 +16,9 @@
    What the uplink asks of xenstore it asks of one in memory, where the
    netvm's backend is played as Linux's netback behaves (Xr_dom0). The cases
    after those run serve, which makes a new uplink when the netvm goes; its
-   time runs 60 times as fast there (Xr_clock).
+   time runs 60 times as fast there (Xr_clock). The last cases run the
+   client side (clients.ml, dao.ml) over the netback, dom0 and the client
+   qubes played the same way.
 
    Not run here: TLS (connect_tls).
 
@@ -454,6 +456,14 @@ let db () =
     (("/qubes-ip", Ipaddr.V4.to_string our_ip)
      :: List.map (fun k -> (k, Ipaddr.V4.to_string netvm_ip)) [ "/qubes-gateway"; "/qubes-primary-dns"; "/qubes-secondary-dns" ])
 
+(* the warnings [f ()] logs *)
+let warned f =
+  expected := Some [];
+  let* () = f () in
+  let lines = List.rev (Option.get !expected) in
+  expected := None;
+  Lwt.return lines
+
 (* The uplink made and served as the image does it, its clock 60 times as
    fast, while [f holder] runs; taken down after it. The warnings logged. *)
 let served ?(tx_gso = false) f =
@@ -578,6 +588,108 @@ let restarted what () =
   if longest <> max_frame then bad "the new uplink's longest frame: %d bytes" longest;
   Lwt.return (Printf.sprintf "%s: the uplink up %.0f s after the new netvm, frames of up to %d bytes; warnings: %s" what after longest (String.concat " | " lines))
 
+(* ---------- clients ---------- *)
+
+module Clients = Uplink_unix.Clients
+module St = Xr_store
+
+let address k = Printf.sprintf "10.137.0.%d" k
+let addresses l = String.concat " " (List.map address l)
+
+let attached = ref [] (* the clients of this case *)
+let client k = let c = Xr_dom0.attach_client k (address k) in attached := c :: !attached; Xr_dom0.start_client c; c
+
+(* The client side as the image runs it, its watch the main thread's, its
+   clock 60 times as fast, while [f clients watch] runs; every page of a
+   client's unmapped after its vif is gone. The warnings logged. *)
+let with_clients f =
+  Xr_clock.set_speed 60.;
+  let mapped = !Xg.Import.mapped in
+  let* clients = Clients.create ~gw:our_ip ~dns_ips:[] ~tor:(fst (Lwt.wait ())) in
+  let watch = Clients.watch clients in
+  let* lines =
+    warned (fun () ->
+        let* () = f clients watch in
+        if Lwt.state watch <> Lwt.Sleep then
+          bad "the watch ended%s" (match Lwt.state watch with Lwt.Fail e -> " (" ^ Printexc.to_string e ^ ")" | _ -> "");
+        List.iter Xr_dom0.detach_client !attached;
+        attached := [];
+        let* () = until "no client left" (fun () -> Ipaddr.V4.Map.is_empty clients.Clients.clients) in
+        let* () = until "their pages unmapped" (fun () -> !Xg.Import.mapped = mapped) in
+        Lwt.cancel watch;
+        Lwt_unix.sleep 0.01)
+  in
+  Xr_clock.set_speed 1.;
+  Lwt.return lines
+
+let up clients = String.concat " " (List.map (fun (ip, _) -> Ipaddr.V4.to_string ip) (Ipaddr.V4.Map.bindings clients.Clients.clients))
+
+(* dom0 takes a client's directory away after we have listed it and before
+   we read it, and a vif's the same way: only that client goes *)
+let client_vanishes what () =
+  let* lines =
+    with_clients (fun clients watch ->
+        let c5 = client 5 and c7 = client 7 and c9 = client 9 in
+        let* () = until "three clients" (fun () -> up clients = addresses [ 5; 7; 9 ]) in
+        let vanish c request =
+          St.before :=
+            fun r ->
+              if r = request then begin
+                (St.before := ignore);
+                Xr_dom0.detach_client ~dies:true c
+              end
+        in
+        vanish c7 (Xs_protocol.Request.PathOp ("backend/vif/7", Directory));
+        let _c11 = client 11 in
+        let* () = until "the first gone, a new one there" (fun () -> up clients = addresses [ 5; 9; 11 ] || Lwt.state watch <> Lwt.Sleep) in
+        vanish c9 (Xs_protocol.Request.PathOp ("backend/vif/9/0/ip", Read));
+        let _c13 = client 13 in
+        let* () = until "the second gone, a new one there" (fun () -> up clients = addresses [ 5; 11; 13 ] || Lwt.state watch <> Lwt.Sleep) in
+        ignore c5;
+        Lwt.return_unit)
+  in
+  (* the driver's own, of a vif that went before its frontend closed *)
+  let lines = List.filter (fun l -> not (has "Xs_protocol.Enoent" l)) lines in
+  if lines <> [] then bad "warnings: %s" (String.concat " | " lines);
+  Lwt.return what
+
+(* xenstore answers with an error, about one client or to the watch: said,
+   nobody taken away for it, and asked again, up to 30 s later *)
+let watch_fails what () =
+  let refusals = ref [] in
+  let* lines =
+    with_clients (fun clients watch ->
+        let _c5 = client 5 and c7 = client 7 in
+        let there l = fun () -> up clients = addresses l || Lwt.state watch <> Lwt.Sleep in
+        let* () = until "two clients" (there [ 5; 7 ]) in
+        let refuse request =
+          refusals := [];
+          St.refuse := fun r -> if request r then (refusals := Xr_clock.now () :: !refusals; Some "EIO") else None
+        in
+        refuse (fun r -> r = Xs_protocol.Request.PathOp ("backend/vif/7/0/ip", Read));
+        let _c9 = client 9 in
+        let* () = until "a new client, while another's address is not to be read" (there [ 5; 7; 9 ]) in
+        (* and the watch itself: xenstored's limit of watches *)
+        refuse (function Xs_protocol.Request.Watch _ -> true | _ -> false);
+        let* () = until "the watch refused ten times" ~for_:6. (fun () -> List.length !refusals >= 10 || Lwt.state watch <> Lwt.Sleep) in
+        if up clients <> addresses [ 5; 7; 9 ] then bad "clients there: %s" (up clients);
+        Xr_dom0.detach_client c7;
+        let _c11 = client 11 in
+        (St.refuse := fun _ -> None);
+        until "what changed meanwhile" (there [ 5; 9; 11 ]))
+  in
+  let pauses =
+    match !refusals with
+    | [] -> []
+    | last :: rest -> List.rev (snd (List.fold_left (fun (later, l) t -> (t, (later -. t) :: l)) (last, []) rest)) |> List.rev
+  in
+  let longest = List.fold_left max 0. pauses in
+  if longest < 25. || longest > 40. then bad "the longest pause: %.0f s" longest;
+  if lines = [] then bad "nothing logged";
+  Lwt.return
+    (Printf.sprintf "%s: asked again after %s s; %d lines, the first: %s" what
+       (String.concat ", " (List.map (Printf.sprintf "%.0f") pauses)) (List.length lines) (match lines with l :: _ -> l | [] -> ""))
+
 let cases =
   [ ("on", "the option on, a netvm that takes aggregated frames", uplink ~on:true ~takes:true ~relay_mtu:1500);
     ("no_feature", "the option on, a netvm that does not take them", uplink ~on:true ~takes:false ~relay_mtu:1500);
@@ -586,7 +698,9 @@ let cases =
     ("on_again", "the option on, and a netvm that takes them again", uplink ~on:true ~takes:true ~relay_mtu:1500);
     ("refused", "a netvm that answers every frame with an error", answered_with_errors ?but:None);
     ("refused_some", "a netvm that answers nine frames of ten with an error", answered_with_errors ~but:10);
-    ("restarted", "the netvm started again", restarted) ]
+    ("restarted", "the netvm started again", restarted);
+    ("client_vanishes", "a client's directory gone between two reads", client_vanishes);
+    ("watch_fails", "xenstore answers with an error", watch_fails) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();

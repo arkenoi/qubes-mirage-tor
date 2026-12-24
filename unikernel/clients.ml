@@ -285,9 +285,10 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
 
 let watch t =
   let known : Cleanup.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
-  Dao.watch_clients @@ fun current ->
+  Dao.watch_clients @@ fun ~unsure current ->
   Dao.VifMap.iter
-    (fun k c -> if not (Dao.VifMap.mem k current) then (known := Dao.VifMap.remove k !known; Cleanup.cleanup c))
+    (fun (k : Dao.ClientVif.t) c ->
+      if not (Dao.VifMap.mem k current || unsure k.domid) then (known := Dao.VifMap.remove k !known; Cleanup.cleanup c))
     !known;
   Dao.VifMap.iter
     (fun k ip ->

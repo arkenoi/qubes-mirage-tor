@@ -1,9 +1,10 @@
-; The uplink's code of the image (unikernel/uplink.ml and what it calls,
-; linked here) on unix, over the patched libraries and glue/store's
-; xenstore, with stand-ins for what it names of others: netif.ml (the
-; patched mirage-net-xen's) and qubes.ml, a QubesDB the checks fill. Its
-; time is glue/clock's. Optional: it needs ../../xen/gen, with a netfront
-; that has the switch --uplink-tx-gso sets.
+; The image's code on both sides of it on unix: the uplink's
+; (unikernel/uplink.ml) and the clients' (clients.ml), with what they call,
+; linked here, over the patched libraries and glue/store's xenstore, with
+; stand-ins for what they name of others: netif.ml and xenstore.ml (the
+; patched mirage-net-xen's), qubes.ml, a QubesDB the checks fill, and
+; memory_pressure.ml. Their time is glue/clock's. Optional: it needs
+; ../../xen/gen, with a netfront that has the switch --uplink-tx-gso sets.
 (library
  (name uplink_unix)
  (optional)
@@ -11,5 +12,5 @@
  (libraries tor mirage_net_xen xen_os xr_xenstore xr_clock xr_tx_gso_switch
   lwt logs fmt cstruct ipaddr macaddr duration ptime
   mirage-net mirage-ptime
-  ethernet arp.mirage tcpip tcpip.ipv4 tcpip.tcp tcpip.checksum
+  ethernet arp.mirage tcpip tcpip.ipv4 tcpip.udp tcpip.tcp tcpip.checksum dns domain-name
   tls tls-mirage x509))
