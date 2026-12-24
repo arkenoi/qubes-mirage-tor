@@ -986,6 +986,7 @@ let drop_client ctx ip =
   forget_epoch ctx ip;
   Hashtbl.filter_map_inplace (fun _ s -> if ip_eq s.owner_ip ip then None else Some s) ctx.control.sessions;
   Hashtbl.remove ctx.client_syn ip;
+  (match Lwt.state ctx.tor with Lwt.Return tor -> Tor.Client.forget_owner tor (client_id ctx ip) | _ -> ());
   Hashtbl.remove ctx.client_gen ip;
   Automap.forget_client ctx.automap ip;
   Option.iter (TT.drop_peer ~from:(ip_eq ip)) ctx.stack;

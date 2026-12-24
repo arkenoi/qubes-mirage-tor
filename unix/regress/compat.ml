@@ -30,13 +30,16 @@ let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) ?(connect 
       slot = Lwt_condition.create ();
       max_dirtiness = 600.; refresh_failures = 0; md_failures = 0; md_retry_at = 0.;
       gmd_asked = 0; gmd_rounds = 0; gmd_next = 0.; gmd_pos = 0;
-      hs_descs = Hashtbl.create 7; hs_circs = Hashtbl.create 7; hs_inflight = Hashtbl.create 7;
+      hs_descs = Hashtbl.create 7; hs_asked = Hashtbl.create 7; hs_fetching = Hashtbl.create 7; hs_circs = Hashtbl.create 7; hs_inflight = Hashtbl.create 7;
       hs_intro = T.Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create (); pow_queue = Hashtbl.create 7;
       pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false; pow_min_effort; dir_busy = 0;
       attached = (fun () -> []) }
   in
   t.paths <- T.Client.path_fraction t;
   t
+
+(* the requests to HSDirs remembered, by client and blinded key *)
+let hs_asked (t : T.Client.t) = t.hs_asked
 
 (* the streams the client counts against max_streams *)
 let n_streams t = T.Client.n_streams t
