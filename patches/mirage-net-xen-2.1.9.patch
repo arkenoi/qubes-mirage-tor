@@ -2031,9 +2031,37 @@ diff -ruN a/lib/tX.mli b/lib/tX.mli
 diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 --- a/lib/xenstore.ml
 +++ b/lib/xenstore.ml
-@@ -157,30 +157,109 @@
+@@ -33,6 +33,16 @@
+ module Make(Xs: Xs_client_lwt.S) = struct
+   open S
+ 
++  (* PATCH (qubes-mirage-tor): xenstored keeps a transaction whose body fails,
++     and gives a domain only so many. It ends first, then the error is
++     raised. *)
++  let transaction xsc body =
++    Xs.transaction xsc (fun h ->
++      Lwt.catch (fun () -> body h >|= fun x -> Ok x) (fun ex -> return (Error ex)))
++    >>= function
++    | Ok x -> return x
++    | Error ex -> fail ex
++
+   let read_int x =
+     try
+       return (int_of_string x)
+@@ -149,38 +159,122 @@
+     >>= fun frontend ->
+     Xs.make ()
+     >>= fun xsc ->
+-    Xs.(transaction xsc (fun h ->
+-      let wrfn k v = write h (frontend / k) v in
++    transaction xsc (fun h ->
++      let wrfn k v = Xs.write h (frontend / k) v in
+       wrfn "tx-ring-ref" (Int32.to_string f.tx_ring_ref) >>= fun () ->
+       wrfn "rx-ring-ref" (Int32.to_string f.rx_ring_ref) >>= fun () ->
+       wrfn "event-channel" f.event_channel >>= fun () ->
        write_features h frontend `Client f.feature_requests
-     ))
+-    ))
++    )
  
 -  let read_frontend_configuration id =
 -    frontend id
@@ -2108,30 +2136,35 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 +      (function Vif_removed -> return () | ex -> fail ex)
 +
 +  (* Our state, unless dom0 has removed our directory: a write would make it
-+     again. The body does not fail, xenstored would keep the transaction. *)
++     again. *)
 +  let set_backend_state id state =
 +    backend id
 +    >>= fun backend ->
 +    Xs.make ()
 +    >>= fun xsc ->
-+    Xs.transaction xsc (fun h ->
++    transaction xsc (fun h ->
 +      Lwt.catch
 +        (fun () ->
 +          Xs.read h (backend / "state")
 +          >>= fun was ->
 +          if Xen_os.Device_state.of_string was = state then return ()
 +          else Xs.write h (backend / "state") (Xen_os.Device_state.to_string state))
-+        (fun ex ->
-+          if not (is_gone ex) then
-+            Log.warn (fun f -> f "Error writing the state of %S: %a" backend Fmt.exn ex);
-+          return ()))
++        (fun ex -> if is_gone ex then return () else fail ex))
 +
 +  (* Out of a connection step by step, as Linux's netback goes, for a
 +     frontend found in the state [was]: one that is Closing waits for our
 +     Closing before it goes to Closed; one that is neither is asked to
-+     close, and is done when it has, or has begun anew. *)
++     close, and is done when it has, or has begun anew. An error of
++     xenstore's does not keep it from the next step. *)
 +  let close_backend id was =
 +    let open Xen_os.Device_state in
++    let set_backend_state id state =
++      Lwt.catch
++        (fun () -> set_backend_state id state)
++        (fun ex ->
++          Log.warn (fun f -> f "Error writing the state of %s: %a" (id_to_string id) Fmt.exn ex);
++          return ())
++    in
 +    begin
 +      if was = Closed then return ()
 +      else
@@ -2159,7 +2192,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
      Xs.(immediate xsc
        (fun h ->
          read h (frontend / "tx-ring-ref")
-@@ -224,12 +303,14 @@
+@@ -224,12 +318,14 @@
      )
  
    let connect id =
@@ -2177,33 +2210,35 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
        >>= fun path ->
        write h (path / "state") Xen_os.Device_state.(to_string Connected)
      ))
-@@ -239,12 +320,24 @@
+@@ -239,12 +335,23 @@
      >>= fun backend ->
      Xs.make ()
      >>= fun xsc ->
+-    Xs.(transaction xsc (fun h ->
 +    (* PATCH (qubes-mirage-tor): not in a directory that dom0 has removed;
-+       a write would make it again. The body does not fail, xenstored would
-+       keep the transaction. *)
-     Xs.(transaction xsc (fun h ->
++       a write would make it again *)
++    transaction xsc (fun h ->
 +      Lwt.catch
-+        (fun () -> read h (backend / "frontend-id") >|= fun _ -> true)
++        (fun () -> Xs.read h (backend / "frontend-id") >|= fun _ -> true)
 +        (function ex when is_gone ex -> return false | _ -> return true)
 +      >>= function
 +      | false -> return false
 +      | true ->
        write_features h backend `Server features
        >>= fun () ->
-       write h (backend / "state") Xen_os.Device_state.(to_string InitWait)
-+      >|= fun () -> true
-     ))
+-      write h (backend / "state") Xen_os.Device_state.(to_string InitWait)
+-    ))
 -    >>= fun () ->
++      Xs.write h (backend / "state") Xen_os.Device_state.(to_string InitWait)
++      >|= fun () -> true
++    )
 +    >>= function
 +    | false -> fail Vif_removed
 +    | true ->
      Xs.(immediate xsc (fun h ->
        read h (backend / "frontend-id")
        >>= read_int
-@@ -313,9 +406,11 @@
+@@ -313,9 +420,11 @@
  
    let description = "Configuration information will be shared via Xenstore keys"
  
@@ -2217,7 +2252,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
      Xs.wait xsc (fun h ->
          Lwt.try_bind
            (fun () ->
-@@ -327,13 +422,15 @@
+@@ -327,13 +436,15 @@
               | _ -> Lwt.fail Xs_protocol.Eagain
            )
            (fun ex ->
@@ -2236,7 +2271,7 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
  
    let disconnect_frontend id =
      Xs.make ()
-@@ -344,19 +441,67 @@
+@@ -344,19 +455,67 @@
        write h (path / "state") Xen_os.Device_state.(to_string Closed)
      ))
  
@@ -2261,18 +2296,18 @@ diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
 -        wait_for_frontend_closing id >>= fun () ->
 -        Xs.(immediate xsc (fun h -> rm h path))
 -      )
-+    Xs.(transaction xsc (fun h ->
++    transaction xsc (fun h ->
 +      Lwt.catch
 +        (fun () ->
-+          read h (path / "backend") >>= fun now ->
++          Xs.read h (path / "backend") >>= fun now ->
 +          if now <> backend then return false
 +          else
-+            write h (path / "state") Xen_os.Device_state.(to_string Closed) >>= fun () ->
++            Xs.write h (path / "state") Xen_os.Device_state.(to_string Closed) >>= fun () ->
 +            return true)
 +        (function
 +          | Xs_protocol.Enoent _ -> return false
 +          | ex -> fail ex)
-+    ))
++    )
 +    >>= function
 +    | false -> return ()
 +    | true ->

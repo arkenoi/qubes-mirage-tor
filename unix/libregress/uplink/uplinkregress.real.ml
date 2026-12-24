@@ -1133,6 +1133,56 @@ let made_again what () =
   if lines <> [] then bad "%d warnings, the first: %s" (List.length lines) (List.hd lines);
   Lwt.return what
 
+(* Something happens at one of our requests to xenstore while a client is
+   attached, at each of them in turn: it is refused, or dom0 destroys the
+   client just before it is answered. No transaction is left open, a client
+   that is there is connected in the end, and of one that is not nothing is
+   left: no directory made again by a write of ours. *)
+let each_request act what () =
+  let* _ =
+    from_one (fun _ c ~one ~none ->
+        Xr_dom0.detach_client c;
+        attached := [];
+        let* () = until "the first client gone" (fun () -> held () = none) in
+        let rec go k =
+          let n = ref 0 and at = ref "" in
+          let c = Xr_dom0.attach_client 5 (address 5) in
+          attached := [ c ];
+          let now r =
+            incr n;
+            !n = k && begin
+              at := Printf.sprintf "request %d (%s)" k
+                      (match r with
+                       | Xs_protocol.Request.PathOp (p, _) | Watch (p, _) | Unwatch (p, _) -> p
+                       | _ -> "a transaction's start or end");
+              true
+            end
+          in
+          (match act with
+           | `Refuse -> St.refuse := fun r -> if now r then Some "EIO" else None
+           | `Destroy -> St.before := fun r -> if now r then Xr_dom0.detach_client ~dies:true c);
+          c.again <- true; (* a connection that failed closes it: its driver is loaded again then *)
+          Xr_dom0.start_client c;
+          let connected () = Xr_dom0.state c.cback = Xr_dom0.connected in
+          let* () = until (Printf.sprintf "request %d, or connected" k) (fun () -> !at <> "" || (connected () && held () = one)) in
+          let* () = if act = `Destroy && !at <> "" then sleep 3. else until (!at ^ ": connected") connected in
+          St.refuse := (fun _ -> None);
+          St.before := ignore;
+          if act = `Destroy && !at <> "" && St.read_opt c.cback <> None then
+            bad "%s: our directory is there again: %s" !at (String.concat " " (St.children c.cback));
+          Xr_dom0.detach_client c;
+          attached := [];
+          let* () = until (!at ^ ": nothing held") (fun () -> held () = none) in
+          let left = Hashtbl.length St.open_transactions in
+          Hashtbl.reset St.open_transactions;
+          if left > 0 then bad "%s: %d transactions left open" !at left;
+          if !at = "" then Lwt.return k else go (k + 1)
+        in
+        let+ n = go 1 in
+        if n < 40 then bad "only %d requests" (n - 1))
+  in
+  Lwt.return what
+
 let cases =
   [ ("on", "the option on, a netvm that takes aggregated frames", uplink ~on:true ~takes:true ~relay_mtu:1500);
     ("no_feature", "the option on, a netvm that does not take them", uplink ~on:true ~takes:false ~relay_mtu:1500);
@@ -1151,7 +1201,9 @@ let cases =
     ("client_breaks", "a client that breaks its ring each time", client_breaks);
     ("client_paused", "a client's vif in the pause after connections that failed", client_paused);
     ("two_vifs", "two vifs with one address", two_vifs);
-    ("made_again", "a vif made again with another address", made_again) ]
+    ("made_again", "a vif made again with another address", made_again);
+    ("each_refused", "each request of an attach refused once", each_request `Refuse);
+    ("each_destroyed", "a client destroyed at each request of an attach", each_request `Destroy) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();

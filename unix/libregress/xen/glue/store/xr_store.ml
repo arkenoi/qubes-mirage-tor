@@ -4,8 +4,9 @@
    directory. As Xen's: a write makes the directories above it; a watch
    answers with one event at once, then with one for every change at or
    below its path, also when the value stays the same; removing a directory
-   also tells the watches below it. A transaction's writes are there at
-   once. The answer to every request is on its way before the write that
+   also tells the watches below it. A transaction's changes are there when it
+   ends, also for itself, and not at all (EAGAIN) if what it has read or
+   written was changed meanwhile. The answer to every request is on its way before the write that
    sent it returns; the checks play the other domains with [write] and
    [rm], or from [changed]. *)
 module P = Xs_protocol
@@ -116,8 +117,33 @@ let missing p =
 
 let transactions = ref 0l
 
-let answer (r : P.Request.payload) : P.Response.payload =
-  match r with
+(* Those not ended: the values they found, and their changes, the last first *)
+let open_transactions : (int32, (string * string option) list * P.Request.payload list) Hashtbl.t = Hashtbl.create 7
+
+let rec answer tid (r : P.Request.payload) : P.Response.payload =
+  match (r, Hashtbl.find_opt open_transactions tid) with
+  | PathOp (p, op), Some (found, changes) ->
+      let p = absolute p in
+      let found = if List.mem_assoc p found then found else (p, read_opt p) :: found in
+      let later, answer =
+        match op with
+        | Write _ -> ([ r ], P.Response.Write)
+        | Mkdir -> ([ r ], Mkdir)
+        | Rm -> ([ r ], Rm)
+        | _ -> ([], answer 0l r)
+      in
+      Hashtbl.replace open_transactions tid (found, later @ changes);
+      answer
+  | Transaction_end commit, Some (found, changes) ->
+      Hashtbl.remove open_transactions tid;
+      if commit && List.exists (fun (p, v) -> read_opt p <> v) found then Error "EAGAIN"
+      else begin
+        if commit then List.iter (fun r -> ignore (answer 0l r)) (List.rev changes);
+        Transaction_end
+      end
+  | _ -> answer_now r
+
+and answer_now = function
   | PathOp (p, Read) -> ( match read_opt p with Some v -> Read v | None -> Error (missing p))
   | PathOp (p, Directory) -> if read_opt p = None then Error (missing p) else Directory (children p)
   | PathOp (p, Write v) -> write p v; Write
@@ -133,8 +159,10 @@ let answer (r : P.Request.payload) : P.Response.payload =
         Unwatch
       end
       else Error "ENOENT"
-  | Transaction_start -> transactions := Int32.succ !transactions; Transaction_start !transactions
-  | Transaction_end _ -> Transaction_end
+  | Transaction_start ->
+      transactions := Int32.succ !transactions;
+      Hashtbl.replace open_transactions !transactions ([], []);
+      Transaction_start !transactions
   | _ -> Error "EINVAL"
 
 let handle pkt =
@@ -144,9 +172,11 @@ let handle pkt =
   | Some r -> (
       !before r;
       match !refuse r with
-      | Some e -> reply (P.Response.Error e)
+      | Some e ->
+          (match r with Transaction_end _ -> Hashtbl.remove open_transactions (P.get_tid pkt) | _ -> ());
+          reply (P.Response.Error e)
       | None -> (
-          reply (answer r);
+          reply (answer (P.get_tid pkt) r);
           match r with Watch (p, token) -> event p token | _ -> ()))
 
 let rec read c buf ofs len =
