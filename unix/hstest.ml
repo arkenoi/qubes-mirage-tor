@@ -1128,6 +1128,19 @@ let () =
     in
     d_ "cache: compared at the store: a newer one stored during the fetch stays"
       (got = (101L, true) && (Hashtbl.find tbl "k2").Tor.Client.hd_desc.revision = 101L));
+   (* a NEWNYM during the fetch drops the cached one (forget_owner): the
+      HSDirs asked after it are not held to its revision *)
+   (let newnym ~accept = Hashtbl.remove tbl "k2"; hsdirs [ 90L ] ~accept in
+    let got =
+      Lwt_main.run
+        (Lwt.catch
+           (fun () ->
+             Lwt.map
+               (fun ((d : Tor.Hs.descriptor), _, cached) -> Some (d.revision, cached))
+               (Tor.Client.hs_cached_descriptor ~now:6100. ~tp ~fresh:true ~fetch:newnym tbl "k2"))
+           (fun _ -> Lwt.return None))
+    in
+    d_ "cache: one dropped during the fetch is no floor any more" (got = Some (90L, false)));
    d_ "cache: revisions compare unsigned"
      (Tor.Client.hs_revision_ok ~floor:(Some Int64.min_int) 1L = false
      && Tor.Client.hs_revision_ok ~floor:(Some 1L) Int64.min_int

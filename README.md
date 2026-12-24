@@ -916,11 +916,19 @@ open go on. What is remembered of the client's onion services goes when the
 NEWNYM takes effect, as in C tor (`hs_client_purge_state`; since
 2026-12-24, before it was kept): their descriptors, the record of the
 HSDirs asked, and the introduction points' recent failures, which raise a
-proof of work's effort for 2 minutes. A join under way then goes on (C
-cancels its descriptor fetch) and leaves nothing of these either.
-`drop_client` takes the epoch, a deferred NEWNYM's timer and all that is
-remembered of the client's onion services (`Tor.Client.forget_owner`) with
-it; a qube attached later with the address starts afresh.
+proof of work's effort for 2 minutes. The descriptor fetches under way are
+cancelled first, as there (`cancel_descriptor_fetches`); before, a
+connection made after the NEWNYM took the result of one begun before it.
+The connections that wait for one go on with a new fetch, which may ask
+every HSDir again and which those made since share; as with C tor
+(`hs_client_refetch_hsdesc`), the application is told nothing of it. A
+join under way leaves nothing of all this either. The virtual addresses of
+names stay, as C's automapped ones do; what its NEWNYM clears there
+(`addressmap_clear_transient`: exits' DNS answers, tracked exits) is never
+kept here. `drop_client` takes the epoch, a deferred NEWNYM's timer and all
+that is remembered of the client's onion services
+(`Tor.Client.forget_owner`) with it, and nothing more is asked for a client
+that is gone; a qube attached later with the address starts afresh.
 
 **Caps.** 8 sessions per client and 32 in all (`Control.max_sessions_per_client`,
 `Control.max_sessions`). Real use is Tor Browser's one session for the

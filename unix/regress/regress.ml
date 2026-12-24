@@ -8749,11 +8749,82 @@ let hs_forget () =
     (show before) (show dropped) (show joined_out) (show before_b) (show after_b) (has "o" 'f') (has "o" 'p') (has "o" 'h') (has "o" 'u')
     (has "q" 'u') (String.concat "," requests)
 
+(* The descriptor fetches under way go as well, as C tor cancels them
+   (cancel_descriptor_fetches): the circuit to the HSDir is closed, and the
+   connections that wait go on with a new fetch, the same as one made after
+   the NEWNYM, which may ask any HSDir; they are told nothing of it. An
+   answer that comes all the same is not used. For a client that is gone
+   nothing more is asked. Before, a connection made after a NEWNYM took what
+   the fetch of before it brought. *)
+let newnym_fetches () =
+  let t, r = eight_hsdirs () in
+  let raw = Raw.create ~tor:(Lwt.return t) () in
+  let a = Raw.cli_ip and pubkey = Lazy.force an_onion in
+  Term.new_client raw.ctx a;
+  let mine = Term.client_id raw.ctx a ^ "\000" ^ pubkey in
+  let others, _ = Lwt.task () in
+  Hashtbl.replace t.hs_fetching ("other\000" ^ pubkey) others;
+  let fetches () = Hashtbl.length t.hs_fetching - 1 and joins () = Hashtbl.length t.hs_inflight in
+  let asked () = List.length (hsdirs_asked r) in
+  let sport = ref 50000 in
+  let next () = incr sport; !sport in
+  let connect port =
+    raw.dport <- port;
+    let c = conn raw ~sport:(next ()) in
+    send raw c "\005\001\000";
+    ignore (wait_for raw c 2);
+    send raw c (socks_req ~port:80 1 3 (onion_of_key pubkey ^ ".onion"));
+    c
+  in
+  (* more than the answer to the greeting, or its end *)
+  let told c = let d, fin, rst = server_bytes raw c.sport in String.length d > 2 || fin >= 0 || rst in
+  (* two connections, of two listeners, wait for one fetch; a third is made after the NEWNYM *)
+  r.dir_delay <- 20.;
+  let c1 = connect 9050 in
+  let c2 = connect 9100 in
+  run_wait 5.;
+  let shared = (joins (), fetches (), asked ()) and closed = r.destroys in
+  let nym = newnym_via raw ~sport:(next ()) in
+  let c3 = connect 9050 in
+  run_wait 5.;
+  let closed = r.destroys - closed and first = hsdirs_asked r in
+  let anew = (joins (), fetches (), List.length first) and told_then = List.exists told [ c1; c2; c3 ] in
+  r.dir_delay <- 0.;
+  run_wait 20.;
+  let all = List.length (List.sort_uniq compare (first @ hsdirs_asked r)) in
+  let answered = List.for_all told [ c1; c2; c3 ] && joins () = 0 && fetches () = 0 in
+  (* a fetch that has its answer in the moment of the NEWNYM *)
+  r.dir_delay <- 20.;
+  let under_way, u = Lwt.task () in
+  Hashtbl.replace t.hs_fetching mine under_way;
+  let c4 = connect 9050 in
+  run_wait 1.;
+  let waits = (joins (), asked ()) in
+  let nym = newnym_via raw ~sport:(next ()) && nym in
+  (match Hashtbl.find_opt t.hs_fetching mine with Some f when f == under_way -> Hashtbl.remove t.hs_fetching mine | _ -> ());
+  Lwt.wakeup_later u (Ok ({ T.Hs.intro_points = []; single_onion = false; revision = 1L; pow = None }, String.make 32 'b'));
+  run_wait 5.;
+  let kept = Hashtbl.length t.hs_descs and asks = (joins (), asked ()) and told_c4 = told c4 in
+  (* the client goes while a fetch of its waits, for one more connection as well *)
+  ignore (connect 9050);
+  run_wait 1.;
+  ignore (asked ());
+  Lwt_main.run (Term.drop_client raw.ctx a);
+  run_wait 25.;
+  let gone = (joins (), fetches (), asked ()) and slots = t.building in
+  let show (j, f, d) = Printf.sprintf "%d/%d/%d" j f d in
+  check "newnym_forgets"
+    (nym && shared = (2, 1, 1) && closed = 1 && anew = (3, 1, 1) && (not told_then) && all = 8 && answered && waits = (1, 0) && kept = 0
+     && asks = (1, 1) && (not told_c4) && gone = (0, 0, 0) && slots = 0 && Lwt.is_sleeping others)
+    "joins/fetches/HSDirs asked, two connections: %s; a NEWNYM (%b) and a third one: %s, %d circuit closed, a connection told of it %b; then %d of 8 HSDirs asked, all answered %b; a fetch that ends with a NEWNYM: %d descriptor kept, %d HSDir asked, told %b; the client gone: %s, %d build slots held; another client's fetch goes on %b"
+    (show shared) nym (show anew) closed told_then all answered kept (snd asks) told_c4 (show gone) slots (Lwt.is_sleeping others)
+
 (* A NEWNYM drops what is remembered of its client's onion services, as C
    tor's does (hs_client_purge_state), at once or, rate limited, when it
    takes effect; a join under way leaves nothing either, but does not take
    along what one begun after the NEWNYM leaves. Another client's stay. *)
 let newnym_forgets () =
+  newnym_fetches ();
   let t, r = eight_hsdirs () in
   let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(Lwt.return t) ~now:Mock.now ~sleep:Mock.sleep () in
   let a = Raw.cli_ip and b = Ipaddr.V4.of_string_exn "10.137.0.77" in

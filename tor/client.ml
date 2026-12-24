@@ -1694,9 +1694,15 @@ let forget_onions t owner =
   forget t.hs_intro
 
 (* The same for a client that is gone or sent a NEWNYM (C tor:
-   hs_client_purge_state). A join of its under way leaves nothing either:
+   hs_client_purge_state). Its descriptor fetches under way are cancelled
+   first (cancel_descriptor_fetches), or a join begun after the NEWNYM would
+   take what one of before it had asked for; the joins that wait for them go
+   on with new ones (hs_descriptor). A join under way leaves nothing either:
    it drops all this once more when it ends. *)
 let forget_owner t owner =
+  let mine = owner_key owner "" in
+  let fetches = Hashtbl.fold (fun k f l -> if String.starts_with ~prefix:mine k then (k, f) :: l else l) t.hs_fetching [] in
+  List.iter (fun (k, f) -> Hashtbl.remove t.hs_fetching k; Lwt.cancel f) fetches;
   forget_onions t owner;
   Hashtbl.iter (fun _ (_, job) -> if job.j_owner = owner then job.forgotten <- true) t.hs_inflight
 
@@ -2679,8 +2685,12 @@ let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
          && ((not (pow_expired ~now e.hd_desc)) || now < e.hd_pow_retry) ->
       Lwt.return (e.hd_desc, e.hd_blinded, true)
   | _ -> (
-      let floor = match entry with Some e when e.hd_tp = tp -> Some e.hd_desc.Hs.revision | _ -> None in
+      (* compared with the cache as it is now, at each HSDir's answer and at
+         the store, as C tor: another fetch for the same key may have stored
+         a newer one meanwhile, or a NEWNYM dropped the one that was there *)
+      let floor () = match Hashtbl.find_opt tbl key with Some e when e.hd_tp = tp -> Some e.hd_desc.Hs.revision | _ -> None in
       let accept (d : Hs.descriptor) =
+        let floor = floor () in
         if hs_revision_ok ~floor d.revision then Ok ()
         else
           Error
@@ -2688,13 +2698,9 @@ let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
                (match floor with Some f -> f | None -> 0L))
       in
       let* r = Lwt.catch (fun () -> Lwt.map Result.ok (fetch ~accept)) (fun e -> Lwt.return (Error e)) in
-      (* compared with the cache as it is now, at the store, as C tor: another
-         fetch for the same key may have stored a newer one meanwhile *)
-      let entry = Hashtbl.find_opt tbl key in
-      let floor = match entry with Some e when e.hd_tp = tp -> Some e.hd_desc.Hs.revision | _ -> None in
-      let usable = match entry with Some e when e.hd_tp = tp && not e.hd_failed -> Some e | _ -> None in
+      let usable = match Hashtbl.find_opt tbl key with Some e when e.hd_tp = tp && not e.hd_failed -> Some e | _ -> None in
       match (r, usable) with
-      | Ok (d, b), _ when hs_revision_ok ~floor d.Hs.revision ->
+      | Ok (d, b), _ when hs_revision_ok ~floor:(floor ()) d.Hs.revision ->
           if (not (Hashtbl.mem tbl key)) && Hashtbl.length tbl >= max_hs_descs then begin
             match Hashtbl.fold (fun k e acc -> match acc with Some (_, a) when a <= e.hd_at -> acc | _ -> Some (k, e.hd_at)) tbl None with
             | Some (k, _) -> Hashtbl.remove tbl k
@@ -2727,24 +2733,40 @@ let hs_descriptor ?(fresh = false) ?(late = fun () -> false) t ~owner ~pubkey =
      (directory_request_is_pending): joins of other isolation keys wait for
      its result, or they would find its HSDirs asked already and fail while
      it goes on. One that ended with its own join (its deadline) is no
-     result: the next takes over. *)
+     result: the next takes over. Nor is one that forget_owner cancelled,
+     whatever it still brings: its own join and those that waited for it go
+     on with a new one, which joins begun since share, as C tor's streams do
+     when their fetch is cancelled (hs_client_refetch_hsdesc); the
+     application is told nothing of it. *)
+  let forgotten under_way = match Lwt.state under_way with Lwt.Fail _ -> true | _ -> false in
   let rec fetch ~accept =
+    (* not before forget_owner is done, which cancels first, and the
+       connections of a client that is gone have left their joins (late) *)
+    let again () =
+      let* () = Lwt.pause () in
+      if late () then Lwt.fail Late else fetch ~accept
+    in
     match Hashtbl.find_opt t.hs_fetching key with
-    | Some under_way -> (
-        let* r = Lwt.protected under_way in
-        match r with
-        | Ok d -> Lwt.return d
-        | Error e when not (final_failure e) -> Lwt.fail e
-        | Error _ -> if late () then Lwt.fail Late else fetch ~accept)
+    | Some under_way ->
+        Lwt.try_bind
+          (fun () -> Lwt.protected under_way)
+          (function
+            | Ok d -> Lwt.return d
+            | Error e when not (final_failure e) -> Lwt.fail e
+            | Error _ -> again ())
+          (fun e -> if forgotten under_way then again () else Lwt.fail e)
     | None ->
-        (* bound: this and the next: one per client and service, removed when the fetch ends: at most one per join under way (hs_inflight: max_waiting) *)
-        let under_way, u = Lwt.wait () in
+        (* bound: this and the next: one per client and service, removed when the fetch ends or is cancelled: at most one per join under way (hs_inflight: max_waiting) *)
+        let under_way, u = Lwt.task () in
         Hashtbl.replace t.hs_fetching key under_way;
         let ended r = Hashtbl.remove t.hs_fetching key; Lwt.wakeup_later u r in
         Lwt.try_bind
-          (fun () -> fetch_hs_descriptor ~accept ~late ~owner t ~pubkey)
-          (fun d -> ended (Ok d); Lwt.return d)
-          (fun e -> ended (Error e); Lwt.fail e)
+          (fun () ->
+            let fetched = fetch_hs_descriptor ~accept ~late:(fun () -> late () || forgotten under_way) ~owner t ~pubkey in
+            Lwt.on_cancel under_way (fun () -> Lwt.cancel fetched);
+            fetched)
+          (fun d -> if forgotten under_way then again () else (ended (Ok d); Lwt.return d))
+          (fun e -> if forgotten under_way then again () else (ended (Error e); Lwt.fail e))
   in
   hs_cached_descriptor ~now:(t.net.now ()) ~tp:(Hs.current_period t.consensus) ~fresh ~fetch t.hs_descs key
 
@@ -3035,10 +3057,14 @@ let hs_circuit_for ?(owner = "") ?gone t ~isolation ~pubkey =
                                timeout below keep: checked before each
                                HSDir, introduction point and round, as a
                                cancel may be taken by a step for one more
-                               failure *)
+                               failure. Or nobody waits for the join any
+                               more and its client is gone or had a NEWNYM
+                               (forget_owner) *)
                             let late () =
                               let ran = t.net.now () -. start in
-                              ((not st.solving) && build_deadline +. st.excluded -. ran <= 0.) || ran >= build_deadline +. pow_budget +. 10.
+                              (job.forgotten && job.waiters <= 0)
+                              || ((not st.solving) && build_deadline +. st.excluded -. ran <= 0.)
+                              || ran >= build_deadline +. pow_budget +. 10.
                             in
                             let join = hs_join ~late t ~job ~pubkey in
                             (* the slot goes when the join ends, not when
