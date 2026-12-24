@@ -8,6 +8,7 @@
 #   lq-mirage-tor.sh status       # qrexec liteqube.TorStatus
 #   lq-mirage-tor.sh pin-guard [--yes]  # persist the current guard via kernelopts; asks first
 #   lq-mirage-tor.sh rollback     # fw-tor -> core-tor
+#   lq-mirage-tor.sh uninstall [--yes]  # after rollback: core-tor-u, its image and its dom0 policy go
 #
 # EXPERIMENTAL. Written in an AppVM; NOT YET RUN on a real dom0.
 set -euo pipefail
@@ -338,7 +339,42 @@ cmd_rollback() {
         echo "could not read ${OLD}'s address: ${DNF_CONF} not changed; dom0 updates go nowhere until its proxy= line has it" >&2
     fi
     echo "fw-tor is back on ${OLD}"
+    echo "${VM}, its image and its dom0 policy (${POLICY}) stay; $0 uninstall removes them"
     return "${dnf}"
+}
+
+# What install made, and nothing a qube still needs. Can be run again if it
+# stopped half-way.
+cmd_uninstall() {
+    local yes="" list users ip
+    case "${1:-}" in "") ;; --yes) yes=1 ;; *) die "uninstall [--yes]" ;; esac
+    # a qvm-ls that fails (qubesd restarting) must not read as "none"
+    list=$(qvm-ls --raw-data --fields NAME,NETVM,KERNEL) || die "could not list the qubes; nothing was removed"
+    users=$(awk -F'|' -v n="${VM}" '$2 == n {print $1}' <<<"${list}" | tr '\n' ' ')
+    [ -z "${users}" ] || die "still on ${VM}: ${users}- $0 rollback, or give them another netvm; nothing was removed"
+    if qvm-check --quiet "${VM}" 2>/dev/null; then
+        ip=$(ip_of "${VM}") || ip=""
+        [ -z "${ip}" ] || ! grep -qxF "proxy=socks5h://${ip}:9050" "${DNF_CONF}" 2>/dev/null ||
+            die "dom0's updates still go through ${VM} (${DNF_CONF}): $0 rollback first; nothing was removed"
+    fi
+    echo "to remove: qube ${VM} (its kernelopts too, a pinned guard among them), ${KDIR}, ${POLICY}, ${STATE}"
+    [ -n "${yes}" ] || confirm "Remove them?" || die "nothing was removed (without a terminal: uninstall --yes)"
+    if qvm-check --quiet "${VM}" 2>/dev/null; then
+        ! qvm-check --quiet --running "${VM}" 2>/dev/null || qvm-shutdown --quiet --wait "${VM}" ||
+            die "${VM} did not shut down; nothing was removed"
+        qvm-remove --quiet --force "${VM}" || die "${VM} could not be removed; the rest was left as it is"
+    fi
+    sudo rm -f -- "${POLICY}" "${POLICY}.new" "${GUARDS}" "${GUARDS}.new"
+    [ ! -d "${STATE}" ] || sudo rmdir -- "${STATE}" || true
+    # another qube on this kernel would not start without it
+    users=$(awk -F'|' -v n="${VM}" -v k="${KERNEL}" '$3 == k && $1 != n {print $1}' <<<"${list}" | tr '\n' ' ')
+    if [ -n "${users}" ]; then
+        echo "${KDIR} stays: it is the kernel of ${users}" >&2
+    elif [ -d "${KDIR}" ]; then
+        sudo rm -f -- "${KDIR}/vmlinuz" "${KDIR}/vmlinuz.new" "${KDIR}/initramfs" "${KDIR}/modules.img"
+        sudo rmdir -- "${KDIR}" || echo "${KDIR} stays: it holds files install did not put there" >&2
+    fi
+    echo "${VM} is uninstalled"
 }
 
 case "${1:-}" in
@@ -347,5 +383,6 @@ case "${1:-}" in
     status)    cmd_status ;;
     pin-guard) shift; cmd_pin_guard "$@" ;;
     rollback)  cmd_rollback ;;
+    uninstall) shift; cmd_uninstall "$@" ;;
     *) sed -n '2,/^set -euo/{/^#/p}' "$0"; exit 2 ;;
 esac

@@ -4193,7 +4193,8 @@ image with the tls and asn1 patches has not been built).
     bash lq-mirage-tor.sh pin-guard   # keep the guard across restarts (only while status says ready; shows it and asks)
     qvm-prefs core-tor-u kernelopts   # what is set: "--guard=FP", "--uplink-tx-gso=on" (see Sending aggregated frames),
                                       # and "--pow-min-effort=N" while testing proof of work
-    bash lq-mirage-tor.sh rollback    # fw-tor back on core-tor
+    bash lq-mirage-tor.sh rollback    # fw-tor back on core-tor; core-tor-u, its image and its dom0 policy stay
+    bash lq-mirage-tor.sh uninstall   # after a rollback: those go too (shows what, and asks)
 
 The script tries the unikernel behind `fw-tor`; without `fw-tor`, `switch`
 and `rollback` stop and say so. `switch` starts `core-tor-u` and waits until
@@ -4388,8 +4389,8 @@ Nothing here has run on Xen yet.
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
     unikernel-virtio/    test unikernel: Tor + SOCKS over a solo5 virtio stack (QEMU); logs [mem] every 15 s
                          and forces a consensus refresh 25 s after bootstrap (test hook)
-    liteqube/            lq-mirage-tor.sh (dom0 install/switch/status/pin-guard/rollback), test/run.sh (against
-                         fake dom0 tools)
+    liteqube/            lq-mirage-tor.sh (dom0 install/switch/status/pin-guard/rollback/uninstall),
+                         test/run.sh (against fake dom0 tools)
     scripts/             toolchain bootstrap, env, pack-tor.sh, gen-dirs.py (authorities + fallbacks from tor's source),
                          patch-*.sh, apply-patch.sh and vendor-*.sh (above), test-patch-libs.sh (their test);
                          test-pin-guard.sh (what the dom0 script's pin-guard keeps of kernelopts, against

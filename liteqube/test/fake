@@ -2,7 +2,7 @@
 # Fake Qubes dom0 tools for liteqube/test/run.sh: linked under each tool's
 # name, state in $SIM. Just enough of each to exercise lq-mirage-tor.sh.
 # Flag files in $SIM: fail_start_QUBE, fail_shutdown_QUBE (it runs on),
-# fail_ip_QUBE, fail_netvm_QUBE (setting it, once), fail_lint, fail_tee (a file name:
+# fail_ip_QUBE, fail_netvm_QUBE (setting it, once), fail_ls, fail_lint, fail_tee (a file name:
 # sudo tee writes half of it and fails, as on a full disk), interrupt_on_start_QUBE
 # (Ctrl-C to the whole process group as QUBE starts; run.sh runs the script
 # under setsid), halt_on_status (the Tor qube stops as its status is read).
@@ -68,6 +68,9 @@ qvm-create)
 qvm-remove)
   vm=${@: -1}; log "$*"; ! up "$vm" || { echo "fake: $vm runs" >&2; exit 1; }
   rm -rf "$SIM/prefs/$vm" ;;
+qvm-ls)   # only as uninstall calls it
+  [ "$*" = "--raw-data --fields NAME,NETVM,KERNEL" ] && [ ! -e "$SIM/fail_ls" ] || { echo "fake: qvm-ls $*" >&2; exit 1; }
+  for d in "$SIM"/prefs/*; do n=$(basename "$d"); v=$(netvm "$n"); k=$(cat "$d/kernel" 2>/dev/null); echo "$n|${v:--}|${k:--}"; done ;;
 qvm-features) log "$*" ;;
 qvm-run)
   readlink "/proc/$$/fd/0" >> "$SIM/stdin"
