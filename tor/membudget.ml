@@ -219,9 +219,12 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
    free for OCaml. At the normal level it follows [used] down; above it,
    it is the highest of the last 10 to 20 minutes. The mark is not
    set from it: a peak that is over must not say how far Cstructs may grow
-   later (regress mem_after_peak). Swings under the mark do not end the
-   credit; one that passes it does, as little is left to malloc there. And
-   a credit that has become too small to end the level (the heap
+   later (regress mem_after_peak). Only one of more than [quiet] seconds
+   does, for up to 20 minutes after it: the credit was given while it
+   lasted, and the mark is where it was. Swings under the mark do not end
+   the credit; one that passes it does, as little is left to malloc there:
+   use that goes past the mark again and again is critical each time, and
+   for [quiet] seconds after. And a credit that has become too small to end the level (the heap
    grew into the pools for a moment) is brought up to the kept pools again,
    up to the same mark, unless what is in use less the pools was where the
    level begins in the last [quiet] seconds: a heap that goes there again
@@ -244,7 +247,9 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
    left to malloc: quiet spells cannot walk malloc's use to the top at the
    normal level (budgets at their full size), and near the top the
    credit's exit is high (budgets halved, new connections admitted), not
-   normal (regress mem_latch). *)
+   normal (regress mem_latch). It also means that high begins later while
+   there is a credit: at 75% of the arena in use less the credit, or with
+   less than [arena]/8 left (87.5% in use), whichever comes first. *)
 let quiet = 30.
 let reanchor = 600.
 

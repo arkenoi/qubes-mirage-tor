@@ -1432,9 +1432,11 @@ growth. The estimate can count freed large blocks too (malloc took
 those back), so it errs towards ending a level; the lapse on growth
 bounds the error: critical comes at most arena / 32 later than without
 the credit, or arena / 32 past a use that was above 90% already and did
-not grow for 30 s. A peak that is over does not count for the mark, and a
-mark set at a high use comes down 10 to 20 minutes after the use has
-(`regress mem_after_peak`). After 10 minutes with no growth the mark
+not grow for 30 s. A peak of less than 30 s does not count for the mark
+once it is over; a longer one sets the mark where it was, and that mark
+comes down 10 to 20 minutes after the use has (`regress mem_after_peak`).
+Use that passes the mark again and again is critical each time, and for
+30 s after. After 10 minutes with no growth the mark
 is set again where use is then, so a lapsed credit cannot leave a level
 for good either (it did: no new credit came until use fell under 65%,
 which with the pools kept may be never); with less than arena / 32 left
@@ -1442,7 +1444,9 @@ a credit comes only after those 10 minutes, and lapses after half of what
 is left (growth must be able to end it). And with a credit the level
 is never below high while less than arena / 8 is left to malloc: quiet
 spells cannot walk malloc's use to the top at the normal level (`regress
-mem_latch`).
+mem_latch`). High, too, begins later with a credit than without: with what
+is in use less the credit at 75%, or with less than arena / 8 left (87.5%
+in use), whichever comes first.
 Each crossing is logged once (`memory: past 75% of the arena: ...`). The
 guard's channel and the consensus are never shed. Nothing forces a
 collection at run time: no `Gc.full_major`, no `Gc.compact`, and no

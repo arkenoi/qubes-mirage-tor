@@ -8245,10 +8245,11 @@ let mem_swings () =
 
 (* A peak that is over does not say how far the use may grow later: what
    the pools left free is OCaml's, and Cstructs take what is left of the
-   arena. After the use came down, critical comes with a sixteenth of the
-   arena left at the least (at 93.1% of it); it came at 97% when the mark
-   was set from the peak, however long that was ago. And a peak past that
-   mark is critical itself, each time, and for 30 s after. *)
+   arena. After a peak of less than 30 s, and 10 to 20 minutes after a
+   longer one, critical comes with a sixteenth of the arena left at the
+   least (at 93.1% of it); it came at 97% when the mark was set from the
+   peak, however long that was ago. And a peak past that mark is critical
+   itself, each time, and for 30 s after. *)
 let mem_after_peak () =
   let arena, pct, mb, budget = mem_arena () in
   (* [secs] at [peak]%, [rest] s at [low]%, then 0.25% more a second: the
