@@ -198,16 +198,18 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
    high-water mark less the heap now (Gc.quick_stat; it may count freed
    large blocks too, which malloc did take back), at most [used] less the
    heap less what was not heap at boot (the image's own allocations). It
-   is then counted as free (the credit) until [used] grows by [arena]/32
-   past where it was at the first grant (the mark is not moved by later
-   grants, so quiet spells cannot add up: it is reset only when [used]
-   falls under 65% of the arena; and there is no credit with less than
-   [arena]/32 of the arena left, where growth could not end it), and it
-   shrinks as the heap grows back
-   into the pools; levels are entered and the pacing set on [used] less
-   the credit. With no credit (the usual case) everything is as before:
-   the credit only ends a level that would otherwise last for good, and
-   at most delays the next by [arena]/32 of growth in all.
+   is then counted as free (the credit) until [used] passes a mark
+   ([lapse_mark]): [arena]/32 past 90% of the arena, where critical begins
+   without a credit, or past where [used] was at the first grant if that
+   is more. Later grants do not move the mark up, so quiet spells cannot
+   add up (it is reset only when [used] falls under 65% of the arena, or as
+   below); it comes down again when [used] has been lower for [reanchor]
+   seconds. The credit shrinks as the heap grows back into the pools;
+   levels are entered and the pacing set on [used] less the credit. With no
+   credit (the usual case) everything is as before: the credit only ends a
+   level that would otherwise last for good, and at most delays critical by
+   [arena]/32 of growth past 90%, or past a use that was already above it
+   when nothing grew for [quiet] seconds.
 
    Growth is past the highest use of late ([quiet_ref]), not past the
    lowest point of a swing: under load [used] goes up and down by a few
@@ -215,12 +217,14 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
    point each swing of more than 1% was growth, so no credit came as long
    as they went on, and critical stayed for hours with most of the arena
    free for OCaml. At the normal level it follows [used] down; above it,
-   it is the highest of the last 10 to 20 minutes. The mark goes by it
-   too: a swing back to where [used] was does not end the credit. And a
-   credit that has become too small to end the level (the heap grew into
-   the pools for a moment) is brought up to the kept pools again once they
-   have been enough for [quiet] seconds, up to the same mark (regress
-   mem_swings).
+   it is the highest of the last 10 to 20 minutes. The mark is not
+   set from it: a peak that is over must not say how far Cstructs may grow
+   later (regress mem_after_peak). Swings under the mark do not end the
+   credit; one that passes it does, as little is left to malloc there. And
+   a credit that has become too small to end the level (the heap
+   grew into the pools for a moment) is brought up to the kept pools again
+   once they have been enough for [quiet] seconds, up to the same mark
+   (regress mem_swings).
 
    That mark alone latched too: once a credit had lapsed, none came again
    until [used] fell under 65%, which with the pools never given back may
@@ -241,6 +245,10 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
    normal (regress mem_latch). *)
 let quiet = 30.
 let reanchor = 600.
+
+(* Where a credit given at [u] in use lapses. Growth must be able to reach
+   it: near the top it is half of what is left. *)
+let lapse_mark t u = max (int_of_float (critical_at *. float_of_int t.arena) + (t.arena / 32)) (u + min (t.arena / 32) ((t.arena - u) / 2))
 
 (* The heap's high-water mark for the credit's estimate of the kept pools
    (above). OCaml's top_heap_words does not fall at a compaction: after
@@ -308,6 +316,7 @@ let check t =
   if t.lately < u then t.lately <- u;
   if now -. t.lately_since >= reanchor then begin
     if t.lately < t.quiet_ref then t.quiet_ref <- t.lately;
+    t.credit_until <- min t.credit_until (lapse_mark t t.quiet_ref);
     t.lately <- u;
     t.lately_since <- now
   end;
@@ -335,10 +344,7 @@ let check t =
          && (t.credit_until = 0 || u <= t.credit_until)
       then begin
         t.credit <- kept;
-        (* the lapse mark must be one growth can reach: near the top, half
-           of what is left *)
-        if t.credit_until = 0 then
-          t.credit_until <- min (max u t.quiet_ref + (t.arena / 32)) (max (t.arena - (t.arena / 32)) ((t.arena + u) / 2));
+        if t.credit_until = 0 then t.credit_until <- lapse_mark t u;
         Log.info (fun m ->
             m "memory: %s; no growth for %.0f s, and about %.1f MB of it is OCaml's free pools (kept for the heap, never given back): counted as free until use passes %.1f MB"
               (describe t u) quiet_for (mb kept) (mb t.credit_until))
