@@ -8,7 +8,7 @@ T="$(dirname "$(realpath "$0")")"
 S=${LQ_SCRIPT:-$T/../lq-mirage-tor.sh}   # LQ_SCRIPT: another version, for negative controls
 W=${WORKDIR:-$(mktemp -d)}
 mkdir -p "$W/bin"
-for c in qvm-check qvm-prefs qvm-start qvm-shutdown qvm-create qvm-remove qvm-features qvm-run sudo qubes-policy-lint sleep timeout; do
+for c in qvm-check qvm-ls qvm-prefs qvm-start qvm-shutdown qvm-create qvm-remove qvm-features qvm-run sudo qubes-policy-lint sleep timeout; do
     ln -sf "$T/fake" "$W/bin/$c"
 done
 export PATH="$W/bin:/usr/bin:/bin"
@@ -158,6 +158,29 @@ ok '[ "$(wc -l < "$SIM/state/guards")" = 20 ] && tail -n 1 "$SIM/state/guards" |
 fresh pinnot "NOT READY (guard=$FP)"; touch "$SIM/running/core-tor-u"
 lq pin-guard --yes; r=$?
 ok '[ $r = 1 ] && [ -z "$(opts)" ] && grep -q "is not ready" "$SIM/out"' "pin-guard --yes while core-tor-u is not ready: refused"
+
+# uninstall
+P=policy.d/39-liteqube-mirage-tor.policy
+installed() { fresh "$1" "$READY"; rm -rf -- "${SIM:?}/prefs/core-tor-u"; lq install build "$W/image" "$sum"; echo 10.137.0.9 > "$SIM/prefs/core-tor-u/ip"; }
+whole() { [ -d "$SIM/prefs/core-tor-u" ] && [ -e "$SIM/$P" ] && [ -e "$SIM/kdir/vmlinuz" ]; }
+gone() { [ ! -e "$SIM/prefs/core-tor-u" ] && [ ! -e "$SIM/$P" ] && [ ! -e "$SIM/state" ]; }
+printf '\x7fELF Solo5 image' > "$W/image"
+installed un; lq switch; lq uninstall --yes; r=$?
+ok '[ $r = 1 ] && whole && up core-tor-u && grep -q "still on core-tor-u: fw-tor " "$SIM/out"' "uninstall while fw-tor uses core-tor-u: refused"
+lq rollback
+ok 'grep -q "policy.* stay; .* uninstall removes them" "$SIM/out" && [ -e "$SIM/$P" ]' "rollback: says that the policy stays"
+IN=$W/no lq uninstall; r=$?
+ok '[ $r = 1 ] && whole && grep -q "nothing was removed" "$SIM/out"' "uninstall, no: nothing removed"
+touch "$SIM/fail_ls"; lq uninstall --yes; r=$?; rm "$SIM/fail_ls"
+ok '[ $r = 1 ] && whole' "uninstall while qubesd does not answer: nothing removed"
+sed -i 's/10.137.0.7/10.137.0.9/' "$SIM/dnf.conf"; lq uninstall --yes; r=$?; sed -i 's/10.137.0.9/10.137.0.7/' "$SIM/dnf.conf"
+ok '[ $r = 1 ] && whole && grep -q "updates still go through" "$SIM/out"' "uninstall while dom0's updates go through core-tor-u: refused"
+touch "$SIM/running/core-tor-u"; IN=$W/yes lq uninstall; r=$?
+ok '[ $r = 0 ] && gone && [ ! -e "$SIM/kdir" ] && on core-tor && proxy 10.137.0.7 && [ -d "$SIM/prefs/core-tor" ]' "uninstall, yes: the qube, the policy, the image and the guards gone, core-tor as it was"
+lq uninstall --yes; r=$?
+ok '[ $r = 0 ]' "uninstall again: nothing to do"
+installed un2; mkdir "$SIM/prefs/other"; echo mirage-tor > "$SIM/prefs/other/kernel"; lq uninstall --yes; r=$?
+ok '[ $r = 0 ] && gone && [ -e "$SIM/kdir/vmlinuz" ] && grep -q "kernel of other" "$SIM/out"' "uninstall, another qube on the image: it stays"
 
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))
