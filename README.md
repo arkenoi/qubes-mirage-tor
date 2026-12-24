@@ -327,9 +327,9 @@ library beyond mirage-crypto.
 |---|---|
 | `wire`, `cell` | cell encode and decode for link protocol 4/5; relay cells |
 | `crypto` | relay crypto: AES-128-CTR plus running SHA-1 digests. Also CREATE_FAST/KDF-TOR, ntor (curve25519), Tor's raw PKCS#1 RSA, and Ed25519 |
-| `certs` | the CERTS cell chain (types 4, 5, 2, 7, including the RSA→Ed25519 crosscert), bound to the TLS certificate. TLS certificates themselves are not checked; Tor authenticates relays through this chain |
+| `certs` | the CERTS cell chain (types 4, 5, 2, 7, including the RSA→Ed25519 crosscert), bound to the TLS certificate. Every signature, date and length as C tor checks them, with its allowance for clocks on the RSA certificate (ended up to 2 days ago, or beginning in up to 30). TLS certificates themselves are not checked; Tor authenticates relays through this chain |
 | `netdoc` | microdesc consensus with signature quorum (≥5 of 9 authorities, certificates matched by signing key), content read only from the signed span, and nothing of the body parsed before the signatures are good; authority key certificates (one pass, at most 16); microdescriptors parsed only when their digest is one we asked for (family and family-ids); exit-policy summaries |
-| `channel` | TLS link; VERSIONS, CERTS, NETINFO handshake (30 s); a cell write that does not complete in 60 s tears the link down; circuit ID allocation; demultiplexing |
+| `channel` | TLS link; VERSIONS, CERTS, AUTH_CHALLENGE (not answered), NETINFO handshake (30 s), a malformed cell of it refused where C tor refuses it (`link_certs`, `link_handshake` in regress); a cell write that does not complete in 60 s tears the link down; circuit ID allocation; demultiplexing |
 | `circuit` | CREATE2 (ntor) and EXTEND2 in RELAY_EARLY; streams; SENDME v1 required (authenticated, from the last hop; the consensus sets `sendme_accept_min_version=1`); BEGIN, BEGIN_DIR, RESOLVE; every END we send says MISC, as C tor's client (`connection_edge_end`) |
 | `hs`, `keccak` | onion services v3, client side: addresses, blinding, descriptors, hs-ntor, introduction and rendezvous (see [Onion services](#onion-services)) |
 | `blake2b`, `siphash`, `hashx`, `equix`, `hs_pow` | onion-service proof of work v1, the client's side (see [Proof of work](#proof-of-work-onion-services)) |

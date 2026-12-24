@@ -74,6 +74,8 @@ let is_valid ~now ~typ c =
 
 type identity = { rsa_id : string; (* 20 bytes *) ed_id : string (* 32 bytes *) }
 
+(* Bytes after the last certificate are ignored, as C tor does and
+   negotiating-channels.md says. *)
 let parse_certs_cell body =
   let n = Wire.u8 body 0 in
   let o = ref 1 in
@@ -158,6 +160,32 @@ let der_check s =
     match !err with Some m -> Error m | None -> Ok ()
   end
 
+(* The RSA identity certificate is signed with its own key, and C tor checks
+   that and the dates (or_handshake_certs_ed25519_ok, torcert.c, through
+   tor_tls_cert_is_valid, x509_openssl.c), the dates with these allowances
+   for clocks that are off, a relay's or ours (x509_internal.h). *)
+let x509_past_slop = 2. *. 86400.
+let x509_future_slop = 30. *. 86400.
+
+(* [der] is [cert] as it came, after [der_check] *)
+let check_x509 ~now der cert =
+  let from, until = X509.Certificate.validity cert in
+  if Ptime.to_float_s from > now +. x509_future_slop then Error "not valid yet"
+  else if Ptime.to_float_s until < now -. x509_past_slop then Error "expired"
+  else
+    (* SEQUENCE { what is signed, SEQUENCE algorithm, BIT STRING signature },
+       the bit string's first byte its count of unused bits *)
+    let body, _ = Crypto.Der.read_tlv der 0 0x30 in
+    let _, alg = Crypto.Der.read_tlv body 0 0x30 in
+    let _, sig_at = Crypto.Der.read_tlv body alg 0x30 in
+    let bits, _ = Crypto.Der.read_tlv body sig_at 0x03 in
+    match X509.Certificate.signature_algorithm cert with
+    | None -> Error "unknown signature algorithm"
+    | Some (scheme, hash) ->
+        Result.map_error (fun (`Msg m) -> m)
+          (X509.Public_key.verify hash ~scheme ~signature:(Wire.sub bits 1 (String.length bits - 1))
+             (X509.Certificate.public_key cert) (`Message (Wire.sub body 0 alg)))
+
 (* Validate; [tls_cert_der] is the DER of the TLS certificate the peer
    presented. Returns the authenticated identities. *)
 let validate ~now ~tls_cert_der body =
@@ -199,11 +227,14 @@ let validate ~now ~tls_cert_der body =
           if Crypto.Rsa.bits rsa = 1024 && Crypto.Rsa.e_is_65537 rsa then Ok ()
           else Error "cert 2: identity key must be RSA-1024, e=65537"
         in
-        (* type 7: ED25519_KEY(32) EXPIRATION(4) SIGLEN(1) SIG *)
+        let* () = Result.map_error (fun m -> "cert 2: " ^ m) (check_x509 ~now c2 x509) in
+        (* type 7: ED25519_KEY(32) EXPIRATION(4) SIGLEN(1) SIG, and nothing
+           after it (rsa_ed25519_crosscert_check, torcert.c) *)
         let ed_key = Wire.sub c7 0 32 in
         let exp_h = Wire.u32 c7 32 in
         let siglen = Wire.u8 c7 36 in
         let sig_ = Wire.sub c7 37 siglen in
+        let* () = if 37 + siglen = String.length c7 then Ok () else Error "cert 7: trailing bytes" in
         let* () = if float_of_int exp_h *. 3600. < now then Error "cert 7 expired" else Ok () in
         let signed = crosscert_prefix ^ Wire.sub c7 0 36 in
         let* () =
