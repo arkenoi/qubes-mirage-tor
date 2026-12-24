@@ -117,6 +117,13 @@ netvm of the torified qubes:
     gets NXDOMAIN. AAAA gets NODATA. A v3 `.onion` name is mapped like any
     name and the connection goes to the onion service; any other `.onion`
     name (v2, a bad checksum) gets NXDOMAIN.
+  - A question costs a few microseconds, whatever is in the packet
+    (`regress dns_cost`): only its header and its question are read, not by
+    the `dns` library, which took 3 ms for a name of 127 labels or a packet
+    of records. The key of an onion name is checked (over 1 ms) when a
+    connection to the name is opened, where connections are limited: a name
+    with the right checksum and a key that is none has an address, and its
+    connections are refused.
 - **SOCKS5** supports CONNECT with domain, IPv4 or IPv6 addresses, Tor's
   `RESOLVE` (0xF0) and `RESOLVE_PTR` (0xF1), and user/password isolation
   (`IsolateSOCKSAuth`). It answers on the ports liteqube's `core-tor`

@@ -7020,6 +7020,160 @@ let syn_rate n () =
     "%d client(s), SYNs on one 4-tuple each for 175 s: %d admitted, %d half-open, %d KB of heap held; SYN-ACKs sent again in the next 70 s for %d of them"
     n !made (Term.TT.half_open t.tcp) held alive
 
+(* A DNS query as it goes over the wire: [labels] for the name, then the
+   type, class IN, and [more] behind the question ([ar] records, says the
+   header) *)
+let dns_wire ?(flags = 0x0100) ?(ar = 0) ?(more = "") labels qtype =
+  let u16 n = Printf.sprintf "%c%c" (Char.chr (n lsr 8)) (Char.chr (n land 255)) in
+  String.concat "" ([ u16 0x1234; u16 flags; u16 1; u16 0; u16 0; u16 ar ] @ List.map (fun l -> Printf.sprintf "%c%s" (Char.chr (String.length l)) l) labels @ [ "\000"; u16 qtype; u16 1; more ])
+
+(* the v3 onion address of a 32-byte key, whatever the key *)
+let onion_of_key key =
+  let raw = key ^ String.sub (T.Hs.sha3 (".onion checksum" ^ key ^ "\003")) 0 2 ^ "\003" in
+  let bit i = (Char.code raw.[i / 8] lsr (7 - (i mod 8))) land 1 in
+  String.init 56 (fun k -> "abcdefghijklmnopqrstuvwxyz234567".[List.fold_left (fun a j -> (2 * a) + bit ((5 * k) + j)) 0 [ 0; 1; 2; 3; 4 ]])
+
+(* What a client's DNS question costs our one thread, ahead of every limit:
+   a v3 onion name took 1.1 ms (the check of its key), a name of 127 labels
+   2.5 ms and a packet full of records behind the question 3 ms (the dns
+   library), where an ordinary name takes 1 us. The best of 20 runs each. *)
+let dns_cost () =
+  let am = Term.Automap.create ~now:(fun () -> 0.) () in
+  let cost q =
+    let once () =
+      let t0 = Unix.gettimeofday () in
+      for _ = 1 to 10 do ignore (Term.dns_answer am ~client:Raw.cli_ip q) done;
+      (Unix.gettimeofday () -. t0) *. 1e5
+    in
+    List.fold_left (fun a () -> min a (once ())) infinity (List.init 20 (fun _ -> ()))
+  in
+  let www = [ "www"; "example"; "com" ] and ones n = List.init n (fun _ -> "a") in
+  let a_record name = name ^ "\000\001\000\001\000\000\000\060\000\004\001\002\003\004" in
+  let kinds =
+    [ "an ordinary name", dns_wire www 1;
+      "an onion name", dns_wire [ "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad"; "onion" ] 1;
+      "127 labels", dns_wire (ones 127) 1;
+      "700 labels", dns_wire (ones 700) 1;
+      "50 records behind the question", dns_wire ~ar:50 (ones 126) 1 ~more:(String.concat "" (List.init 50 (fun i -> a_record (Printf.sprintf "\001%c\192\014" (Char.chr (65 + i))))));
+      "EDNS with 300 options", dns_wire ~ar:1 www 1 ~more:("\000\000\041\004\208\000\000\000\000\004\176" ^ String.concat "" (List.init 300 (fun _ -> "\255\001\000\000"))) ]
+  in
+  let us = List.map (fun (what, q) -> (what, String.length q, cost q)) kinds in
+  check "dns_cost" (List.for_all (fun (_, _, c) -> c < 100.) us) "%s"
+    (String.concat "; " (List.map (fun (what, n, c) -> Printf.sprintf "%s (%d bytes): %.1f us" what n c) us))
+
+(* The answers are byte for byte those the dns library makes (it is what
+   answered before), for names and types of every kind, and what it does
+   not take as a question gets no answer: 20,000 questions with bytes
+   changed at random too *)
+let dns_same () =
+  let now = ref 0. in
+  let am = Term.Automap.create ~now:(fun () -> !now) () in
+  let library q =
+    match Dns.Packet.decode q with
+    | Ok ({ data = `Query; _ } as pkt) ->
+        let name, qtype = pkt.question in
+        let reply data =
+          Some (fst (Dns.Packet.encode `Udp (Dns.Packet.create (fst pkt.header, Dns.Packet.Flags.of_list [ `Recursion_desired; `Recursion_available ]) pkt.question data)))
+        in
+        (match Term.clean_name (Domain_name.to_string name) with
+         | None -> reply (`Rcode_error (Dns.Rcode.NXDomain, Dns.Opcode.Query, None))
+         | Some n when T.Hs.is_onion n && Result.is_error (T.Hs.parse_address n) -> reply (`Rcode_error (Dns.Rcode.NXDomain, Dns.Opcode.Query, None))
+         | Some n -> (
+             match qtype with
+             | `K (Dns.Rr_map.K Dns.Rr_map.A) -> (
+                 match Term.Automap.map am ~client:Raw.cli_ip n with
+                 | Some ip -> reply (`Answer (Dns.Name_rr_map.singleton name Dns.Rr_map.A (60l, Ipaddr.V4.Set.singleton ip), Dns.Name_rr_map.empty))
+                 | None -> reply (`Rcode_error (Dns.Rcode.ServFail, Dns.Opcode.Query, None)))
+             | _ -> reply (`Answer (Dns.Name_rr_map.empty, Dns.Name_rr_map.empty))))
+    | _ -> None
+  in
+  let same q =
+    now := !now +. 1.;
+    let a = Term.dns_answer am ~client:Raw.cli_ip q in
+    if a = library q then Some (a <> None) else None
+  in
+  let split = String.split_on_char '.' in
+  let names =
+    List.map split
+      [ "www.example.com"; "wWw.eXample.cOm"; "x"; "localhost"; "1.0.0.127.in-addr.arpa"; "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion";
+        "www.duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"; "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczae.onion";
+        "expyuzz4wqqyqhjn.onion"; "onion"; "a:b.example"; "nul\000.example"; "_dns.resolver.arpa" ]
+    @ [ []; [ "dot.in.label"; "example" ]; List.init 34 (fun i -> string_of_int (i mod 10)); List.init 127 (fun _ -> "a"); List.init 128 (fun _ -> "a"); [ String.make 63 'l'; "example" ]; [ String.make 64 'l'; "example" ] ]
+  in
+  let types = [ 1; 2; 5; 6; 12; 15; 16; 28; 33; 43; 64; 65; 99; 255; 4242 ] in
+  let opt = "\000\000\041\004\208\000\000\000\000\000\000" in
+  let good = dns_wire [ "www"; "example"; "com" ] 1 in
+  let asked =
+    List.concat_map (fun n -> List.concat_map (fun ty -> [ dns_wire n ty; dns_wire ~flags:0x0120 ~ar:1 ~more:opt n ty ]) types) names
+    @ List.map (fun flags -> dns_wire ~flags [ "www"; "example"; "com" ] 1) [ 0; 0x8100; 0x0300; 0x0103; 0x0900; 0x2100; 0x2900; 0x0130; 0x0500 ]
+    @ List.init (String.length good) (fun n -> String.sub good 0 n)
+  in
+  (* any byte but the count of what is behind the question and the type,
+     where the library is stricter: it reads them *)
+  let changed _ =
+    let b = Bytes.of_string good in
+    for _ = 0 to T.Wire.random_int 2 do
+      let at = T.Wire.random_int (String.length good - 2) in
+      let at = if at = 10 || at = 11 then 4 else if at >= String.length good - 4 then at + 2 else at in
+      Bytes.set b at (Char.chr (T.Wire.random_int 256))
+    done;
+    Bytes.to_string b
+  in
+  let results = List.map (fun q -> (q, same q)) (asked @ List.init 20000 changed) in
+  let bad = List.filter (fun (_, r) -> r = None) results in
+  let n v = List.length (List.filter (fun (_, r) -> r = Some v) results) in
+  check "dns_same" (bad = [] && n true > 1000 && n false > 1000) "%d questions: %d answered as by the library, %d not a question for both, %d different%s"
+    (List.length results) (n true) (n false) (List.length bad)
+    (match bad with (q, _) :: _ -> ": " ^ String.escaped q | [] -> "")
+
+(* An onion name whose key is none (no point of the curve) has a mapping
+   now, as the check of the key is left to the connection: there it is
+   refused on every path (through its address, a SOCKS name, a SOCKS
+   request for its address), and nothing of an onion service's setup
+   starts *)
+let dns_onion_key () =
+  let key = List.find (fun k -> T.Hs.Point.decode k = None) (List.init 64 (fun i -> String.make 32 (Char.chr i))) in
+  let name = onion_of_key key ^ ".onion" in
+  let tor, _ = mock_tor () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  Term.new_client t.ctx Raw.cli_ip;
+  let address d = if String.length d >= 4 then Some (Ipaddr.V4.of_octets_exn (String.sub d (String.length d - 4) 4)) else None in
+  let ask () = Option.bind (Term.dns_answer t.ctx.automap ~client:Raw.cli_ip (dns_wire [ onion_of_key key; "onion" ] 1)) address in
+  let ip = ask () in
+  let mapped = Option.bind ip (fun ip -> Term.Automap.lookup t.ctx.automap ~client:Raw.cli_ip ip) = Some name in
+  (* the same name again with the client's rate used up *)
+  for i = 1 to 400 do ignore (Term.Automap.map t.ctx.automap ~client:Raw.cli_ip (Printf.sprintf "n%d.example" i)) done;
+  let again = ask () = ip in
+  let sp = ref 47000 in
+  let next () = incr sp; !sp in
+  let socks dport req =
+    t.dport <- dport;
+    let c = conn t ~sport:(next ()) in
+    send t c "\005\001\000";
+    ignore (wait_for t c 2);
+    send t c req;
+    let d, _, _ = wait_for t c 12 in
+    if String.length d >= 4 then Char.code d.[3] else -1
+  in
+  let by_name = socks 9050 (socks_req ~port:80 1 3 name) in
+  let by_address = match ip with Some ip -> socks 9050 (socks_req ~port:80 1 1 (Ipaddr.V4.to_octets ip)) | None -> -1 in
+  let resolved = socks 9050 (socks_req 0xF0 3 name) in
+  let reset =
+    match ip with
+    | None -> false
+    | Some ip ->
+        t.dst <- ip;
+        t.dport <- 80;
+        let p = next () in
+        ignore (Raw.handshake t ~sport:p);
+        Raw.settle 0.3;
+        Raw.any t p (fun o -> o.flags land Raw.rst <> 0)
+  in
+  let keys = tor_keys tor in
+  check "dns_onion_key" (mapped && again && by_name > 0 && by_address > 0 && resolved = 0 && reset && keys = [] && Term.acceptable_host name = Error "onion address key is not a curve point")
+    "an onion name with a key that is no point: mapped %b, answered the same past the client's rate %b; SOCKS by name: reply %d, by address: reply %d, RESOLVE: reply %d (its address); the transparent connection reset %b; circuits asked for: %d"
+    mapped again by_name by_address resolved reset (List.length keys)
+
 (* ---------- the tor/ side of the growth audit (2026-12-18) ---------- *)
 
 (* F2: the signature section of a consensus is read before anything in it
@@ -7887,6 +8041,7 @@ let tests =
     (* the clients' SYNs, names and logs (2026-12-24) *)
     ("syn_again", 50., syn_again); ("syn_lost_answer", 50., syn_lost_answer); ("syn_new_seq", 50., syn_new_seq);
     ("syn_rate1", 50., syn_rate 1); ("syn_rate2", 50., syn_rate 2);
+    ("dns_cost", 1., dns_cost); ("dns_same", 1., dns_same); ("dns_onion_key", 10., dns_onion_key);
     (* proof-of-work diagnostics and the test option pow-min-effort (2026-12-18) *)
     ("pow_min_effort", 1., pow_min_effort); ("pow_note_once", 1., pow_note_once); ("pow_min_effort_opt", 1., pow_min_effort_opt);
     ("pow_min_effort_arg", 1., pow_min_effort_arg) ]

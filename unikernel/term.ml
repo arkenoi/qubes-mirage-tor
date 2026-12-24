@@ -332,37 +332,80 @@ let rate_limited ?(per_minute = 30) ~now (r : Logs.reporter) =
 
 (* ---- DNS ---- *)
 
+(* A client's DNS query: where its question ends, and the name and type it
+   asks for. Read here, not by the dns library, whose work grows with the
+   square of a name's labels and with every record behind the question: a
+   name of 127 labels, or one full packet, took 3 ms of the only thread,
+   ahead of every limit. What follows the question (EDNS) is not looked at. *)
+let dns_question q =
+  let u16 at = String.get_uint16_be q at in
+  let rec labels at acc =
+    let l = Char.code q.[at] in
+    if l = 0 then Some (at + 1, String.concat "." (List.rev acc))
+    (* no compression (nothing comes before it), and at most 255 bytes *)
+    else if l > 63 || at - 12 + l > 253 then None
+    (* bound: the labels of one name of at most 255 bytes (the line above); transient *)
+    else labels (at + 1 + l) (String.sub q (at + 1) l :: acc)
+  in
+  (* a query, opcode QUERY, not truncated, no error; one question alone *)
+  if String.length q < 12 || u16 2 land 0xfa0f <> 0 || u16 4 <> 1 || u16 6 <> 0 || u16 8 <> 0 then None
+  else
+    match labels 12 [] with
+    | Some (at, name) when String.length q >= at + 4 && u16 (at + 2) = 1 (* class IN *) -> Some (at + 4, name, u16 at)
+    | _ -> None
+    | exception Invalid_argument _ -> None (* cut short *)
+
+(* A name spelled as a v3 onion address: 56 base32 characters with the right
+   version and checksum. Whether its key is one (Tor.Hs.parse_address: over
+   1 ms) is left to the connection to it, which acceptable_host checks, as
+   it checks every other: connections are limited (admit_syn), questions are
+   not. *)
+let onion_spelling name =
+  (* bound: the labels of one name of at most 253 bytes (clean_name); transient *)
+  match List.rev (String.split_on_char '.' name) with
+  | "onion" :: label :: _ when String.length label = 56 -> (
+      match Tor.Hs.base32_decode label with
+      | Some raw ->
+          raw.[34] = '\003'
+          && String.sub raw 32 2 = String.sub (Tor.Hs.sha3 (".onion checksum" ^ String.sub raw 0 32 ^ "\003")) 0 2
+      | None -> false)
+  | _ -> false
+
 let dns_answer automap ~client query =
-  match Dns.Packet.decode query with
-  | Error _ -> None
-  | Ok pkt -> (
-      match pkt.data with
-      | `Query ->
-          let name, qtype = pkt.question in
-          let flags = Dns.Packet.Flags.of_list [ `Recursion_desired; `Recursion_available ] in
-          let reply data =
-            let p = Dns.Packet.create (fst pkt.header, flags) pkt.question data in
-            Some (fst (Dns.Packet.encode `Udp p))
-          in
-          let nxdomain () = reply (`Rcode_error (Dns.Rcode.NXDomain, Dns.Opcode.Query, None)) in
-          (match clean_name (Domain_name.to_string name) with
-          | None -> nxdomain () (* NUL, ':' and the like: no mapping *)
-          | Some sname when Tor.Hs.is_onion sname && Result.is_error (Tor.Hs.parse_address sname) ->
-              (* not a v3 onion address: no mapping. A valid one is mapped like
-                 any name; the connection to it goes to the service. *)
-              nxdomain ()
-          | Some sname -> (
-              match qtype with
-              | `K (Dns.Rr_map.K Dns.Rr_map.A) -> (
-                  match Automap.map automap ~client sname with
-                  | Some ip ->
-                      let answer = Dns.Name_rr_map.singleton name Dns.Rr_map.A (60l, Ipaddr.V4.Set.singleton ip) in
-                      reply (`Answer (answer, Dns.Name_rr_map.empty))
-                  | None ->
-                      (* too many new names just now: the client retries *)
-                      reply (`Rcode_error (Dns.Rcode.ServFail, Dns.Opcode.Query, None)))
-              | _ -> reply (`Answer (Dns.Name_rr_map.empty, Dns.Name_rr_map.empty)) (* NODATA, e.g. AAAA *)))
-      | _ -> None)
+  match dns_question query with
+  | None -> None
+  | Some (ends, name, qtype) -> (
+      (* the question as it was asked, and the address, if there is one *)
+      let reply ?ip rcode =
+        (* bound: 287 bytes: the header, a name of at most 255 and one address; transient *)
+        let r = Bytes.make (ends + if ip = None then 0 else 16) '\000' in
+        Bytes.blit_string query 0 r 0 ends;
+        Bytes.set_uint16_be r 2 (0x8180 lor rcode) (* a response, recursion desired and available *);
+        Bytes.set_uint16_be r 10 0;
+        Option.iter
+          (fun ip ->
+            Bytes.set_uint16_be r 6 1;
+            Bytes.set_uint16_be r ends 0xc00c (* the name of the question *);
+            Bytes.set_uint16_be r (ends + 2) 1 (* A *);
+            Bytes.set_uint16_be r (ends + 4) 1 (* IN *);
+            Bytes.set_int32_be r (ends + 6) (Int32.of_float Automap.ttl);
+            Bytes.set_uint16_be r (ends + 10) 4;
+            Bytes.set_int32_be r (ends + 12) (Ipaddr.V4.to_int32 ip))
+          ip;
+        Some (Bytes.unsafe_to_string r)
+      in
+      let nxdomain () = reply 3 in
+      match clean_name name with
+      | None -> nxdomain () (* NUL, ':' and the like: no mapping *)
+      | Some name when Tor.Hs.is_onion name && not (onion_spelling name) ->
+          (* not a v3 onion address: no mapping. Any other is mapped like
+             any name; the connection to it goes to the service. *)
+          nxdomain ()
+      | Some name when qtype = 1 (* A *) -> (
+          match Automap.map automap ~client name with
+          | Some ip -> reply ~ip 0
+          | None -> reply 2 (* SERVFAIL: too many new names just now, the client retries *))
+      | Some _ -> reply 0 (* NODATA, e.g. AAAA *))
 
 (* The complete IPv4+UDP packet answering a client's DNS query [ip]/[udp],
    as a fill function for Ethernet write (returns the packet length). The
