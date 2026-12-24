@@ -1,7 +1,41 @@
 diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
 --- a/lib/endpoint.ml
 +++ b/lib/endpoint.ml
-@@ -405,12 +405,25 @@
+@@ -226,7 +226,12 @@
+       wr_ring_size vch - Int32.(wr_prod vch - wr_cons vch |> to_int)
+     )
+ 
++(* PATCH (qubes-mirage-tor): an end that we closed has given its pages and
++   its event channel back. A client's pages are unmapped then, and to look at
++   them is a page fault, which ends the unikernel. So [vch.closed] comes
++   before any look at them, here (for [write]) and in [read]. *)
+ let state vch =
++  if vch.closed then Exited else
+   let client_state =
+     match state_of_live (get_vchan_interface_cli_live vch.shared_page)
+     with Ok st -> st | _ -> raise (Invalid_argument "cli_live")
+@@ -277,6 +282,7 @@
+ (* Read a chunk in a blocking fashion. Note this returns a
+    reference to the data in the ring. *)
+ let rec _read_one vch event =
++  if vch.closed then Lwt.return `Eof else
+   (* wait until at least 1 byte is available or the connection has closed *)
+   let avail = fast_get_data_ready vch 1 in
+   let state = state vch in
+@@ -300,8 +306,10 @@
+ 
+ let read vch =
+   (* signal the remote that we've consumed the last block of data it sent us *)
+-  set_rd_cons vch Int32.(of_int vch.ack_up_to);
+-  send_notify vch Read;
++  if not vch.closed then begin
++    set_rd_cons vch Int32.(of_int vch.ack_up_to);
++    send_notify vch Read
++  end;
+   (* get the fresh data *)
+   _read_one vch E.initial >>= function
+   | `Ok buf ->
+@@ -405,12 +413,25 @@
    let mapping = M.map ~domid ~grant:(M.grant_of_int32 (Int32.of_string gntref)) ~rw:true in
    let v = Io_page.to_cstruct (M.buf_of_mapping mapping) in
  
@@ -33,7 +67,7 @@ diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
  
    (* Bind the event channel *)
    let evtchn = E.connect domid unbound_port in
-@@ -418,6 +431,7 @@
+@@ -418,6 +439,7 @@
    (* Unmarshal grant references into a form suitable for M.mapv.
       Note: we only call mapv on non-empty lists *)
    let unmarshal offset nb =

@@ -1380,6 +1380,123 @@ let vchan_order () =
 
 let () = add [ ("vchan_order", vchan_order) ]
 
+(* A vchan whose client end unmaps its pages when it closes, as on Xen: to
+   touch them after that is a page fault, of which the check dies. The two
+   ends are never used at once there, so they share one mapping. *)
+module Unmapping_memory = struct
+  type grant = int32
+
+  let grant_of_int32 x = x
+  let int32_of_grant x = x
+
+  type share = { refs : int32 list; pages : Io_page.t }
+
+  let grants_of_share s = s.refs
+  let buf_of_share s = s.pages
+  let shared : (int32, Io_page.t) Hashtbl.t = Hashtbl.create 16 (* by the first page's *)
+
+  let share ~domid:_ ~npages ~rw:_ =
+    let pages = Io_page.get npages in
+    let first = 100 * (1 + Hashtbl.length shared) in
+    let refs = List.init npages (fun i -> Int32.of_int (first + i)) in
+    Hashtbl.replace shared (List.hd refs) pages;
+    { refs; pages }
+
+  let unshare _ = Lwt.return_unit
+
+  type mapping = Io_page.t
+
+  let buf_of_mapping m = m
+  let map ~domid:_ ~grant ~rw:_ = Hashtbl.find shared grant
+  let mapv ~grants ~rw:_ = Hashtbl.find shared (snd (List.hd grants))
+  let unmap m = List.iter (fun p -> Xen_os.Xen.Import.page_mapped p false) (Io_page.to_pages m)
+end
+
+(* one bell for every event channel *)
+module Bell = struct
+  type port = int
+  type channel = int
+  type event = int
+
+  let port_of_string s = Ok (int_of_string s)
+  let string_of_port = string_of_int
+  let initial = 0
+  let bell = Lwt_condition.create ()
+  let recv _ e = Lwt.map (fun () -> e + 1) (Lwt_condition.wait bell)
+  let after_close = ref 0 and closed = ref []
+  let send c = if List.mem c !closed then incr after_close; Lwt_condition.broadcast bell ()
+  let next = ref 0
+  let listen _ = incr next; (!next, !next)
+  let connect _ _ = incr next; !next
+  let close c = closed := c :: !closed
+end
+
+module Kept_config = struct
+  type t = { ring_ref : string; event_channel : string }
+
+  let kept : (Vchan.Port.t, t) Hashtbl.t = Hashtbl.create 4
+  let write ~client_domid:_ ~port t = Hashtbl.replace kept port t; Lwt.return_unit
+  let read ~server_domid:_ ~port = Lwt.return (Hashtbl.find kept port)
+  let delete ~client_domid:_ ~port:_ = Lwt.return_unit
+end
+
+module Unmapping = Vchan.Endpoint.Make (Bell) (Unmapping_memory) (Kept_config)
+
+(* An end that was closed answers that it is, to whoever reads or writes, or
+   was waiting to, and leaves the pages and the event channel alone: on
+   those of a client it would be a page fault. *)
+let vchan_closed_end () =
+  let module U = Unmapping in
+  let bad = ref [] in
+  let want what ok = if not ok then bad := what :: !bad in
+  let told whose =
+    check "vchan_closed_end" (!bad = [])
+      "the %s end of a vchan closed with a reader and a writer waiting, then read and written: %s" whose
+      (if !bad = [] then "each told that it is closed, no page and no event channel touched"
+       else "WRONG: " ^ String.concat "; " (List.rev !bad));
+    bad := []
+  in
+  let shut = function Lwt.Return (Error `Closed) -> true | _ -> false in
+  let ended = function Lwt.Return (Ok `Eof) -> true | _ -> false in
+  let buf n = Cstruct.create n in
+  let pair port size =
+    let port = vport port in
+    let server = U.server ~domid:0 ~port ~read_size:size ~write_size:size () in
+    let client = Lwt_main.run (U.client ~domid:0 ~port ()) in
+    settle ();
+    match Lwt.state server with Lwt.Return s -> (s, client) | _ -> failwith "no pair"
+  in
+  let use (us, peer) size =
+    let name = Printf.sprintf "%d-byte rings" size in
+    (* one message taken, one more waited for, and more to send than fits
+       (one of the two rings in the shared page has twice the size) *)
+    want (name ^ ": sends") (Lwt.state (U.write peer (buf 5)) = Lwt.Return (Ok ()));
+    want (name ^ ": receives") (match Lwt.state (U.read us) with Lwt.Return (Ok (`Data d)) -> Cstruct.length d = 5 | _ -> false);
+    let r = U.read us and w = U.write us (buf ((2 * size) + 1)) in
+    want (name ^ ": waits") (Lwt.is_sleeping r && Lwt.is_sleeping w);
+    let c = U.close us in
+    settle ();
+    want (name ^ ": closes") (Lwt.state c = Lwt.Return ());
+    Lwt_condition.broadcast Bell.bell ();
+    settle ();
+    want (name ^ ": the reader that waited") (ended (Lwt.state r));
+    want (name ^ ": the writer that waited") (shut (Lwt.state w));
+    want (name ^ ": a write") (shut (Lwt.state (U.write us (buf 5))));
+    want (name ^ ": writev") (shut (Lwt.state (U.writev us [ buf 5; buf 5 ])));
+    want (name ^ ": a read") (ended (Lwt.state (U.read us)));
+    want (name ^ ": closing twice") (Lwt.state (U.close us) = Lwt.Return ())
+  in
+  let sizes = [ (1024, "710", "711"); (4096, "712", "713") ] in
+  List.iter (fun (size, port, _) -> use (pair port size) size) sizes;
+  want (Printf.sprintf "%d events on closed channels" !Bell.after_close) (!Bell.after_close = 0);
+  told "server's";
+  Bell.after_close := 0;
+  List.iter (fun (size, _, port) -> let s, c = pair port size in use (c, s) size) sizes;
+  want (Printf.sprintf "%d events on closed channels" !Bell.after_close) (!Bell.after_close = 0);
+  told "client's"
+
+let () = add [ ("vchan_closed_end", vchan_closed_end) ]
+
 (* ==== netfront-gso ==== *)
 
 (* ---------- the uplink's netfront receiving aggregated frames ---------- *)

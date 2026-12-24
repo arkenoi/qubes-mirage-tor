@@ -2592,6 +2592,13 @@ design, so 28 fail before:
   - *Now.* An order above 20 is refused before anything is allocated,
     and the page is unmapped.
   - *Check:* `vchan_order`.
+- **A closed vchan is left alone** (vchan patch). An end that we had
+  closed still looked at its pages when it was read or written, or when a
+  waiting reader or writer woke; a client's pages are unmapped by then,
+  and that is a page fault. Now each is told that the vchan is closed. A
+  qrexec command that reads its input could come to this, after a message
+  that is too long or of an unknown type; none of ours reads it. Check:
+  `vchan_closed_end`.
 
 ### The glue (`unikernel/`)
 
@@ -4003,7 +4010,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
     ./_build/default/unix/regress/regress.exe   # the regression checks (213; about 18 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (42; a few seconds)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (43; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes
