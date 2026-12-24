@@ -1810,11 +1810,13 @@ fails before):
   the same flood (was +7.3 MB); 30,000 duplicate ACKs, and 30,000 ACKs of
   data never sent, with the output stalled, through a 10-client share: no
   frame dropped (was 29,753 and 28,756); in fast recovery with the output
-  stalled, 20,000 partial ACKs leave 2 writes waiting (20,002 with the
+  stalled, 20,000 partial ACKs left 2 writes waiting (20,002 with the
   patch's guard taken out; this case came with the review of these fixes,
-  see below). On Xen the holder would be mirage-xen's sleep queue, which
-  keeps a cancelled sleep until it reaches the front; that is read from
-  its source, not measured.
+  see below; since a partial ACK trims its segment on every connection,
+  only the ones that go past what was sent again ask for more: 1 write
+  waits, 23 without the guard, with 20 KB in flight). On Xen the holder
+  would be mirage-xen's sleep queue, which keeps a cancelled sleep until
+  it reaches the front; that is read from its source, not measured.
 - **The congestion window grew on every ACK** (`regress cwnd_rule`): also
   on ACKs that acknowledged nothing; with the cap lifted, 2000 ACKs that
   only changed the window put 2.9 MB in flight on one connection. Now, as
