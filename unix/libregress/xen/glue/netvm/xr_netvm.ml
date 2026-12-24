@@ -5,7 +5,7 @@ module Nx = Mirage_net_xen
 module Xg = Xen_os.Xen
 
 (* What netif asks of xenstore, answered here. [backend_closed] counts the
-   backend directories deleted (a vif's switch turned off). The uplink's
+   backends closed (a vif's switch turned off). The uplink's
    netvm as the checks play it: [frontends_closed] counts the times it was
    told a netfront closed (close_frontend: frontend state Closed); with
    [honest_close] it then unmaps that netfront's two rings, as Linux's
@@ -44,6 +44,7 @@ module Conf = struct
        | Some c -> Xg.Export.unmap (Int32.to_int c.tx_ring_ref); Xg.Export.unmap (Int32.to_int c.rx_ring_ref)
        | None -> ());
     !close_wait ()
+  let wait_frontend_ready _ = Lwt.return_unit
   let disconnect_backend _ = incr backend_closed; Lwt.return_unit
   let wait_until_backend_connected _ = !backend_wait ()
   let read_backend _ = Lwt.return { frontend_id = 0; backend_id = !backend_domid; backend = "backend/vif/0/0"; features_available = { features with gso_tcpv4 = !backend_gso } }

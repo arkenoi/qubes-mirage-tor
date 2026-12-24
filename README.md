@@ -2541,6 +2541,24 @@ design, so 28 fail before:
     them anyway is refused from the 34th, the refusal naming it),
     `netfront_cancel` (a cancelled connect kept 2 grants and an event
     channel before, none now; the same for a wait that fails).
+- **A client's vif is served again when its driver is loaded again**
+  (mirage-net-xen's netback; `unikernel/client_vif.ml`).
+  - *Before.* A frontend that closed and came back, dom0 changing nothing
+    (Windows does so at every start, Linux after a kexec), found no
+    backend: ours had removed its xenstore directory at the close. A vif
+    that went before its client had connected left a thread and a watch
+    waiting for good, as did a connection that could not be made.
+  - *Now.* `make_backend` makes one connection, `Netif.closed` tells when
+    all of it is given back, and the next is made then. The wait for the
+    frontend ends with the vif (`Vif_removed`). We remove our directory
+    only when dom0 takes the vif away (libxl leaves that to the driver
+    domain), a second after our `Closed`. A client whose connection
+    failed, or that broke its ring, waits 1 s for the next, then twice as
+    long each time up to 60 s; 1 s again after a connection of a minute.
+    One that comes back is a new client: its flows, its names' addresses
+    and its circuits are gone, as after a restart.
+  - *Checks:* `uplinkregress` `client_returns`, `client_goes`,
+    `client_breaks`.
 - **qrexec calls close their vchan** (new `patches/mirage-qubes-2.1.0.patch`).
   - *Change.* `RExec.Client_flow.close` is new. `signal_tor` closes its
     call's vchan without waiting: dom0 unmaps on its own time.
@@ -3978,7 +3996,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront_tx 128   # and sending, 1514 to 64294 bytes (NETFRONT_TX_GSO=off: the option off)
-    ./_build/default/unix/libregress/uplink/uplinkregress.exe   # the image's uplink and client code over them (12; about 35 seconds)
+    ./_build/default/unix/libregress/uplink/uplinkregress.exe   # the image's uplink and client code over them (15; about 40 seconds)
     ./_build/default/unix/libregress/tls/tlsregress.exe   # checks of the tls and asn1 patches (9)
     ./_build/default/unix/libregress/tls/tlsregress.exe bench 64   # the TLS record path: 64 MB of cells as records
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms

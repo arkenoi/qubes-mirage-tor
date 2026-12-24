@@ -717,8 +717,6 @@ let client_vanishes what () =
         ignore c5;
         Lwt.return_unit)
   in
-  (* the driver's own, of a vif that went before its frontend closed *)
-  let lines = List.filter (fun l -> not (has "Xs_protocol.Enoent" l)) lines in
   if lines <> [] then bad "warnings: %s" (String.concat " | " lines);
   Lwt.return what
 
@@ -759,6 +757,203 @@ let watch_fails what () =
     (Printf.sprintf "%s: asked again after %s s; %d lines, the first: %s" what
        (String.concat ", " (List.map (Printf.sprintf "%.0f") pauses)) (List.length lines) (match lines with l :: _ -> l | [] -> ""))
 
+(* A client's connection, from its frontend's InitWait on: that it is
+   served, seen by the frame it sends, and as a client that is new to us *)
+let last_frames = ref 0
+let last_attachment = ref 0
+let frames clients = (Clients.net_count clients).Uplink_unix.Netstat.rx_frames
+let attachment clients (c : Xr_dom0.client) =
+  Option.value ~default:0 (Hashtbl.find_opt clients.Clients.ctx.client_gen (Ipaddr.V4.of_string_exn (address c.dom)))
+
+let connected what clients (c : Xr_dom0.client) =
+  let served () =
+    Xr_dom0.state c.cback = Xr_dom0.connected && Xr_dom0.state c.cfront = Xr_dom0.connected
+    && attachment clients c > !last_attachment
+  in
+  let* () = until (what ^ ": the client served") served in
+  if not (served ()) then Lwt.return_unit
+  else begin
+    if attachment clients c <> !last_attachment + 1 then bad "%s: attachment %d after %d" what (attachment clients c) !last_attachment;
+    last_attachment := attachment clients c;
+    Xr_dom0.send_frame c;
+    let+ () = until (what ^ ": its frame read") (fun () -> frames clients > !last_frames) in
+    incr last_frames;
+    if frames clients <> !last_frames then bad "%s: %d frames counted since boot, not %d" what (frames clients) !last_frames
+  end
+
+(* what a client's connection holds *)
+let held () =
+  Printf.sprintf "%d pages mapped, %d event channels, %d watches" !Xg.Import.mapped (Hashtbl.length Xen_os.Eventchn.bound)
+    (List.length !St.watches)
+
+(* The case's own part of [with_clients], from a client that is connected:
+   what it holds then, and what is held with no client *)
+let from_one f =
+  with_clients (fun clients _ ->
+      let* () = until "the watch there" (fun () -> !St.watches <> []) in
+      let none = held () in
+      last_frames := frames clients;
+      last_attachment := clients.Clients.ctx.next_gen - 1;
+      let c = client 5 in
+      let* () = connected "at first" clients c in
+      f clients c ~one:(held ()) ~none)
+
+(* when our end of a vif became Closed, the last time *)
+let closed_at = ref 0.
+let () =
+  St.changed :=
+    (fun p -> if has "/backend/vif/" p && Filename.basename p = "state" && St.read_opt p = Some Xr_dom0.closed then closed_at := Xr_clock.now ())
+    :: !St.changed
+
+let same what was = if held () <> was then bad "%s: %s; before: %s" what (held ()) was
+
+(* Our end's directory goes, a second or so after [since]; libxl gives up
+   after ten *)
+let directory_removed what (c : Xr_dom0.client) since =
+  let+ () = until (what ^ ": our end's directory removed") (fun () -> St.read_opt c.cback = None) in
+  let took = Xr_clock.now () -. since in
+  if took < 1. || took > 9. then bad "%s: our end's directory removed after %.1f s" what took
+
+(* A client's driver is loaded again: its frontend closes and comes back,
+   and dom0 does nothing. Served each time, each time as a new client, and
+   what the last connection held is given back. Then it is shut down. *)
+let client_returns what () =
+  let* lines =
+    from_one (fun clients c ~one ~none ->
+        let rec again n =
+          if n = 0 || !n_wrong > 0 then Lwt.return_unit
+          else
+            let* () = if n mod 2 = 0 then Lwt_unix.sleep 0.02 else Lwt.return_unit in
+            Xr_dom0.reload_client c;
+            let* () = connected (Printf.sprintf "%d times more" n) clients c in
+            same "connected again" one;
+            again (n - 1)
+        in
+        let* () = again 20 in
+        St.write (c.cfront ^ "/state") Xr_dom0.closing;
+        let* () = until "closed for good" (fun () -> Xr_dom0.state c.cback = Xr_dom0.closed && up clients = "") in
+        let* () = sleep 5. in
+        if Xr_dom0.state c.cback <> Xr_dom0.closed then bad "our end's state is %S, the client's still Closed" (Xr_dom0.state c.cback);
+        let since = Xr_clock.now () in
+        Xr_dom0.destroy_client c;
+        let* () = directory_removed "a client shut down" c since in
+        same "a client shut down" none;
+        Lwt.return_unit)
+  in
+  if lines <> [] then bad "warnings: %s" (String.concat " | " lines);
+  Lwt.return what
+
+(* dom0 takes the vif away: from a client that goes on, whose domain is
+   destroyed, that has not connected yet, or closes before it has. dom0 has
+   ten seconds for our Closed, the directory is there when it comes, and
+   then is removed. The vif attached again is served. *)
+let client_goes what () =
+  let* lines =
+    from_one (fun clients c ~one ~none ->
+        let gone what c =
+          let* () = until (what ^ ": Closed") (fun () -> Xr_dom0.state c.Xr_dom0.cback = Xr_dom0.closed) in
+          let* () = directory_removed what c !closed_at in
+          same what none;
+          Lwt.return_unit
+        in
+        Xr_dom0.take_away c;
+        let* () = gone "detached" c in
+        Xr_dom0.detach_client c;
+        let c = client 5 in
+        let* () = connected "attached again" clients c in
+        same "attached again" one;
+        (* made again before we have removed the last one's directory *)
+        Xr_dom0.take_away c;
+        let* () = until "Closed" (fun () -> Xr_dom0.state c.cback = Xr_dom0.closed) in
+        Xr_dom0.detach_client c;
+        let c = client 5 in
+        let* () = connected "attached again at once" clients c in
+        let* () = sleep 3. in
+        if Xr_dom0.state c.cback <> Xr_dom0.connected then bad "attached again at once, its state is %S 3 s later" (Xr_dom0.state c.cback);
+        same "attached again at once" one;
+        Xr_dom0.destroy_client c;
+        let* () = gone "destroyed" c in
+        let ready dom =
+          let c = Xr_dom0.attach_client dom (address dom) in
+          let+ () = until "InitWait" (fun () -> Xr_dom0.state c.cback = Xr_dom0.init_wait) in
+          c
+        in
+        let* c = ready 6 in
+        Xr_dom0.destroy_client c;
+        let* () = gone "destroyed before it connects" c in
+        let* c = ready 5 in
+        Xr_dom0.detach_client ~dies:true c;
+        let* () = until "gone, without asking us: all given back" (fun () -> held () = none) in
+        let* c = ready 5 in
+        St.write (c.cfront ^ "/state") Xr_dom0.closing;
+        let* () = until "closed before it connects" (fun () -> Xr_dom0.state c.cback = Xr_dom0.closing) in
+        St.write (c.cfront ^ "/state") Xr_dom0.closed;
+        let* () = until "closed before it connects" (fun () -> Xr_dom0.state c.cback = Xr_dom0.closed) in
+        attached := c :: !attached;
+        St.write (c.cfront ^ "/state") Xr_dom0.initialising;
+        Xr_dom0.start_client c;
+        connected "connects at last" clients c)
+  in
+  if lines <> [] then bad "warnings: %s" (String.concat " | " lines);
+  Lwt.return what
+
+(* A client whose connections fail, or that breaks its ring each time: all
+   given back, and a pause before each next one, longer each time, while
+   the other clients are served; after a connection of a minute, a short
+   pause again. *)
+let client_breaks what () =
+  let show l = String.concat " " (List.map (Printf.sprintf "%.0f") l) in
+  let paused = ref [] in
+  let* lines =
+    from_one (fun clients c ~one ~none:_ ->
+        let c7 = client 7 in
+        let* () = until "another client" (fun () -> up clients = addresses [ 5; 7 ]) in
+        (* the seconds from the client's return to our InitWait *)
+        let offered what =
+          let t0 = Xr_clock.now () in
+          let times = c.Xr_dom0.times in
+          Xr_dom0.reload_client c;
+          let+ () = until ~for_:3. what (fun () -> c.times > times) in
+          Xr_clock.now () -. t0
+        in
+        let break_it () =
+          if Xr_dom0.state c.cback = Xr_dom0.connected then Xr_dom0.break_ring c;
+          until "given up" (fun () -> Xr_dom0.state c.cback = Xr_dom0.closed && attachment clients c = 0)
+        in
+        let rec rounds n l =
+          if n = 0 || !n_wrong > 0 then Lwt.return (List.rev l)
+          else begin
+            (* its rings not to be mapped, every other time *)
+            c.grants <- n mod 2 = 0;
+            let* p = offered (Printf.sprintf "%d rounds more: InitWait" n) in
+            let* () = until "connected or given up" (fun () -> List.mem (Xr_dom0.state c.cback) Xr_dom0.[ connected; closed ]) in
+            let* () = break_it () in
+            rounds (n - 1) (p :: l)
+          end
+        in
+        let* () = break_it () in
+        let* l = rounds 8 [] in
+        paused := l;
+        if List.length l < 8 || not (List.for_all2 (fun p want -> p > want -. 0.5 && p < want +. 6.) l [ 1.; 2.; 4.; 8.; 16.; 32.; 60.; 60. ]) then
+          bad "pauses of %s s" (show l);
+        c.grants <- true;
+        let* _ = offered "InitWait after the last" in
+        let* () = until "served again" (fun () -> up clients = addresses [ 5; 7 ]) in
+        let* () = sleep 65. in
+        let* () = break_it () in
+        let* p = offered "InitWait after a minute that it worked" in
+        if p < 0.5 || p > 7. then bad "a pause of %.0f s after a minute that it worked" p;
+        let* () = until "served at last" (fun () -> up clients = addresses [ 5; 7 ]) in
+        Xr_dom0.detach_client ~dies:true c7;
+        let* () = until "the other gone" (fun () -> up clients = address 5) in
+        same "at the end" one;
+        let* () = break_it () in
+        (* and it goes during a pause *)
+        Lwt.return_unit)
+  in
+  if List.length lines <> 18 then bad "%d lines logged: %s" (List.length lines) (String.concat " | " lines);
+  Lwt.return (Printf.sprintf "%s: served again after %s s; the first line: %s" what (show !paused) (match lines with l :: _ -> l | [] -> ""))
+
 let cases =
   [ ("on", "the option on, a netvm that takes aggregated frames", uplink ~on:true ~takes:true ~relay_mtu:1500);
     ("no_feature", "the option on, a netvm that does not take them", uplink ~on:true ~takes:false ~relay_mtu:1500);
@@ -771,7 +966,10 @@ let cases =
     ("late_netvm", "a netvm that says what it can do some time after its vif is there", late_netvm);
     ("new_number", "a netvm set while we run, whose vif has another number", new_number);
     ("client_vanishes", "a client's directory gone between two reads", client_vanishes);
-    ("watch_fails", "xenstore answers with an error", watch_fails) ]
+    ("watch_fails", "xenstore answers with an error", watch_fails);
+    ("client_returns", "a client's driver loaded again, 20 times", client_returns);
+    ("client_goes", "a client's vif taken away and attached again", client_goes);
+    ("client_breaks", "a client that breaks its ring each time", client_breaks) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();

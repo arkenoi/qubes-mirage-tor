@@ -95,12 +95,31 @@ let children path =
     nodes []
   |> List.sort compare
 
+(* The error for a path that is not there: xenstored asks the nearest
+   directory above it that is. Of another domain's we may read a vif's
+   directory, at either end of it, and nothing above that. *)
+let missing p =
+  let p = absolute p in
+  let vif = function
+    | "device" :: "vif" :: n :: _ -> Some [ "device"; "vif"; n ]
+    | "backend" :: "vif" :: d :: n :: _ -> Some [ "backend"; "vif"; d; n ]
+    | _ -> None
+  in
+  if String.starts_with ~prefix:home p then "ENOENT"
+  else
+    match String.split_on_char '/' p with
+    | "" :: "local" :: "domain" :: d :: rest -> (
+        match vif rest with
+        | Some v when Hashtbl.mem nodes (String.concat "/" ("" :: "local" :: "domain" :: d :: v)) -> "ENOENT"
+        | _ -> "EACCES")
+    | _ -> "EACCES"
+
 let transactions = ref 0l
 
 let answer (r : P.Request.payload) : P.Response.payload =
   match r with
-  | PathOp (p, Read) -> ( match read_opt p with Some v -> Read v | None -> Error "ENOENT")
-  | PathOp (p, Directory) -> if read_opt p = None then Error "ENOENT" else Directory (children p)
+  | PathOp (p, Read) -> ( match read_opt p with Some v -> Read v | None -> Error (missing p))
+  | PathOp (p, Directory) -> if read_opt p = None then Error (missing p) else Directory (children p)
   | PathOp (p, Write v) -> write p v; Write
   | PathOp (p, Mkdir) -> if read_opt p = None then write p ""; Mkdir
   | PathOp (p, Rm) -> rm p; Rm

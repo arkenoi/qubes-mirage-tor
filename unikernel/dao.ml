@@ -131,6 +131,30 @@ let watch_clients fn =
   in
   watch ()
 
+(* Our part in a vif's removal, once its state is Closed and dom0 has asked
+   for that or the client's own directory is gone: libxl waits, up to 10 s,
+   for the driver domain to remove its directory. True if it is no longer
+   Closed: another vif, which dom0 has made there since. *)
+let finish_removal { ClientVif.domid; device_id } =
+  let path = Fmt.str "backend/vif/%d/%d" domid device_id in
+  let failed ex =
+    Log.warn (fun f -> f "Cannot remove %s: %s" path (Printexc.to_string ex));
+    Lwt.return_false
+  in
+  Lwt.catch
+    (fun () ->
+      Xen_os.Xs.make () >>= fun xs ->
+      Xen_os.Xs.transaction xs (fun handle ->
+          (* does not fail: xenstored would keep the transaction *)
+          Lwt.catch
+            (fun () ->
+              Xen_os.Xs.read handle (path ^ "/state") >>= fun state ->
+              if Xen_os.Device_state.(of_string state = Closed) then
+                Xen_os.Xs.rm handle path >|= fun () -> false
+              else Lwt.return_true)
+            (function Xs_protocol.Enoent _ -> Lwt.return_false | ex -> failed ex)))
+    failed
+
 type network_config = {
   from_cmdline : bool;
       (* Specify if we have network configuration from command line or from qubesDB*)

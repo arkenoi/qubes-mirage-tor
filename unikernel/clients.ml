@@ -43,7 +43,7 @@ let ip_eq a b = Ipaddr.V4.compare a b = 0
      of a connection nobody reads waits in the TCP stack (Segment.input
      hands it to the receive thread), so waiting here would stall every
      other connection of that client: each frame gets its thread again. *)
-module Netback = Netif.Make (Xenstore.Make (Xen_os.Xs))
+module Netback = Client_vif.Netback
 module ClientEth = Ethernet.Make (Netback)
 
 let link_mtu = 1500
@@ -54,7 +54,7 @@ type client = {
   eth : ClientEth.t;
   name : string;
   gate : Tor.Membudget.Gate.t; (* its frames in flight (see add_client) *)
-  gone : unit Lwt.t; (* resolved when the client's vif goes *)
+  gone : unit Lwt.t; (* resolved when the client's connection ends *)
   stats : Mirage_net.stats; (* its vif's counters (the driver's, live) *)
 }
 
@@ -184,12 +184,14 @@ let arp_input client payload =
         (fun _ -> Lwt.return_unit)
   | Ok _ -> Lwt.return_unit
 
-(* The cleanup is registered before anything is awaited, so a vif that goes
-   away while its backend is still connecting is not added afterwards; and
-   it removes only this client, never a newer one with the same address. *)
-let add_client t (vif : Dao.ClientVif.t) ip cleanup =
+(* A client's vif is connected (Client_vif): one who comes back after it has
+   closed is a new client, as a qube that is started again is. Ends with the
+   connection. The cleanup is registered before anything is awaited, so a
+   vif that goes away meanwhile is not added afterwards; and it removes only
+   this client, never a newer one with the same address. *)
+let add_client t (vif : Dao.ClientVif.t) ip backend cleanup =
   let gone = ref false and added = ref None and listener = ref None in
-  (* bound: one per client vif, woken by its cleanup *)
+  (* bound: one per connection of a client vif, woken by its cleanup *)
   let gone_p, gone_u = Lwt.wait () in
   Cleanup.on_cleanup cleanup (fun () ->
       gone := true;
@@ -212,7 +214,6 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
            reshare t;
            Log.info (fun f -> f "client %s gone" client.name)
        | None -> ()));
-  let* backend = Netback.make_backend ~domid:vif.domid ~device_id:vif.device_id in
   let* eth = ClientEth.connect backend in
   if !gone then Lwt.return_unit
   else begin
@@ -228,7 +229,7 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
       { ip; mac = Netback.frontend_mac backend; eth; name = Fmt.str "dom%d:%a" vif.domid Ipaddr.V4.pp ip; gate; gone = gone_p;
         stats = Netback.get_stats_counters backend }
     in
-    (* bound: one entry per client vif; dom0 decides the vifs (trusted); removed when the vif goes *)
+    (* bound: one entry per client vif; dom0 decides the vifs (trusted); removed when its connection ends *)
     t.clients <- Ipaddr.V4.Map.add ip client t.clients;
     reshare t;
     Term.new_client t.ctx ip;
@@ -262,43 +263,44 @@ let add_client t (vif : Dao.ClientVif.t) ip cleanup =
           | Lwt.Canceled -> Lwt.return_unit
           | e -> Tor.Membudget.saw_exn e; Log.warn (fun f -> f "%s: frame: %s" client.name (Printexc.to_string e)); Lwt.return_unit)
     in
-    listener :=
-      Some
-        (Lwt.catch
-           (fun () ->
-             let* _ =
-               Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
-                   let n = Cstruct.length frame in
-                   Tor.Membudget.tick (Memory_pressure.get ()) n;
-                   if not (Tor.Membudget.Gate.run ~within:t.client_gate gate n (fun () -> on_frame frame)) && gate.dropped = 1 then
-                     Log.warn (fun f ->
-                         f "%s: frames in flight past the client's budget (%d KB, its share of all clients' %d KB): dropped (logged once; counted in the memory line)"
-                           client.name (gate.limit / 1024) (t.client_gate.limit / 1024));
-                   Lwt.return_unit)
-             in
-             Lwt.return_unit)
-           (function
-             | Lwt.Canceled -> Lwt.return_unit
-             | e -> Log.warn (fun f -> f "%s: %s" client.name (Printexc.to_string e)); Lwt.return_unit));
-    Lwt.return_unit
+    let listening =
+      Lwt.catch
+        (fun () ->
+          let* _ =
+            Netback.listen backend ~header_size:Ethernet.Packet.sizeof_ethernet (fun frame ->
+                let n = Cstruct.length frame in
+                Tor.Membudget.tick (Memory_pressure.get ()) n;
+                if not (Tor.Membudget.Gate.run ~within:t.client_gate gate n (fun () -> on_frame frame)) && gate.dropped = 1 then
+                  Log.warn (fun f ->
+                      f "%s: frames in flight past the client's budget (%d KB, its share of all clients' %d KB): dropped (logged once; counted in the memory line)"
+                        client.name (gate.limit / 1024) (t.client_gate.limit / 1024));
+                Lwt.return_unit)
+          in
+          Lwt.return_unit)
+        (function Lwt.Canceled -> Lwt.return_unit | e -> Lwt.fail e)
+    in
+    listener := Some listening;
+    listening
   end
 
 let watch t =
-  let known : Cleanup.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
+  let known : Client_vif.t Dao.VifMap.t ref = ref Dao.VifMap.empty in
   Dao.watch_clients @@ fun ~unsure current ->
   Dao.VifMap.iter
     (fun (k : Dao.ClientVif.t) c ->
-      if not (Dao.VifMap.mem k current || unsure k.domid) then (known := Dao.VifMap.remove k !known; Cleanup.cleanup c))
+      if not (Dao.VifMap.mem k current || unsure k.domid) then (known := Dao.VifMap.remove k !known; Client_vif.stop c))
     !known;
   Dao.VifMap.iter
     (fun k ip ->
       if not (Dao.VifMap.mem k !known) then begin
-        let c = Cleanup.create () in
-        (* bound: one entry per vif in xenstore (dom0's, trusted); removed above when it goes (this line and the next) *)
+        let c, served = Client_vif.serve k (add_client t k ip) in
+        (* bound: one entry per vif in xenstore (dom0's, trusted); removed above when it goes, or below *)
         known := Dao.VifMap.add k c !known;
-        Lwt.async (fun () ->
-            Lwt.catch (fun () -> add_client t k ip c)
-              (fun e -> Log.warn (fun f -> f "client %a: %s" Dao.ClientVif.pp k (Printexc.to_string e)); Lwt.return_unit))
+        (* dom0 can make the vif again before we have seen that it was gone *)
+        Lwt.on_termination served (fun () ->
+            match Dao.VifMap.find k !known with
+            | Some now when now == c -> known := Dao.VifMap.remove k !known
+            | _ -> ())
       end)
     current;
   Lwt.return_unit

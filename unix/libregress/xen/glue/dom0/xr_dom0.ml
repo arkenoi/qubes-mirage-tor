@@ -90,34 +90,39 @@ type client = {
   cfront : string;
   cback : string;
   mutable runs : bool; (* its driver runs, and answers the backend's states *)
-  mutable rings : (Io_page.t * Io_page.t) option; (* its transmit and its receive ring *)
+  mutable grants : bool; (* its rings' pages are ours to map *)
+  mutable again : bool; (* it is closing, to connect again: its driver is loaded again *)
+  mutable tx : (Io_page.t * (Nx.TX.Response.t, int) Ring.Rpc.Front.t) option; (* its transmit ring *)
   mutable port : int; (* its event channel *)
   mutable times : int; (* its frontend became Connected *)
 }
 
 let refs = ref 1000 (* grant references, each used once *)
 
-(* A page the client grants us *)
-let share page =
+(* A page the client grants us, or says it does *)
+let share c page =
   incr refs;
-  Hashtbl.replace Xg.Import.pages !refs page;
+  if c.grants then Hashtbl.replace Xg.Import.pages !refs page;
   !refs
 
 (* Linux's netfront (xen-netfront's netback_changed): connects once the
-   backend waits for it, closes when the backend does *)
+   backend waits for it, closes when the backend does. One whose driver is
+   loaded again, Windows' at every start, Linux's after a kexec
+   (xenbus_reset_state), asks for the close itself, waits for our end at
+   each step, and begins again. *)
 let connect_front c =
   let ring () = Io_page.get 1 in
   let tx = ring () and rx = ring () in
   let init page idx_size name =
-    ignore (Ring.Rpc.Front.init ~sring:(Ring.Rpc.of_buf ~buf:(Io_page.to_cstruct page) ~idx_size ~name))
+    Ring.Rpc.Front.init ~sring:(Ring.Rpc.of_buf ~buf:(Io_page.to_cstruct page) ~idx_size ~name)
   in
-  init tx Nx.TX.total_size "client TX";
-  init rx Nx.RX.total_size "client RX";
-  c.rings <- Some (tx, rx);
+  let front = init tx Nx.TX.total_size "client TX" in
+  ignore (init rx Nx.RX.total_size "client RX");
+  c.tx <- Some (tx, front);
   c.port <- !refs + 1;
   List.iter
     (fun (k, v) -> St.write (c.cfront ^ "/" ^ k) v)
-    [ ("tx-ring-ref", string_of_int (share tx)); ("rx-ring-ref", string_of_int (share rx)); ("event-channel", string_of_int c.port);
+    [ ("tx-ring-ref", string_of_int (share c tx)); ("rx-ring-ref", string_of_int (share c rx)); ("event-channel", string_of_int c.port);
       ("request-rx-copy", "1"); ("feature-rx-notify", "1"); ("feature-sg", "1"); ("feature-gso-tcpv4", "1") ];
   c.times <- c.times + 1;
   St.write (c.cfront ^ "/state") connected
@@ -125,14 +130,16 @@ let connect_front c =
 let answer_back c =
   match (state c.cback, state c.cfront) with
   | "2", "1" -> connect_front c
+  | "6", "1" -> () (* one that starts waits for it to leave Closed *)
   | ("5" | "6"), ("1" | "2" | "3" | "4" | "5") -> St.write (c.cfront ^ "/state") closed
+  | "6", "6" when c.again -> c.again <- false; St.write (c.cfront ^ "/state") initialising
   | _ -> ()
 
 (* The toolstack attaches a client's vif [dev] to us, with the address [ip] *)
 let attach_client ?(dev = 0) dom ip =
   let cfront = Printf.sprintf "/local/domain/%d/device/vif/%d" dom dev in
   let cback = Printf.sprintf "%sbackend/vif/%d/%d" St.home dom dev in
-  let c = { dom; cfront; cback; runs = false; rings = None; port = 0; times = 0 } in
+  let c = { dom; cfront; cback; runs = false; grants = true; again = false; tx = None; port = 0; times = 0 } in
   List.iter
     (fun (k, v) -> St.write (cfront ^ "/" ^ k) v)
     [ ("mac", "00:16:3e:5e:6c:01"); ("backend-id", string_of_int us); ("handle", string_of_int dev);
@@ -146,6 +153,44 @@ let attach_client ?(dev = 0) dom ip =
 
 (* The client's driver starts *)
 let start_client c = c.runs <- true; answer_back c
+
+(* Its driver is loaded again; while the vif is Closed or its last connection
+   is being closed by us, it begins once it has seen our Closed *)
+let reload_client c =
+  c.again <- true;
+  if state c.cfront = closed then answer_back c else St.write (c.cfront ^ "/state") closing
+
+let event c = Xen_os.Activations.fire (Hashtbl.find Xen_os.Eventchn.ours (c.dom, c.port))
+
+(* The client sends an empty frame of 60 bytes, of no protocol we know *)
+let send_frame c =
+  let _, front = Option.get c.tx in
+  let open Ring.Rpc.Front in
+  ack_responses front ignore;
+  let gref = Int32.of_int (share c (Io_page.get 1)) in
+  let slot = slot front (next_req_id front) in
+  Nx.TX.Request.write { Nx.TX.Request.gref; offset = 0; flags = Nx.Flags.empty; id = 1; size = 60; extras = [] } slot;
+  ignore (push_requests_and_check_notify front);
+  event c
+
+(* The client writes that it has put more requests on its transmit ring than
+   the ring has slots, and says so *)
+let break_ring c =
+  Cstruct.LE.set_uint32 (Io_page.to_cstruct (fst (Option.get c.tx))) 0 100_000l;
+  event c
+
+(* The toolstack asks for the end of the vif, as libxl does of a driver
+   domain (libxl__initiate_device_generic_remove): it waits for our Closed,
+   and then for us to remove our end's directory. *)
+let take_away c =
+  St.write (c.cback ^ "/online") "0";
+  St.write (c.cback ^ "/state") closing
+
+(* The client's domain is destroyed: its own directory is gone first *)
+let destroy_client c =
+  c.runs <- false;
+  St.rm (Printf.sprintf "/local/domain/%d" c.dom);
+  if state c.cback <> closed then take_away c
 
 (* The toolstack takes the vif away: our end's directory, with the client's
    if it is the last there, and the client's own (its whole domain's, if
