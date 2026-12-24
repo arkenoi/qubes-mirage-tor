@@ -2555,10 +2555,13 @@ design, so 28 fail before:
   - *Now.* `make_backend` makes one connection, `Netif.closed` tells when
     all of it is given back, and the next is made then. The wait for the
     frontend ends with the vif (`Vif_removed`). We remove our directory
-    only when dom0 takes the vif away (libxl leaves that to the driver
-    domain), a second after our `Closed`. A client whose connection
-    failed, or that broke its ring, waits 1 s for the next, then twice as
-    long each time up to 60 s; 1 s again after a connection of a minute.
+    a second after our `Closed`, and only when dom0 takes the vif away
+    (libxl leaves that to the driver domain) or the client's own directory
+    or the state in it is gone (its domain destroyed, or the client
+    removed them: dom0 then has to attach it again). A client whose
+    connection failed, or that broke its ring, waits 1 s for the next, then
+    twice as long each time up to 60 s; 1 s again after a connection of a
+    minute.
     So does one that closes more than five times in a row, none of its
     connections a minute long: the first five are answered at once. The
     pause ends when dom0 takes the vif away: libxl gives us 10 s for
@@ -2626,7 +2629,8 @@ design, so 28 fail before:
   uplink now waits for a vif whose netvm has come that far, whatever its
   number (a netvm set while the qube runs may bring another one than 0),
   with a line in the log after 10 s and then once an hour. Checks:
-  `uplinkregress` `late_netvm`, `new_number`.
+  `uplinkregress` `late_netvm`, `new_number`, `which_vif`,
+  `attempt_unwatched`.
 - **The attempts to connect end** (`Relink.rebuild`). One that
   waited for a backend that never became `Connected` waited for good, the
   uplink down with nothing in the log. Each attempt now has 60 s, and
@@ -4021,12 +4025,12 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
     ./_build/default/unix/regress/regress.exe   # the regression checks (213; about 18 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (43; a few seconds)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (45; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront_tx 128   # and sending, 1514 to 64294 bytes (NETFRONT_TX_GSO=off: the option off)
-    ./_build/default/unix/libregress/uplink/uplinkregress.exe   # the image's uplink and client code over them (15; about 40 seconds)
+    ./_build/default/unix/libregress/uplink/uplinkregress.exe   # the image's uplink and client code over them (22; about a minute)
     ./_build/default/unix/libregress/tls/tlsregress.exe   # checks of the tls and asn1 patches (9)
     ./_build/default/unix/libregress/tls/tlsregress.exe bench 64   # the TLS record path: 64 MB of cells as records
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
