@@ -10,7 +10,8 @@
 # qvm-start starts a halted netvm first; qvm-shutdown without --force is
 # refused while a running qube is attached; qvm-prefs refuses a value that
 # starts with "-" unless "--" came before; a netvm changed while its qube
-# runs is logged as LIVE.
+# runs is logged as LIVE. timeout is the real one, its arguments logged; with
+# copy_hangs, its 600 seconds are 1 and install's copy never ends.
 cmd=$(basename "$0")
 log() { echo "$cmd $*" >> "$SIM/log"; }
 up() { [ -e "$SIM/running/$1" ]; }
@@ -70,7 +71,9 @@ qvm-remove)
 qvm-features) log "$*" ;;
 qvm-run)
   readlink "/proc/$$/fd/0" >> "$SIM/stdin"
-  case " $* " in *" --service "*) ;; *) exec bash -c "${@: -1}" ;; esac   # install's copy, in "the build qube"
+  case " $* " in *" --service "*) ;; *) # install's copy, in "the build qube"
+    [ ! -e "$SIM/copy_hangs" ] || exec /usr/bin/sleep 20
+    exec bash -c "${@: -1}" ;; esac
   vm=""; prev=""; auto=1
   for a in "$@"; do [ "$prev" = --service ] && vm=$a; [ "$a" = --no-autostart ] && auto=0; prev=$a; done
   if ! up "$vm"; then [ $auto = 1 ] || exit 1; log "autostart $vm"; touch "$SIM/running/$vm"; fi
@@ -85,5 +88,8 @@ sudo)
   "$@" ;;
 qubes-policy-lint) [ ! -e "$SIM/fail_lint" ] || { echo "fake lint: refused"; exit 1; } ;;
 sleep) ;;
+timeout)
+  log "$*"; n=(); for a in "$@"; do [ "$a" = 600 ] && [ -e "$SIM/copy_hangs" ] && a=1; n+=("$a"); done
+  exec /usr/bin/timeout "${n[@]}" ;;
 *) echo "fake: unknown $cmd" >&2; exit 99 ;;
 esac

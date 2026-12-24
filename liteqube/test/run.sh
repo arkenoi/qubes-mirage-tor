@@ -8,7 +8,7 @@ T="$(dirname "$(realpath "$0")")"
 S=${LQ_SCRIPT:-$T/../lq-mirage-tor.sh}   # LQ_SCRIPT: another version, for negative controls
 W=${WORKDIR:-$(mktemp -d)}
 mkdir -p "$W/bin"
-for c in qvm-check qvm-prefs qvm-start qvm-shutdown qvm-create qvm-remove qvm-features qvm-run sudo qubes-policy-lint sleep; do
+for c in qvm-check qvm-prefs qvm-start qvm-shutdown qvm-create qvm-remove qvm-features qvm-run sudo qubes-policy-lint sleep timeout; do
     ln -sf "$T/fake" "$W/bin/$c"
 done
 export PATH="$W/bin:/usr/bin:/bin"
@@ -33,7 +33,7 @@ fresh() {
     [ $# = 0 ] || printf '%s\n' "$@" > "$SIM/status"
 }
 # in a session of its own, so that the fake's Ctrl-C reaches its process group only
-lq() { timeout 60 setsid -w bash "$S" "$@" > "$SIM/out" 2>&1 < /dev/null; }
+lq() { /usr/bin/timeout 60 setsid -w bash "$S" "$@" > "$SIM/out" 2>&1 < /dev/null; }
 up() { [ -e "$SIM/running/$1" ]; }
 on() { [ "$(cat "$SIM/prefs/fw-tor/netvm")" = "$1" ] && up fw-tor; }
 proxy() { [ "$(sed -n 's/^proxy=//p' "$SIM/dnf.conf")" = "socks5h://$1:9050" ] && [ "$(stat -c %a "$SIM/dnf.conf")" = 640 ] && grep -q ^gpgcheck=1 "$SIM/dnf.conf"; }
@@ -60,6 +60,11 @@ for f in policy vmlinuz; do
         [ "$(cat "$SIM/kdir/vmlinuz" | tr -d "\177")" = "ELF Solo5 image" ] && [ ! -e "$SIM/kdir/vmlinuz.new" ]' \
        "install: a write that fails half-way ($f): the old files whole, no other left"
 done
+fresh copyhangs
+touch "$SIM/copy_hangs"; t=$SECONDS
+lq install build "$W/image" "$sum"; r=$?
+ok '[ $r = 1 ] && [ $((SECONDS - t)) -lt 15 ] && grep -q "not copied within 10 minutes" "$SIM/out" && [ ! -e "$SIM/kdir/vmlinuz" ]' \
+   "install: a build qube that sends nothing: given up after a time"
 
 # switch
 fresh switch "connecting" "NOT READY (no circuit yet)" "$READY"
