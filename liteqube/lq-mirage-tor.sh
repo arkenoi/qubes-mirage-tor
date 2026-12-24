@@ -276,7 +276,8 @@ cmd_status() {
     qvm-check --quiet --running "${VM}" 2>/dev/null || die "${VM} is not running"
     local s; s=$(tor_status)
     [ -n "${s}" ] || die "${VM} gave no status within 10 s"
-    echo "${s}"
+    # marked, so that no line can pass for one of this script's
+    sed "s/^/${VM}: /" <<<"${s}"
     note_guard "${s}"
 }
 
