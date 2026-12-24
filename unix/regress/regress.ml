@@ -5576,16 +5576,18 @@ let ack_flood () =
     (n, heap, mine.peak, mine.dropped)
   in
   (* a real fast recovery with the output stalled: a short download all
-     sent, its last 8000 bytes or more unacknowledged; three duplicate
+     sent, its last 20,000 bytes or more unacknowledged; three duplicate
      ACKs, each serviced alone, start fast recovery (and its
      retransmission, which waits); then partial ACKs, from one byte of the
-     first unacknowledged segment on to all but the last byte. (Each one
-     started a retransmission of its own once.) Writes that wait on the
-     stalled output are counted. *)
+     first unacknowledged segment on to all but the last byte. Each that
+     takes the queue past what was last sent again, so one for every
+     segment, wants another retransmission, and has to wait for the first.
+     Writes that wait on the stalled output are counted. *)
+  let fr_cells = 400 in
   let fast_recovery n =
     let flow, r = Mock.mk_link () in
     let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
-    r.fill <- 80;
+    r.fill <- fr_cells;
     r.fill_end <- true;
     let stall = ref false and stalled = ref 0 in
     let t = Raw.create ~stall ~stalled ~tor:(Lwt.return tor) ~dst:(Ipaddr.V4.of_string_exn "93.184.216.34") ~dport:80 () in
@@ -5596,14 +5598,16 @@ let ack_flood () =
     Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req80;
     Raw.settle 0.3;
     (* acknowledge up to 1000 bytes short of what came (less than the
-       initial window, so the download goes on to its end and FIN), the
+       initial window, so the download goes on), but not its last 20,000
+       bytes (less than the window by then, so it goes on to its FIN), the
        window one unit off each time (so that none is a duplicate), until
        nothing more comes *)
     let acked = ref (Int32.succ isn) and last_top = ref 0l and same = ref 0 and i = ref 0 in
     while !same < 20 do
       incr i;
       let top = top_of t isn p in
-      let lim = Int32.sub top 1000l in
+      let hold = Int32.add isn (Int32.of_int ((fr_cells * 498) - 20_000)) in
+      let lim = let l = Int32.sub top 1000l in if Int32.compare (Int32.sub l hold) 0l < 0 then l else hold in
       (* at a segment's end, so that the stack's una moves there *)
       List.iter
         (fun (o : Raw.out) ->
@@ -5639,9 +5643,9 @@ let ack_flood () =
   let bound = 1. in
   let ok =
     List.for_all (fun (_, _, heap, _, _) -> heap < bound) results && dheap < bound && pheap < bound && ddrop = 0 && pdrop = 0
-    && fr_in > 0 && fr_fin && fr_dups >= 1 && fr_stalled <= fr_dups + 2 && fr_heap < bound
+    && fr_in >= 20_000 && fr_fin && fr_dups = 1 && fr_stalled = 1 && fr_heap < bound
   in
-  check "ack_flood" ok "%s; output stalled, %d duplicate ACKs through a 10-client share: heap +%.2f MB, the share's peak %d KB, %d frames dropped; %d ACKs of data never sent (challenge ACKs): heap +%.2f MB, peak %d KB, %d dropped (bound %.0f MB a connection); fast recovery with the output stalled (%d bytes in flight, FIN sent %b): writes waiting after three duplicates %d (its retransmission), after %d partial ACKs %d (at most 2 more), heap +%.2f MB"
+  check "ack_flood" ok "%s; output stalled, %d duplicate ACKs through a 10-client share: heap +%.2f MB, the share's peak %d KB, %d frames dropped; %d ACKs of data never sent (challenge ACKs): heap +%.2f MB, peak %d KB, %d dropped (bound %.0f MB a connection); fast recovery with the output stalled (%d bytes in flight, FIN sent %b): writes waiting after three duplicates %d (its retransmission), after %d partial ACKs %d (none more), heap +%.2f MB"
     (String.concat "; "
        (List.map (fun (w, n, heap, rss, held) -> Printf.sprintf "%s, %d segments: heap +%.2f MB, RSS +%.2f MB, stack %d KB" w n heap rss (held / 1024)) results))
     dn dheap (dpeak / 1024) ddrop pn pheap (ppeak / 1024) pdrop bound fr_in fr_fin fr_dups fr_n fr_stalled fr_heap
