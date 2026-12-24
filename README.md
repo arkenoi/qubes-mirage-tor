@@ -4160,7 +4160,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
                                                 # also the control port, same client and stack; 0: no limit
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
-    ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (426)
+    ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (427)
     ./_build/default/unix/powtest.exe           # proof of work: C tor's and Arti's vectors and more (266; under a minute)
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
@@ -4171,7 +4171,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront_tx 128   # and sending, 1514 to 64294 bytes (NETFRONT_TX_GSO=off: the option off)
-    ./_build/default/unix/libregress/uplink/uplinkregress.exe   # the image's uplink and client code over them (25; about a minute)
+    ./_build/default/unix/libregress/uplink/uplinkregress.exe   # the image's uplink and client code over them (29; a minute and a half)
     ./_build/default/unix/libregress/tls/tlsregress.exe   # checks of the tls and asn1 patches (9)
     ./_build/default/unix/libregress/tls/tlsregress.exe bench 64   # the TLS record path: 64 MB of cells as records
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
