@@ -4018,10 +4018,12 @@ or run these from `unikernel/` before `dune build --profile release --root . dis
     ../scripts/patch-asn1.sh duniverse/ocaml-asn1-combinators
     sh ../scripts/check-bounds.sh -libs duniverse                 # each patched library against its baseline
 
-Each script refuses
-a tree stamped with another version of its patch: reverse the old
-version (`patch -R -p1`), delete the tree's `.qubes-mirage-tor-patch` and
-run the script again. 2.0.0's calls from
+The tree's `.qubes-mirage-tor-patch` holds the hash of the patch and of
+every file it changes, and each script checks both on every run
+(`scripts/apply-patch.sh`; tests: `scripts/test-patch-libs.sh`). It refuses
+a tree with another version of its patch, or with one of those files
+changed since: reverse the old version (`patch -R -p1`), delete
+`.qubes-mirage-tor-patch` and run the script again. 2.0.0's calls from
 the unikernel to dom0 were broken (the protocol-3 request carried the
 request id as the service name, and the reply raised an exception). 2.1.0
 speaks qrexec protocol 4 only: Qubes 4.3; on an older dom0 the qrexec
@@ -4253,7 +4255,7 @@ Nothing here has run on Xen yet.
     liteqube/            lq-mirage-tor.sh (dom0 install/switch/status/pin-guard/rollback), test/run.sh (against
                          fake dom0 tools)
     scripts/             toolchain bootstrap, env, pack-tor.sh, gen-dirs.py (authorities + fallbacks from tor's source),
-                         patch-*.sh and vendor-*.sh (above); test-pin-guard.sh (the dom0 script's pin-guard, against
+                         patch-*.sh, apply-patch.sh and vendor-*.sh (above), test-patch-libs.sh (their test); test-pin-guard.sh (the dom0 script's pin-guard, against
                          mocks); check-bounds.sh (every growth site's bound note),
                          bounds-baseline.tsv (the image's code: empty), bounds-baseline-<lib>.tsv (the patched
                          libraries), check-bounds-selftest/ (its self-test and expected output)
