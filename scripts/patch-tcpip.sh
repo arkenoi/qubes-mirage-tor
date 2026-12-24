@@ -27,8 +27,13 @@
 # connection was in SYN-RECEIVED closed it without its close hook, so its
 # SYN-ACK went out again and its keep-alive (started with the pcb) held it
 # for 5 minutes of probes (now the hook runs, and keep-alive starts once a
-# connection is established); and a connection the application closed
-# was counted nowhere while it waited for the peer to acknowledge its FIN
+# connection is established); and a second SYN before the handshake was
+# done made a second connection and left the first in the stack for 3
+# minutes, counted nowhere, to take whatever connection then had the
+# addresses and ports out of the table (now the same SYN gets the same
+# SYN-ACK, and another one ends the old connection); and a connection the
+# application closed was counted nowhere while it waited for the peer to
+# acknowledge its FIN
 # (about 3 minutes for a peer that acknowledges nothing), so the patch
 # counts those and the bytes they hold (Flow.lingering) and resets the
 # oldest on request (Flow.reset_oldest_lingering), for Term to cap; and

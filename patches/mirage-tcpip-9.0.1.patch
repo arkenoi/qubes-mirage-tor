@@ -112,7 +112,41 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        | State.Closed | State.Syn_rcvd _ | State.Syn_sent _ when ctx = `Close ->
          State.on_close pcb.state;
          Lwt.return_unit
-@@ -326,14 +341,71 @@
+@@ -248,22 +263,23 @@
+   let hashtbl_find h k =
+     try Some (Hashtbl.find h k) with Not_found -> None
+ 
+-  let clearpcb t id tx_isn =
++  (* PATCH: only the pcb whose state is [state_id]: another connection may
++     have its 4-tuple by now, and stays *)
++  let clearpcb t id state_id =
+     log_with_stats "removing pcb from connection tables" t;
++    let same ((pcb : pcb), _) = State.id pcb.state = state_id in
+     match hashtbl_find t.channels id with
+-    | Some _ ->
++    | Some conn when same conn ->
+       Hashtbl.remove t.channels id;
+       Stats.decr_channel ();
+       Log.debug (fun f -> f "removed %a from active channels" WIRE.pp id);
+-    | None ->
++    | _ ->
+       match hashtbl_find t.listens id with
+-      | Some (isn, _) ->
+-        if isn = tx_isn then (
+-          Hashtbl.remove t.listens id;
+-          Stats.decr_listen ();
+-          Log.debug (fun f -> f "removed %a from incomplete listen pcbs" WIRE.pp id);
+-        )
+-      | None ->
++      | Some (_, (_, conn)) when same conn ->
++        Hashtbl.remove t.listens id;
++        Stats.decr_listen ();
++        Log.debug (fun f -> f "removed %a from incomplete listen pcbs" WIRE.pp id);
++      | _ ->
+         Log.debug (fun f -> f "error in removing %a - no such connection" WIRE.pp id)
+ 
+   let pcb_allocs = ref 0
+@@ -326,14 +342,71 @@
  
    let pcb_id = ref (-1)
  
@@ -185,7 +219,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        | _ -> a
      ) mtu_mss options
      in
-@@ -344,8 +416,8 @@
+@@ -344,8 +417,8 @@
      let rx_isn = sequence in
      (* Initialise the window handler *)
      let wnd =
@@ -196,11 +230,14 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      in
      (* When we transmit an ACK for a received segment, rx_ack is written to *)
      let rx_ack = Lwt_mvar.create_empty () in
-@@ -361,7 +433,25 @@
+@@ -361,18 +434,43 @@
      (* The window handling thread *)
      let tx_wnd_update = Lwt_mvar.create_empty () in
      (* Set up transmit and receive queues *)
 -    let on_close () = clearpcb t id tx_isn in
+-    let state =
+-      incr pcb_id;
+-      State.t ~id:!pcb_id ~on_close
 +    (* PATCH: when the connection goes, for whatever reason (retransmission
 +       timeout, reset, keep-alive, the FIN_WAIT_2 and TIME_WAIT timers, the
 +       last ACK, abort), wake everything that waits on it: nothing else
@@ -208,22 +245,23 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
 +    let wake = ref (fun () -> ()) in
 +    (* PATCH bound: one promise per pcb, resolved by on_close *)
 +    let gone, gone_u = Lwt.wait () in
-+    (* PATCH: once per pcb. clearpcb removes whatever connection has this
-+       4-tuple, and on_close can come again (an abort, then the TIME_WAIT
-+       timer): by then the 4-tuple may be a new connection's. *)
++    incr pcb_id;
++    let state_id = !pcb_id in
++    (* PATCH: once per pcb: on_close can come again (an abort, then the
++       TIME_WAIT timer) *)
 +    let closed = ref false in
 +    let on_close () =
 +      if not !closed then begin
 +        closed := true;
-+        clearpcb t id tx_isn;
++        clearpcb t id state_id;
 +        !wake ();
 +        if Lwt.is_sleeping gone then Lwt.wakeup_later gone_u ()
 +      end
-+    in
-     let state =
-       incr pcb_id;
-       State.t ~id:!pcb_id ~on_close
-@@ -372,7 +462,16 @@
+     in
++    let state = State.t ~id:state_id ~on_close in
+     let txq, _tx_t =
+       TXS.create ~xmit:(Tx.xmit_pcb t.ip id) ~wnd ~state ~rx_ack ~tx_ack ~tx_wnd_update
+     in
      (* Set up ACK module *)
      let ack = ACK.t ~send_ack ~last:(Sequence.succ rx_isn) in
      (* The user application transmit buffer *)
@@ -241,7 +279,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let rxq = RXS.create ~rx_data ~ack ~wnd ~state ~tx_ack in
      (* Set up the keepalive state if requested *)
      let keepalive = match keepalive with
-@@ -385,7 +484,14 @@
+@@ -385,7 +483,14 @@
          end;
          Some (KEEPALIVE.create config (keepalive_cb t id wnd state urx)) in
      (* Construct basic PCB in Syn_received state *)
@@ -257,7 +295,40 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      (* Compose the overall thread from the various tx/rx threads
         and the main listener function *)
      let tx_thread = (Tx.thread t pcb ~send_ack ~rx_ack) in
-@@ -442,6 +548,11 @@
+@@ -412,18 +517,26 @@
+     Gc.finalise fnth th;
+     Lwt.return (pcb, th, opts)
+ 
++  (* PATCH: end a connection whose handshake is not done, without a word to
++     the peer: it has forgotten it (its reset, or a new SYN) *)
++  let end_half_open t id ((pcb : pcb), th) =
++    Hashtbl.remove t.listens id;
++    Stats.decr_listen ();
++    State.tick pcb.state State.Recv_rst;
++    (* Syn_rcvd + Recv_rst goes to Closed without on_close (state.ml), so
++       nothing woke or cleared the pcb: its SYN-ACK was sent again after
++       the reset, until the retransmissions ran out, and its keep-alive
++       held it for 5 minutes, probing. on_close does it all (clearpcb
++       finds the 4-tuple gone already: removed just above) *)
++    State.on_close pcb.state;
++    Lwt.cancel th
++
+   let new_server_connection t params id pushf keepalive =
+     log_with_stats "new-server-connection" t;
+     new_pcb t params id keepalive >>= fun (pcb, th, opts) ->
+     State.tick pcb.state State.Passive_open;
+     State.tick pcb.state (State.Send_synack params.tx_isn);
+     (* Add the PCB to our listens table *)
+-    if Hashtbl.mem t.listens id then (
+-      Log.debug (fun f -> f "duplicate attempt to make a connection: %a .\
+-      Removing the old state and replacing with new attempt" WIRE.pp id);
+-      Hashtbl.remove t.listens id;
+-      Stats.decr_listen ();
+-    );
+     Hashtbl.add t.listens id (params.tx_isn, (pushf, (pcb, th)));
+     Stats.incr_listen ();
+     (* Queue a SYN ACK for transmission *)
+@@ -442,6 +555,11 @@
      Hashtbl.add t.channels id (pcb, th);
      Stats.incr_channel ();
      State.tick pcb.state (State.Recv_synack ack_number);
@@ -269,21 +340,21 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      (* xmit ACK *)
      TXS.output pcb.txq (Cstruct.create 0) >>= fun () ->
      Lwt.return (pcb, th)
-@@ -468,6 +579,13 @@
-             Hashtbl.remove t.listens id;
-             Stats.decr_listen ();
-             State.tick pcb.state State.Recv_rst;
-+            (* PATCH: Syn_rcvd + Recv_rst goes to Closed without on_close
-+               (state.ml), so nothing woke or cleared the pcb: its
-+               SYN-ACK was sent again after the reset, until the
-+               retransmissions ran out, and its keep-alive held it for
-+               5 minutes, probing. on_close does it all (clearpcb finds
-+               the 4-tuple gone already: removed just above) *)
-+            State.on_close pcb.state;
-             Lwt.cancel th;
+@@ -464,11 +582,8 @@
+             Lwt.return_unit
+         | None ->
+           match hashtbl_find t.listens id with
+-          | Some (_, (_, (pcb, th))) ->
+-            Hashtbl.remove t.listens id;
+-            Stats.decr_listen ();
+-            State.tick pcb.state State.Recv_rst;
+-            Lwt.cancel th;
++          | Some (_, (_, conn)) ->
++            end_half_open t id conn; (* PATCH *)
              Lwt.return_unit
            | None ->
-@@ -484,10 +602,9 @@
+             (* Incoming RST possibly to listen port - ignore per RFC793 pg65 *)
+@@ -484,10 +599,9 @@
        if is_correct_ack ~tx_isn ~ack_number then (
          Hashtbl.remove t.connects id;
          Stats.decr_connect ();
@@ -297,20 +368,45 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
          new_client_connection t
            { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
            id ack_number keepalive
-@@ -510,9 +627,9 @@
+@@ -509,15 +623,28 @@
+     log_with_stats "process-syn" t;
      match Hashtbl.find_opt t.listeners (WIRE.src_port id) with
      | Some (keepalive, process) ->
-       let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
+-      let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
 -      (* TODO: make this configurable per listener *)
 -      let rx_wnd = 65535 in
 -      let rx_wnd_scaleoffer = wscale_default in
-+      (* PATCH: configurable (set_rx_window) *)
-+      let rx_wnd = t.rx_window in
-+      let rx_wnd_scaleoffer = t.rx_wscale in
-       new_server_connection t
-         { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
-         id process keepalive
-@@ -607,7 +724,7 @@
+-      new_server_connection t
+-        { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
+-        id process keepalive
+-      >>= fun _ ->
+-      Lwt.return_unit
++      (* PATCH: a SYN for a 4-tuple whose handshake is not done. The same
++         one again (its sequence number: rx_nxt is the one after it): the
++         client's retransmission, answered with the same SYN-ACK, once.
++         Another: the client starts anew, the old one ends. 9.0.1 made a
++         new pcb for either and forgot the old one, which stayed, its
++         SYN-ACK sent again for 3 minutes, counted nowhere, and then took
++         whatever connection had the 4-tuple out of the table *)
++      begin match hashtbl_find t.listens id with
++      | Some (_, (_, (pcb, _))) when Window.rx_nxt pcb.wnd = Sequence.succ sequence ->
++        TXS.syn_again pcb.txq
++      | half_open ->
++        Option.iter (fun (_, (_, conn)) -> end_half_open t id conn) half_open;
++        let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
++        (* PATCH: configurable (set_rx_window) *)
++        let rx_wnd = t.rx_window in
++        let rx_wnd_scaleoffer = t.rx_wscale in
++        new_server_connection t
++          { tx_wnd; sequence; options; tx_isn; rx_wnd; rx_wnd_scaleoffer }
++          id process keepalive
++        >>= fun _ ->
++        Lwt.return_unit
++      end
+     | None ->
+       Tx.send_rst t id ~sequence ~ack_number ~syn ~fin
+       >>= fun _ -> Lwt.return_unit (* discard errors; we won't retry *)
+@@ -607,7 +734,7 @@
    let rec writefn pcb wfn data =
      match State.state pcb.state with
      (* but it's only appropriate to send data if the connection is ready for it *)
@@ -319,7 +415,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
        let len = Cstruct.length data in
        match write_available pcb with
        | 0 -> (* no room at all; we must wait *)
-@@ -621,6 +738,7 @@
+@@ -621,6 +748,7 @@
          | Ok () -> writefn pcb wfn @@ Cstruct.sub data av_len (len - av_len)
          | Error _ as e -> Lwt.return e
        end
@@ -327,7 +423,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      | _ -> Lwt.return (Error `Not_ready)
  
    let rec iter_s f = function
-@@ -639,7 +757,79 @@
+@@ -639,7 +767,79 @@
    let writev_nodelay pcb data = iter_s (write_nodelay pcb) data |> cast
  
    (* Close *)
@@ -408,7 +504,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
  
    let shutdown pcb mode =
      let wr, rd = match mode with | `read -> false, true | `write -> true, false | `read_write -> true, true in
-@@ -703,8 +893,8 @@
+@@ -703,8 +903,8 @@
    let connect ?keepalive t ~dst ~dst_port =
      let id = getid t dst dst_port in
      let tx_isn = Sequence.of_int32 (Randomconv.int32 Mirage_crypto_rng.generate) in
@@ -419,7 +515,7 @@ diff -ruN a/src/tcp/flow.ml b/src/tcp/flow.ml
      let options =
        Options.MSS (Ip.mtu t.ip ~dst - Tcp_wire.sizeof_tcp) :: Options.Window_size_shift rx_wnd_scaleoffer :: []
      in
-@@ -758,7 +948,8 @@
+@@ -758,7 +958,8 @@
      Log.info (fun f -> f "TCP layer connected on %a"
                   Fmt.(list ~sep:(any ", ") Ip.pp_prefix)
                   (Ip.configured_ips ip));
@@ -838,7 +934,15 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
        in
        txalert (Window.ack_serviced q.wnd) >>= fun () ->
        (* Use the fin path to inform the application of end of stream *)
-@@ -254,6 +405,21 @@
+@@ -243,6 +394,7 @@
+   type seg = {
+     data: Cstruct.t;
+     flags: tx_flags;
++    options: Options.t list; (* PATCH: a SYN-ACK sent again needs its own *)
+     seq: Sequence.t;
+   }
+ 
+@@ -254,6 +406,21 @@
       | Syn | Fin -> 1) +
      (Cstruct.length seg.data))
  
@@ -860,7 +964,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
    (* Queue of pre-transmission segments *)
    type ('a, 'b) q = {
      segs: seg Lwt_dllist.t;      (* Retransmitted segment queue *)
-@@ -265,6 +431,7 @@
+@@ -265,6 +432,7 @@
      tx_wnd_update: int Lwt_mvar.t; (* Received updates to the transmit window *)
      rexmit_timer: Tcptimer.t;      (* Retransmission timer for this connection *)
      mutable dup_acks: int;         (* dup ack count for re-xmits *)
@@ -868,7 +972,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
    }
  
    type t = T: ('a, 'b) q -> t
-@@ -273,9 +440,69 @@
+@@ -273,9 +441,69 @@
    (* Take any action to the user transmit queue due to this being
       successfully ACKed *)
  
@@ -939,7 +1043,12 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
      match State.state st with
      | State.Syn_rcvd _ | State.Established | State.Fin_wait_1 _
      | State.Close_wait | State.Closing _ | State.Last_ack _ ->
-@@ -304,6 +531,10 @@
+@@ -300,10 +528,14 @@
+               Lwt.return Tcptimer.Stoptimer
+             ) else (
+               let flags = rexmit_seg.flags in
+-              let options = [] in (* TODO: put the right options *)
++              let options = rexmit_seg.options in
                Log.debug (fun fmt ->
                    fmt "TCP retransmission triggered by timer! seq = %d"
                      (Sequence.to_int rexmit_seg.seq));
@@ -950,7 +1059,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
                Lwt.async
                  (fun () ->
                     xmit ~flags ~wnd ~options ~seq rexmit_seg.data
-@@ -337,9 +568,23 @@
+@@ -337,9 +569,23 @@
          match Sequence.lt ack_remaining seg_len with
          | true ->
            Log.debug (fun f -> f "Partial ACK received");
@@ -977,7 +1086,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
          | false ->
            ack_segment q s;
            clearsegs q (Sequence.sub ack_remaining seg_len) segs
-@@ -350,6 +595,13 @@
+@@ -350,6 +596,13 @@
      let rec tx_ack_t () =
        let serviceack dupack ack_len seq win =
          let partleft = clearsegs q ack_len q.segs in
@@ -991,14 +1100,16 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
          Window.tx_ack q.wnd (Sequence.sub seq partleft) win;
          match dupack || Window.fast_rec q.wnd with
          | true ->
-@@ -366,10 +618,23 @@
+@@ -365,11 +618,24 @@
+                   Sequence.pp rexmit_seg.seq Sequence.pp seq);
              let { wnd; _ } = q in
              let flags=rexmit_seg.flags in
-             let options=[] in (* TODO: put the right options *)
+-            let options=[] in (* TODO: put the right options *)
 -            Lwt.async (fun () ->
 -                q.xmit ~flags ~wnd ~options ~seq rexmit_seg.data
 -                (* TODO should this return value really be ignored? *)
 -                >|= fun (_: ('a,'b) result) -> () );
++            let options=rexmit_seg.options in
 +            (* PATCH: at most one on its way: each partial ACK in fast
 +               recovery started one, and with the peer's output stalled
 +               every one of them waited, outside any bound *)
@@ -1019,7 +1130,7 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
              Lwt.return_unit
            end else
              Lwt.return_unit
-@@ -406,16 +671,27 @@
+@@ -406,16 +672,34 @@
    let create ~xmit ~wnd ~state ~rx_ack ~tx_ack ~tx_wnd_update =
      let segs = Lwt_dllist.create () in
      let dup_acks = 0 in
@@ -1042,6 +1153,13 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
 +     after backoffs) *)
 +  let clear (T q) = reset_seq q.segs
 +
++  (* PATCH: the client's SYN came again: the same SYN-ACK again *)
++  let syn_again (T q) =
++    match peek_opt_l q.segs with
++    | Some { flags = Syn; data; options; seq } ->
++      q.xmit ~flags:Syn ~wnd:q.wnd ~options ~seq data >|= fun _ -> ()
++    | _ -> Lwt.return_unit
++
 +  (* PATCH: a reset for this connection, sent now (abort) *)
 +  let send_rst (T q) =
 +    q.xmit ~flags:Rst ~wnd:q.wnd ~options:[] ~seq:(Window.tx_nxt q.wnd) Cstruct.empty >|= fun _ -> ()
@@ -1049,9 +1167,12 @@ diff -ruN a/src/tcp/segment.ml b/src/tcp/segment.ml
    (* Queue a segment for transmission. May block if:
         - There is no transmit window available.
         - The wire transmit function blocks.
-@@ -430,6 +706,12 @@
+@@ -428,8 +712,14 @@
+     let { wnd; _ } = q in
+     let ack = Window.rx_nxt wnd in
      let seq = Window.tx_nxt wnd in
-     let seg = { data; flags; seq } in
+-    let seg = { data; flags; seq } in
++    let seg = { data; flags; options; seq } in
      let seq_len = len seg in
 +    let r = q.recovery in
 +    if not r.aggregated && Cstruct.length data > Window.tx_mss wnd then begin (* PATCH *)
@@ -1085,10 +1206,14 @@ diff -ruN a/src/tcp/segment.mli b/src/tcp/segment.mli
  end
  
  type tx_flags = No_flags | Syn | Fin | Rst | Psh
-@@ -82,4 +90,10 @@
+@@ -82,4 +90,14 @@
        The transmitter should check that the segment size will not
        be greater than the transmit window.  *)
  
++  val syn_again : t -> unit Lwt.t
++  (** PATCH: the SYN-ACK waiting for its ACK, sent once more now; nothing
++      if there is none. *)
++
 +  val send_rst : t -> unit Lwt.t
 +  (** PATCH: send a reset for this connection now. *)
 +
@@ -1099,7 +1224,16 @@ diff -ruN a/src/tcp/segment.mli b/src/tcp/segment.mli
 diff -ruN a/src/tcp/state.ml b/src/tcp/state.ml
 --- a/src/tcp/state.ml
 +++ b/src/tcp/state.ml
-@@ -151,7 +151,9 @@
+@@ -57,6 +57,8 @@
+ let t ~id ~on_close =
+   { on_close; id; state=Closed }
+ 
++let id t = t.id (* PATCH *)
++
+ let on_close t = t.on_close ()
+ 
+ let state t = t.state
+@@ -151,7 +153,9 @@
      | Fin_wait_1 a, Recv_fin -> Closing a
      | Fin_wait_1 _, Timeout -> t.on_close (); Closed
      | Fin_wait_1 _, Recv_rst -> t.on_close (); Reset
@@ -1110,6 +1244,19 @@ diff -ruN a/src/tcp/state.ml b/src/tcp/state.ml
      | Fin_wait_2 _, Recv_rst -> t.on_close (); Reset
      | Fin_wait_2 _, Recv_fin -> transition_to_timewait t
      | Closing a, Recv_ack b ->
+diff -ruN a/src/tcp/state.mli b/src/tcp/state.mli
+--- a/src/tcp/state.mli
++++ b/src/tcp/state.mli
+@@ -52,6 +52,9 @@
+ val state : t -> tcpstate
+ val t : id:int -> on_close:close_cb -> t
+ 
++val id : t -> int
++(** PATCH: the [id] it was made with *)
++
+ val on_close : t -> unit
+ 
+ val pp: Format.formatter -> t -> unit
 diff -ruN a/src/tcp/user_buffer.ml b/src/tcp/user_buffer.ml
 --- a/src/tcp/user_buffer.ml
 +++ b/src/tcp/user_buffer.ml
