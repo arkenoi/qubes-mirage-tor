@@ -2723,6 +2723,16 @@ design, so 28 fail before:
   - *Now.* The reset runs `on_close`, and keep-alive starts only once the
     connection is established.
   - *Check:* `synrcvd_rst`.
+- **A second SYN before the handshake is done** (tcpip patch, 2026-12-24).
+  - *Before.* It made a second connection and forgot the first, which
+    stayed 3 minutes, counted nowhere (6 KB each, 10 MB from one client at
+    the SYN rate), and then took the connection made meanwhile out of the
+    table. A client whose SYN was read twice got no answer to anything.
+  - *Now.* The same SYN again gets the same SYN-ACK; one with another
+    sequence number ends the old connection first. A SYN-ACK sent again
+    has the options of the first (it had none).
+  - *Checks:* `syn_again`, `syn_lost_answer`, `syn_new_seq`, `syn_rate1`,
+    `syn_rate2`.
 - **Connections closed but not let go** (tcpip patch, `Term`).
   - *Before.* A client that never acknowledged our FIN left about 1,400
     connections, 7.6 KB each, after 2 minutes, counted nowhere.

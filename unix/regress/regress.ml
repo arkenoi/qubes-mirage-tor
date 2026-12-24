@@ -6881,6 +6881,145 @@ let linger_end () =
     "498 bytes and END from the exit, the client silent after its request: FIN sent %b; 5 s later %d flow, %d bytes charged to the stack budget, %d connection in the stack; %.0f s later %d flows, %d connections"
     fin flows5 held5 chans5 (Term.drain_timeout +. Term.drain_check +. 15.) flows_end chans_end
 
+(* ---------- the clients' SYNs, names and logs (2026-12-24) ---------- *)
+
+let web = Ipaddr.V4.of_string_exn "93.184.216.34"
+let synacks t port = List.filter (fun (o : Raw.out) -> o.flags land Raw.syn <> 0) (Raw.outs t port)
+let isns_of outs = List.sort_uniq compare (List.map (fun (o : Raw.out) -> o.seq) outs)
+
+(* A SYN that comes again before the handshake is done (the client's own
+   retransmission: both read at once, or the first SYN-ACK lost) made a
+   second connection with another sequence number: a client that
+   acknowledged the first SYN-ACK got no answer to anything and a reset
+   after 3 minutes. Now the same SYN gets the same SYN-ACK: one connection,
+   and its request is acknowledged. The SYN-ACK sent again, for a SYN or by
+   its timer, has the options of the first (it went out without: the
+   client's MSS and window scale then were not ours). *)
+let syn_again () =
+  let t = Raw.create ~dst:web ~dport:80 () in
+  let flows = ref 0 in
+  let on_flow f = incr flows; Term.TT.gone f in
+  let syn () = Raw.seg ~on_flow t ~sport:42000 ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "" in
+  syn ();
+  syn ();
+  Raw.settle 0.002;
+  let sa = synacks t 42000 in
+  (* and the timer's, 0.7 s and 2 s later *)
+  run_wait 3.;
+  let later = synacks t 42000 in
+  let opts = List.sort_uniq compare (List.map (fun (o : Raw.out) -> o.opts) later) in
+  let half = Term.TT.half_open t.tcp in
+  let first = match List.rev later with o :: _ -> o.seq | [] -> 0l in
+  let req = "GET / HTTP/1.0\r\n\r\n" in
+  Raw.seg ~on_flow t ~sport:42000 ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ first) ~flags:(Raw.ack lor Raw.psh) req;
+  Raw.settle 0.05;
+  let acked = Raw.any t 42000 (fun o -> o.flags land Raw.syn = 0 && o.ack = Int32.add Raw.c0 (Int32.of_int (1 + String.length req))) in
+  check "syn_again" (List.length sa = 2 && List.length later >= 3 && List.length (isns_of later) = 1 && half = 1 && List.length opts = 1 && opts <> [ "" ] && !flows = 1 && acked)
+    "one SYN read twice: %d SYN-ACKs, %d with the timer's in 3 s, %d different sequence numbers, %d different sets of options (one of them empty: %b), %d half-open; the client acknowledges the first and sends its request: %d connection, request acknowledged: %b"
+    (List.length sa) (List.length later) (List.length (isns_of later)) (List.length opts) (List.mem "" opts) half !flows acked
+
+(* As above with the first SYN-ACK lost, through the terminator: the
+   client's SYN again after a second, the handshake done with the second
+   SYN-ACK, its request sent, then the client waits for a slow answer,
+   acknowledging what comes. The first connection, forgotten but not ended,
+   timed out after 3 minutes and took the established one out of the
+   table: the client got a reset, and the terminator kept its flow until
+   the keep-alive ended it. *)
+let syn_lost_answer () =
+  let flow, _r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) ~dst:web ~dport:80 () in
+  Term.new_client t.ctx Raw.cli_ip;
+  let p = 41000 in
+  let syn () = Raw.seg t ~sport:p ~seq:Raw.c0 ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "" in
+  syn ();
+  run_wait 1.;
+  Hashtbl.reset t.sent;
+  syn ();
+  Raw.settle 0.02;
+  let isn = Raw.isn t p in
+  let req = "GET / HTTP/1.0\r\n\r\n" in
+  let cseq = Int32.add (Int32.succ Raw.c0) (Int32.of_int (String.length req)) in
+  Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ isn) ~flags:(Raw.ack lor Raw.psh) req;
+  Raw.settle 0.3;
+  let acked = Raw.any t p (fun o -> o.flags land Raw.syn = 0 && o.ack = cseq) in
+  let t0 = Mock.now () and reset_at = ref nan in
+  while Mock.now () -. t0 < 400. && Float.is_nan !reset_at do
+    run_wait 20.;
+    let top = List.fold_left (fun a (o : Raw.out) -> max a (Int32.sub (Int32.add o.seq (Int32.of_int (String.length o.data))) isn)) 1l (Raw.outs t p) in
+    Raw.seg t ~sport:p ~seq:cseq ~ack:(Int32.add isn top) ~flags:Raw.ack "";
+    Raw.settle 0.02;
+    if Raw.any t p (fun o -> o.flags land Raw.rst <> 0) then reset_at := Mock.now () -. t0
+  done;
+  let chans = Raw.channels t and flows = t.ctx.n_flows in
+  check "syn_lost_answer" (acked && Float.is_nan !reset_at && chans = 1 && flows = 1)
+    "the first SYN-ACK lost, the SYN again after 1 s, the handshake done with the second: request acknowledged %b; the client then waits: %s; in the stack %d connections, in the terminator %d flows"
+    acked (if Float.is_nan !reset_at then "not reset in 400 s" else Printf.sprintf "reset after %.0f s" !reset_at) chans flows
+
+(* SYNs on one 4-tuple, each with another sequence number: each replaced
+   the half-open connection before it without ending it, so that all of
+   them stayed, 6 KB each and for 3 minutes, and the count of half-open
+   connections saw one. Now the old one ends as by a reset. The last one
+   is as good as any: established and still there after the others' time *)
+let syn_new_seq () =
+  let t = Raw.create ~dst:web ~dport:80 () in
+  let up = ref None in
+  let on_flow f = up := Some f; Term.TT.gone f in
+  let p = 40000 and n = 300 in
+  let seq i = Int32.add Raw.c0 (Int32.of_int (i * 7)) in
+  let send i = Raw.seg ~admit:(fun () -> true) ~on_flow t ~sport:p ~seq:(seq i) ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts "" in
+  Raw.settle 0.1;
+  let w0 = live_words () in
+  for i = 1 to n do send i done;
+  Raw.settle 0.05;
+  let answered = List.length (isns_of (synacks t p)) and half = Term.TT.half_open t.tcp in
+  let isn = match synacks t p with o :: _ -> o.seq | [] -> 0l in
+  Hashtbl.reset t.sent;
+  let held = (live_words () - w0) * 8 / 1024 in
+  run_wait 20.;
+  let alive = List.length (isns_of (synacks t p)) in
+  let cseq = Int32.succ (seq n) in
+  let ack () = Raw.seg ~on_flow t ~sport:p ~seq:cseq ~ack:(Int32.succ isn) ~flags:Raw.ack "" in
+  ack ();
+  Raw.settle 0.02;
+  let chans = Raw.channels t in
+  for _ = 1 to 12 do run_wait 20.; ack () done;
+  Raw.settle 0.02;
+  let chans' = Raw.channels t and rst = Raw.any t p (fun o -> o.flags land Raw.rst <> 0) in
+  let gone = match !up with Some f -> not (Lwt.is_sleeping (Term.TT.gone f)) | None -> true in
+  check "syn_new_seq" (answered = n && half = 1 && held < 100 && alive = 1 && chans = 1 && chans' = 1 && not rst && not gone)
+    "%d SYNs on one 4-tuple, each with a new sequence number: %d SYN-ACKs, %d half-open, %d KB of heap for them; in the next 20 s SYN-ACKs sent again for %d of them; the last one's handshake done: %d connection in the stack, 240 s later %d (client reset: %b, gone: %b)"
+    n answered half held alive chans chans' rst gone
+
+(* The same at the rate admit_syn lets in, 3 minutes long, from [n]
+   clients: 1,800 connections and 10 MB from one, counted nowhere *)
+let syn_rate n () =
+  let clients = List.init n (fun i -> qube (61 + i)) in
+  let t = Raw.create ~dst:web ~dport:80 () in
+  List.iter (Term.new_client t.ctx) clients;
+  Raw.settle 0.1;
+  let w0 = live_words () in
+  let made = ref 0 and k = ref 0 in
+  let t0 = Mock.now () in
+  while Mock.now () -. t0 < 175. do
+    List.iteri
+      (fun ci cli ->
+        for _ = 1 to 4 do
+          incr k;
+          let admit () = let ok = Term.admit_syn ~tcp:t.tcp t.ctx ~cli in if ok then incr made; ok in
+          Raw.seg ~cli ~admit t ~sport:(30000 + ci) ~seq:(Int32.of_int (1000 + (!k * 13))) ~ack:0l ~flags:Raw.syn ~opts:Raw.syn_opts ""
+        done)
+      clients;
+    run_wait 0.1
+  done;
+  Hashtbl.reset t.sent;
+  let held = (live_words () - w0) * 8 / 1024 in
+  run_wait 70.;
+  let alive = List.length (isns_of (List.concat (List.init n (fun ci -> synacks t (30000 + ci))))) in
+  check (Printf.sprintf "syn_rate%d" n) (!made > 500 && held < 100 && alive <= n)
+    "%d client(s), SYNs on one 4-tuple each for 175 s: %d admitted, %d half-open, %d KB of heap held; SYN-ACKs sent again in the next 70 s for %d of them"
+    n !made (Term.TT.half_open t.tcp) held alive
+
 (* ---------- the tor/ side of the growth audit (2026-12-18) ---------- *)
 
 (* F2: the signature section of a consensus is read before anything in it
@@ -7745,6 +7884,9 @@ let tests =
     (* the release candidate's review (2026-12-18) *)
     ("hs_room", 100., hs_room); ("refuse_flood", 10., refuse_flood);
     ("linger_end", 10., linger_end);
+    (* the clients' SYNs, names and logs (2026-12-24) *)
+    ("syn_again", 50., syn_again); ("syn_lost_answer", 50., syn_lost_answer); ("syn_new_seq", 50., syn_new_seq);
+    ("syn_rate1", 50., syn_rate 1); ("syn_rate2", 50., syn_rate 2);
     (* proof-of-work diagnostics and the test option pow-min-effort (2026-12-18) *)
     ("pow_min_effort", 1., pow_min_effort); ("pow_note_once", 1., pow_note_once); ("pow_min_effort_opt", 1., pow_min_effort_opt);
     ("pow_min_effort_arg", 1., pow_min_effort_arg) ]
