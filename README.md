@@ -3851,7 +3851,7 @@ proof a request comes last.
   sensitive to it: at twice the time per challenge (0.18 s) a solve at
   effort 800 averages 72 s and ends within the 120 s budget 81% of the
   time, and 95% would need a cap of 400.
-- `unix/powtest` (265 checks, under a minute): every vector of C tor's
+- `unix/powtest` (266 checks, under a minute): every vector of C tor's
   and Arti's tests that a client's code can run, extracted by script from
   their test files with file and line (`unix/powvectors.ml`): C tor's
   `test_crypto.c` (9 HashX outputs), `hashx/src/tests.c` (4 outputs, 4
@@ -4134,18 +4134,18 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
                                                 # also the control port, same client and stack; 0: no limit
     ./_build/default/unix/timetest.exe          # offline checks of the clock measurement
     ./_build/default/unix/doctest.exe           # directory documents (needs a cached consensus: run torcat once)
-    ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (389)
-    ./_build/default/unix/powtest.exe           # proof of work: C tor's and Arti's vectors and more (265; under a minute)
+    ./_build/default/unix/hstest.exe            # offline checks of the onion-service client (426)
+    ./_build/default/unix/powtest.exe           # proof of work: C tor's and Arti's vectors and more (266; under a minute)
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (226; about 18 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (45; a few seconds)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (238; about 18 minutes)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (48; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront_tx 128   # and sending, 1514 to 64294 bytes (NETFRONT_TX_GSO=off: the option off)
-    ./_build/default/unix/libregress/uplink/uplinkregress.exe   # the image's uplink and client code over them (22; about a minute)
+    ./_build/default/unix/libregress/uplink/uplinkregress.exe   # the image's uplink and client code over them (25; about a minute)
     ./_build/default/unix/libregress/tls/tlsregress.exe   # checks of the tls and asn1 patches (9)
     ./_build/default/unix/libregress/tls/tlsregress.exe bench 64   # the TLS record path: 64 MB of cells as records
     ./_build/default/unix/regress/regress.exe bulk uplink 100 100 0 5   # throughput: a relay over 100 Mbit/s, 100 ms
