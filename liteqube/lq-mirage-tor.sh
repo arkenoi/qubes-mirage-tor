@@ -6,7 +6,7 @@
 #   lq-mirage-tor.sh switch       # fw-tor -> core-tor-u, once that is ready (only a liteqube
 #                                 #   with fw-tor: without it, attach qubes to core-tor-u directly)
 #   lq-mirage-tor.sh status       # qrexec liteqube.TorStatus
-#   lq-mirage-tor.sh pin-guard    # persist the current guard via kernelopts
+#   lq-mirage-tor.sh pin-guard [--yes]  # persist the current guard via kernelopts; asks first
 #   lq-mirage-tor.sh rollback     # fw-tor -> core-tor
 #
 # EXPERIMENTAL. Written in an AppVM; NOT YET RUN on a real dom0.
@@ -21,6 +21,8 @@ UPLINK=${LQ_FW_NET_VM:-fw-net}
 MEM=${LQ_MIRAGE_TOR_MEM:-96}
 LABEL=${LQ_LABEL:-gray}
 WAIT=${LQ_MIRAGE_TOR_WAIT:-300}   # seconds switch gives ${VM} to become ready
+STATE=${LQ_MIRAGE_TOR_STATE:-/var/lib/qubes/lq-mirage-tor}
+GUARDS=${STATE}/guards            # the guards ${VM} named, each on a line with its time
 
 die() { echo "lq-mirage-tor: $*" >&2; exit 1; }
 [[ "${WAIT}" =~ ^[0-9]{1,5}$ ]] || die "LQ_MIRAGE_TOR_WAIT=${WAIT}: seconds"
@@ -157,6 +159,30 @@ cmd_install() {
     echo "next: $0 switch"
 }
 
+# No answer (no terminal, end of input) is a no.
+confirm() {
+    local a=""
+    printf '%s [y/N] ' "$1" >&2
+    read -r a || echo >&2
+    case "${a}" in [yY]|[yY][eE][sS]) return 0 ;; esac
+    return 1
+}
+
+# The guard a status names. Only from one that says ready, at its start, first
+# line only: a status of a failing bootstrap carries error text (RU5).
+guard_of() { head -n 1 <<<"$1" | sed -n 's/^ready guard=\([0-9A-F]\{40\}\) .*/\1/p'; }
+
+# Remember the guard of status $1, for pin-guard's warning: the last 20, a
+# guard named again right away once. That it cannot be written stops nothing.
+note_guard() {
+    local fp; fp=$(guard_of "$1")
+    [ -n "${fp}" ] || return 0
+    [ "$(tail -n 1 "${GUARDS}" 2>/dev/null | cut -d' ' -f2)" != "${fp}" ] || return 0
+    { sudo mkdir -p "${STATE}" &&
+        { tail -n 19 "${GUARDS}" 2>/dev/null || true; date "+%Y-%m-%dT%H:%M:%S ${fp}"; } | sudo tee "${GUARDS}.new" > /dev/null &&
+        sudo mv -f -- "${GUARDS}.new" "${GUARDS}"; } || echo "could not note the guard in ${GUARDS}" >&2
+}
+
 # Until ${VM} says it is ready (a Tor client that has a guard and circuits),
 # at most ${WAIT} seconds; 1 at once if it stops running.
 wait_ready() {
@@ -164,7 +190,7 @@ wait_ready() {
     echo "waiting for ${VM} to be ready (up to ${WAIT} s)"
     while :; do
         s=$(tor_status | head -n 1)
-        case "${s}" in "ready guard="*) echo "${VM}: ${s}"; return 0 ;; esac
+        case "${s}" in "ready guard="*) echo "${VM}: ${s}"; note_guard "${s}"; return 0 ;; esac
         qvm-check --quiet --running "${VM}" 2>/dev/null || { echo "${VM} is not running" >&2; return 1; }
         [ "${SECONDS}" -lt "${deadline}" ] || break
         sleep 3
@@ -243,14 +269,20 @@ cmd_status() {
     local s; s=$(tor_status)
     [ -n "${s}" ] || die "${VM} gave no status within 10 s"
     echo "${s}"
+    note_guard "${s}"
 }
 
+# The guard is what ${VM} says it is, and dom0 has nothing to check it
+# against: it sees the user's address for as long as it is pinned, restarts
+# included. So: shown first, with how to look at it, and asked.
 cmd_pin_guard() {
-    local fp
-    # only from a status that says ready, at its start, first line only: a
-    # status of a failing bootstrap carries error text (RU5)
-    fp=$(tor_status | head -n 1 | sed -n 's/^ready guard=\([0-9A-F]\{40\}\) .*/\1/p')
+    local fp yes="" status others old
+    case "${1:-}" in "") ;; --yes) yes=1 ;; *) die "pin-guard [--yes]" ;; esac
+    status=$(tor_status)
+    fp=$(guard_of "${status}")
     [ -n "${fp}" ] || die "${VM} is not ready (lq-mirage-tor.sh status): pin only a guard in use"
+    others=$(grep -E "^[0-9T:-]+ [0-9A-F]{40}\$" "${GUARDS}" 2>/dev/null | grep -v " ${fp}\$" || true)
+    note_guard "${status}"
     # --uplink-tx-gso=on|off and the test option --pow-min-effort=N stay if
     # they are set (the last of each), spelled in any way the image takes: the
     # value after = or after a space, in quotes or not, on and off in any case.
@@ -258,6 +290,7 @@ cmd_pin_guard() {
     local opts opt gso="" pow="" gone="" keep
     opts=$(qvm-prefs "${VM}" kernelopts | tr -d '"' |
         sed -E 's/(^| )(--guard|--uplink-tx-gso|--pow-min-effort) +([^ -])/\1\2=\3/g' | tr ' ' '\n')
+    old=$(sed -n 's/^--guard=//p' <<<"${opts}" | tail -n 1)
     while read -r opt; do
         case "${opt}" in
             ""|--guard=*) ;;
@@ -269,6 +302,22 @@ cmd_pin_guard() {
         esac
     done <<<"${opts}"
     keep=${gso}${pow}
+    cat <<EOT
+${VM} names this guard:
+    ${fp}
+Pinned, it is the one relay that sees your address, in every later run too.
+Only ${VM} says so; dom0 cannot check it. Look it up from a qube that does not
+use ${VM}:
+    https://metrics.torproject.org/rs.html#details/${fp}
+It should have the flags Guard, Running and Valid, and be some months old. The
+best time to pin is soon after ${VM} was started.
+EOT
+    [ -z "${old}" ] || [ "${old}" = "${fp}" ] ||
+        echo "WARNING: another guard is pinned now: ${old}" >&2
+    [ -z "${others}" ] ||
+        printf 'WARNING: %s named another guard before:\n%s\nWithout a pin it chooses one at each start; within one run it should not change.\n' \
+            "${VM}" "$(tail -n 5 <<<"${others}" | sed 's/^/    /')" >&2
+    [ -n "${yes}" ] || confirm "Pin ${fp}?" || die "nothing was changed (without a terminal: pin-guard --yes)"
     # "--": a value that starts with "--" and has no space is otherwise
     # taken by qvm-prefs for an option of its own, and refused
     qvm-prefs --quiet --set "${VM}" kernelopts -- "--guard=${fp}${keep}"
@@ -296,7 +345,7 @@ case "${1:-}" in
     install)   shift; cmd_install "$@" ;;
     switch)    cmd_switch ;;
     status)    cmd_status ;;
-    pin-guard) cmd_pin_guard ;;
+    pin-guard) shift; cmd_pin_guard "$@" ;;
     rollback)  cmd_rollback ;;
     *) sed -n '2,/^set -euo/{/^#/p}' "$0"; exit 2 ;;
 esac

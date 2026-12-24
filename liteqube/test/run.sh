@@ -2,7 +2,7 @@
 # lq-mirage-tor.sh against fake dom0 tools (./fake), in a scratch directory:
 # what it does to fw-tor, dnf.conf and the policy when a step fails, without
 # a dom0. One PASS/FAIL line per check; exit 1 if any failed.
-# scripts/test-pin-guard.sh checks what pin-guard makes of kernelopts.
+# scripts/test-pin-guard.sh checks what pin-guard makes of other kernelopts.
 set -uo pipefail
 T="$(dirname "$(realpath "$0")")"
 S=${LQ_SCRIPT:-$T/../lq-mirage-tor.sh}   # LQ_SCRIPT: another version, for negative controls
@@ -29,11 +29,12 @@ fresh() {
     echo 10.137.0.7 > "$SIM/prefs/core-tor/ip"; echo 10.137.0.9 > "$SIM/prefs/core-tor-u/ip"
     touch "$SIM/running/core-tor" "$SIM/running/fw-tor" "$SIM/running/fw-net" "$SIM/log"
     printf '[main]\ngpgcheck=1\nproxy=socks5h://10.137.0.7:9050\n' > "$SIM/dnf.conf"; chmod 640 "$SIM/dnf.conf"
-    export LQ_DNF_CONF="$SIM/dnf.conf" LQ_POLICY_DIR="$SIM/policy.d" LQ_MIRAGE_TOR_KDIR="$SIM/kdir" LQ_MIRAGE_TOR_WAIT=5
+    export LQ_DNF_CONF="$SIM/dnf.conf" LQ_POLICY_DIR="$SIM/policy.d" LQ_MIRAGE_TOR_KDIR="$SIM/kdir" LQ_MIRAGE_TOR_WAIT=5 LQ_MIRAGE_TOR_STATE="$SIM/state"
     [ $# = 0 ] || printf '%s\n' "$@" > "$SIM/status"
 }
 # in a session of its own, so that the fake's Ctrl-C reaches its process group only
-lq() { /usr/bin/timeout 60 setsid -w bash "$S" "$@" > "$SIM/out" 2>&1 < /dev/null; }
+IN=/dev/null     # what the user types
+lq() { /usr/bin/timeout 60 setsid -w bash "$S" "$@" > "$SIM/out" 2>&1 < "$IN"; }
 up() { [ -e "$SIM/running/$1" ]; }
 on() { [ "$(cat "$SIM/prefs/fw-tor/netvm")" = "$1" ] && up fw-tor; }
 proxy() { [ "$(sed -n 's/^proxy=//p' "$SIM/dnf.conf")" = "socks5h://$1:9050" ] && [ "$(stat -c %a "$SIM/dnf.conf")" = 640 ] && grep -q ^gpgcheck=1 "$SIM/dnf.conf"; }
@@ -129,6 +130,34 @@ fresh backnetvm "$READY"
 lq switch; touch "$SIM/fail_netvm_fw-tor"
 lq rollback; r=$?
 ok '[ $r = 1 ] && on core-tor && up core-tor' "rollback: setting fw-tor's netvm fails once: on core-tor all the same"
+
+# pin-guard
+opts() { cat "$SIM/prefs/core-tor-u/kernelopts" 2>/dev/null; }
+echo y > "$W/yes"; echo n > "$W/no"
+fresh pin "$READY"; touch "$SIM/running/core-tor-u"
+IN=$W/no lq pin-guard; r=$?
+ok '[ $r = 1 ] && [ -z "$(opts)" ] && grep -q "rs.html#details/$FP" "$SIM/out" && grep -q "Pin $FP?.*nothing was changed" <(tr "\n" " " < "$SIM/out")' \
+   "pin-guard: shows the guard and where to look it up; no: nothing changed"
+lq pin-guard; r=$?
+ok '[ $r = 1 ] && [ -z "$(opts)" ] && grep -q -e "--yes" "$SIM/out"' "pin-guard without an answer: nothing changed"
+IN=$W/yes lq pin-guard; r=$?
+ok '[ $r = 0 ] && [ "$(opts)" = "--guard=$FP" ] && ! grep -q WARNING "$SIM/out"' "pin-guard, yes: pinned; the same guard as before, no warning"
+F2=${FP//0/F}; printf 'ready guard=%s circuits=3\n' "$F2" > "$SIM/status"
+IN=$W/no lq pin-guard; r=$?
+ok '[ $r = 1 ] && [ "$(opts)" = "--guard=$FP" ] && grep -q "WARNING: another guard is pinned now: $FP" "$SIM/out" && grep -q "WARNING: core-tor-u named another guard before" "$SIM/out"' \
+   "pin-guard, another guard than before: warned"
+lq pin-guard --yes; r=$?
+ok '[ $r = 0 ] && [ "$(opts)" = "--guard=$F2" ] && grep -q WARNING "$SIM/out"' "pin-guard --yes: pinned without a question, the warning shown"
+fresh pinnew "$READY"
+lq switch; printf 'ready guard=%s circuits=3\n' "$F2" > "$SIM/status"; IN=$W/no lq pin-guard
+ok 'grep -q "WARNING: core-tor-u named another guard before" "$SIM/out" && grep -q "[0-9] $FP" "$SIM/out"' "pin-guard: the guard seen by switch counts as seen before"
+fresh pinhostile "ready guard=$FP circuits=3"; touch "$SIM/running/core-tor-u"; mkdir "$SIM/state"
+for i in $(seq 100 130); do echo "2026-01-01T00:00:00 $(printf '%040d' $i)"; done > "$SIM/state/guards"
+lq status
+ok '[ "$(wc -l < "$SIM/state/guards")" = 20 ] && tail -n 1 "$SIM/state/guards" | grep -q " $FP$"' "status: the guard noted, the last 20 kept"
+fresh pinnot "NOT READY (guard=$FP)"; touch "$SIM/running/core-tor-u"
+lq pin-guard --yes; r=$?
+ok '[ $r = 1 ] && [ -z "$(opts)" ] && grep -q "is not ready" "$SIM/out"' "pin-guard --yes while core-tor-u is not ready: refused"
 
 echo "SUMMARY ${passes} passed, ${fails} failed"
 exit $((fails > 0))
