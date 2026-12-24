@@ -7097,6 +7097,52 @@ let vif_same_address () =
     "a second vif comes with a client's address: %s before, 10 s after: %s (another client's 1), %d segments sent to the address, RELAY_END sent %d; the first one's names still answer: %b, the other client's: %b"
     (p before) (p after) to_a r.ends_from_client ka kb
 
+(* The console's log, which dom0 keeps and people send with a report, says
+   of a connection that failed whose it was, its port and the reason, and
+   nothing of where it was to go: neither the name nor the address. At the
+   debug level both are there. *)
+let log_names () =
+  let lines = ref [] in
+  Logs.set_reporter { Logs.report = (fun src level ~over k msgf -> msgf (fun ?header:_ ?tags:_ fmt -> Format.kasprintf (fun m -> if Logs.Src.name src = "term" then lines := (level, m) :: !lines; over (); k ()) fmt)) };
+  Logs.Src.list () |> List.iter (fun src -> if Logs.Src.name src = "term" then Logs.Src.set_level src (Some Logs.Debug));
+  let flow, r = Mock.mk_link () in
+  r.on_begin <- (fun ~circ:_ ~n:_ -> `End 3 (* CONNECTREFUSED *));
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  let t = Raw.create ~tor:(Lwt.return tor) () in
+  let sport = ref 44000 in
+  let dial dst dport say =
+    t.dst <- dst;
+    t.dport <- dport;
+    incr sport;
+    let c = conn t ~sport:!sport in
+    List.iter (fun s -> send t c s; Raw.settle 0.05) say
+  in
+  let socks cmd host port = [ hello; Printf.sprintf "\005%c\000\003%c%s%c%c" cmd (Char.chr (String.length host)) host (Char.chr (port lsr 8)) (Char.chr (port land 255)) ] in
+  let kinds =
+    [ "a mapped name", "one.example", 8001, "END CONNECTREFUSED", (fun () -> dial (Option.get (Term.Automap.map t.ctx.automap ~client:Raw.cli_ip "one.example")) 8001 []);
+      "an address", Ipaddr.V4.to_string web, 8002, "END CONNECTREFUSED", (fun () -> dial web 8002 []);
+      "an internal address", "192.168.7.7", 8003, "internal address", (fun () -> dial (Ipaddr.V4.of_string_exn "192.168.7.7") 8003 []);
+      "SOCKS", "four.example", 8004, "END CONNECTREFUSED", (fun () -> dial Raw.gw Socks.port (socks '\001' "four.example" 8004));
+      "SOCKS, a refused name", "five.exit", 8005, ".exit names are not supported", (fun () -> dial Raw.gw Socks.port (socks '\001' "five.exit" 8005));
+      "SOCKS RESOLVE", "six.exit", 0, ".exit names are not supported", (fun () -> dial Raw.gw Socks.port (socks '\240' "six.exit" 0)) ]
+  in
+  let bad =
+    List.filter_map
+      (fun (what, host, port, why, go) ->
+        lines := [];
+        go ();
+        run_wait 1.;
+        let debug, console = List.partition (fun (l, _) -> l = Logs.Debug) !lines in
+        let tells l = contains l (Ipaddr.V4.to_string Raw.cli_ip) && contains l why && (port = 0 || contains l (string_of_int port)) in
+        if List.exists (fun (_, l) -> contains l host) console then Some (Printf.sprintf "%s: the log has %s" what (String.concat " | " (List.map snd console)))
+        else if not (List.exists (fun (_, l) -> tells l) console) then Some (what ^ ": client, port and reason not in the log")
+        else if not (List.exists (fun (_, l) -> contains l host) debug) then Some (what ^ ": not at debug either")
+        else None)
+      kinds
+  in
+  check "log_names" (bad = []) "%d kinds of failed connection, at info the client, the port and the reason, where to at debug only; wrong: %s"
+    (List.length kinds) (match bad with [] -> "none" | l -> String.concat "; " l)
+
 (* A DNS query as it goes over the wire: [labels] for the name, then the
    type, class IN, and [more] behind the question ([ar] records, says the
    header) *)
@@ -8119,6 +8165,7 @@ let tests =
     ("syn_again", 50., syn_again); ("syn_lost_answer", 50., syn_lost_answer); ("syn_new_seq", 50., syn_new_seq);
     ("syn_rate1", 50., syn_rate 1); ("syn_rate2", 50., syn_rate 2);
     ("drop_half_open", 40., drop_half_open); ("vif_same_address", 40., vif_same_address);
+    ("log_names", 10., log_names);
     ("dns_cost", 1., dns_cost); ("dns_same", 1., dns_same); ("dns_onion_key", 10., dns_onion_key);
     (* proof-of-work diagnostics and the test option pow-min-effort (2026-12-18) *)
     ("pow_min_effort", 1., pow_min_effort); ("pow_note_once", 1., pow_note_once); ("pow_min_effort_opt", 1., pow_min_effort_opt);

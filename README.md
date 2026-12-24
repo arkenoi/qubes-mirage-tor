@@ -177,8 +177,10 @@ netvm of the torified qubes:
     an unmapped `.virtual` name or virtual address, a reverse lookup of an
     internal address, as in C; and the refusals listed below, which C does
     not make here), gets C tor's `05 04 00 00 00 00 00 00 00 00` (the
-    address type is 0 there too). Host names a qube looks up are logged
-    at debug level only.
+    address type is 0 there too). What a qube looks up, and where a
+    connection of it that failed was to go, is logged at debug level only:
+    the console's log has the qube's address, the port and the reason
+    (check `log_names`).
   - Differences:
     - a `.onion` name is answered with the client's own virtual IPv4
       address from `10.192.0.0/10` (the DNS responder's map, which a SOCKS
