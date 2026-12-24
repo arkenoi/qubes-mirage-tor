@@ -1405,14 +1405,18 @@ one back (a pool the GC empties goes to OCaml's free list,
 `runtime/shared_heap.c` `pool_release`; only compaction frees it), so
 after a burst the arena in use stays near its high-water mark while the
 OCaml heap shrinks, and a level entered then would have lasted until
-reboot (past 90%: every new connection refused). So when the arena in use
-has not grown by 1% for 30 s and what is in use less the estimated kept
-pools (the heap's high-water mark less the heap now, from
+reboot (past 90%: every new connection refused). So when the arena in
+use has not grown by 1% for 30 s (past its highest of the last 10 to 20
+minutes, so a use that swings by a few percent has not grown) and what
+is in use less the estimated kept pools (the heap's high-water mark less
+the heap now, from
 `Gc.quick_stat`; at most what is in use less the heap) is under the
 level's exit mark, those pools count as free (a line says so, and
 `kept-pools-credit` shows it), until the arena in use grows by
 arena / 32 past where it was; the credit shrinks as the heap grows back
-into the pools. Levels and the pacing go by what is in use less the
+into the pools, and is brought up again when they have been enough for
+30 s (`regress mem_swings`: critical lasted for hours without either).
+Levels and the pacing go by what is in use less the
 credit. The pools are free for OCaml only, not for Cstructs (malloc
 hands those out from what is left), which is why the credit lapses on
 growth. The estimate can count freed large blocks too (malloc took

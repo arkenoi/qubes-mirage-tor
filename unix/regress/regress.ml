@@ -8114,6 +8114,101 @@ let refresh_peak () =
       (snd got) mb peak (peak /. mb) floor above
   end
 
+(* ---------- the Tor side: memory levels, onion services, the guard's link (2026-12-24) ---------- *)
+
+(* The level ends when the memory in use is really down, also while what is
+   in use swings. After a peak at 92% of the arena, 60 MB of it the OCaml
+   heap, the heap falls to 10 MB: 50 MB are OCaml's free pools. Growth was
+   counted from the lowest point of a swing, so one of 1.5% every 20 s was
+   growth for ever, and critical (every new connection refused) lasted as
+   long as it did. And a heap that filled its pools for a moment left the
+   part of them counted as free at what it was in that moment.
+   The other way round, whatever the figures do: critical whenever more
+   than 90% is in use without counting OCaml's free pools, never normal
+   with less than an eighth of the arena left to malloc, and critical again
+   when the use grows by an arena/32 past its highest. *)
+let mem_swings () =
+  let arena = 88 lsl 20 in
+  let pct p = int_of_float (p /. 100. *. float arena) in
+  let mb n = n lsl 20 in
+  let budget () =
+    let used = ref (mb 6) and heap = ref (mb 1) and top = ref (mb 1) and now = ref 0. in
+    let look = Memshim.levels ~arena ~used:(fun () -> !used) ~heap:(fun () -> top := max !top !heap; (!heap, !top)) ~now:(fun () -> !now) in
+    let at u h = now := !now +. 1.; used := u; heap := h; look () in
+    ignore (look ());
+    (at, fun () -> !top)
+  in
+  let peak () =
+    let at, top = budget () in
+    ignore (at (pct 92.) (mb 60));
+    (at, top)
+  in
+  (* seconds critical in an hour *)
+  let hour f =
+    let at, _ = peak () in
+    let n = ref 0 in
+    for s = 1 to 3600 do
+      let u, h = f s in
+      if at u h = "critical" then incr n
+    done;
+    !n
+  in
+  let flat = hour (fun _ -> (pct 92., mb 10)) in
+  let saws =
+    List.concat_map
+      (fun dip ->
+        List.map
+          (fun half -> (dip, 2 * half, hour (fun s -> ((if s / half mod 2 = 1 then pct (92. -. dip) else pct 92.), mb 10))))
+          [ 1; 10; 25; 100; 700 ])
+      [ 1.1; 1.5; 3.; 5.; 15. ]
+  in
+  let worst_dip, worst_period, worst = List.fold_left (fun (_, _, n as a) (_, _, m as b) -> if m > n then b else a) (0., 0, 0) saws in
+  let refilled = hour (fun s -> (pct 92., if s >= 100 && s < 110 then mb 59 else mb 10)) in
+  (* the use climbs again under the credit: 1.5% swings and a MB more every
+     20 s; the highest use at which it was not critical *)
+  let highest_admitted =
+    let at, _ = peak () in
+    let hi = ref 0 in
+    let u = ref (pct 92.) in
+    for s = 1 to 120 do
+      ignore (at (if s / 10 mod 2 = 1 then pct 90.5 else pct 92.) (mb 10))
+    done;
+    let s = ref 0 in
+    while !u < arena do
+      incr s;
+      if !s mod 20 = 0 then u := !u + mb 1;
+      let use = if !s / 10 mod 2 = 1 then !u - pct 1.5 else !u in
+      if at use (mb 10) <> "critical" then hi := max !hi use
+    done;
+    !hi
+  in
+  let rng = Random.State.make [| 1224 |] in
+  let late = ref 0 and low = ref 0 and steps = ref 0 and levels = Hashtbl.create 3 in
+  for _ = 1 to 200 do
+    let at, top = budget () in
+    let r n = Random.State.int rng (max 1 n) in
+    let other = ref (mb 5 + r (mb 60)) and h = ref (mb 1 + r (mb 40)) in
+    for _ = 1 to 3000 do
+      if r 40 = 0 then other := mb 5 + r (mb 60) else other := max (mb 5) (!other + r (mb 1) - (mb 1 / 2));
+      if r 25 = 0 then h := mb 1 + r (mb 40) else h := max (mb 1) (!h + r (mb 1) - (mb 1 / 2));
+      (* the pools are kept: what is in use has the heap's highest in it *)
+      let pools = max (top ()) !h in
+      if !other + pools > arena then other := max 0 (arena - pools);
+      let u = !other + pools in
+      let l = at u !h in
+      incr steps;
+      Hashtbl.replace levels l (1 + Option.value ~default:0 (Hashtbl.find_opt levels l));
+      if float (!other + !h) >= 0.9 *. float arena && l <> "critical" then incr late;
+      if l = "normal" && u + (arena / 8) > arena then incr low
+    done
+  done;
+  let share l = 100 * Option.value ~default:0 (Hashtbl.find_opt levels l) / !steps in
+  check "mem_swings"
+    (flat <= 35 && worst <= 65 && refilled <= 80 && highest_admitted < pct (92. +. 3.2) && highest_admitted > pct 92. && !late = 0 && !low = 0
+     && share "critical" > 0 && share "high" > 0 && share "normal" > 0)
+    "at 92%% of the arena, 50 MB of it OCaml's free pools: critical for %d s of an hour; with the use swinging, at worst for %d s (by %.1f%%, every %d s); after the heap filled its pools for 10 s: %d s; use that climbs again: critical past %.1f%%; %d random steps (%d%% normal, %d%% high, %d%% critical): %d times not critical with 90%% taken, %d times normal with less than an eighth left"
+    flat worst worst_dip worst_period refilled (100. *. float highest_admitted /. float arena) !steps (share "normal") (share "high") (share "critical") !late !low
+
 let tests =
   [ ("socks_stuck", 20., socks_stuck); ("refused", 20., refused); ("rx_tiny", 1., rx_tiny); ("ooo", 1., ooo);
     ("rx_parked", 1., rx_parked); ("vanish", 20., vanish); ("end_unread", 10., end_unread);
@@ -8170,6 +8265,8 @@ let tests =
     ("bootopts", 1., bootopts); ("uplink_tx_gso_arg", 1., uplink_tx_gso_arg); ("mem_alert", 1., mem_alert); ("mem_alert_service", 1., mem_alert_service); ("mem_insurance_spike", 1., mem_insurance_spike); ("mem_heap_compacted", 1., mem_heap_compacted);
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
+    (* the Tor side: memory levels, onion services, the guard's link (2026-12-24) *)
+    ("mem_swings", 1., mem_swings);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

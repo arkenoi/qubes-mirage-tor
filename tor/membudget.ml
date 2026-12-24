@@ -123,8 +123,11 @@ type t = {
   mutable credit : int; (* bytes of [used] counted as free: OCaml's kept pools (see [check]) *)
   mutable credit_until : int; (* the credit lapses once [used] grows past this; 0: not anchored *)
   nonheap0 : int; (* [used] less the OCaml heap at boot: not pools *)
-  mutable quiet_ref : int; (* [used] when it last grew by 1% of the arena *)
-  mutable quiet_since : float; (* and when *)
+  mutable quiet_ref : int; (* what growth is counted from: the highest [used] of late (see [check]) *)
+  mutable quiet_since : float; (* when [used] last grew by 1% of the arena past it *)
+  mutable lately : int; (* the highest [used] since [lately_since], which is [quiet_ref] from the next [reanchor] seconds on *)
+  mutable lately_since : float;
+  mutable short_at : float; (* when the kept pools were last too few to end the level *)
   pools : (unit -> int * int) option; (* OCaml's pools in use and the runtime's high-water mark of them, bytes (see kept_pools) *)
   footprint : (unit -> int * int) option; (* what malloc has taken from the arena (in use, and free chunks it keeps) and of it what is in use, bytes *)
   mutable compacted_top : int; (* the runtime's top_heap_words at the last compaction (bytes); 0: none yet *)
@@ -173,7 +176,8 @@ let create ?(heap = gc_heap) ?(now = fun () -> 0.) ?pools ?footprint ~arena ~use
   Gc.set { g with Gc.space_overhead = base; custom_major_ratio = min g.Gc.custom_major_ratio custom_major_ratio };
   let nonheap0 = max 0 (used () - fst (heap ())) in
   { arena; used; heap; now; base; o = base; level = Normal; peak = 0; on_level = ignore; sheds = 0; bytes_seen = 0;
-    credit = 0; credit_until = 0; nonheap0; quiet_ref = 0; quiet_since = now (); pools; footprint; compacted_top = 0;
+    credit = 0; credit_until = 0; nonheap0; quiet_ref = 0; quiet_since = now (); lately = 0; lately_since = now ();
+    short_at = neg_infinity; pools; footprint; compacted_top = 0;
     peak_since = 0; pool_base = 0; pool_since = 0; compactions = 0; last_compaction = neg_infinity }
 
 let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
@@ -204,6 +208,19 @@ let fraction t = float_of_int (t.used ()) /. float_of_int t.arena
    the credit. With no credit (the usual case) everything is as before:
    the credit only ends a level that would otherwise last for good, and
    at most delays the next by [arena]/32 of growth in all.
+
+   Growth is past the highest use of late ([quiet_ref]), not past the
+   lowest point of a swing: under load [used] goes up and down by a few
+   percent all the time (TLS buffers, frames), and counted from the lowest
+   point each swing of more than 1% was growth, so no credit came as long
+   as they went on, and critical stayed for hours with most of the arena
+   free for OCaml. At the normal level it follows [used] down; above it,
+   it is the highest of the last 10 to 20 minutes. The mark goes by it
+   too: a swing back to where [used] was does not end the credit. And a
+   credit that has become too small to end the level (the heap grew into
+   the pools for a moment) is brought up to the kept pools again once they
+   have been enough for [quiet] seconds, up to the same mark (regress
+   mem_swings).
 
    That mark alone latched too: once a credit had lapsed, none came again
    until [used] fell under 65%, which with the pools never given back may
@@ -288,8 +305,17 @@ let check t =
   let u = t.used () in
   if u > t.peak then t.peak <- u;
   let now = t.now () in
-  if u > t.quiet_ref + (t.arena / 100) then (t.quiet_ref <- u; t.quiet_since <- now)
-  else if u < t.quiet_ref then t.quiet_ref <- u;
+  if t.lately < u then t.lately <- u;
+  if now -. t.lately_since >= reanchor then begin
+    if t.lately < t.quiet_ref then t.quiet_ref <- t.lately;
+    t.lately <- u;
+    t.lately_since <- now
+  end;
+  (* the credit lapses: that is growth too *)
+  let lapsed = t.credit > 0 && u > t.credit_until in
+  if lapsed then t.credit <- 0;
+  if lapsed || u > t.quiet_ref + (t.arena / 100) then (t.quiet_ref <- max u t.quiet_ref; t.quiet_since <- now)
+  else if u < t.quiet_ref && t.level = Normal && t.credit = 0 then t.quiet_ref <- u;
   let h, top = t.heap () in
   let kept = max 0 (min (heap_top t h top - h) (u - h - t.nonheap0)) in
   (* sampled here too, so that its high-water mark misses less *)
@@ -298,21 +324,25 @@ let check t =
   if float_of_int u < high_until *. float_of_int t.arena then t.credit_until <- 0;
   (* no growth for [reanchor] seconds: a new mark, where use is now *)
   if t.credit = 0 && t.credit_until <> 0 && quiet_for >= reanchor then t.credit_until <- 0;
-  let near_full = u + (t.arena / 32) > t.arena in
-  if t.credit > 0 then begin
-    if u > t.credit_until then t.credit <- 0 else t.credit <- min t.credit kept
-  end
-  else if t.level <> Normal && quiet_for >= (if near_full then reanchor else quiet) && (t.credit_until = 0 || u <= t.credit_until)
-  then begin
-    let until = if t.level = Critical then critical_until else high_until in
-    if kept > 0 && float_of_int (u - kept) < until *. float_of_int t.arena then begin
-      t.credit <- kept;
-      (* the lapse mark must be one growth can reach: near the top, half
-         of what is left *)
-      if t.credit_until = 0 then t.credit_until <- u + min (t.arena / 32) ((t.arena - u) / 2);
-      Log.info (fun m ->
-          m "memory: %s; no growth for %.0f s, and about %.1f MB of it is OCaml's free pools (kept for the heap, never given back): counted as free until use passes %.1f MB"
-            (describe t u) quiet_for (mb kept) (mb t.credit_until))
+  if t.credit > kept then t.credit <- kept;
+  if t.level <> Normal then begin
+    let until = (if t.level = Critical then critical_until else high_until) *. float_of_int t.arena in
+    let ends credit = float_of_int (u - credit) < until in
+    if not (ends kept) then t.short_at <- now
+    else begin
+      let near_full = u + (t.arena / 32) > t.arena in
+      if (not (ends t.credit)) && quiet_for >= (if near_full then reanchor else quiet) && now -. t.short_at >= quiet
+         && (t.credit_until = 0 || u <= t.credit_until)
+      then begin
+        t.credit <- kept;
+        (* the lapse mark must be one growth can reach: near the top, half
+           of what is left *)
+        if t.credit_until = 0 then
+          t.credit_until <- min (max u t.quiet_ref + (t.arena / 32)) (max (t.arena - (t.arena / 32)) ((t.arena + u) / 2));
+        Log.info (fun m ->
+            m "memory: %s; no growth for %.0f s, and about %.1f MB of it is OCaml's free pools (kept for the heap, never given back): counted as free until use passes %.1f MB"
+              (describe t u) quiet_for (mb kept) (mb t.credit_until))
+      end
     end
   end;
   let f = float_of_int (u - t.credit) /. float_of_int t.arena in
