@@ -4312,6 +4312,13 @@ Each fix has a check in `unix/regress` that failed on the unfixed tree
   relay pool until other caches fill them in.
 - Fallback directory links are checked by RSA identity only (the fallback
   list has no Ed25519 identities); what they serve is signed or digested.
+  C tor checks the Ed25519 identity too once it has the fallback's
+  microdescriptor. A link to the guard opened by RSA identity, while its
+  microdescriptor is missing, is no weaker than in C tor: C too opens such
+  a link without an Ed25519 identity in mind and uses it again for
+  directory requests (`circuit_get_open_circ_or_launch`,
+  `channel_get_for_extend`), and here too a circuit, or any request once the
+  microdescriptor is there, needs the Ed25519 identity it names.
 - Memory-pressure thresholds are from QEMU, not Xen. 64 MB is too small
   (see [Memory](#memory)).
 - The liteqube installer and `upgrade.sh` check the image only for ELF and
