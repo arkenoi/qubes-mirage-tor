@@ -351,23 +351,31 @@ cmd_rollback() {
     return "${dnf}"
 }
 
+# For uninstall: the qubes there are, in its ${list}; none may be on ${VM}.
+list_unused() {
+    list=$(qvm-ls --raw-data --fields NAME,NETVM,KERNEL) || die "could not list the qubes; nothing was removed"
+    users=$(awk -F'|' -v n="${VM}" '$2 == n {print $1}' <<<"${list}" | tr '\n' ' ')
+    [ -z "${users}" ] || die "still on ${VM}: ${users}- $0 rollback, or give them another netvm; nothing was removed"
+}
+there() { grep -q "^${VM}|" <<<"${list}"; }
+
 # What install made, and nothing a qube still needs. Can be run again if it
 # stopped half-way.
 cmd_uninstall() {
     local yes="" list users ip
     case "${1:-}" in "") ;; --yes) yes=1 ;; *) die "uninstall [--yes]" ;; esac
-    # a qvm-ls that fails (qubesd restarting) must not read as "none"
-    list=$(qvm-ls --raw-data --fields NAME,NETVM,KERNEL) || die "could not list the qubes; nothing was removed"
-    users=$(awk -F'|' -v n="${VM}" '$2 == n {print $1}' <<<"${list}" | tr '\n' ' ')
-    [ -z "${users}" ] || die "still on ${VM}: ${users}- $0 rollback, or give them another netvm; nothing was removed"
-    if qvm-check --quiet "${VM}" 2>/dev/null; then
-        ip=$(ip_of "${VM}") || ip=""
-        [ -z "${ip}" ] || ! grep -qxF "proxy=socks5h://${ip}:9050" "${DNF_CONF}" 2>/dev/null ||
+    # every "no" here is read from a list that was got: a tool that fails
+    # (qubesd restarting) must not read as "no such qube" or "none"
+    list_unused
+    if there; then
+        ip=$(ip_of "${VM}") || die "could not read ${VM}'s address; nothing was removed"
+        ! grep -qxF "proxy=socks5h://${ip}:9050" "${DNF_CONF}" 2>/dev/null ||
             die "dom0's updates still go through ${VM} (${DNF_CONF}): $0 rollback first; nothing was removed"
     fi
     echo "to remove: qube ${VM} (its kernelopts too, a pinned guard among them), ${KDIR}, ${POLICY}, ${STATE}"
     [ -n "${yes}" ] || confirm "Remove them?" || die "nothing was removed (without a terminal: uninstall --yes)"
-    if qvm-check --quiet "${VM}" 2>/dev/null; then
+    list_unused   # the question may have stood for long
+    if there; then
         ! qvm-check --quiet --running "${VM}" 2>/dev/null || qvm-shutdown --quiet --wait "${VM}" ||
             die "${VM} did not shut down; nothing was removed"
         qvm-remove --quiet --force "${VM}" || die "${VM} could not be removed; the rest was left as it is"

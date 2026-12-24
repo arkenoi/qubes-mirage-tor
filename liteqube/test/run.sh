@@ -209,6 +209,14 @@ touch "$SIM/fail_ls"; lq uninstall --yes; r=$?; rm "$SIM/fail_ls"
 ok '[ $r = 1 ] && whole' "uninstall while qubesd does not answer: nothing removed"
 sed -i 's/10.137.0.7/10.137.0.9/' "$SIM/dnf.conf"; lq uninstall --yes; r=$?; sed -i 's/10.137.0.9/10.137.0.7/' "$SIM/dnf.conf"
 ok '[ $r = 1 ] && whole && grep -q "updates still go through" "$SIM/out"' "uninstall while dom0's updates go through core-tor-u: refused"
+touch "$SIM/fail_ip_core-tor-u"; lq uninstall --yes; r=$?; rm -f "$SIM/fail_ip_core-tor-u"
+ok '[ $r = 1 ] && whole' "uninstall, core-tor-u's address cannot be read: nothing removed"
+# qubesd goes away while the question stands
+mkfifo "$W/late"
+{ exec 3> "$W/late"; for i in {1..50}; do ! grep -q "Remove them" "$SIM/out" || break; /usr/bin/sleep 0.1; done; touch "$SIM/qubesd_down"; echo y >&3; } &
+IN=$W/late lq uninstall; r=$?; wait; rm "$SIM/qubesd_down"
+ok '[ $r = 1 ] && whole && grep -q "Remove them.*could not list the qubes; nothing was removed" <(tr "\n" " " < "$SIM/out")' \
+   "uninstall, qubesd gone while the question stood: nothing removed"
 touch "$SIM/running/core-tor-u"; IN=$W/yes lq uninstall; r=$?
 ok '[ $r = 0 ] && gone && [ ! -e "$SIM/kdir" ] && on core-tor && proxy 10.137.0.7 && [ -d "$SIM/prefs/core-tor" ]' "uninstall, yes: the qube, the policy, the image and the guards gone, core-tor as it was"
 lq uninstall --yes; r=$?
