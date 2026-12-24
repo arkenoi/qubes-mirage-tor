@@ -725,7 +725,41 @@ let netfront_held () =
     "the netvm keeps every page of a netfront mapped after we disconnect: %d KB held (the receive block, 4 transmit pages, 2 rings); 5 rebuilds meanwhile: %d netfronts made, %d refused (%s); grants still mapped %d, %d KB held; the netvm unmaps them: %d KB held, a netfront made %b; only the two rings still mapped: %s; only the page of one receive request it answered: %s"
     (held1 / 1024) !made !refused !why mapped (held5 / 1024) (held0 / 1024) made_after rings_only answered
 
-let () = add [ ("netfront_held", netfront_held) ]
+(* The netvm writes a frame of 9,014 bytes and keeps its first page mapped:
+   the receive path waits for that page. Then the uplink is torn down as
+   Uplink.serve does it when the backend goes, the listen cancelled and the
+   netfront disconnected, and later the netvm lets the page go (or is gone
+   itself): what the page held is given back and a new netfront made, and
+   the listen ends, the frame's other pages not taken for a broken frame. *)
+let netfront_held_cancel () =
+  let held () = match Api_held.held with Some f -> f () | None -> -1 in
+  let dev, listener, conf = frontend () in
+  let v = netvm conf in
+  take_reqs v;
+  let _, first = Queue.peek v.reqs in
+  Hashtbl.replace Xg.Export.busy first ();
+  let sent = send v (Cstruct.create 9014) in
+  settle ();
+  let warnings0 = !warnings in
+  Lwt.cancel listener;
+  settle ();
+  ignore (N.disconnect dev);
+  settle ();
+  let held1 = held () in
+  let waiting = Hashtbl.mem Xg.Export.granted first in
+  Xg.Export.unmap_all ();
+  settle ();
+  let held0 = held () in
+  let p = N.connect "0" in
+  settle ();
+  check "netfront_held_cancel"
+    (sent && waiting && held1 = 1024 * 1024 && held0 = 0
+     && (match Lwt.state p with Lwt.Return _ -> true | _ -> false)
+     && Lwt.state listener = Lwt.Return (Ok ()) && !warnings = warnings0)
+    "a received frame's first page still mapped by the netvm, the listen cancelled and the netfront disconnected: %d KB held; once the netvm lets it go %d KB held, a new netfront %s, the listen %s, %d warnings"
+    (held1 / 1024) (held0 / 1024) (state p) (state listener) (!warnings - warnings0)
+
+let () = add [ ("netfront_held", netfront_held); ("netfront_held_cancel", netfront_held_cancel) ]
 
 (* The netvm maps both rings of each netfront while connected, and keeps
    them mapped after we disconnect until it is told that the frontend
