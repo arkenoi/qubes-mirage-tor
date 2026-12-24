@@ -2621,6 +2621,11 @@ design, so 28 fail before:
 - **Uplink rebuilds.** An uplink that lasted under 60 s is followed by a
   wait that starts at 10 s and doubles to 5 minutes. The log gives the
   rebuild count. Check: `uplink_backoff`.
+- **A netvm that refuses every frame** is left too (`Relink.refuses_all`):
+  its backend stays `Connected`, so nothing else would end that uplink.
+  Once a minute the uplink looks at what the netvm answered: 10 frames or
+  more refused and none accepted since a look that found one accepted, and
+  it is made again. Check: `uplink_refused`.
 - **A netvm is connected once it is ready** (`Uplink.attach`, at boot and
   for a rebuild). dom0 makes the vif first; the netvm's backend writes
   what it can do some time later and then goes to `InitWait`. Read before
@@ -4023,7 +4028,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (213; about 18 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (214; about 18 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (45; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
