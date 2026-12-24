@@ -1403,8 +1403,9 @@ level's exit mark, those pools count as free (a line says so, and
 arena / 32 past the 90% where critical begins otherwise (93.1%), or past
 where it was when the pools were first counted, if that is more. The
 credit shrinks as the heap grows back into the pools, and is brought up
-again when they have been enough for 30 s (`regress mem_swings`: critical
-lasted for hours without either).
+again when what is in use less the pools has stayed under the level's
+entry mark for 30 s (`regress mem_swings`: critical lasted for hours
+without either).
 Levels and the pacing go by what is in use less the
 credit. The pools are free for OCaml only, not for Cstructs (malloc
 hands those out from what is left), which is why the credit lapses on

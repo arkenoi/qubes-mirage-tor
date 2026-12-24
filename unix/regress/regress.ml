@@ -7677,7 +7677,10 @@ let mem_arena () =
    counted from the lowest point of a swing, so one of 1.5% every 20 s was
    growth for ever, and critical (every new connection refused) lasted as
    long as it did. And a heap that filled its pools for a moment left the
-   part of them counted as free at what it was in that moment.
+   part of them counted as free at what it was in that moment. The heap
+   swings too, with the GC's cycle: what is in use less the free pools may
+   come near 90%, where critical begins, as often as it likes; when it
+   gets there every few seconds, the level stays and does not flap.
    The other way round, whatever the figures do: critical whenever more
    than 90% is in use without counting OCaml's free pools, never normal
    with less than an eighth of the arena left to malloc, and critical again
@@ -7710,6 +7713,27 @@ let mem_swings () =
   in
   let worst_dip, worst_period, worst = List.fold_left (fun (_, _, n as a) (_, _, m as b) -> if m > n then b else a) (0., 0, 0) saws in
   let refilled = hour (fun s -> (pct 92., if s >= 100 && s < 110 then mb 59 else mb 10)) in
+  (* the use stays, the heap swings: what is in use less the free pools
+     goes from [lo] to [hi]% every [period] s *)
+  let heap_at ~lo ~hi ~period s =
+    let taken = lo +. ((hi -. lo) *. float (s mod period) /. float (period - 1)) in
+    (pct 92., mb 60 - (pct 92. - pct taken))
+  in
+  let heap_worst =
+    List.fold_left max 0
+      (List.map (fun (lo, hi, period) -> hour (heap_at ~lo ~hi ~period)) [ (70., 84., 10); (70., 86., 10); (60., 88., 25); (80., 89., 20); (84., 86., 5) ])
+  in
+  let flaps =
+    let at, _ = peak () in
+    let n = ref 0 and last = ref "" in
+    for s = 1 to 3600 do
+      let u, h = heap_at ~lo:70. ~hi:91. ~period:10 s in
+      let l = at u h in
+      if l <> !last then incr n;
+      last := l
+    done;
+    !n
+  in
   (* the use climbs again under the credit: 1.5% swings and a MB more every
      20 s; the highest use at which it was not critical *)
   let highest_admitted =
@@ -7750,10 +7774,10 @@ let mem_swings () =
   done;
   let share l = 100 * Option.value ~default:0 (Hashtbl.find_opt levels l) / !steps in
   check "mem_swings"
-    (flat <= 35 && worst <= 65 && refilled <= 80 && highest_admitted < pct (92. +. 3.2) && highest_admitted > pct 92. && !late = 0 && !low = 0
+    (flat <= 35 && worst <= 65 && refilled <= 80 && heap_worst <= 35 && flaps <= 3 && highest_admitted < pct (92. +. 3.2) && highest_admitted > pct 92. && !late = 0 && !low = 0
      && share "critical" > 0 && share "high" > 0 && share "normal" > 0)
-    "at 92%% of the arena, 50 MB of it OCaml's free pools: critical for %d s of an hour; with the use swinging, at worst for %d s (by %.1f%%, every %d s); after the heap filled its pools for 10 s: %d s; use that climbs again: critical past %.1f%%; %d random steps (%d%% normal, %d%% high, %d%% critical): %d times not critical with 90%% taken, %d times normal with less than an eighth left"
-    flat worst worst_dip worst_period refilled (100. *. float highest_admitted /. float arena) !steps (share "normal") (share "high") (share "critical") !late !low
+    "at 92%% of the arena, 50 MB of it OCaml's free pools: critical for %d s of an hour; with the use swinging, at worst for %d s (by %.1f%%, every %d s); after the heap filled its pools for 10 s: %d s; with the heap swinging, up to 89%% taken: at worst %d s, up to 91%%: %d levels in an hour; use that climbs again: critical past %.1f%%; %d random steps (%d%% normal, %d%% high, %d%% critical): %d times not critical with 90%% taken, %d times normal with less than an eighth left"
+    flat worst worst_dip worst_period refilled heap_worst flaps (100. *. float highest_admitted /. float arena) !steps (share "normal") (share "high") (share "critical") !late !low
 
 (* A peak that is over does not say how far the use may grow later: what
    the pools left free is OCaml's, and Cstructs take what is left of the
