@@ -119,11 +119,12 @@ cmd_install() {
     # qube's shell parses; the copy into dom0 is capped.
     # (a pipeline cut short by head ends with SIGPIPE: under pipefail that
     # must not end the script before the size check says why)
-    { printf '%s\n' "${src_path}" | qvm-run --pass-io --no-gui "${src_vm}" 'IFS= read -r p && cat -- "$p"' \
+    # (the build qube may be started for it; --foreground: Ctrl-C ends it)
+    { printf '%s\n' "${src_path}" | timeout --foreground 600 qvm-run --pass-io --no-gui "${src_vm}" 'IFS= read -r p && cat -- "$p"' \
         | head -c $((MAX_IMAGE + 1)) > "${tmp}"; } || true
     [ "$(stat -c %s "${tmp}")" -le "${MAX_IMAGE}" ] || die "image larger than ${MAX_IMAGE} bytes: ${src_path}"
     # The same check as liteqube's installer and upgrade.sh: ELF, and a Solo5 unikernel.
-    head -c 4 "${tmp}" | grep -q $'\x7fELF' || die "not an ELF image: ${src_path}"
+    head -c 4 "${tmp}" | grep -q $'\x7fELF' || die "not an ELF image (missing, or not copied within 10 minutes?): ${src_path}"
     grep -q -a Solo5 "${tmp}" || die "not a Solo5/Xen unikernel: ${src_path}"
     local got; got=$(sha256sum < "${tmp}" | cut -d' ' -f1)
     if [ "${want}" = "--no-hash" ]; then
