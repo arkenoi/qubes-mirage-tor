@@ -250,10 +250,12 @@ cmd_switch() {
     qvm-start --quiet --skip-if-running "${VM}" || die "${VM} did not start; ${FW_TOR} stays on ${was:-no netvm}"
     wait_ready || die "${FW_TOR} stays on ${was:-no netvm}. ${VM}'s console: /var/log/xen/console/guest-${VM}.log; to wait again: $0 switch"
     move_fw_tor "${VM}" "${was}"
+    # before ${OLD} halts, which can take long: a Ctrl-C then must not leave
+    # dom0's updates on a halted qube
+    set_dnf_proxy "${ip}" || dnf=1
     qvm-shutdown --quiet --wait "${OLD}" || true
     # qubes attached to ${OLD} directly (Whonix workstations) keep it running
     if qvm-check --quiet --running "${OLD}" 2>/dev/null; then old_state="still runs: qubes attached to it directly need it"; else old_state="is shut down"; fi
-    set_dnf_proxy "${ip}" || dnf=1
     cat <<EOT
 fw-tor now uses ${VM} (${ip}). ${OLD} ${old_state}; it is kept for rollback.
 Watch it:         sudo xl console ${VM}    (or /var/log/xen/console/guest-${VM}.log)
@@ -336,13 +338,13 @@ cmd_rollback() {
     local ip dnf=0
     qvm-start --quiet --skip-if-running "${OLD}" || die "${OLD} did not start; ${FW_TOR} was not touched"
     move_fw_tor "${OLD}" "${OLD}"
-    qvm-shutdown --quiet --wait "${VM}" || true
     if ip=$(ip_of "${OLD}"); then
         set_dnf_proxy "${ip}" || dnf=1
     else
         dnf=1
         echo "could not read ${OLD}'s address: ${DNF_CONF} not changed; dom0 updates go nowhere until its proxy= line has it" >&2
     fi
+    qvm-shutdown --quiet --wait "${VM}" || true   # last, as in switch
     echo "fw-tor is back on ${OLD}"
     echo "${VM}, its image and its dom0 policy (${POLICY}) stay; $0 uninstall removes them"
     return "${dnf}"

@@ -5,7 +5,9 @@
 # fail_ip_QUBE, fail_netvm_QUBE (setting it, once), fail_ls, fail_lint, fail_tee (a file name:
 # sudo tee writes half of it and fails, as on a full disk), interrupt_on_start_QUBE
 # (Ctrl-C to the whole process group as QUBE starts; run.sh runs the script
-# under setsid), halt_on_status (the Tor qube stops as its status is read).
+# under setsid), interrupt_on_shutdown_QUBE (the same before QUBE halts),
+# halt_on_status (the Tor qube stops as its status is read), qubesd_down (every
+# tool fails).
 # As the real ones: qvm-run starts a halted qube unless --no-autostart;
 # qvm-start starts a halted netvm first; qvm-shutdown without --force is
 # refused while a running qube is attached; qvm-prefs refuses a value that
@@ -59,6 +61,8 @@ qvm-start)
   touch "$SIM/running/$vm" ;;
 qvm-shutdown)
   vm=${@: -1}; log "$*"
+  if [ -e "$SIM/interrupt_on_shutdown_$vm" ]; then
+    rm -f "$SIM/interrupt_on_shutdown_$vm"; interrupt; exec /usr/bin/sleep 5; fi
   [ ! -e "$SIM/fail_shutdown_$vm" ] || { echo "fake: $vm did not shut down" >&2; exit 1; }
   case " $* " in *" --force "*) ;; *)
     for d in "$SIM"/prefs/*; do n=$(basename "$d")

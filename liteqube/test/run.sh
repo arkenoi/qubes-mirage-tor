@@ -121,6 +121,10 @@ echo dnf.conf > "$SIM/fail_tee"
 lq switch; r=$?
 ok '[ $r = 1 ] && on core-tor-u && proxy 10.137.0.7 && [ ! -e "$SIM/dnf.conf.new" ] && grep -q "could not write .*dnf.conf: it is as it was" "$SIM/out" && grep -q "until .* says proxy=socks5h://10.137.0.9:9050" "$SIM/out"' \
    "switch: dnf.conf cannot be written: the old one whole, and exit 1"
+fresh oldint "$READY"
+touch "$SIM/interrupt_on_shutdown_core-tor"
+lq switch; r=$?
+ok '[ $r != 0 ] && on core-tor-u && proxy 10.137.0.9' "switch: Ctrl-C while core-tor halts, the last step: dom0's updates go through core-tor-u already"
 
 # rollback
 fresh back "$READY"
@@ -138,6 +142,10 @@ fresh backnetvm "$READY"
 lq switch; touch "$SIM/fail_netvm_fw-tor"
 lq rollback; r=$?
 ok '[ $r = 1 ] && on core-tor && up core-tor' "rollback: setting fw-tor's netvm fails once: on core-tor all the same"
+fresh backint "$READY"
+lq switch; touch "$SIM/interrupt_on_shutdown_core-tor-u"
+lq rollback; r=$?
+ok '[ $r != 0 ] && on core-tor && proxy 10.137.0.7' "rollback: Ctrl-C while core-tor-u halts, the last step: dom0's updates go through core-tor already"
 
 # pin-guard
 opts() { cat "$SIM/prefs/core-tor-u/kernelopts" 2>/dev/null; }

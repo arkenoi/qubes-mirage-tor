@@ -4072,9 +4072,10 @@ image with the tls and asn1 patches has not been built).
 The script tries the unikernel behind `fw-tor`; without `fw-tor`, `switch`
 and `rollback` stop and say so. `switch` starts `core-tor-u` and waits until
 it is ready (up to 300 s, `LQ_MIRAGE_TOR_WAIT`) before it halts `fw-tor`; if
-`core-tor-u` does not get there, nothing has changed. If a step after that
-fails, or Ctrl-C stops it, `fw-tor` goes back to its old netvm and is
-started. Files in dom0 (the image, the policy, `dnf.conf`) are written under
+`core-tor-u` does not get there, nothing has changed. If `fw-tor` then
+cannot be halted, moved or started, or Ctrl-C stops that, it goes back to its
+old netvm and is started. Once it runs, dom0's dnf proxy (below) follows, and
+`core-tor` is halted last. Files in dom0 (the image, the policy, `dnf.conf`) are written under
 another name and renamed. `liteqube/test/run.sh` runs the script against
 fake dom0 tools that fail one step at a time. To give a qube circuits of its own, attach
 it directly: `qvm-prefs <qube> netvm core-tor-u`.
