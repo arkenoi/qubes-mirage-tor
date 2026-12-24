@@ -7684,7 +7684,7 @@ let mem_arena () =
    The other way round, whatever the figures do: critical whenever more
    than 90% is in use without counting OCaml's free pools, never normal
    with less than an eighth of the arena left to malloc, and critical again
-   when the use grows by an arena/32 past its highest. *)
+   before the use is more than an arena/32 past those 92%. *)
 let mem_swings () =
   let arena, pct, mb, budget = mem_arena () in
   let peak () =
