@@ -2559,10 +2559,11 @@ design, so 28 fail before:
     domain), a second after our `Closed`. A client whose connection
     failed, or that broke its ring, waits 1 s for the next, then twice as
     long each time up to 60 s; 1 s again after a connection of a minute.
-    One that comes back is a new client: its flows, its names' addresses
+    The pause ends when dom0 takes the vif away: libxl gives us 10 s for
+    that. One that comes back is a new client: its flows, its names' addresses
     and its circuits are gone, as after a restart.
   - *Checks:* `uplinkregress` `client_returns`, `client_goes`,
-    `client_breaks`.
+    `client_breaks`, `client_paused`.
 - **Every transmit request of a client is answered**, also one that makes
   no sense (mirage-net-xen patch). One that begins past the end of its
   page was skipped, so its sender never had the slot back, and what was

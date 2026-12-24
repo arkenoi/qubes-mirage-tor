@@ -8,7 +8,8 @@
 
 open Lwt.Syntax
 
-module Netback = Netif.Make (Xenstore.Make (Xen_os.Xs))
+module Store = Xenstore.Make (Xen_os.Xs)
+module Netback = Netif.Make (Store)
 
 let src = Logs.Src.create "client-vif" ~doc:"Downstream qubes' vifs"
 
@@ -65,31 +66,54 @@ let connection t run =
       | Netif.Vif_removed -> Lwt.return (`Removed, false)
       | ex -> Lwt.return (`Failed (Printexc.to_string ex), false))
 
+(* The pause: over, or the vif is taken away in it. libxl gives a detach
+   10 s, so it cannot wait for the end of a long one. An error of xenstore's
+   does not shorten the pause. *)
+let wait_pause t pause =
+  let { Dao.ClientVif.domid; device_id } = t.vif in
+  let rec removed () =
+    Lwt.try_bind
+      (fun () -> Store.wait_removed (`Server (domid, device_id)))
+      (fun () -> Lwt.return `Removed)
+      (function
+        | Lwt.Canceled -> Lwt.fail Lwt.Canceled
+        (* bound: one sleeper, cancelled at the end of the pause *)
+        | _ -> Lwt.bind (Mirage_sleep.ns (Duration.of_sec 1)) removed)
+  in
+  (* bound: one per vif, before its next connection; gone with the vif *)
+  Lwt.pick [ Lwt.map (fun () -> `Over) (Mirage_sleep.ns pause); Lwt.map (fun () -> `Removed) t.gone; removed () ]
+
 let rec connections t run pause =
   let* ended, lasted = connection t run in
   let pause = if lasted then first_pause else pause in
   if is_gone t then Lwt.return_unit
   else
     match ended with
-    | `Removed ->
-        Log.info (fun f -> f "client %a: its vif is taken away" Dao.ClientVif.pp t.vif);
-        (* Its directory goes a second later: that it goes before libxl has
-           read Closed is an error to libxl *)
-        (* bound: one sleeper per vif, at its end *)
-        let* () = Lwt.pick [ Mirage_sleep.ns (Duration.of_sec 1); t.gone ] in
-        if is_gone t then Lwt.return_unit
-        else
-          let* another = Dao.finish_removal t.vif in
-          if another && not (is_gone t) then connections t run first_pause else Lwt.return_unit
+    | `Removed -> removed t run
     | `Closed ->
         Log.info (fun f -> f "client %a: closed" Dao.ClientVif.pp t.vif);
         connections t run pause
     | `Failed why ->
         Log.warn (fun f ->
             f "client %a: disconnected (%s), to be connected again in %a" Dao.ClientVif.pp t.vif why Duration.pp pause);
-        (* bound: one sleeper per vif, before its next connection; gone with the vif *)
-        let* () = Lwt.pick [ Mirage_sleep.ns pause; t.gone ] in
-        if is_gone t then Lwt.return_unit else connections t run (min longest_pause (Int64.mul 2L pause))
+        let* pause_ended = wait_pause t pause in
+        match pause_ended with
+        | `Over -> connections t run (min longest_pause (Int64.mul 2L pause))
+        | `Removed -> removed t run
+
+and removed t run =
+  if is_gone t then Lwt.return_unit
+  else begin
+    Log.info (fun f -> f "client %a: its vif is taken away" Dao.ClientVif.pp t.vif);
+    (* Its directory goes a second later: that it goes before libxl has
+       read Closed is an error to libxl *)
+    (* bound: one sleeper per vif, at its end *)
+    let* () = Lwt.pick [ Mirage_sleep.ns (Duration.of_sec 1); t.gone ] in
+    if is_gone t then Lwt.return_unit
+    else
+      let* another = Dao.finish_removal t.vif in
+      if another && not (is_gone t) then connections t run first_pause else Lwt.return_unit
+  end
 
 (* [run backend cleanup] is what is done with a connection: it ends with it,
    or fails if it cannot go on. What it registers with [cleanup] is done

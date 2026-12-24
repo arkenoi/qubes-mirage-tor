@@ -45,6 +45,7 @@ module Conf = struct
        | None -> ());
     !close_wait ()
   let wait_frontend_ready _ = Lwt.return_unit
+  let wait_removed _ = fst (Lwt.wait ())
   let disconnect_backend _ = incr backend_closed; Lwt.return_unit
   let wait_until_backend_connected _ = !backend_wait ()
   let read_backend _ = Lwt.return { frontend_id = 0; backend_id = !backend_domid; backend = "backend/vif/0/0"; features_available = { features with gso_tcpv4 = !backend_gso } }

@@ -954,6 +954,56 @@ let client_breaks what () =
   if List.length lines <> 18 then bad "%d lines logged: %s" (List.length lines) (String.concat " | " lines);
   Lwt.return (Printf.sprintf "%s: served again after %s s; the first line: %s" what (show !paused) (match lines with l :: _ -> l | [] -> ""))
 
+(* [n] connections one after the other that end with a broken ring; then a
+   pause of 2 ^ (n - 1) seconds has begun *)
+let rec fail_in_a_row (c : Xr_dom0.client) n =
+  let* () = until "connected, to fail" ~for_:3. (fun () -> Xr_dom0.state c.cback = Xr_dom0.connected) in
+  Xr_dom0.break_ring c;
+  let* () = until "given up" (fun () -> Xr_dom0.state c.cback = Xr_dom0.closed) in
+  Xr_dom0.reload_client c;
+  if n > 1 && !n_wrong = 0 then fail_in_a_row c (n - 1) else Lwt.return_unit
+
+(* The pause after connections that failed ends early when dom0 takes the
+   vif away in it, and for nothing else: not for an error of xenstore's, nor
+   for a client that makes its own state anew. *)
+let client_paused what () =
+  let* lines =
+    from_one (fun clients c ~one ~none ->
+        let* () = fail_in_a_row c 6 in
+        let* () = sleep 1. in
+        let since = Xr_clock.now () in
+        Xr_dom0.take_away c;
+        let* () = directory_removed "detached in a pause of 32 s" c since in
+        same "detached in a pause" none;
+        Xr_dom0.detach_client c;
+        let c = client 5 in
+        let since = Xr_clock.now () in
+        let* () = until "attached again" (fun () -> up clients = address 5) in
+        if Xr_clock.now () -. since > 5. then bad "attached again, served after %.1f s" (Xr_clock.now () -. since);
+        same "attached again" one;
+        let* () = fail_in_a_row c 5 in
+        let since = Xr_clock.now () and times = c.times in
+        let refused = ref 0 in
+        (St.refuse :=
+           function
+           | Xs_protocol.Request.PathOp ("backend/vif/5/0/online", Read) when !refused = 0 -> incr refused; Some "EIO"
+           | _ -> None);
+        St.write (c.cback ^ "/online") "1";
+        let* () = until "offered again" (fun () -> c.times > times) in
+        (St.refuse := fun _ -> None);
+        let took = Xr_clock.now () -. since in
+        if !refused <> 1 || took < 15. || took > 22. then bad "%d reads refused, offered again after %.1f s, not 16" !refused took;
+        let* () = fail_in_a_row c 1 in
+        let times = c.times in
+        St.rm (c.cfront ^ "/state");
+        St.write (c.cfront ^ "/state") Xr_dom0.initialising;
+        let* () = sleep 20. in
+        if c.times > times then bad "its state made anew, it is offered a connection in the pause";
+        Lwt.return_unit)
+  in
+  if List.length lines <> 24 then bad "%d lines logged: %s" (List.length lines) (String.concat " | " lines);
+  Lwt.return what
+
 let cases =
   [ ("on", "the option on, a netvm that takes aggregated frames", uplink ~on:true ~takes:true ~relay_mtu:1500);
     ("no_feature", "the option on, a netvm that does not take them", uplink ~on:true ~takes:false ~relay_mtu:1500);
@@ -969,7 +1019,8 @@ let cases =
     ("watch_fails", "xenstore answers with an error", watch_fails);
     ("client_returns", "a client's driver loaded again, 20 times", client_returns);
     ("client_goes", "a client's vif taken away and attached again", client_goes);
-    ("client_breaks", "a client that breaks its ring each time", client_breaks) ]
+    ("client_breaks", "a client that breaks its ring each time", client_breaks);
+    ("client_paused", "a client's vif in the pause after connections that failed", client_paused) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default ();
