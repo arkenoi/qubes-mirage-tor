@@ -632,8 +632,10 @@ let late_netvm what () =
   Lwt.return (Printf.sprintf "%s: warnings: %s" what (String.concat " | " lines))
 
 (* The netvm is changed while we run: the vif to the new one has another
-   number. It says it is ready, and then goes away as we connect; the next
-   vif is taken, long before that attempt's deadline. *)
+   number. It says it is ready, and then goes away as we connect, twice: once
+   whole, once with the netvm's end still there, which a netvm that hangs
+   does not remove; the next vif is taken, long before that attempt's
+   deadline. *)
 let new_number what () =
   let u1 = Xr_dom0.attach ~gso:true 1 in
   Xr_dom0.start u1;
@@ -646,16 +648,79 @@ let new_number what () =
         Xr_dom0.start u2;
         u2.Xr_dom0.answers <- false;
         Xr_dom0.detach u1;
-        let* () = until "vif 1 connecting" (fun () -> Xr_dom0.state u2.front = Xr_dom0.connected) in
+        let connecting (u : Xr_dom0.uplink) = until (u.front ^ " connecting") (fun () -> Xr_dom0.state u.front = Xr_dom0.connected) in
+        let* () = connecting u2 in
         let* () = sleep 5. in
         Xr_dom0.detach u2;
         let u3 = Xr_dom0.attach ~dev:2 ~gso:true 2 in
-        last := u3;
         Xr_dom0.start u3;
-        up_on "vif 2" holder u3 ~for_:20.)
+        u3.Xr_dom0.answers <- false;
+        let* () = connecting u3 in
+        let* () = sleep 5. in
+        Xr_store.rm u3.front;
+        let u4 = Xr_dom0.attach ~dev:3 ~gso:true 2 in
+        last := u4;
+        Xr_dom0.start u4;
+        let* () = up_on "vif 3" holder u4 ~for_:20. in
+        Xr_dom0.detach u3;
+        Lwt.return_unit)
   in
   Xr_dom0.detach !last;
   Lwt.return (Printf.sprintf "%s: warnings: %s" what (String.concat " | " lines))
+
+(* Two vifs, the one with the lower number of a netvm that does not answer:
+   dom0 is taking it away (online 0), or it is an old one, not as new as the
+   other, whose netvm waits for us (InitWait). The other is taken at once,
+   not after an attempt's deadline. *)
+let which_vif what () =
+  let round name ~online ~other =
+    let vif dev netvm st =
+      let u = Xr_dom0.attach ~dev ~gso:true netvm in
+      Xr_dom0.start u;
+      Xr_store.write (u.back ^ "/state") st;
+      u
+    in
+    let old = vif 0 1 Xr_dom0.closed in
+    old.answers <- false;
+    Xr_store.write (old.back ^ "/online") online;
+    let good = vif 1 2 other in
+    let+ lines = served ~tx_gso:true (fun holder -> up_on name holder good ~for_:20.) in
+    if lines <> [] then bad "%s: %s" name (String.concat " | " lines);
+    Xr_dom0.detach old;
+    Xr_dom0.detach good
+  in
+  let* () = round "the vif beside one that is taken away" ~online:"0" ~other:Xr_dom0.closed in
+  let+ () = round "the vif whose netvm waits for us" ~online:"1" ~other:Xr_dom0.init_wait in
+  what
+
+(* xenstore refuses the watch on the vif while we connect to it: the attempt
+   goes on with its timer alone, and with a line in the log *)
+let attempt_unwatched what () =
+  let u = Xr_dom0.attach ~gso:true 1 in
+  Xr_dom0.start u;
+  u.answers <- false;
+  let refused = ref false in
+  (Xr_store.refuse :=
+     function
+     | Xs_protocol.Request.Watch ("device/vif/0/backend", _) ->
+         (* the attempt's: the look for a vif finds one that is ready, and
+            watches nothing *)
+         if !refused then None else (refused := true; Some "EIO")
+     | _ -> None);
+  let* lines =
+    served ~tx_gso:true (fun holder ->
+        let* () = until "the attempt" (fun () -> Xr_dom0.state u.front = Xr_dom0.connected) in
+        let* () = sleep 10. in
+        u.answers <- true;
+        Xr_dom0.answer u;
+        up_on "the netvm" holder u ~for_:5.)
+  in
+  (Xr_store.refuse := fun _ -> None);
+  Xr_dom0.detach u;
+  (match lines with
+   | [ l ] when has "the attempt keeps its timer" l -> ()
+   | l -> bad "logged: %s" (String.concat " | " l));
+  Lwt.return what
 
 (* ---------- clients ---------- *)
 
@@ -685,6 +750,9 @@ let with_clients f =
         attached := [];
         let* () = until "no client left" (fun () -> Ipaddr.V4.Map.is_empty clients.Clients.clients) in
         let* () = until "their pages unmapped" (fun () -> !Xg.Import.mapped = mapped) in
+        (* a vif's end looks once more, a second after, whether dom0 has made
+           another there: the next case's is not for these clients *)
+        let* () = sleep 3. in
         Lwt.cancel watch;
         Lwt_unix.sleep 0.01)
   in
@@ -724,6 +792,7 @@ let client_vanishes what () =
    nobody taken away for it, and asked again, up to 30 s later *)
 let watch_fails what () =
   let refusals = ref [] in
+  let after_good = ref [] in
   let* lines =
     with_clients (fun clients watch ->
         let _c5 = client 5 and c7 = client 7 in
@@ -743,7 +812,16 @@ let watch_fails what () =
         Xr_dom0.detach_client c7;
         let _c11 = client 11 in
         (St.refuse := fun _ -> None);
-        until "what changed meanwhile" (there [ 5; 9; 11 ]))
+        let* () = until "what changed meanwhile" (there [ 5; 9; 11 ]) in
+        (* all is well again, and then not: the pauses begin anew *)
+        let first = !refusals in
+        refuse (fun r -> r = Xs_protocol.Request.PathOp ("backend/vif/9/0/ip", Read));
+        let _c13 = client 13 in
+        let* () = until "asked again" (fun () -> List.length !refusals >= 2) in
+        after_good := !refusals;
+        refusals := first;
+        (St.refuse := fun _ -> None);
+        until "the last client" (there [ 5; 9; 11; 13 ]))
   in
   let pauses =
     match !refusals with
@@ -752,10 +830,12 @@ let watch_fails what () =
   in
   let longest = List.fold_left max 0. pauses in
   if longest < 25. || longest > 40. then bad "the longest pause: %.0f s" longest;
+  let anew = match !after_good with later :: first :: _ -> later -. first | _ -> infinity in
+  if anew > 5. then bad "the first pause after a good spell: %.0f s" anew;
   if lines = [] then bad "nothing logged";
   Lwt.return
-    (Printf.sprintf "%s: asked again after %s s; %d lines, the first: %s" what
-       (String.concat ", " (List.map (Printf.sprintf "%.0f") pauses)) (List.length lines) (match lines with l :: _ -> l | [] -> ""))
+    (Printf.sprintf "%s: asked again after %s s, and after a good spell %.0f s; %d lines, the first: %s" what
+       (String.concat ", " (List.map (Printf.sprintf "%.0f") pauses)) anew (List.length lines) (match lines with l :: _ -> l | [] -> ""))
 
 (* A client's connection, from its frontend's InitWait on: that it is
    served, seen by the frame it sends, and as a client that is new to us *)
@@ -856,9 +936,8 @@ let client_returns what () =
             in
             let* () = state "closing" Xr_dom0.closing Xr_dom0.closing in
             let* () = state "closed" Xr_dom0.closed Xr_dom0.closed in
-            let since = Xr_clock.now () in
             let* () = state "back" Xr_dom0.initialising Xr_dom0.init_wait in
-            early (n - 1) ((Xr_clock.now () -. since) :: l)
+            early (n - 1) ((Xr_clock.now () -. !closed_at) :: l)
         in
         let* l = early 8 [] in
         if List.length l < 8 || List.nth l 4 > 0.9 || List.nth l 6 < 1.5 || List.nth l 7 < 3.5 then
@@ -1194,6 +1273,8 @@ let cases =
     ("restarted", "the netvm started again", restarted);
     ("late_netvm", "a netvm that says what it can do some time after its vif is there", late_netvm);
     ("new_number", "a netvm set while we run, whose vif has another number", new_number);
+    ("which_vif", "two vifs, one of them not to be taken", which_vif);
+    ("attempt_unwatched", "the watch on the vif refused as we connect", attempt_unwatched);
     ("client_vanishes", "a client's directory gone between two reads", client_vanishes);
     ("watch_fails", "xenstore answers with an error", watch_fails);
     ("client_returns", "a client's driver loaded again, 20 times", client_returns);
