@@ -651,6 +651,7 @@ type ctx = {
   mutable log_count : int;
   mutable suppressed : int;
   control : control; (* the control port (control_flow) *)
+  mutable stack : TT.t option; (* the clients' TCP stack, from the first SYN it was asked for (admit_syn), for drop_client *)
   mutable lingering : (Ipaddr.V4.t -> bool) option -> [ `Count | `Reset_older_than of int64 ] -> int * int;
   (* the stack's connections closed and not let go (TT.lingering_stack, from the first close: lingering_room) *)
 }
@@ -677,7 +678,7 @@ let make_ctx ?(max_flows = max_flows) ?(max_half_open = max_half_open) ?(stack_b
     client_gen = Hashtbl.create 7; next_gen = 1;
     log_window = mono (); log_count = 0; suppressed = 0;
     control = { sessions = Hashtbl.create 8; next_sid = 0; epochs = Hashtbl.create 4; timers = 0 };
-    lingering = no_lingering }
+    stack = None; lingering = no_lingering }
   in
   (* Tor.Client keeps a reserve of its streams and circuit waits for each
      client attached (Tor.Client.reserved) *)
@@ -732,6 +733,7 @@ let admit_syn ?tcp ctx ~cli =
       match tcp with
       | None -> true
       | Some tcp ->
+          if Option.is_none ctx.stack then ctx.stack <- Some tcp;
           TT.half_open tcp < ctx.max_half_open
           && TT.half_open ~from:(fun ip -> Ipaddr.V4.compare ip cli = 0) tcp < half_open_share ctx
 
@@ -952,15 +954,10 @@ let charge_kept ctx fid n =
 (* A client is a qube attached here, by its address, and by which
    attachment it is: a qube that comes later with the same address (Qubes
    hands out a deleted qube's address again) is another client, so it never
-   gets the circuits or the shares of the one before. [new_client] is
-   called when a client's vif comes; until then (and in tests) an address
-   is attachment 0. *)
-let new_client ctx ip =
-  (* bound: one entry per attached client address (its vif); removed by drop_client *)
-  Hashtbl.replace ctx.client_gen ip ctx.next_gen;
-  ctx.next_gen <- ctx.next_gen + 1
-
-(* The client's name in isolation keys and as Tor.Client's owner *)
+   gets the circuits or the shares of the one before. [new_client], below,
+   is called when a client's vif comes; until then (and in tests) an
+   address is attachment 0.
+   The client's name in isolation keys and as Tor.Client's owner *)
 let client_id ctx ip = owner_name ip (Option.value ~default:0 (Hashtbl.find_opt ctx.client_gen ip))
 
 (* The client's name in its isolation keys: [client_id], and after a
@@ -979,19 +976,33 @@ let forget_epoch ctx ip =
   Option.iter (fun e -> Option.iter Lwt.cancel e.timer) (Hashtbl.find_opt ctx.control.epochs ip);
   Hashtbl.remove ctx.control.epochs ip
 
-(* A client that is gone takes its flows with it: each is aborted, which
-   ends its splice and so its Tor stream (RELAY_END). Its control sessions
-   leave the table now, so none of them acts for it later (a NEWNYM whose
-   reply is still being written: control_flow). *)
+(* A client that is gone takes its connections with it, half open or open:
+   nothing more is sent to its address, which may be another qube's soon.
+   Each flow is aborted, which ends its splice and so its Tor stream
+   (RELAY_END). Its control sessions leave the table now, so none of them
+   acts for it later (a NEWNYM whose reply is still being written:
+   control_flow). *)
 let drop_client ctx ip =
   forget_epoch ctx ip;
   Hashtbl.filter_map_inplace (fun _ s -> if ip_eq s.owner_ip ip then None else Some s) ctx.control.sessions;
   Hashtbl.remove ctx.client_syn ip;
   Hashtbl.remove ctx.client_gen ip;
   Automap.forget_client ctx.automap ip;
+  Option.iter (TT.drop_peer ~from:(ip_eq ip)) ctx.stack;
   Hashtbl.fold (fun _ r acc -> if ip_eq r.cli ip then r :: acc else acc) ctx.flows []
   |> List.iter (fun r -> r.abort ());
   Lwt.return_unit
+
+(* A client's vif has come. One with the same address may be there still
+   (a qube started again before its old vif was seen to go: Clients then
+   keeps the new one, and does not call [drop_client] for the old): it
+   ends here, or its connections would go on writing to the new one, and
+   its names answer it. *)
+let new_client ctx ip =
+  if Hashtbl.mem ctx.client_gen ip then ignore (drop_client ctx ip : unit Lwt.t) (* done at once: it waits for nothing *);
+  (* bound: one entry per attached client address (its vif); removed by drop_client *)
+  Hashtbl.replace ctx.client_gen ip ctx.next_gen;
+  ctx.next_gen <- ctx.next_gen + 1
 
 let close_with_room ctx flow =
   if ctx.lingering == no_lingering then ctx.lingering <- TT.lingering_stack flow;
