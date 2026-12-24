@@ -9,13 +9,11 @@
    time (only the retransmission timeouts take their 667 ms).
 
    The script: writes of one Tor cell's record and of many MSS; whole
-   flights acknowledged; an ACK that falls inside a segment, then a
-   retransmission timeout; duplicate ACKs, a fast retransmission and the
-   ones that follow the ACK of each; a FIN with its data, retransmitted.
-   An ACK that falls inside a segment during fast recovery is left out:
-   mirage-tcpip 9.0.1 then resends that segment from its first byte under
-   the sequence number of the ACK ([inside_recovery] shows it), a fault
-   which a peer that acknowledges whole segments never meets.
+   flights acknowledged; a retransmission timeout; duplicate ACKs, a fast
+   retransmission and the ones that follow the ACK of each; a FIN with its
+   data, retransmitted. Every ACK is of whole segments: what is sent again
+   after one that falls inside a segment is what this patch changed for
+   every connection ([inside_recovery], and regress tcp_partial_ack).
 
    Nothing is used here that mirage-tcpip got later than the uplink's
    windows, so that it compiles against the library as it was before
@@ -156,7 +154,7 @@ let next r ~quiet =
   in
   go 30_000
 
-let script r ~ack ~quiet flow =
+let script ~mss r ~ack ~quiet flow =
   let written = ref 0 in
   let write n =
     let b = Cstruct.create n in
@@ -176,15 +174,14 @@ let script r ~ack ~quiet flow =
   let* () = quiet () in
   let* () = drain () in
   let* () = big in
-  (* an ACK inside the first segment of a flight, then silence: the
-     timeout, and the ones after it, one for each ACK *)
+  (* a flight and then silence: the timeout, and what the ACK of what it
+     sent again brings, and the next *)
   let base = r.top in
   let part = write 40_000 in
   let* () = quiet () in
-  let* () = ack (base + 700) in
   let* () = next r ~quiet in
-  let* () = ack (base + 1460) in
-  let* () = ack (base + 2920) in
+  let* () = ack (base + mss) in
+  let* () = ack (base + (2 * mss)) in
   let* () = drain () in
   let* () = part in
   (* the first segment of a flight lost: three duplicates of the ACK
@@ -208,13 +205,14 @@ let script r ~ack ~quiet flow =
   let* () = ack r.top in
   closed
 
-let transcript ~mss = with_connection ~mss script
+let transcript ~mss = with_connection ~mss (script ~mss)
 
 (* An ACK of [inside] bytes of the segment a fast retransmission just
-   sent: what the stack resends then, and whether the bytes are the
-   stream's at the sequence number they carry *)
+   sent, then silence: what the stack sends of that flight at once, and
+   what it sends when its timer goes off, and of each segment whether the
+   bytes are the stream's at the sequence number they carry *)
 let inside_recovery ~inside =
-  let out = ref [] in
+  let at_once = ref [] and later = ref [] in
   let script r ~ack ~quiet flow =
     let b = Cstruct.create 20_000 in
     for i = 0 to 19_999 do Cstruct.set_char b i (byte i) done;
@@ -228,10 +226,14 @@ let inside_recovery ~inside =
     let* () = ack base in
     let* () = ack base in
     ignore (take r);
+    (* offsets from the flight's start *)
+    let seen () = List.map (fun s -> (s.off - base, s.len, String.equal s.data (String.init s.len (fun i -> byte (s.off + i))))) (take r) in
     let* () = ack (base + inside) in
-    out := List.filter (fun s -> s.off < r.top && s.off < base + 1460) (take r);
+    at_once := seen ();
+    let* () = next r ~quiet in
+    later := seen ();
     let* () = ack r.top in
     Lwt.map ignore w
   in
   let _ : run = with_connection ~mss:1460 script in
-  List.map (fun s -> (s.off, s.len, String.equal s.data (String.init s.len (fun i -> byte (s.off + i))))) !out
+  (!at_once, !later)

@@ -21,7 +21,6 @@ src/tcp/flow.ml	spawn	Lwt.async (fun () -> connecttimer t id tx_isn options wind
 src/tcp/flow.ml	spawn	Lwt_list.iter_p close conns >|= fun () ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
 src/tcp/segment.ml	queue	let (_:'a Lwt_dllist.node) = Lwt_dllist.add_l s seq in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
 src/tcp/segment.ml	queue	let (_:'a Lwt_dllist.node) = Lwt_dllist.add_r s seq in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
-src/tcp/segment.ml	queue	let _ = Lwt_dllist.add_l s seq in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
 src/tcp/segment.ml	wait	Lwt_mvar.put q.rx_data (Some elems, w) >>= fun () ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
 src/tcp/segment.ml	wait	Lwt_mvar.put q.rx_data (None, Some Sequence.zero)	# upstream mirage-tcpip 9.0.1 as released, not annotated there
 src/tcp/segment.ml	wait	Lwt_mvar.put q.rx_data (None, Some Sequence.zero)	# upstream mirage-tcpip 9.0.1 as released, not annotated there
