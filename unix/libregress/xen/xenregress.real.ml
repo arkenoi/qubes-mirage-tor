@@ -503,7 +503,22 @@ let () =
          ("netback_closed_cut", "a chain cut short behind it", false, fun c -> post_tx c 1; post_tx ~flags:Nx.Flags.more_data c 1);
          ("netback_closed_wait", "while its handler waits, two more behind it", true, fun c -> post_tx c 3) ])
 
-let () = add [ ("netback_norx", netback_norx); ("netback_burst", netback_burst); ("netback_backlog_bound", netback_backlog_bound) ]
+(* The last step but one of a vif's teardown fails, as when xenstore refuses
+   the write of its state: that is logged, and the vif is given back all the
+   same (N.closed, on which the end of the vif waits). *)
+let netback_teardown () =
+  let c = client () in
+  let warnings0 = !warnings in
+  backend_close := (fun () -> Lwt.fail (Xs_protocol.Error "EIO"));
+  ignore (N.disconnect c.dev);
+  settle ();
+  let given_back = N.closed c.dev in
+  check "netback_teardown"
+    (Lwt.state given_back = Lwt.Return () && !Xg.Import.mapped = 0 && !warnings - warnings0 = 1)
+    "a vif disconnected whose state cannot be written: given back %s, %d ring pages mapped, %d lines logged" (state given_back)
+    !Xg.Import.mapped (!warnings - warnings0)
+
+let () = add [ ("netback_teardown", netback_teardown); ("netback_norx", netback_norx); ("netback_burst", netback_burst); ("netback_backlog_bound", netback_backlog_bound) ]
 
 (* What a client writes into its transmit requests is its own affair, the
    slots are not: each is answered, once and in its place, also one that
@@ -898,16 +913,38 @@ let netfront_held_cancel () =
   Xg.Export.unmap_all ();
   settle ();
   let held0 = held () in
+  let granted = Hashtbl.length Xg.Export.granted in
   let p = N.connect "0" in
   settle ();
   check "netfront_held_cancel"
-    (sent && waiting && held1 = 1024 * 1024 && held0 = 0
+    (sent && waiting && held1 = 1024 * 1024 && held0 = 0 && granted = 0
      && (match Lwt.state p with Lwt.Return _ -> true | _ -> false)
      && Lwt.state listener = Lwt.Return (Ok ()) && !warnings = warnings0)
-    "a received frame's first page still mapped by the netvm, the listen cancelled and the netfront disconnected: %d KB held; once the netvm lets it go %d KB held, a new netfront %s, the listen %s, %d warnings"
-    (held1 / 1024) (held0 / 1024) (state p) (state listener) (!warnings - warnings0)
+    "a received frame's first page still mapped by the netvm, the listen cancelled and the netfront disconnected: %d KB held; once the netvm lets it go %d KB held and %d pages granted, a new netfront %s, the listen %s, %d warnings"
+    (held1 / 1024) (held0 / 1024) granted (state p) (state listener) (!warnings - warnings0)
 
-let () = add [ ("netfront_held", netfront_held); ("netfront_held_cancel", netfront_held_cancel) ]
+(* The listen cancelled while a frame's handler waits: it ends, with
+   nothing logged, instead of taking that for a handler that failed and
+   going on with the next frame. *)
+let netfront_listen_cancel () =
+  let got = ref 0 in
+  let dev, listener, conf = frontend ~cb:(fun _ -> incr got; fst (Lwt.task ())) () in
+  let v = netvm conf in
+  let sent = send v (Cstruct.create 60) && send v (Cstruct.create 60) in
+  settle ();
+  let warnings0 = !warnings in
+  Lwt.cancel listener;
+  settle ();
+  check "netfront_listen_cancel"
+    (sent && !got = 1 && Lwt.state listener = Lwt.Fail Lwt.Canceled && !warnings = warnings0)
+    "two frames, the listen cancelled while the first one's handler waits: %d handed up, the listen %s, %d warnings" !got (state listener)
+    (!warnings - warnings0);
+  ignore (N.disconnect dev)
+
+let () =
+  add
+    [ ("netfront_held", netfront_held); ("netfront_held_cancel", netfront_held_cancel);
+      ("netfront_listen_cancel", netfront_listen_cancel) ]
 
 (* The netvm maps both rings of each netfront while connected, and keeps
    them mapped after we disconnect until it is told that the frontend
