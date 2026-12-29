@@ -9134,11 +9134,11 @@ let mux_fuzz () =
     if not (until (fun () -> not (Caller.alive c))) then incr late
     else match Lwt.state c.ended with Lwt.Return (Ok ()) -> incr clean | Lwt.Return (Error _) -> incr bad | _ -> incr late
   done;
-  let left () = ctx.n_flows + Hashtbl.length ctx.calls + ctx.n_streams + T.Client.n_circuits tor + Hashtbl.length ctx.hub in
+  let left () = ctx.n_flows + Hashtbl.length ctx.calls + ctx.n_streams + T.Client.n_circuits tor + Browserctl.clients ctx.hub + ctx.pool.beside + ctx.hub.out in
   let nothing = until (fun () -> T.Client.sweep tor; left () = 0) in
   check "mux_fuzz" (!escaped = 0 && !late = 0 && nothing && !bad > 20 && !clean > 20)
     "400 calls, %d frames, seed %d: %d ended well, %d for a violation, %d not at all; exceptions that got out: %d; left: %d connections, %d calls, %d streams, %d circuits, %d subscribers"
-    !frames seed !clean !bad !late !escaped ctx.n_flows (Hashtbl.length ctx.calls) ctx.n_streams (T.Client.n_circuits tor) (Hashtbl.length ctx.hub)
+    !frames seed !clean !bad !late !escaped ctx.n_flows (Hashtbl.length ctx.calls) ctx.n_streams (T.Client.n_circuits tor) (Browserctl.clients ctx.hub)
 
 (* the window, both ways *)
 let mux_window () =
@@ -9204,6 +9204,60 @@ let mux_held () =
     [ "held at most 2 MB and a frame", held >= Mux.held_max && held <= Mux.held_max + 65536; "others served meanwhile", others; "nothing reset at once", early = 0;
       "later one after the other is", late > 0 && late < n; "then the call goes on", again && bytes < Mux.held_max; "all given back at the end", zero ]
     " (held %d bytes; %d of %d streams reset)" held late n
+
+(* what the calls of all qubes hold together is inside the clients' stack
+   budget: uploads nobody takes, downloads the callers do not take *)
+let mux_total () =
+  let ctx, _, r = mux_world () in
+  let budget = ctx.stack_budget in
+  let held () = Term.stack_held ctx + ctx.pool.beside in
+  let peak = ref 0 in
+  let settle () = Raw.settle 0.05; peak := max !peak (held ()) in
+  (* seven qubes' uploads that no exit takes, up to 2 MB each *)
+  let up = List.init 7 (fun i -> Caller.start ~qube:(Printf.sprintf "up%d" i) ctx) in
+  List.iter
+    (fun c ->
+      for i = 1 to 12 do Caller.connect c i done;
+      ignore (until (fun () -> List.for_all (Caller.connected c) (List.init 12 succ)));
+      for i = 1 to 12 do for _ = 1 to 15 do c.send (Caller.frame i 2 (String.make 16384 'u')) done done;
+      settle ())
+    up;
+  let uploads = !peak and shed = ctx.stack_shed in
+  let other = Caller.start ~qube:"work" ctx in
+  Caller.connect other 1;
+  let served = until (fun () -> Caller.connected other 1) in
+  List.iter (fun (c : Caller.t) -> c.hang_up ()) (other :: up);
+  let zero1 = until (fun () -> held () = 0 && ctx.n_flows = 0) in
+  (* forty calls that take nothing of what they download *)
+  r.fill <- 400;
+  let down = List.init 40 (fun i -> Caller.start ~qube:(Printf.sprintf "down%d" (i mod 4)) ctx) in
+  Raw.settle 0.05;
+  List.iter (fun (c : Caller.t) -> c.stuck <- fst (Lwt.wait ())) down;
+  List.iter (fun c -> for i = 1 to 3 do Caller.connect c i done) down;
+  Raw.settle 0.5;
+  let beside = ctx.pool.beside in
+  let reader = Caller.start ~qube:"reader" ctx in
+  Caller.connect reader 1;
+  let fast = until (fun () -> Caller.connected reader 1 && String.length (Caller.body reader 1) = 400 * 498) in
+  List.iter (fun (c : Caller.t) -> c.hang_up (); c.stuck <- Lwt.return_unit) (reader :: down);
+  let zero2 = until (fun () -> held () = 0 && ctx.n_flows = 0) in
+  (* short of memory: no new stream *)
+  let level = ref `Ok in
+  let ctx, _, _ = mux_world ~memory:(fun () -> !level) () in
+  let c = Caller.start ctx in
+  Caller.connect c 1;
+  let before = until (fun () -> Caller.connected c 1) in
+  level := `Critical;
+  Caller.connect c 2;
+  let refused = until (fun () -> Caller.has c 2 4) in
+  level := `Ok;
+  Caller.connect c 3;
+  let again = until (fun () -> Caller.connected c 3) && not (Caller.has c 1 4) in
+  check_rules "mux_total"
+    [ "uploads inside the budget", uploads <= budget + (256 * 1024) + 65536; "by resetting some", shed > 0; "another qube is served", served;
+      "nothing left", zero1 && zero2; "downloads inside an eighth of it, and a frame a call", beside <= (budget / 8) + (40 * (Mux.max_payload + 64));
+      "a caller that reads gets its download", fast; "none new while memory is critical", before && refused; "then again", again ]
+    " (uploads %d KB with %d resets, downloads %d KB, budget %d KB)" (uploads / 1024) shed (beside / 1024) (budget / 1024)
 
 (* a window full of one-byte frames costs its bytes, not a string for each *)
 let mux_tiny () =
@@ -9393,7 +9447,7 @@ let control_refused () =
   let c = Caller.start ctx in
   ignore (control_open c 1);
   let refused = [ "SETCONF SocksPort=1"; "RESETCONF SocksPort"; "GETCONF SocksPort"; "GETINFO address"; "GETINFO config-text"; "GETINFO entry-guards";
-      "GETINFO stream-status"; "GETINFO ns/all"; "GETINFO ns/id/zz"; "GETINFO orconn-status"; "GETINFO version address"; "SAVECONF"; "SIGNAL SHUTDOWN"; "SIGNAL"; "SIGNAL RELOAD";
+      "GETINFO stream-status"; "GETINFO ns/all"; "GETINFO ns/id/zz"; "GETINFO orconn-status"; "GETINFO" ^ String.concat "" (List.init 17 (fun _ -> " version")); "GETINFO version address"; "SAVECONF"; "SIGNAL SHUTDOWN"; "SIGNAL"; "SIGNAL RELOAD";
       "TAKEOWNERSHIP"; "SETEVENTS CIRC ADDRMAP"; "SETEVENTS ORCONN"; "ATTACHSTREAM 1 2"; "EXTENDCIRCUIT 0"; "CLOSECIRCUIT 1"; "MAPADDRESS 1.2.3.4=a"; "ADD_ONION NEW:BEST"; "" ] in
   let taken = List.filter (fun cmd -> let r = ask c 1 [ cmd ] in not (String.length r > 4 && r.[0] = '5' && String.ends_with ~suffix:"\r\n" r && String.index r '\n' = String.length r - 1)) refused in
   let known = ask c 1 [ "GETINFO version"; "getinfo status/bootstrap-phase"; "GETINFO status/circuit-established consensus/valid-after"; "PROTOCOLINFO 1" ] in
@@ -9498,7 +9552,7 @@ let control_limits () =
   let silent = Caller.has c 10 3 in
   let stays = Caller.data c 2 = "250 OK\r\n" && not (Caller.has c 2 3) in
   c.hang_up ();
-  let none = until (fun () -> Hashtbl.length ctx.hub = 0) in
+  let none = until (fun () -> Browserctl.clients ctx.hub = 0) in
   check_rules "control_limits"
     [ "4 connections a client", open_ = Browserctl.max_connections; "one that takes no events is dropped", dropped; "one that says nothing ends", silent;
       "one that has authenticated stays", stays; "all gone with the call", none ] " (%d of 6 open)" open_
@@ -9611,7 +9665,7 @@ let tests =
     ("pow_min_effort_arg", 1., pow_min_effort_arg);
     (* qtb.SocksMux and the control port for browsers (2026-12-29) *)
     ("mux_streams", 1., mux_streams); ("mux_isolation", 1., mux_isolation); ("mux_violations", 10., mux_violations);
-    ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
+    ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
     ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_refused", 30., mux_refused);
     ("control_browser", 1., control_browser); ("control_refused", 1., control_refused); ("control_apart", 1., control_apart);
     ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]

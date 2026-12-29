@@ -46,6 +46,20 @@ let out_max = 256 lsl 10
 let held_max = 2 lsl 20
 let stall_timeout = 30.
 
+(* What all calls hold beside their streams' uploads: frames on their way to
+   the callers, and the piece of a frame each call has read so far. Past
+   [out_total] (Term: an eighth of the clients' stack budget) data waits,
+   past twice that input does; but never for a call that has nothing on its
+   way, so callers that take nothing slow the others down and no more. *)
+type pool = {
+  mutable beside : int;
+  mutable out_total : unit -> int;
+  mutable took : int -> unit; (* told of every upload's bytes, once they are held (Term.wrote) *)
+  room : unit Lwt_condition.t; (* something was taken, from any call *)
+}
+
+let new_pool () = { beside = 0; out_total = (fun () -> 704 lsl 10); took = ignore; room = Lwt_condition.create () }
+
 type frame = Open | Data | Eof | Reset | Window
 
 exception Violation of string
@@ -70,15 +84,17 @@ type stream = {
 }
 
 (* the calls of one qube *)
-type share = { mutable calls : int; mutable bytes : int; room : unit Lwt_condition.t }
+type share = { mutable calls : int; mutable bytes : int; pool : pool }
 
-let new_share () = { calls = 0; bytes = 0; room = Lwt_condition.create () }
+let new_share pool = { calls = 0; bytes = 0; pool }
 
 type t = {
   streams : (int, stream) Hashtbl.t;
   mutable last_id : int;
   out : Buffer.t; (* frames on their way to the caller *)
   out_new : unit Lwt_condition.t;
+  mutable queued : int; (* bytes in [out], and those being written *)
+  mutable partial : int; (* of a frame that is not whole yet *)
   mutable ended : bool;
   mutable t_held : int; (* the sum of the streams' [held] *)
   mutable taken_total : int; (* bytes our readers have finished with, ever *)
@@ -88,8 +104,18 @@ type t = {
 
 let code = function Open -> 1 | Data -> 2 | Eof -> 3 | Reset -> 4 | Window -> 5
 
+(* [n] bytes more (or less) on their way to the caller; nothing once the
+   call has ended: serve has given all back then *)
+let queue t n =
+  if not t.ended then begin
+    t.queued <- t.queued + n;
+    t.share.pool.beside <- t.share.pool.beside + n
+  end
+
+let pool_full t times = t.queued > 0 && t.share.pool.beside >= times * t.share.pool.out_total ()
+
 (* bounds: [out] is one per call (Term.max_calls). Data is not added above
-   out_data (write), and above out_max no more input is read (wait_room),
+   out_data or the pool's out_total (write), and above out_max or twice that no more input is read (wait_room),
    each frame of which costs at most a RESET or a WINDOW; writer empties it *)
 let push t id kind payload =
   if not t.ended then begin
@@ -98,6 +124,7 @@ let push t id kind payload =
     Buffer.add_uint8 t.out 0;
     Buffer.add_uint16_le t.out (String.length payload);
     Buffer.add_string t.out payload;
+    queue t (8 + String.length payload);
     Lwt_condition.broadcast t.out_new ()
   end
 
@@ -111,7 +138,7 @@ let hold t s n =
   s.held <- s.held + n;
   t.t_held <- t.t_held + n;
   t.share.bytes <- t.share.bytes + n;
-  if n < 0 then Lwt_condition.broadcast t.share.room ()
+  if n < 0 then Lwt_condition.broadcast t.share.pool.room ()
 
 (* The stream is over: its id is forgotten and what it holds is dropped. *)
 let retire t s =
@@ -171,8 +198,8 @@ let write t s d =
     if s.over || s.our_eof then Lwt.fail Conn.Gone
     else if o >= n then Lwt.return_unit
     else if s.swin = 0 then let* () = Lwt_condition.wait s.changed in go o
-    else if Buffer.length t.out >= out_data then
-      let* () = Lwt.pick [ Lwt_condition.wait t.share.room; Lwt_condition.wait s.changed ] in
+    else if Buffer.length t.out >= out_data || pool_full t 1 then
+      let* () = Lwt.pick [ Lwt_condition.wait t.share.pool.room; Lwt_condition.wait s.changed ] in
       go o
     else begin
       let k = min (n - o) (min s.swin max_payload) in
@@ -206,7 +233,7 @@ let close t s =
 
 let conn t s =
   { Conn.read = (fun () -> read t s); write = write t s; close = (fun () -> close t s); abort = (fun () -> reset t s);
-    gone = s.gone; held = (fun () -> 0); unacked = (fun () -> 0) }
+    gone = s.gone; held = (fun () -> s.held); unacked = (fun () -> 0) }
 
 (* ---- what the caller sends ---- *)
 
@@ -244,7 +271,9 @@ let on_data t s payload =
       Queue.push (Buffer.contents s.tail) s.full;
       Buffer.reset s.tail
     end;
-    Lwt_condition.broadcast s.changed ()
+    Lwt_condition.broadcast s.changed ();
+    (* last: it may reset this very stream (Term.shed_stack) *)
+    t.share.pool.took n
   end
 
 let on_frame t id kind payload ~on_stream =
@@ -301,12 +330,12 @@ let parse t buf ~on_stream =
    that holds nothing may always read, whatever the qube's other calls hold.
    bounds: one wait and one stall_timeout timer per call, cancelled when there is room *)
 let wait_room t =
-  let out_full () = Buffer.length t.out >= out_max in
+  let out_full () = Buffer.length t.out >= out_max || pool_full t 2 in
   let held_full () = t.t_held > 0 && t.share.bytes >= held_max in
   let rec wait ~taken timer =
     if not (out_full () || held_full ()) then (Lwt.cancel timer; Lwt.return_unit)
     else
-      let* () = Lwt.pick [ Lwt_condition.wait t.share.room; Lwt.protected timer ] in
+      let* () = Lwt.pick [ Lwt_condition.wait t.share.pool.room; Lwt.protected timer ] in
       if Lwt.is_sleeping timer then wait ~taken timer
       else begin
         if held_full () && t.taken_total = taken then begin
@@ -320,6 +349,9 @@ let wait_room t =
 
 let rec reader t ~read ~on_stream buf =
   let buf = parse t buf ~on_stream in
+  let left = String.length buf in
+  t.share.pool.beside <- t.share.pool.beside + left - t.partial;
+  t.partial <- left;
   let* () = wait_room t in
   let* d = read () in
   match d with None -> Lwt.return_unit | Some d -> reader t ~read ~on_stream (buf ^ d)
@@ -331,7 +363,8 @@ let rec writer t ~write =
     let d = Buffer.contents t.out in
     Buffer.reset t.out;
     let* () = write d in
-    Lwt_condition.broadcast t.share.room ();
+    queue t (-String.length d);
+    Lwt_condition.broadcast t.share.pool.room ();
     writer t ~write
   end
 
@@ -351,10 +384,11 @@ let rec greet ~read buf =
    call has: see push, open_stream, on_data *)
 let serve ~share ~sleep ~read ~write on_stream =
   let t =
-    { streams = Hashtbl.create 16; last_id = 0; out = Buffer.create 256; out_new = Lwt_condition.create (); ended = false;
+    { streams = Hashtbl.create 16; last_id = 0; out = Buffer.create 256; out_new = Lwt_condition.create (); queued = 0; partial = 0; ended = false;
       t_held = 0; taken_total = 0; share; sleep }
   in
   Buffer.add_string t.out greeting;
+  queue t (String.length greeting);
   let input () =
     let* rest =
       Lwt.pick
@@ -368,7 +402,10 @@ let serve ~share ~sleep ~read ~write on_stream =
         (fun () -> let* () = Lwt.pick [ input (); writer t ~write ] in Lwt.return (Ok ()))
         (fun e -> Lwt.return (Error (match e with Violation why -> why | e -> Printexc.to_string e))))
     (fun () ->
+      queue t (-t.queued);
+      t.share.pool.beside <- t.share.pool.beside - t.partial;
+      t.partial <- 0;
       t.ended <- true;
       List.iter (retire t) (Hashtbl.fold (fun _ s l -> s :: l) t.streams []);
-      Lwt_condition.broadcast share.room ();
+      Lwt_condition.broadcast share.pool.room ();
       Lwt.return_unit)

@@ -20,7 +20,9 @@ let max_line = 4096
 let auth_timeout = 60.
 let max_connections = 4 (* per client *)
 let out_wait = 16 lsl 10 (* the next command waits until less than this is on its way *)
-let out_max = 128 lsl 10 (* a client that takes no more events is dropped here *)
+let out_max = 64 lsl 10 (* a client that takes no more events is dropped here *)
+let out_total = 512 lsl 10 (* and past this for all of them, one that has more than [out_wait] on its way *)
+let max_keys = 16 (* of one GETINFO: a line has room for 270 circuit-status, each the whole list *)
 
 (* Replies name a version; this is no tor release. *)
 let version = "0.0.0-qubes-mirage-tor"
@@ -28,10 +30,11 @@ let version = "0.0.0-qubes-mirage-tor"
 type sub = { mutable events : string list; push : string -> unit }
 
 (* the control connections, by client *)
-type hub = (string, sub list) Hashtbl.t
+type hub = { subs : (string, sub list) Hashtbl.t; mutable out : int (* bytes on their way, all connections *) }
 
-let create_hub () : hub = Hashtbl.create 7
-let subs (hub : hub) id = Option.value ~default:[] (Hashtbl.find_opt hub id)
+let create_hub () = { subs = Hashtbl.create 7; out = 0 }
+let clients hub = Hashtbl.length hub.subs
+let subs (hub : hub) id = Option.value ~default:[] (Hashtbl.find_opt hub.subs id)
 
 let publish hub ~id kind line =
   List.iter (fun s -> if List.mem kind s.events then s.push (Printf.sprintf "650 %s %s\r\n" kind (line ()))) (subs hub id)
@@ -172,6 +175,7 @@ let command c sub ~authenticated line =
       | None -> sub.events <- events; (ok, `Go_on))
   | "SIGNAL", [ s ] when String.uppercase_ascii s = "NEWNYM" -> c.newnym (); (ok, `Go_on)
   | "SIGNAL", _ -> ("552 Unrecognized signal code\r\n", `Go_on)
+  | "GETINFO", _ when List.length args > max_keys -> ("552 Too many keys\r\n", `Go_on)
   | "GETINFO", _ -> (
       let values = List.map (fun k -> (k, getinfo c k)) args in
       match List.find_opt (fun (_, v) -> v = None) values with
@@ -192,8 +196,8 @@ let command c sub ~authenticated line =
 
 (* ---- one connection ----
 
-   bounds: [out] at most out_max, past which the connection is aborted, and
-   what is being written as much again; one entry in the hub per connection,
+   bounds: [out] with what is being written at most out_max, past which the
+   connection is aborted, and out_total for all (then out_wait each); one entry in the hub per connection,
    max_connections a client, removed when it ends; a line of max_line and
    one read; one auth_timeout timer until AUTHENTICATE; each wait ends with
    the connection (Lwt.pick with its reader) *)
@@ -202,13 +206,20 @@ let serve (hub : hub) ~sleep (conn : Conn.t) c =
   if List.length (subs hub c.id) >= max_connections then (conn.abort (); Lwt.return_unit)
   else begin
     let out = Buffer.create 256 and changed = Lwt_condition.create () in
+    let writing = ref 0 and ended = ref false in
     let push s =
-      if Buffer.length out + String.length s > out_max then conn.abort ()
-      else (Buffer.add_string out s; Lwt_condition.broadcast changed ())
+      let n = String.length s in
+      let own = !writing + Buffer.length out + n in
+      if !ended then ()
+      else if own > out_max || (hub.out + n > out_total && own > out_wait) then conn.abort ()
+      else begin
+        Buffer.add_string out s;
+        hub.out <- hub.out + n;
+        Lwt_condition.broadcast changed ()
+      end
     in
     let sub = { events = []; push } in
-    Hashtbl.replace hub c.id (sub :: subs hub c.id);
-    let writing = ref 0 in
+    Hashtbl.replace hub.subs c.id (sub :: subs hub c.id);
     let rec writer () =
       if Buffer.length out = 0 then let* () = Lwt_condition.wait changed in writer ()
       else begin
@@ -216,6 +227,7 @@ let serve (hub : hub) ~sleep (conn : Conn.t) c =
         Buffer.clear out;
         writing := String.length s;
         let* () = conn.write s in
+        if not !ended then hub.out <- hub.out - !writing;
         writing := 0;
         Lwt_condition.broadcast changed ();
         writer ()
@@ -251,7 +263,9 @@ let serve (hub : hub) ~sleep (conn : Conn.t) c =
         conn.close ())
       (fun () ->
         (match List.filter (fun s -> s != sub) (subs hub c.id) with
-         | [] -> Hashtbl.remove hub c.id
-         | l -> Hashtbl.replace hub c.id l);
+         | [] -> Hashtbl.remove hub.subs c.id
+         | l -> Hashtbl.replace hub.subs c.id l);
+        hub.out <- hub.out - !writing - Buffer.length out;
+        ended := true;
         Lwt.return_unit)
   end

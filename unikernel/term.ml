@@ -664,6 +664,7 @@ type ctx = {
   mutable log_count : int;
   mutable suppressed : int;
   control : control; (* the control port (control_flow) *)
+  pool : Mux.pool; (* what all of them hold beside their streams *)
   calls : (string, Mux.share) Hashtbl.t; (* qtb.SocksMux calls that are open, per [owner] *)
   live_calls : (string, unit) Hashtbl.t; (* the same, by client [id] *)
   mutable next_call : int;
@@ -701,7 +702,7 @@ let make_ctx ?(max_flows = max_flows) ?(max_half_open = max_half_open) ?(stack_b
     client_gen = Hashtbl.create 7; next_gen = 1;
     log_window = mono (); log_count = 0; suppressed = 0;
     control = { sessions = Hashtbl.create 8; next_sid = 0; epochs = Hashtbl.create 4; timers = 0 };
-    calls = Hashtbl.create 7; live_calls = Hashtbl.create 7; next_call = 1; nyms = Hashtbl.create 7;
+    pool = Mux.new_pool (); calls = Hashtbl.create 7; live_calls = Hashtbl.create 7; next_call = 1; nyms = Hashtbl.create 7;
     hub = Browserctl.create_hub (); browser_control = control_port;
     stack = None; lingering = no_lingering }
   in
@@ -929,7 +930,11 @@ let shed_stack ctx =
      first, before any tracked flow; the tracked ones have the budget but
      the lingering eighth *)
   lingering_room ~extra:0 ctx;
-  let tracked = stack_held ctx in
+  (* what calls and Browserctl's connections have on their way comes off the
+     same budget; at most half of it, or calls that take nothing could get
+     every other connection reset *)
+  let beside = min (ctx.pool.beside + ctx.hub.out) (ctx.stack_budget / 2) in
+  let tracked = stack_held ctx + beside in
   let rec trim () =
     if tracked + snd (ctx.lingering None `Count) > ctx.stack_budget
        && fst (ctx.lingering None (`Reset_older_than (-1L))) > 0
@@ -937,7 +942,7 @@ let shed_stack ctx =
   in
   trim ();
   let budget = ctx.stack_budget - lingering_budget ctx in
-  let total = stack_held ctx in
+  let total = stack_held ctx + beside in
   if total > budget then begin
     let per = Hashtbl.create 7 in
     let held = Hashtbl.fold (fun _ r acc -> (r, holds r) :: acc) ctx.flows [] in
@@ -1752,7 +1757,8 @@ let max_calls_per_qube = max_calls / client_share
    letter, one to the control port: nothing has to be agreed on with the
    browser's side, and what the control port tells is about this call. *)
 let call_stream ctx c (conn : Conn.t) =
-  if not (make_room ctx ~cli:c.owner) then refuse_full ctx c conn
+  (* short of memory, no new connection, as admit_syn has it for attached qubes *)
+  if ctx.memory () = `Critical || not (make_room ctx ~cli:c.owner) then refuse_full ctx c conn
   else
     tracked ~socks:true ctx c conn (fun r ->
         let* first = with_deadline ctx socks_timeout (conn.read ()) in
@@ -1766,8 +1772,11 @@ let call_stream ctx c (conn : Conn.t) =
 
 (* One call of [qube], until it ends. *)
 let serve_call ctx ~qube ~read ~write =
+  (* the pool is Mux's, its budget is ours: the same two for every call *)
+  ctx.pool.out_total <- (fun () -> ctx.stack_budget / 8);
+  ctx.pool.took <- wrote ctx;
   let owner = call_prefix ^ qube in
-  let share = match Hashtbl.find_opt ctx.calls owner with Some s -> s | None -> Mux.new_share () in
+  let share = match Hashtbl.find_opt ctx.calls owner with Some s -> s | None -> Mux.new_share ctx.pool in
   let all = Hashtbl.length ctx.live_calls in
   if share.calls >= max_calls_per_qube || all >= max_calls then Lwt.return (Error "too many calls")
   else begin

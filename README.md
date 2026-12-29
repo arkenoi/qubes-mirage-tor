@@ -258,6 +258,11 @@ netvm of the torified qubes:
   - Uploads that Tor does not take yet are held up to 2 MB per qube, then
     its calls are not read until some of it is gone; after 30 s without
     progress the stream that holds most is reset.
+  - All that calls hold, both ways, is inside the budget the clients'
+    connections have in the TCP stack (5.5 MB at 96 MB): past it, streams
+    of the qube that holds most are reset; downloads on their way to
+    callers have an eighth of it together. While memory is critical, calls
+    get no new connections, as attached qubes do not.
   - A connection that comes before Tor is ready waits for it, 2 minutes at
     most: the call can be what starts this qube.
   - Port flags are those of 9150, Tor Browser's port.
@@ -4208,7 +4213,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (254, SocksMux and the browsers' control port among them; about 18 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (255, SocksMux and the browsers' control port among them; about 18 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (48; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
