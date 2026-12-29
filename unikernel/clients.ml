@@ -172,13 +172,15 @@ let watch t =
     current;
   Lwt.return_unit
 
-let create ~gw ~dns_ips ~tor =
+let serve_call t = Term.serve_call t.ctx
+
+let create ~gw ~dns_ips ~control_port ~tor =
   let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
   let* tcp = Term.connect_stack term in
   let t =
     { gw; dns_ips; clients = Ipaddr.V4.Map.empty; term; tcp; listening = Hashtbl.create 16;
       ctx =
-        Term.make_ctx ~gw ~tor
+        Term.make_ctx ~gw ~tor ~control_port
           ~memory:(fun () -> match Memory_pressure.status () with `Ok -> `Ok | `Memory_critical -> `Critical)
           ~mono:(fun () -> Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9)
           ~now:(fun () -> Ptime.to_float_s (Mirage_ptime.now ()))

@@ -42,14 +42,16 @@ let whonix_ports =
     9179, "6p"; 9180, "6ap"; 9181, "6ap"; 9182, "6ap"; 9183, "6ap"; 9184, "6ap";
     9185, "6ap"; 9186, "6ap"; 9187, "6ap"; 9188, "6ap"; 9189, "6ap" ]
 
-let listeners =
-  let make (lport, f) =
-    let has c = String.contains f c in
-    { lport; dest_addr = has 'a'; dest_port = has 'p'; keep_alive = has 'k'; ipv6 = has '6'; prefer_ipv6 = has 'P' }
-  in
-  List.map make ((port, "") :: whonix_ports)
+let make (lport, f) =
+  let has c = String.contains f c in
+  { lport; dest_addr = has 'a'; dest_port = has 'p'; keep_alive = has 'k'; ipv6 = has '6'; prefer_ipv6 = has 'P' }
 
+let listeners = List.map make ((port, "") :: whonix_ports)
 let listener p = List.find_opt (fun l -> l.lport = p) listeners
+
+(* The streams of a qtb.SocksMux call: a Tor Browser, so 9150's flags, but
+   apart from it (no port is 0) *)
+let mux = make (0, "6Pk")
 
 (* the BEGIN cell's flags for a stream from [l] (tor-spec 6.2) *)
 let begin_flags l = (if l.ipv6 then 1 else 0) lor if l.prefer_ipv6 then 4 else 0
@@ -57,6 +59,18 @@ let begin_flags l = (if l.ipv6 then 1 else 0) lor if l.prefer_ipv6 then 4 else 0
 (* [auth], as handshake returns it, carries credentials: not none, and not
    both empty (C tor keeps circuits alive only for those) *)
 let has_credentials auth = auth <> "" && auth <> ":0::0:"
+
+(* The username and password in [auth], if the client sent any. *)
+let credentials auth =
+  let field o =
+    let i = String.index_from auth (o + 1) ':' in
+    let n = int_of_string (String.sub auth (o + 1) (i - o - 1)) in
+    (String.sub auth (i + 1) n, i + 1 + n)
+  in
+  if auth = "" then None
+  else
+    let user, o = field 0 in
+    Some (user, fst (field o))
 
 (* The isolation key of a stream from [l]: the client, the port, the
    credentials (length-prefixed by handshake), and the destination where
