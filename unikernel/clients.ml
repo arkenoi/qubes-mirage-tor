@@ -363,7 +363,9 @@ let watch t =
     current;
   Lwt.return_unit
 
-let create ~gw ~dns_ips ~tor =
+let serve_call t = Term.serve_call t.ctx
+
+let create ~gw ~dns_ips ~control_port ~tor =
   let term = { Term.Term_ip.gw; lookup = (fun _ -> None) } in
   let* tcp = Term.connect_stack term in
   let arena = (Memory_pressure.get ()).arena in
@@ -371,7 +373,7 @@ let create ~gw ~dns_ips ~tor =
     { gw; dns_ips; clients = Ipaddr.V4.Map.empty; others = []; vifs_came = 0; term; tcp; listening = Hashtbl.create 16;
       client_gate = Tor.Membudget.(Gate.create (client_inflight_budget arena));
       ctx =
-        Term.make_ctx ~gw ~tor
+        Term.make_ctx ~gw ~tor ~control_port
           ~max_flows:(Tor.Membudget.max_flows arena) ~max_half_open:(Tor.Membudget.max_half_open arena)
           ~stack_budget:(Tor.Membudget.client_stack_budget arena) ~automap_cap:(Tor.Membudget.automap_cap arena)
           ~memory:(fun () -> match Memory_pressure.status () with `Ok -> `Ok | `Memory_critical -> `Critical)

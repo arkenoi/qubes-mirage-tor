@@ -15,14 +15,14 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 > (see [Fingerprinting](#what-it-does-not-do--fingerprinting)). It is fit for
 > testing the integration, not for protecting anyone.
 
-## Status (2026-12-18: the release candidate with the growth audit, branch `feat/integrated2`: `feat/hygiene` merged into `feat/integrated`)
+## Status (2026-12-29: `qtb.SocksMux` and a control port for browsers, merged into the hardened branch)
 
 | what | state |
 |---|---|
 | Tor client library (`tor/`) | works against the live network (evidence below) |
 | client side of the unikernel (`unikernel/term.ml`: TCP termination, DNS, SOCKS, splice) | tested on unix by `unix/termtest.ml`, including against the live network |
 | the same Tor client in a solo5 unikernel (`unikernel-virtio/`, QEMU) | boots, bootstraps, serves SOCKS, passes `IsTor:true`; used for the memory measurements; rebuilt and rerun after the audit fixes (bulk microdescriptors, 8 MB download, consensus refresh) |
-| Xen/Qubes unikernel (`unikernel/`, `dist/qubes-tor.xen`) | **compiles and links; never booted** (Xen cannot run in the AppVM it was built in) |
+| Xen/Qubes unikernel (`unikernel/`, `dist/qubes-tor.xen`) | boots on Xen 4.17 in an emulator (QEMU without KVM) with R4.3's qrexec and qubesdb, and answers `qtb.SocksMux` there; no network behind it, so **it has not bootstrapped on Xen**; **never run on a real Qubes system** |
 | liteqube integration (`liteqube/lq-mirage-tor.sh`, branch `feat/mirage-tor`) | written and syntax-checked (`bash -n`); **never run in dom0** |
 | clock measurement (`tor/timesync.ml`, `torcat time`) | works against the live network (see [Clock](#clock)); measures only, nothing sets or serves time yet; not in the Xen image |
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
@@ -44,6 +44,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | proof-of-work diagnostics and the test option `--pow-min-effort` (2026-12-18, branch `feat/pow-diag`, from `feat/integrated2`) | the HSDir line says whether a descriptor asks for proof of work (suggested effort, seed expiry), each onion connection says once what it solved at and why; `--pow-min-effort=N` (kernelopts, testing only) makes the unikernel solve for services with v1 parameters, and a value that is not a number is ignored with a warning; `lq-mirage-tor.sh pin-guard` keeps it, and now passes its value to qvm-prefs after `--` (before, qvm-prefs refused `--guard=FP`); 4 new `unix/regress` checks and 1 `hstest` check, each failing with the change taken out; every unix suite passes; live against the Whonix forum and securedrop.org at efforts 20 to 800, all HTTP 200; **never booted** (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) |
 | memory peaks, kept pools, notices (2026-12-20, branch `feat/mem-peaks`, from `feat/pow-diag`) | the consensus parsed as it arrives (the refresh's large blocks 12.1 -> 6.8 MB under the unix heavy load, the heap's high-water mark 26.2 -> 19.5 MB); the proof-of-work context 3.4 -> 2.2 MB, dropped after a solve, kept apart from directory work; a compaction when OCaml's kept pools (the runtime's counts) pass 8 MB, at most every 30 minutes; malloc's footprint and the kept pools in the `[mem]` line; a `[net]` line; dom0 notices for memory trouble and for the compaction (through liteqube's `liteqube.Error` and `liteqube.Message`); the netvm rebuild's EACCES lines at info; dom0's dnf proxy moved by `switch` and `rollback`; `--pow-min-effort` bare or twice no longer stops the boot; every unix suite passes (`unix/regress` 201, twice on the final code (seven passes in all: on a loaded machine three each had one timing check fail, `pow_dir` (since made to wait for the solve), `tcp_keepalive`, `closing_bytes`, the last two passing alone, here and at `c1fb1a3`), `libregress/xen` 20, `libregress/tls` 9, `hstest` 389, `powtest` 266, `controltest` 114, `termtest` offline 8 and live (one run of two failing at a TLS step to check.torproject.org, as on earlier commits), `timetest` 20, `doctest` 14, `dune runtest`; torcat cold and warm); throughput as `c1fb1a3`'s; the Xen image builds and links (16.3 MB); **never booted** (see [Memory peaks](#memory-peaks-2026-12-20-branch-featmem-peaks)) |
 | receiving aggregated frames, checked and measured (2026-12-22, branch `perf/rx-gso`, from `feat/mem-peaks`) | what was there: the netfront has taken fw-net's 64 KB frames since `feat/gso`; now its receive path is driven in `unix/libregress/xen` (6 new checks; `netfront_rx_oversize`, and a form of `netfront_rx_forms`, fail before the fix), and a frame longer than an IPv4 packet is dropped before it is assembled (a netvm could make it assemble 1 MB); per MB, 64 KB frames take 43 times fewer frames and events and 6.8 times fewer words in the netfront than 1514-byte ones; the worst case unchanged by it (62.5 MB, 71%); sending aggregated frames, on our side, **off by default** (`--uplink-tx-gso=on`; without it the uplink writes byte for byte what it wrote before): to a backend that writes `feature-gso-tcpv4` (a Linux netvm; fw-net only where told to) the netfront sends TCPv4 frames of up to 65,535 bytes, each one longer than the link with a GSO descriptor, in 17 slots at most, the ring skips the NULL response for the descriptor's slot, and the uplink's TCP stack makes segments of a whole number of MSS while the connection's MSS is the link's and sends what one loses again in slow start, an MSS a segment; about 7 times fewer segments a MB on a simulated upload, the rate unchanged; the worst case 62.8 MB (71%; the transmit pages' 192 KB, made only with the option on, and about 110 bytes more a connection); `unix/regress` 213 (8 new), `libregress/xen` 34 (8 new for sending, all but the one that shows the option's off failing before; `netfront_rx_oversize` now bounds what the netfront allocates), `libregress/uplink` 5 (new: the image's own uplink code, aggregated frames both ways), `doctest` 14, `dune runtest`; the Xen image builds and links; **never booted**, and the sending path has never met a real netback (see [Sending aggregated frames](#sending-aggregated-frames-2026-12-22-branch-perfrx-gso)) |
+| `qtb.SocksMux`, control port (2026-12-29, branch `feat/socks-mux-control`) | tested on unix on a mock Tor network: 16 checks in `unix/regress` (one of them random frames), qtb's real client (`unix/muxtest.py`), and Tor Browser 16.0.4 in gvpool's sandbox (circuit display, new circuit, New Identity); on emulated Xen the call itself; **not with the live network** |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -60,7 +61,7 @@ on disk (with debug info), built from `637c1de` with the patched
 mirage-tcpip, sha256
 `f76c36516aea00773c4790f98bd10e18e837352f28ef8b6b0966d923b5fdbe1c`. Later
 commits change the image's sources (onion services, GSO, the SOCKS
-changes), so an image built from any of them is a different one. The
+changes, `qtb.SocksMux`), so an image built from any of them is a different one. The
 previous image, release v0.1.0 (`82ff8c67…`, built
 from `0c180ca`), has every limit as a total over all qubes and SOCKS on
 9050 only.
@@ -244,6 +245,41 @@ netvm of the torified qubes:
   `.onion` host goes to its onion service, never to an exit; other
   `.onion` hosts are refused. At `10.152.152.10` a port that is neither a
   SOCKS port nor 9051 is refused like any private address.
+- **`qtb.SocksMux`** (`unikernel/mux.ml`) is a qrexec service for browsers in
+  qubes without a network: one call carries up to 256 SOCKS connections, each
+  with flow control of its own. It is the service of qtb's `qtb-muxd`, so
+  qtb's launcher and gvpool can use this qube in place of `sys-whonix`. dom0's
+  policy says who may call.
+  - Every call is a client of its own: two calls never share a circuit, not
+    even from one qube. In gvpool that means one browser window, one call.
+    When the call ends, its circuits are closed.
+  - The limits below count all calls of a qube as one client; its streams
+    count as connections, not as Tor streams. 64 calls, 32 per qube.
+  - Uploads that Tor does not take yet are held up to 2 MB per qube, then
+    its calls are not read until some of it is gone; after 30 s without
+    progress the stream that holds most is reset.
+  - A connection that comes before Tor is ready waits for it, 2 minutes at
+    most: the call can be what starts this qube.
+  - Port flags are those of 9150, Tor Browser's port.
+- **Control port for browsers** (`unikernel/browserctl.ml`): the part of C tor's
+  that Tor Browser and sdwdate use. A connection inside `qtb.SocksMux` that begins with
+  a letter instead of a SOCKS version is one. On TCP port 9051
+  attached qubes get Whonix's (see [Control port](#control-port-whonix-workstations)),
+  and this one in its place only with `--control-port` in the kernelopts:
+  qubes behind one firewall are one client here and would see each other's
+  sites.
+  - Commands: `PROTOCOLINFO`, `AUTHENTICATE` (anything is accepted: what a
+    client sees is its own), `SETEVENTS CIRC STREAM`, `SIGNAL NEWNYM`, `QUIT`,
+    `GETCONF BRIDGE`, and `GETINFO` for `version`, `circuit-status`,
+    `status/circuit-established`, `status/bootstrap-phase`,
+    `consensus/valid-after`, `-fresh-until`, `-valid-until`, `ns/id/…` and
+    `ip-to-country/…` (always unknown). Everything else is refused: no
+    settings, no onion services, no other client's circuits.
+  - The guard is not shown (`$000…0~guard`, address 0.0.0.0): it stays the
+    same for months, so a disposable browser that knows it can be linked to
+    the one before. Tor Browser shows "Unknown region (guard) 0.0.0.0".
+  - `NEWNYM` is per client: its circuits take no new streams, and new ones are
+    built. Open streams go on.
 - **Limits**, totals over all clients. Each client gets at most half of
   each, so one qube cannot take them all from the others (two together
   still can). A client is a qube attached directly, or a firewall with
@@ -3387,7 +3423,7 @@ the old version, delete the stamp, and run the script again.
   - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise), best soon after a start: only the qube itself says which guard it uses, dom0 cannot check it. It shows the guard and where to look it up, warns when the qube named another one before (kept in dom0's `/var/lib/qubes/lq-mirage-tor/guards`), and asks before it writes (`--yes`: no question); it keeps `--uplink-tx-gso=on|off` (see [Sending aggregated frames](#sending-aggregated-frames-2026-12-22-branch-perfrx-gso)) and the test option `--pow-min-effort=N` (see [Proof of work](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) if they are set. A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - An exit is never taken from the guard's /16 or family. C tor avoids such a pair too, but from the other side: it chooses the exit first and then, for that circuit, another of its guards. Here there is only one guard, so the exits near it are missing for as long as it is used. Who sees very many circuits of one user could notice which exits never turn up, and so guess at the guard's surroundings.
   - No prop-271 sampled or filtered guard sets, and no vanguards.
-- **Missing features.** No onion service hosting (the client side works, proof of work included), no client authorization for onion services, no bridges or pluggable transports, no C tor control port (only onion-grater's Whonix profile, see [Control port](#control-port-whonix-workstations)), no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
+- **Missing features.** No onion service hosting (the client side works, proof of work included), no client authorization for onion services, no bridges or pluggable transports, only parts of C tor's control port (onion-grater's Whonix profile, see [Control port](#control-port-whonix-workstations), and what Tor Browser asks inside `qtb.SocksMux`), no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
 - **Uplink changes.** A restarted or changed netvm is picked up without a
   restart (see Upstream above; not yet tested on Xen). A network outage
   does not need a restart either (before the recheck's fixes, an outage
@@ -4130,6 +4166,7 @@ booted.**
 | `liteqube.TorSetAP` (per-access-point bridges, called by sys-net on interface up) | sys-net | **no** (no bridges or PT). sys-net will still start `core-tor` through this call |
 | `liteqube.SignalTor+N` bootstrap notices to dom0 | dom0 notifications and the awesome widget | **yes**, the same calls and rule as core-tor's `liteqube-tor-monitor` (connecting at boot, 100 when ready, 200 when not); `liteqube.TorMonitor` sends the state again; `lq-mirage-tor.sh install` adds the dom0 policy line. Untested on Xen. Details: `qvm-run --service core-tor-u liteqube.TorStatus` |
 | ControlPort 9051 behind onion-grater with Whonix's default profile, at core-tor's address and `10.152.152.10` | Whonix workstations: sdwdate, systemcheck, tb-updater, Tor Browser | **yes**, the same commands and replies, NEWNYM per client (see [Control port](#control-port-whonix-workstations)); untested on Xen and with a real workstation |
+| the same for a browser's circuit display (events, `circuit-status`) | Tor Browser | **in part**: circuits, events and `NEWNYM`, inside `qtb.SocksMux`, or on 9051 with `--control-port` in the kernelopts; no settings |
 
 So the prototype can take over the **data path** (the torified qubes' netvm and
 the SOCKS users) while `core-tor` remains for the clock and bridges. Nothing routes
@@ -4171,7 +4208,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (238; about 18 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (254, SocksMux and the browsers' control port among them; about 18 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (48; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
@@ -4185,6 +4222,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/regress/regress.exe bulk upload 100 10 4 1.0 tso   # the same in aggregated segments, one lost at 1 MB
                                                 # (whole: before it is cut; record=543: a cell's records; queue=32: KB before the link)
     ./_build/default/unix/regress/regress.exe bulk term 8 policy        # throughput: 8 MB through Term, the VM's GC pacing
+    python3 unix/muxtest.py .../qtb-socks       # SocksMux with qtb's real client (needs a built qtb, socat)
     ./_build/default/unix/torcat.exe socks 9150 # SOCKS5 on 127.0.0.1:9150
     ./_build/default/unix/torcat.exe time 9     # this machine's clock against 9 relays' Date:
     ./_build/default/unix/torcat.exe boot 300   # bootstrap as the unikernel (janitor running): time to ready, one request
@@ -4423,7 +4461,8 @@ Each fix has a check in `unix/regress` that failed on the unfixed tree
 - The liteqube installer and `upgrade.sh` check the image only for ELF and
   Solo5, without a hash (their repository, not this one).
 
-Nothing here has run on Xen yet.
+On Xen only the boot, qrexec and `qtb.SocksMux` have run, in an emulator, and
+without a network.
 
 ## Layout
 
@@ -4444,7 +4483,8 @@ Nothing here has run on Xen yet.
                          runs the first round's ten mem_ checks on 96c8196, where they fail, with
                          regress.ml, mock.ml and raw.ml of 195610c); regress bulk (throughput;
                          bulkup.ml: uploads); stackwire.ml (every packet of one scripted connection,
-                         whose digest must stay what it was)
+                         whose digest must stay what it was);
+                         muxd: qtb.SocksMux on stdin and stdout, on that mock network (unix/muxtest.py, gvpool's tests)
     patches/             mirage-tcpip-9.0.1.patch (scripts/patch-tcpip.sh applies it),
                          shared-memory-ring-3.2.1.patch (scripts/patch-ring.sh),
                          mirage-net-xen-2.1.9.patch (scripts/patch-netxen.sh),
@@ -4468,7 +4508,8 @@ Nothing here has run on Xen yet.
                          TLS client configuration for relays, no DHE; linked by unikernel-virtio, unix and
                          unix/libregress/tls), torsignal (notices to dom0, one at a time),
                          frames (uplink frame checks), clients, term, socks,
-                         control (the control port's lines, caps and NEWNYM rate limit; pure), command;
+                         control (the control port's lines, caps and NEWNYM rate limit; pure), mux (qtb.SocksMux),
+                         browserctl (the control port for browsers), conn (a TCP or a mux connection), command;
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)
     unikernel-virtio/    test unikernel: Tor + SOCKS over a solo5 virtio stack (QEMU); logs [mem] every 15 s
                          and forces a consensus refresh 25 s after bootstrap (test hook)

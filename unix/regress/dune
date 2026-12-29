@@ -1,7 +1,8 @@
 ; Regression checks for the recheck findings: see regress.ml.
-; term.ml and socks.ml are symlinks to ../../unikernel/ (like ../term.ml).
-(executable
- (name regress)
- (libraries tor cmdliner fastsleep fastmtime lwt lwt.unix logs ipaddr cstruct tcpip tcpip.ipv4 tcpip.tcp ethernet arp macaddr tcpip.udp tcpip.checksum
-  dns domain-name mirage-crypto mirage-crypto-ec mirage-crypto-rng.unix base64 unix)
+; muxd: qtb.SocksMux on stdin and stdout, on the same mock network.
+; term.ml, socks.ml, ... are symlinks to ../../unikernel/ (like ../term.ml).
+(executables
+ (names regress muxd)
+ (libraries tor cmdliner fastsleep fastmtime lwt lwt.unix logs logs.fmt ipaddr cstruct tcpip tcpip.ipv4 tcpip.tcp ethernet arp macaddr tcpip.udp tcpip.checksum
+  dns domain-name ptime mirage-crypto mirage-crypto-ec mirage-crypto-rng.unix base64 unix)
  (foreign_stubs (language c) (names memstat_stubs)))

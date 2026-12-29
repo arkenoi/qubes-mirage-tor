@@ -34,6 +34,13 @@ let pow_min_effort = Mirage_runtime.register_arg Bootopts.pow_min_effort
    above, text parsed in start (Bootopts.uplink_tx_gso_of_arg). *)
 let uplink_tx_gso = Mirage_runtime.register_arg Bootopts.uplink_tx_gso
 
+let control_port =
+  let doc =
+    Arg.info [ "control-port" ]
+      ~doc:"Answer a part of tor's control protocol on port 9051 for attached qubes. Each sees its own circuits and streams; qubes behind one firewall see each other's."
+  in
+  Mirage_runtime.register_arg Arg.(value & flag doc)
+
 (* A failing detached thread is logged; only a burst of them (a loop that
    keeps failing) stops the VM, which fails closed. *)
 let async_failures = ref []
@@ -300,8 +307,9 @@ let start () =
   Lwt.async (fun () -> watch_tor signals ~current:current_tor ~last:Torsignal.Disconnected);
   Command.tor_monitor :=
     (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Torsignal.send signals n | None -> ());
-  let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~tor in
+  let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~control_port:(control_port ()) ~tor in
   clients_ref := Some clients;
+  Lwt.wakeup_later Command.set_socks_mux (Clients.serve_call clients);
   let* () = Dao.set_iptables_error qubesDB "" in
   (* bound: one closure, replaced (never appended) *)
   Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients ^ " " ^ mem_status mem alert clients);

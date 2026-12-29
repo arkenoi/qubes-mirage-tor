@@ -97,6 +97,9 @@ type relay = {
   mutable dir_delay : float; (* each directory reply waits this long *)
   dir_out : (int32 * int, string array * int ref * int ref) Hashtbl.t; (* with [windowed]: a directory reply's parts, and how far each was sent *)
   mutable dir_at : float list; (* when each directory request came, newest first *)
+  (* when set, an exit of its own: it gets every BEGIN, DATA, END and SENDME
+     (circuit id, circuit, hop, the cell's digest), see exitsim.ml *)
+  mutable exit : (int32 -> circ -> hop:int -> digest:string -> R.msg -> unit) option;
 }
 
 (* a RESOLVED record: type, value, TTL *)
@@ -248,9 +251,12 @@ let on_cell r (c : T.Cell.t) =
     | Some ci -> (
         match T.Crypto.unseal ci.layers c.body with
         | None -> prerr_endline "mock: unrecognised relay cell"
-        | Some (hop, plain, _) -> (
+        | Some (hop, plain, digest) -> (
             match R.decode_plain plain with
             | Error _ -> ()
+            | Ok m when r.exit <> None && List.mem m.rcmd [ R.begin_; R.data; R.end_; R.sendme ] && not (Hashtbl.mem ci.dirs m.stream) ->
+                if m.rcmd = R.begin_ then (r.begins <- r.begins + 1; r.begin_data <- (c.circ, m.data) :: r.begin_data);
+                Option.iter (fun f -> f c.circ ci ~hop ~digest m) r.exit
             | Ok m ->
                 if m.rcmd = R.extend2 then begin
                   let n = String.length m.data in
@@ -354,7 +360,7 @@ let mk_link ?(stall = ref false) ?(gate = fun () -> Lwt.return_unit) () =
       trickle = None; error_status = "HTTP/1.0 404 Not found"; not_modified = false; dir_bytes = 0; dir_heads = [];
       on_resolve = (fun ~circ:_ ~name:_ -> `Silent); resolves = []; resolve_data = 0; windowed = false; credit = Hashtbl.create 7;
       circ_sendmes = 0; sendme_bad = 0; stream_sendmes = 0; answer = (fun ~create:_ ~n:_ ~hop:_ -> `Now); extends = 0; extended = [];
-      handshakes_at = []; dir_delay = 0.; dir_at = []; dir_out = Hashtbl.create 7 }
+      handshakes_at = []; dir_delay = 0.; dir_at = []; dir_out = Hashtbl.create 7; exit = None }
   in
   let buf = ref "" in
   let rec loop () =

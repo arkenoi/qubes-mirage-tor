@@ -776,7 +776,7 @@ let client k = let c = Xr_dom0.attach_client k (address k) in attached := c :: !
 let with_clients f =
   Xr_clock.set_speed 60.;
   let mapped = !Xg.Import.mapped in
-  let* clients = Clients.create ~gw:our_ip ~dns_ips:[] ~tor:(fst (Lwt.wait ())) in
+  let* clients = Clients.create ~gw:our_ip ~dns_ips:[] ~control_port:false ~tor:(fst (Lwt.wait ())) in
   let watch = Clients.watch clients in
   let* lines =
     warned (fun () ->

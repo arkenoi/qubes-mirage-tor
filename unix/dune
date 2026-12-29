@@ -1,7 +1,7 @@
 (executables
  (names torcat termtest timetest doctest hstest powtest controltest)
  (libraries tor str unix lwt lwt.unix tls tls-lwt tls-mirage x509 mirage-crypto-rng.unix logs logs.fmt fmt.tty
-  ipaddr cstruct tcpip tcpip.ipv4 tcpip.tcp tcpip.udp tcpip.checksum dns domain-name mirage-sleep.unix mirage-mtime.unix))
+  ipaddr cstruct tcpip tcpip.ipv4 tcpip.tcp tcpip.udp tcpip.checksum dns domain-name ptime mirage-sleep.unix mirage-mtime.unix))
 
 ; dune runtest: every growth site in the image's code says what bounds it
 ; (scripts/check-bounds.sh -default: tor/ as scripts/pack-tor.sh packs it,

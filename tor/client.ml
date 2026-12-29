@@ -18,7 +18,10 @@ type pooled = {
   exit_md : Netdoc.microdesc;
   mutable refused : int list; (* ports its exit refused or timed out on *)
   mutable owner : string; (* the client it was built for ("" if none was named) *)
+  mutable user : string; (* who may see it on the control port: see [connect] *)
   mutable dirty_at : float; (* new streams go on it for max_dirtiness after this *)
+  path : Netdoc.relay list; (* guard, middle, exit *)
+  cid : string; (* its name on the control port: random, so it does not tell how many circuits others have *)
 }
 
 (* A cached onion-service descriptor *)
@@ -139,6 +142,7 @@ type t = {
   mutable pow_test_tamper : bool; (* torcat's --pow-tamper only: each proof sent with its last byte changed *)
   pow_min_effort : int; (* the boot option --pow-min-effort (torcat's too), testing only: the least effort while a descriptor's v1 seed is unexpired; 0: off *)
   mutable dir_busy : int; (* directory work under way (a consensus refresh, a microdescriptor round): see dir_work *)
+  mutable on_circuit : [ `Built | `Closed ] -> pooled -> unit; (* for the control port: a circuit came into the pool, or died *)
 }
 
 let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
@@ -1129,7 +1133,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       hs_descs = Hashtbl.create 7; hs_asked = Hashtbl.create 7; hs_fetching = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
       pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false; dir_busy = 0;
-      pow_min_effort = max 0 pow_min_effort }
+      pow_min_effort = max 0 pow_min_effort; on_circuit = (fun _ _ -> ()) }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
   (* the guard did not send its own microdescriptor, or did not answer:
@@ -1198,6 +1202,8 @@ let status t =
    connection_ap_can_use_exit). *)
 let exit_takes md port = if port = 0 then Netdoc.exits_somewhere md else Netdoc.policy_allows md port
 
+let random_id () = String.lowercase_ascii (Wire.hex (Wire.random 8))
+
 let build_circuit t ~port =
   let c = t.consensus in
   let g = t.guard in
@@ -1217,7 +1223,9 @@ let build_circuit t ~port =
                   Log.info (fun m ->
                       m "circuit built: %s -> %s -> %s (%s)" g.nickname mid.nickname ex.nickname
                         (if port = 0 then "resolve" else Printf.sprintf "port %d" port));
-                  Lwt.return { circ; exit_md = me; refused = []; owner = ""; dirty_at = circ.Circuit.created_at }
+                  Lwt.return
+                    { circ; exit_md = me; refused = []; owner = ""; user = ""; dirty_at = circ.Circuit.created_at;
+                      path = [ g; mid; ex ]; cid = random_id () }
               | None -> attempt (n - 1)))
   in
   attempt 8
@@ -1865,8 +1873,8 @@ let refuse t p port =
    Lookups never wait for builds; builds for the same key and port are
    shared; at most [max_building] run at once and [max_waiting] wait. A
    named [owner] (every key it uses is its own) has its share of the
-   pool and of the builds. *)
-let circuit_for ?(owner = "") t ~isolation ~port =
+   pool and of the builds; [user]: see [connect]. *)
+let circuit_for ?(owner = "") ?(user = owner) t ~isolation ~port =
   match ready t with
   | Error why -> Lwt.fail_with why
   | Ok () -> (
@@ -1930,10 +1938,15 @@ let circuit_for ?(owner = "") t ~isolation ~port =
                                 (fun e -> abandoned := true; Lwt.fail e)
                             in
                             p.owner <- owner;
+                            p.user <- user;
                             if make_room ~owner t then begin
                               let live = List.filter (fun q -> Circuit.alive q.circ) (Option.value ~default:[] (Hashtbl.find_opt t.pool isolation)) in
                               (* bound: make_room just above keeps the pool within max_circuits and the client's share; the dead are filtered out *)
                               Hashtbl.replace t.pool isolation (p :: live);
+                              if Circuit.alive p.circ then begin
+                                p.circ.on_dead <- (fun () -> t.on_circuit `Closed p);
+                                t.on_circuit `Built p
+                              end;
                               Lwt.wakeup_later u p
                             end
                             else begin
@@ -1950,6 +1963,26 @@ let circuit_for ?(owner = "") t ~isolation ~port =
                         Lwt.return_unit));
                 result
               end))
+
+(* The circuits [user] sees on the control port, oldest first. *)
+let circuits t ~user =
+  Hashtbl.fold
+    (fun _ ps acc -> List.fold_left (fun a p -> if p.user = user && Circuit.alive p.circ then p :: a else a) acc ps)
+    t.pool []
+  |> List.sort (fun a b -> compare a.circ.Circuit.created_at b.circ.Circuit.created_at)
+
+(* No new stream goes on a circuit [user] has now: those without streams
+   are closed, the others once their streams have ended. A joined
+   onion-service circuit is [user]'s if its isolation key begins with that
+   name (Term's keys do; what may follow a name there is never part of one). *)
+let retire_circuits t ~user =
+  let n = String.length user in
+  let its key = String.length key > n && String.starts_with ~prefix:user key && String.contains " /~" key.[n] in
+  Hashtbl.filter_map_inplace
+    (fun k l -> Some (if its k then List.map (fun (c, _, owner) -> (c, neg_infinity, owner)) l else l))
+    t.hs_circs;
+  Hashtbl.iter (fun _ ps -> List.iter (fun p -> if p.user = user then p.dirty_at <- neg_infinity) ps) t.pool;
+  sweep t
 
 let rec janitor t =
   (* bound: one sleep at a time, the janitor's only *)
@@ -3125,18 +3158,27 @@ let onion_stream ?gone t ~owner ~isolation ~pubkey ~port =
    SocksTimeout); an onion connection has its join's deadlines. *)
 let connect_deadline = 120.
 
-let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") ?gone ~host ~port () =
-  if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
-  else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
+(* With [counted] false the stream takes no slot: its caller has a limit of
+   its own (Term's, for the streams of a qrexec call, which cost no TCP
+   connection). [user] is who sees the stream's circuit on the control port
+   (Browserctl), where one owner's clients are told apart: every key it uses
+   is its own. [on_attach] is called with the circuit before each BEGIN
+   (never for an onion service). *)
+let connect t ?(owner = "") ?(user = owner) ?(counted = true) ?(on_attach = fun (_ : pooled) -> ()) ?(keepalive = false)
+    ?(flags = 0) ?(isolation = "") ?gone ~host ~port () =
+  if counted && t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
+  else if counted && owner <> "" && count t.client_streams owner >= max_streams_per_client then
     Lwt.fail_with "too many open streams for this client"
-  else if t.open_streams + 1 + reserved t t.client_streams ~limit:max_streams owner > max_streams then
+  else if counted && t.open_streams + 1 + reserved t t.client_streams ~limit:max_streams owner > max_streams then
     Lwt.fail_with "too many open streams (the rest is kept for other clients)"
   else begin
-    t.open_streams <- t.open_streams + 1;
-    if owner <> "" then bump t.client_streams owner 1;
+    if counted then begin
+      t.open_streams <- t.open_streams + 1;
+      if owner <> "" then bump t.client_streams owner 1
+    end;
     let released = ref false in
     let release () =
-      if not !released then begin
+      if counted && not !released then begin
         released := true;
         t.open_streams <- t.open_streams - 1;
         if owner <> "" then bump t.client_streams owner (-1)
@@ -3153,7 +3195,7 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
       else
       (* a build is shared and not cancelled: not waited for past the
          deadline (a timer only while it is under way) *)
-      let pending = circuit_for ~owner t ~isolation ~port in
+      let pending = circuit_for ~owner ~user t ~isolation ~port in
       let* p =
         if not (Lwt.is_sleeping pending) then pending
         else
@@ -3169,6 +3211,7 @@ let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") 
       (* as C tor's connection_ap_get_begincell_flags: IPv6 is offered (and
          preferred) only to an exit whose IPv6 policy allows the port *)
       let flags = if flags land 1 <> 0 && not (Netdoc.policy6_allows p.exit_md port) then flags land lnot 5 else flags in
+      on_attach p;
       Lwt.catch (fun () -> Circuit.connect ~flags ~owner ~timeout:(Float.min 60. (left ())) p.circ ~host ~port)
         (fun e ->
           match e with
@@ -3228,7 +3271,7 @@ let resolve_retry_counted = [ "END RESOLVEFAILED"; "END MISC"; "END NOROUTE" ]
 let max_resolve_failures = 3
 let max_resolve_tries = 12
 
-let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") ?(deadline = 120.) name =
+let lookup t ?(owner = "") ?(user = owner) ?(keepalive = false) ?(isolation = "") ?(deadline = 120.) name =
   if Hs.is_onion name then Lwt.fail (Circuit.Stream_error "onion names are not resolved")
   else if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
   else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
@@ -3249,7 +3292,7 @@ let lookup t ?(owner = "") ?(keepalive = false) ?(isolation = "") ?(deadline = 1
       let* p =
         Lwt.catch
           (* bound: one timer per try (at most max_resolve_tries, each at most [deadline]); none per cell *)
-          (fun () -> Io.with_timeout t.net (left ()) (circuit_for ~owner t ~isolation ~port:0))
+          (fun () -> Io.with_timeout t.net (left ()) (circuit_for ~owner ~user t ~isolation ~port:0))
           (function Io.Timeout -> Lwt.fail late | e -> Lwt.fail e)
       in
       if keepalive then p.dirty_at <- Float.max p.dirty_at (t.net.now ());
