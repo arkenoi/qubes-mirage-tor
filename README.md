@@ -2617,6 +2617,11 @@ design, so 28 fail before:
     pause ends when dom0 takes the vif away: libxl gives us 10 s for
     that. One that comes back is a new client: its flows, its names'
     addresses and its circuits are gone, as after a restart.
+  - *Two watches for each vif* in XenStore, for its frontend's `state` and
+    dom0's `online`. xenstored lets a qube have only so many (the C one 128
+    by default, oxenstored 100), so about 60 vifs can be served, 48 with
+    oxenstored; an HVM has two. A connection past that fails, and is tried
+    again with the pauses above.
   - *A client that does not close when we do.* Windows' driver stays
     connected whatever our state is. Before, our close waited for its, so
     such a client was not served again after a fault in its ring, and one
