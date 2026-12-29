@@ -19,6 +19,13 @@ let guard =
   let doc = Arg.info ~doc:"Pin the entry guard (RSA fingerprint, hex). Set via qvm-prefs kernelopts." [ "guard" ] in
   Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
 
+let control_port =
+  let doc =
+    Arg.info [ "control-port" ]
+      ~doc:"Answer a part of tor's control protocol on port 9051 for attached qubes. Each sees its own circuits and streams; qubes behind one firewall see each other's."
+  in
+  Mirage_runtime.register_arg Arg.(value & flag doc)
+
 (* A failing detached thread is logged; only a burst of them (a loop that
    keeps failing) stops the VM, which fails closed. *)
 let async_failures = ref []
@@ -124,7 +131,8 @@ let start () =
   Lwt.async (fun () -> watch_tor qrexec ~current:current_tor ~last:Torsignal.Disconnected);
   Command.tor_monitor :=
     (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Lwt.async (fun () -> signal_tor qrexec n) | None -> ());
-  let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~tor in
+  let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~control_port:(control_port ()) ~tor in
+  Lwt.wakeup_later Command.set_socks_mux (Clients.serve_call clients);
   let* () = Dao.set_iptables_error qubesDB "" in
   Command.status := (fun () -> "bootstrapping; " ^ Clients.status clients);
   (* Retries back off from 30 s to 30 minutes: a wrong clock or a dead

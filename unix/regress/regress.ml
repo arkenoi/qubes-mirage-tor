@@ -64,7 +64,7 @@ let socks_stuck () =
     "40 stuck SOCKS clients held %d flow slots; %.0f s later: %d flow slots, %d connections in the TCP stack" held
     (Term.socks_timeout +. 90.) t.ctx.n_flows (Raw.channels t)
 
-let fake_ready : T.Client.t Lwt.t = Lwt.return (Obj.magic 0 : T.Client.t) (* never touched on these paths *)
+let fake_ready : T.Client.t Lwt.t = Lwt.return (Compat.mk_client ()) (* never asked for anything on these paths *)
 
 (* RT1: a refused connection must be reset and gone, not FIN-and-forget *)
 let refused () =
@@ -657,7 +657,7 @@ let client_share_flows () =
   let t = Raw.create ~max_flows:8 () in
   List.iter (fun i -> ignore (Raw.handshake t ~sport:(37000 + i))) (List.init 10 Fun.id);
   Raw.settle 0.2;
-  let held = Term.flows_of t.ctx Raw.cli_ip in
+  let held = Term.flows_of t.ctx (Term.client_id t.ctx Raw.cli_ip) in
   let other = polite t ~cli:(qube 51) ~sport:38000 in
   check "client_share_flows" (held = 8 / Term.client_share && other)
     "one qube opened 10 SOCKS connections and stalled: it holds %d of 8 slots; another qube at once: answered %b" held other
@@ -1401,6 +1401,626 @@ let socks_wiring () =
   check "socks_wiring" (bad = []) "%d rules; broken: %s (owner %s; keys %s)" (List.length rules)
     (String.concat ", " (List.map fst bad)) owner (String.concat " | " (List.map String.escaped keys))
 
+(* ---------- qtb.SocksMux and the control port ---------- *)
+
+(* The caller's end of a qtb.SocksMux call, frame by frame *)
+module Caller = struct
+  type t = {
+    send : string -> unit;
+    hang_up : unit -> unit;
+    got : Buffer.t; (* everything the server wrote *)
+    mutable stuck : unit Lwt.t; (* the server's writes wait for this *)
+    ended : (unit, string) result Lwt.t;
+  }
+
+  let start ?(qube = "gvp-backend") ?(greet = true) ctx =
+    let input, push = Lwt_stream.create () in
+    let got = Buffer.create 1024 in
+    let me = ref None in
+    let write s =
+      let* () = match !me with Some c -> c.stuck | None -> Lwt.return_unit in
+      Buffer.add_string got s;
+      Lwt.return_unit
+    in
+    let ended = Term.serve_call ctx ~qube ~read:(fun () -> Lwt_stream.get input) ~write in
+    let c = { send = (fun s -> push (Some s)); hang_up = (fun () -> push None); got; stuck = Lwt.return_unit; ended } in
+    me := Some c;
+    if greet then c.send Mux.greeting;
+    c
+
+  let raw id ty flags len payload =
+    let b = Bytes.create 8 in
+    Bytes.set_int32_le b 0 (Int32.of_int id);
+    Bytes.set_uint8 b 4 ty;
+    Bytes.set_uint8 b 5 flags;
+    Bytes.set_uint16_le b 6 len;
+    Bytes.to_string b ^ payload
+
+  let frame id ty payload = raw id ty 0 (String.length payload) payload
+  let credit id n = frame id 5 (let b = Bytes.create 4 in Bytes.set_int32_le b 0 (Int32.of_int n); Bytes.to_string b)
+
+  (* what came back: (stream, type, payload), oldest first *)
+  let frames c =
+    let s = Buffer.contents c.got in
+    let n = String.length s in
+    let g = String.length Mux.greeting in
+    if n < g || String.sub s 0 g <> Mux.greeting then failwith "no greeting from the server";
+    let rec go o acc =
+      if o + 8 > n then List.rev acc
+      else
+        let l = String.get_uint16_le s (o + 6) in
+        go (o + 8 + l) ((Int32.to_int (String.get_int32_le s o), Char.code s.[o + 4], String.sub s (o + 8) l) :: acc)
+    in
+    go g []
+
+  let data c id = String.concat "" (List.filter_map (fun (i, t, p) -> if i = id && t = 2 then Some p else None) (frames c))
+  let has c id ty = List.exists (fun (i, t, _) -> i = id && t = ty) (frames c)
+  let alive c = Lwt.state c.ended = Lwt.Sleep
+
+  let socks ?(auth = Some ("site", "nonce")) ?(host = "example.com") ?(port = 443) () =
+    let str s = String.make 1 (Char.chr (String.length s)) ^ s in
+    let dst = "\005\001\000\003" ^ str host ^ T.Wire.be16 port in
+    match auth with None -> "\005\001\000" ^ dst | Some (u, p) -> "\005\001\002\001" ^ str u ^ str p ^ dst
+
+  (* a stream with its whole SOCKS exchange at once, as qtb-socks may send it *)
+  let connect ?auth ?host ?port c id = c.send (frame id 1 "" ^ frame id 2 (socks ?auth ?host ?port ()))
+
+  let answer = "\005\002\001\000" ^ Socks.reply_ok
+  let connected c id = let d = data c id in String.starts_with ~prefix:answer d || String.starts_with ~prefix:("\005\000" ^ Socks.reply_ok) d
+  let body c id = let d = data c id and n = String.length answer in String.sub d n (String.length d - n)
+end
+
+let mux_world ?memory ?control_port () =
+  let flow, r = Mock.mk_link () in
+  let tor = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
+  exits_take_ipv6 tor true;
+  let ctx = Term.make_ctx ?memory ?control_port ~gw:Raw.gw ~tor:(Lwt.return tor) ~now:Mock.now ~sleep:Mock.sleep () in
+  (ctx, tor, r)
+
+(* wait until [f] holds, 5 real seconds at most *)
+let until f =
+  let rec go n = if f () then true else if n = 0 then false else (Raw.settle 0.01; go (n - 1)) in
+  go 500
+
+let broken rules = String.concat ", " (List.filter_map (fun (n, ok) -> if ok then None else Some n) rules)
+let check_rules name rules fmt =
+  Printf.ksprintf (fun s -> check name (broken rules = "") "%d rules; broken: %s%s" (List.length rules) (match broken rules with "" -> "none" | b -> b) s) fmt
+
+(* a browser's streams, end to end: SOCKS inside, both directions, ends *)
+let mux_streams () =
+  let ctx, tor, r = mux_world () in
+  r.fill <- 3;
+  let c = Caller.start ctx in
+  Caller.connect c 1;
+  let ok1 = until (fun () -> Caller.connected c 1 && String.length (Caller.body c 1) = 3 * 498) in
+  let flags = let _, b = List.hd r.begin_data in let i = String.index b '\000' in String.sub b (i + 1) (String.length b - i - 1) in
+  c.send (Caller.frame 1 2 "GET / HTTP/1.0\r\n\r\n");
+  let up = until (fun () -> r.data_from_client = 1) in
+  Mock.end_last r;
+  let fin = until (fun () -> Caller.has c 1 3) in
+  let lingers = Raw.settle 0.05; Caller.alive c && not (Caller.has c 1 4) in
+  c.send (Caller.frame 1 3 "" ^ Caller.frame 1 4 "" ^ Caller.frame 1 2 "late");
+  (* the browser ends first: END goes to the exit *)
+  Caller.connect c 5;
+  let ok5 = until (fun () -> Caller.connected c 5) in
+  let ends = r.ends_from_client in
+  c.send (Caller.frame 5 3 "");
+  let client_first = until (fun () -> r.ends_from_client = ends + 1 && Caller.has c 5 3) in
+  (* a reset does the same, and nothing more comes for that stream *)
+  Caller.connect c 6;
+  let ok6 = until (fun () -> Caller.connected c 6) in
+  c.send (Caller.frame 6 4 "");
+  let reset = until (fun () -> r.ends_from_client = ends + 2) in
+  Raw.settle 0.1;
+  let after = not (Caller.has c 6 3 || Caller.has c 6 4) in
+  let clean = ctx.n_flows = 0 && ctx.n_streams = 0 && Caller.alive c in
+  c.hang_up ();
+  let over = until (fun () -> Lwt.state c.ended = Lwt.Return (Ok ())) in
+  check_rules "mux_streams"
+    [ "SOCKS and data down", ok1; "BEGIN says IPv6 okay and preferred", flags = "\000\000\000\005"; "data up", up; "exit's END is EOF", fin;
+      "then the stream waits for the caller", lingers; "frames for an ended stream ignored", ok5; "EOF from the caller ends it", client_first;
+      "RESET too", ok6 && reset; "nothing after a RESET", after; "nothing left", clean; "the call ends well", over;
+      "not counted as TCP clients' streams", T.Client.n_streams tor = 0 ] ""
+
+(* who shares a circuit *)
+let mux_isolation () =
+  let ctx, tor, r = mux_world () in
+  let a = Caller.start ctx and b = Caller.start ctx and other = Caller.start ~qube:"work" ctx in
+  let circ c id auth =
+    let n = List.length r.begin_data in
+    Caller.connect ~auth c id;
+    if not (until (fun () -> Caller.connected c id && List.length r.begin_data > n)) then failwith "no connection";
+    fst (List.hd r.begin_data)
+  in
+  let site = Some ("site", "nonce") and site2 = Some ("site2", "nonce") in
+  let a1 = circ a 1 site in
+  let a2 = circ a 2 site and a3 = circ a 3 site2 and a4 = circ a 4 None in
+  let b1 = circ b 1 site and o1 = circ other 1 site in
+  let before = fst (T.Client.owned tor "qube gvp-backend") in
+  a.hang_up ();
+  let freed = until (fun () -> fst (T.Client.owned tor "qube gvp-backend") <= 3 && ctx.n_flows = 2) in
+  T.Client.sweep tor;
+  let left = fst (T.Client.owned tor "qube gvp-backend") in
+  b.hang_up ();
+  other.hang_up ();
+  let empty = until (fun () -> Hashtbl.length ctx.calls = 0 && ctx.n_flows = 0 && T.Client.n_circuits tor = 0) in
+  check_rules "mux_isolation"
+    [ "same credentials share", a1 = a2; "others do not", List.length (List.sort_uniq compare [ a1; a3; a4 ]) = 3;
+      "two calls of one qube never share", b1 <> a1; "nor two qubes", o1 <> a1 && o1 <> b1; "all of a qube's count as its own", before = 4;
+      "a call that ends takes its circuits with it", freed && left = 1; "nothing left at the end", empty ]
+    " (the calls' circuits: %d, after the first ended %d)" before left
+
+(* what ends a call, and what does not *)
+let mux_violations () =
+  let f = Caller.frame in
+  let opened = f 1 1 "" in
+  let bad =
+    [ "greeting", None, "QTBMUX2\n"; "http", None, "GET / HTTP/1.1\r\n"; "type 0", Some "", f 1 0 ""; "type 6", Some opened, f 1 6 "";
+      "flags", Some "", Caller.raw 1 1 1 0 ""; "OPEN 0", Some "", f 0 1 ""; "OPEN with payload", Some "", f 1 1 "x"; "OPEN twice", Some opened, opened;
+      "OPEN goes down", Some (f 7 1 ""), f 6 1 ""; "never opened", Some opened, f 2 2 "x"; "stream 0", Some opened, f 0 2 "x";
+      "DATA too long", Some opened, Caller.raw 1 2 0 16385 ""; "EOF with payload", Some opened, f 1 3 "x"; "RESET with payload", Some opened, f 1 4 "x";
+      "short WINDOW", Some opened, f 1 5 "abc"; "credit for nothing", Some opened, Caller.credit 1 1; "huge credit", Some opened, f 1 5 "\255\255\255\255";
+    ]
+  in
+  (* in one piece, or the stream would be over (or have been read) before the last frame *)
+  let at_once =
+    [ "DATA after EOF", opened ^ f 1 2 "\005" ^ f 1 3 "" ^ f 1 2 "x"; "second EOF", opened ^ f 1 2 "\005" ^ f 1 3 "" ^ f 1 3 "";
+      "DATA beyond the window", opened ^ String.concat "" (List.init 16 (fun _ -> f 1 2 (String.make 16384 'x'))) ^ f 1 2 "x" ]
+  in
+  let ends (name, before, frames) =
+    let ctx, _, _ = mux_world () in
+    let c = Caller.start ~greet:(before <> None) ctx in
+    Option.iter c.send before;
+    Raw.settle 0.02;
+    let was = Caller.alive c in
+    (* byte by byte: where a chunk ends must not matter *)
+    String.iter (fun ch -> c.send (String.make 1 ch)) frames;
+    let error = until (fun () -> match Lwt.state c.ended with Lwt.Return (Error _) -> true | _ -> false) in
+    if was && error && ctx.n_flows = 0 then None else Some name
+  in
+  let ends_at_once (name, frames) =
+    let ctx, _, _ = mux_world () in
+    let c = Caller.start ctx in
+    Raw.settle 0.02;
+    c.send frames;
+    if until (fun () -> match Lwt.state c.ended with Lwt.Return (Error _) -> true | _ -> false) then None else Some name
+  in
+  let survived = List.filter_map ends bad @ List.filter_map ends_at_once at_once in
+  (* odd, but allowed *)
+  let ctx, _, _ = mux_world () in
+  let c = Caller.start ctx in
+  c.send (f 1 1 "" ^ f 1 2 "" ^ Caller.credit 1 0 ^ f 1 4 "" ^ f 1 2 "x" ^ f 1 3 "" ^ f 1 3 "" ^ f 1 4 "" ^ Caller.credit 1 5 ^ f 0xFFFFFFF0 1 "" ^ f 0xFFFFFFFF 1 "");
+  Raw.settle 0.1;
+  let fine = Caller.alive c in
+  (* no greeting at all *)
+  let mute = Caller.start ~greet:false ctx in
+  mute.send "QTB";
+  run_wait 5.;
+  let waits = Caller.alive mute in
+  run_wait 6.;
+  let ctx2, _, _ = mux_world () in
+  ignore ctx2;
+  check "mux_violations" (survived = [] && fine && waits && not (Caller.alive mute))
+    "%d violations; the call went on after: %s; odd but allowed frames end it: %b; without a greeting it ends within 11 s: %b"
+    (List.length bad + List.length at_once) (match survived with [] -> "none" | l -> String.concat ", " l) (not fine) (not (Caller.alive mute))
+
+(* anything at all, cut anywhere: no exception gets out, a call that breaks
+   the rules ends, and when it has ended nothing of it is left *)
+let mux_fuzz () =
+  let escaped = ref 0 in
+  Lwt.async_exception_hook := (fun e -> incr escaped; Printf.printf "escaped: %s\n%!" (Printexc.to_string e));
+  let seed = match Sys.getenv_opt "FUZZ_SEED" with Some s -> int_of_string s | None -> 1 in
+  Random.init seed;
+  let ctx, tor, r = mux_world () in
+  let pick l = List.nth l (Random.int (List.length l)) in
+  let bad = ref 0 and clean = ref 0 and late = ref 0 and frames = ref 0 in
+  for round = 1 to 400 do
+    r.fill <- pick [ 0; 0; 1; 60; 600 ];
+    r.on_begin <- (fun ~circ:_ ~n:_ -> pick [ `Connected; `Connected; `Connected; `End 3; `Silent ]);
+    let c = Caller.start ~qube:(Printf.sprintf "q%d" (round mod 3)) ctx in
+    let next = ref 1 in
+    let tame = Random.int 4 > 0 in
+    let frame () =
+      incr frames;
+      let id = if Random.int 10 = 0 then Random.int 40 else max 1 (!next - 1 - Random.int 4) in
+      match Random.int (if tame then 15 else 17) with
+      | 0 | 1 | 2 | 3 ->
+          let i = !next in
+          next := i + 1 + Random.int 2;
+          Caller.frame i 1 "" ^ if Random.bool () then Caller.frame i 2 (Caller.socks ~auth:(pick [ None; Some ("a", "b"); Some ("c", "d") ]) ()) else Caller.frame i 2 "PROTOCOLINFO\r\nAUTHENTICATE\r\nSETEVENTS CIRC STREAM\r\nGETINFO circuit-status\r\n"
+      | 4 | 5 | 6 when not tame -> Caller.frame id 2 (String.init (Random.int 3000) (fun _ -> Char.chr (Random.int 256)))
+      | 4 | 5 | 6 -> Caller.frame (!next) 1 "" ^ (let i = !next in incr next; Caller.frame i 2 (String.init (Random.int 300) (fun _ -> Char.chr (Random.int 256))))
+      | 7 | 8 -> Caller.frame id 4 ""
+      | 9 when not tame -> Caller.frame id 3 ""
+      | 10 when not tame -> Caller.credit id (Random.int 100000)
+      | 15 -> String.init (Random.int 20) (fun _ -> Char.chr (Random.int 256))
+      | 16 -> Caller.raw id (Random.int 7) (Random.int 2) (Random.int 65536) ""
+      | _ -> let i = !next in incr next; Caller.frame i 1 "" ^ Caller.frame i 2 "SIGNAL NEWNYM\r\n" ^ Caller.frame i 4 ""
+    in
+    let all = String.concat "" (List.init (1 + Random.int 40) (fun _ -> frame ())) in
+    let rec send o =
+      if o < String.length all then begin
+        let n = min (String.length all - o) (1 + Random.int (pick [ 3; 100; 20000 ])) in
+        c.send (String.sub all o n);
+        if Random.int 3 = 0 then Raw.settle 0.;
+        send (o + n)
+      end
+    in
+    if Random.int 5 = 0 then c.stuck <- Lwt_unix.sleep 0.02;
+    send 0;
+    if Random.bool () then Raw.settle 0.002;
+    c.hang_up ();
+    if not (until (fun () -> not (Caller.alive c))) then incr late
+    else match Lwt.state c.ended with Lwt.Return (Ok ()) -> incr clean | Lwt.Return (Error _) -> incr bad | _ -> incr late
+  done;
+  let left () = ctx.n_flows + Hashtbl.length ctx.calls + ctx.n_streams + T.Client.n_circuits tor + Hashtbl.length ctx.control in
+  let nothing = until (fun () -> T.Client.sweep tor; left () = 0) in
+  check "mux_fuzz" (!escaped = 0 && !late = 0 && nothing && !bad > 20 && !clean > 20)
+    "400 calls, %d frames, seed %d: %d ended well, %d for a violation, %d not at all; exceptions that got out: %d; left: %d connections, %d calls, %d streams, %d circuits, %d subscribers"
+    !frames seed !clean !bad !late !escaped ctx.n_flows (Hashtbl.length ctx.calls) ctx.n_streams (T.Client.n_circuits tor) (Hashtbl.length ctx.control)
+
+(* the window, both ways *)
+let mux_window () =
+  let ctx, _, r = mux_world () in
+  let c = Caller.start ctx in
+  (* down: 700 cells (348,600 bytes) for a caller that gives no credit *)
+  r.fill <- 700;
+  Caller.connect c 1;
+  ignore (until (fun () -> String.length (Caller.data c 1) >= Mux.window));
+  Raw.settle 0.2;
+  let first = String.length (Caller.data c 1) in
+  c.send (Caller.credit 1 100000);
+  let all = until (fun () -> String.length (Caller.body c 1) = 700 * 498) in
+  let biggest = List.fold_left (fun m (_, _, p) -> max m (String.length p)) 0 (Caller.frames c) in
+  (* up: more than a window, given back as Tor takes it *)
+  r.fill <- 0;
+  Caller.connect c 2;
+  ignore (until (fun () -> Caller.connected c 2));
+  let socks = String.length (Caller.socks ()) in
+  let given () = List.fold_left (fun n (i, t, p) -> if i = 2 && t = 5 then n + Int32.to_int (String.get_int32_le p 0) else n) 0 (Caller.frames c) in
+  let credits () = count (fun (i, t, _) -> i = 2 && t = 5) (Caller.frames c) in
+  for _ = 1 to 12 do c.send (Caller.frame 2 2 (String.make 16384 'u')) done;
+  (* the stream's window at the exit is 500 cells: 196,608 bytes fit in *)
+  let taken = until (fun () -> given () >= 131072) in
+  let n = credits () and g = given () in
+  check_rules "mux_window"
+    [ "no byte beyond the window", first = Mux.window; "credit lets the rest through", all; "frames of 16 KB at most", biggest <= 16384;
+      "credit for what Tor took", taken && g <= socks + (12 * 16384); "in steps of 64 KB", n <= g / Mux.credit_step; "the call goes on", Caller.alive c ]
+    " (down: %d bytes without credit; up: %d bytes given back in %d steps)" first g n
+
+(* uploads that Tor does not take: what they may hold, and that they end *)
+let mux_held () =
+  let ctx, _, _ = mux_world () in
+  let c = Caller.start ctx in
+  let n = 20 in
+  for i = 1 to n do Caller.connect c i done;
+  ignore (until (fun () -> List.for_all (Caller.connected c) (List.init n succ)));
+  (* all on one circuit, whose exit gives no SENDME: it takes 1000 cells in all *)
+  for i = 1 to n do
+    for _ = 1 to 15 do c.send (Caller.frame i 2 (String.make 16384 'u')) done
+  done;
+  Raw.settle 0.2;
+  let share = Hashtbl.find ctx.calls "qube gvp-backend" in
+  let held = share.bytes in
+  (* another qube is not held up, nor is another call of this one that holds nothing *)
+  let other = Caller.start ~qube:"work" ctx and second = Caller.start ctx in
+  Caller.connect other 1;
+  Caller.connect second 1;
+  let others = until (fun () -> Caller.connected other 1 && Caller.connected second 1) in
+  let resets () = count (fun i -> Caller.has c i 4) (List.init n succ) in
+  let early = resets () in
+  run_wait (Mux.stall_timeout *. 15.);
+  let late = resets () in
+  (* and then the call is served again *)
+  Caller.connect c 100;
+  let again = until (fun () -> Caller.connected c 100) in
+  let bytes = share.bytes in
+  c.hang_up ();
+  other.hang_up ();
+  second.hang_up ();
+  let zero = until (fun () -> share.bytes = 0 && ctx.n_flows = 0) in
+  check_rules "mux_held"
+    [ "held at most 2 MB and a frame", held >= Mux.held_max && held <= Mux.held_max + 65536; "others served meanwhile", others; "nothing reset at once", early = 0;
+      "later one after the other is", late > 0 && late < n; "then the call goes on", again && bytes < Mux.held_max; "all given back at the end", zero ]
+    " (held %d bytes; %d of %d streams reset)" held late n
+
+(* a window full of one-byte frames costs its bytes, not a string for each *)
+let mux_tiny () =
+  let ctx, _, _ = mux_world () in
+  let c = Caller.start ctx in
+  let live () = Gc.full_major (); (Gc.stat ()).live_words * 8 in
+  Caller.connect c 1;
+  ignore (until (fun () -> Caller.connected c 1));
+  let one = Caller.frame 1 2 "x" in
+  let chunk = String.concat "" (List.init 1000 (fun _ -> one)) in
+  let base = live () in
+  (* 250 cells' worth is all that leaves: writes of single bytes wait for the stream's window *)
+  for _ = 1 to 250 do c.send chunk; Raw.settle 0.002 done;
+  Raw.settle 0.3;
+  let cost = live () - base in
+  let share = Hashtbl.find ctx.calls "qube gvp-backend" in
+  check "mux_tiny" (Caller.alive c && cost < 1_500_000)
+    "250,000 one-byte frames on one stream: %d bytes held, %d bytes of memory" share.bytes cost
+
+(* a caller that takes nothing *)
+let mux_stuck () =
+  let ctx, tor, r = mux_world () in
+  r.fill <- 400;
+  let c = Caller.start ctx in
+  Raw.settle 0.05;
+  c.stuck <- fst (Lwt.wait ());
+  for i = 1 to 8 do Caller.connect c i done;
+  Raw.settle 0.5;
+  (* answers cost it nothing, so ask for as many as possible: opened and refused *)
+  for i = 0 to 199 do c.send (String.concat "" (List.init 1000 (fun k -> Caller.frame (1000 + (i * 1000) + k) 1 ""))) done;
+  Raw.settle 0.5;
+  let live = Gc.full_major (); (Gc.stat ()).live_words * 8 in
+  let other = Caller.start ~qube:"work" ctx in
+  Caller.connect other 1;
+  let served = until (fun () -> Caller.connected other 1 && String.length (Caller.body other 1) > 100000) in
+  let flows = Term.flows_of ctx "qube gvp-backend" in
+  c.hang_up ();
+  c.stuck <- Lwt.return_unit;
+  ignore tor;
+  check_rules "mux_stuck"
+    [ "another qube is served", served; "its share of connections at most", flows <= Term.max_flows_per_client ctx; "memory bounded", live < 40_000_000 ]
+    " (%d connections open, %d bytes of memory)" flows live
+
+(* limits of a call, and of a qube *)
+let mux_limits () =
+  let ctx, _, _ = mux_world () in
+  let c = Caller.start ctx in
+  for i = 1 to 300 do c.send (Caller.frame i 1 "") done;
+  Raw.settle 0.2;
+  let refused = count (fun (_, t, _) -> t = 4) (Caller.frames c) in
+  let qube = Term.flows_of ctx "qube gvp-backend" in
+  (* silent streams end like silent SOCKS clients do *)
+  run_wait (Term.socks_timeout +. 5.);
+  let after = ctx.n_flows in
+  let more = List.init 40 (fun _ -> Caller.start ctx) in
+  let others = List.init 40 (fun _ -> Caller.start ~qube:"work" ctx) in
+  Raw.settle 0.1;
+  let up l = count Caller.alive l in
+  let a = up more and b = up others in
+  List.iter (fun (c : Caller.t) -> c.hang_up ()) (c :: more @ others);
+  Raw.settle 0.1;
+  let again = Caller.start ctx in
+  Raw.settle 0.05;
+  check_rules "mux_limits"
+    [ "256 streams a call", refused = 300 - Mux.max_streams && qube = Mux.max_streams; "silent streams end", after = 0; "32 calls a qube", a + 1 = Term.max_calls_per_qube;
+      "the other qube has as many", b = Term.max_calls_per_qube; "a call that ended makes room", Caller.alive again ]
+    " (%d of 300 streams refused; %d and %d calls)" refused (a + 1) b
+
+(* a stream we ended, whose caller never answers *)
+let mux_linger () =
+  let ctx, _, r = mux_world () in
+  let c = Caller.start ctx in
+  Caller.connect c 1;
+  ignore (until (fun () -> Caller.connected c 1));
+  Mock.end_last r;
+  ignore (until (fun () -> Caller.has c 1 3));
+  c.send (Caller.frame 1 2 (String.make 16384 'x'));
+  Raw.settle 0.1;
+  let share = Hashtbl.find ctx.calls "qube gvp-backend" in
+  let early = Caller.has c 1 4 and held = share.bytes in
+  run_wait (Mux.linger +. 10.);
+  check "mux_linger" ((not early) && held = 0 && Caller.has c 1 4 && Caller.alive c)
+    "the exit ends a stream, the caller does not: data after that held: %d bytes; reset at once: %b, after %.0f s: %b" held early (Mux.linger +. 10.) (Caller.has c 1 4)
+
+(* internal addresses and onion names get a SOCKS answer, not a reset;
+   before Tor is ready a connection waits for it, two minutes at most *)
+let mux_refused () =
+  let ready, _, r = mux_world () in
+  let refused c = Caller.data c 1 = "\005\002\001\000" ^ Socks.reply_fail && Caller.alive c in
+  let failed host =
+    let c = Caller.start ready in
+    Caller.connect ~host c 1;
+    until (fun () -> Caller.has c 1 3) && refused c
+  in
+  let bad = [ "10.137.0.5"; "127.0.0.1"; "10.192.0.1"; "localhost"; "printer.local"; "abc.onion"; "0x7f.1" ] in
+  let slipped = List.filter (fun h -> not (failed h)) bad in
+  let asked = r.begins in
+  let early ?host () =
+    let tor, set = Lwt.wait () in
+    let ctx = Term.make_ctx ~gw:Raw.gw ~tor ~now:Mock.now ~sleep:Mock.sleep () in
+    let c = Caller.start ctx in
+    Caller.connect ?host c 1;
+    (ctx, c, set)
+  in
+  let _, c0, _ = early ~host:"10.137.0.5" () in
+  let at_once = until (fun () -> refused c0) in
+  let _, c1, set = early () and ctx2, c2, _ = early () in
+  run_wait 60.;
+  let waits = not (Caller.has c1 1 3 || Caller.has c2 1 3) in
+  let flow, _ = Mock.mk_link () in
+  Lwt.wakeup set (Compat.mk_client ~chan:(Compat.mk_chan flow) ());
+  let served = until (fun () -> Caller.connected c1 1) in
+  run_wait (Term.ready_timeout -. 50.);
+  let gives_up = refused c2 in
+  let _, c3, _ = early () in
+  Raw.settle 0.05;
+  c3.hang_up ();
+  Raw.settle 0.1;
+  check "mux_refused" (slipped = [] && at_once && asked = 0 && waits && served && gives_up && ctx2.n_flows = 0 && not (Caller.alive c3))
+    "%d hosts no exit is asked for, refused with a SOCKS reply; not so: %s (BEGIN cells: %d); before Tor is ready: local address refused at once %b, waits %b, served then %b, refused after %.0f s: %b"
+    (List.length bad) (match slipped with [] -> "none" | l -> String.concat " " l) asked at_once waits served Term.ready_timeout gives_up
+
+(* ---- the control port ---- *)
+
+(* control commands on stream [id] of a call; the replies to the last ones *)
+let ask (c : Caller.t) id cmds =
+  let before = String.length (Caller.data c id) in
+  c.send (Caller.frame id 2 (String.concat "" (List.map (fun s -> s ^ "\r\n") cmds)));
+  Raw.settle 0.1;
+  let d = Caller.data c id in
+  String.sub d before (String.length d - before)
+
+let control_open (c : Caller.t) id = c.send (Caller.frame id 1 ""); ask c id [ "AUTHENTICATE" ]
+
+(* what Tor Browser asks, in its order, and how its parser wants it *)
+let control_browser () =
+  let ctx, tor, _ = mux_world () in
+  let c = Caller.start ctx in
+  let auth = control_open c 1 in
+  let events = ask c 1 [ "SETEVENTS CIRC STREAM" ] in
+  let none = ask c 1 [ "GETINFO circuit-status" ] in
+  Caller.connect ~auth:(Some ("a \"b\\\001.example", "p")) c 2;
+  ignore (until (fun () -> Caller.connected c 2));
+  let ev = ask c 1 [] in
+  let ev = if ev = "" then let d = Caller.data c 1 in let n = String.length (auth ^ events ^ none) in String.sub d n (String.length d - n) else ev in
+  let p = List.hd (T.Client.circuits tor ~user:"qube gvp-backend/1") in
+  let guard, mid, ex = match p.path with [ g; m; e ] -> (g, m, e) | _ -> failwith "path" in
+  let fp (r : T.Netdoc.relay) = T.Wire.hex r.rsa_id in
+  let zero = String.make 40 '0' in
+  let path = Printf.sprintf "$%s~guard,$%s~%s,$%s~%s" zero (fp mid) mid.nickname (fp ex) ex.nickname in
+  let status = ask c 1 [ "GETINFO circuit-status" ] in
+  let bridge = ask c 1 [ "GETCONF BRIDGE" ] in
+  let ns = ask c 1 [ "GETINFO ns/id/" ^ fp ex ] in
+  let ns0 = ask c 1 [ "GETINFO ns/id/" ^ zero ] in
+  let country = ask c 1 [ "GETINFO ip-to-country/" ^ Ipaddr.V4.to_string ex.ip ] in
+  let r_fields s = match String.split_on_char '\n' s with _ :: r :: _ -> String.split_on_char ' ' (String.trim r) | _ -> [] in
+  let all = Caller.data c 1 in
+  c.send (Caller.frame 2 3 "");
+  Raw.settle 0.1;
+  let closed = contains (Caller.data c 1) " CLOSED " in
+  let lines = String.split_on_char '\n' ev in
+  let index f = let rec go i = function [] -> -1 | l :: r -> if f l then i else go (i + 1) r in go 0 lines in
+  let built = index (String.starts_with ~prefix:(Printf.sprintf "650 CIRC %s BUILT %s " p.cid path))
+  and sent = index (fun l -> contains l (Printf.sprintf " SENTCONNECT %s example.com:443 SOCKS_USERNAME=\"a \\\"b\\\\\\001.example\" SOCKS_PASSWORD=\"p\"" p.cid)) in
+  check_rules "control_browser"
+    [ "AUTHENTICATE", auth = "250 OK\r\n"; "SETEVENTS", events = "250 OK\r\n"; "no circuits yet", none = "250-circuit-status=\r\n250 OK\r\n";
+      "CIRC BUILT comes first", built >= 0 && sent > built; "SENTCONNECT with quoted credentials", sent >= 0; "the stream's end", closed;
+      "circuit-status", String.starts_with ~prefix:(Printf.sprintf "250+circuit-status=\r\n%s BUILT %s " p.cid path) status && String.ends_with ~suffix:"\r\n.\r\n250 OK\r\n" status;
+      "no bridge", bridge = "250 Bridge\r\n"; "the exit's address", List.length (r_fields ns) = 9 && List.nth (r_fields ns) 6 = Ipaddr.V4.to_string ex.ip;
+      "a stand-in for the guard", List.nth_opt (r_fields ns0) 6 = Some "0.0.0.0"; "country unknown", country = Printf.sprintf "250-ip-to-country/%s=??\r\n250 OK\r\n" (Ipaddr.V4.to_string ex.ip);
+      "the guard never shows", not (contains all (fp guard) || contains all (Ipaddr.V4.to_string guard.ip) || contains all ("~" ^ guard.nickname ^ ",")) ] ""
+
+(* everything else is refused, and nothing before AUTHENTICATE *)
+let control_refused () =
+  let ctx, tor, _ = mux_world () in
+  let fresh cmd =
+    let c = Caller.start ctx in
+    c.send (Caller.frame 1 1 "" ^ Caller.frame 1 2 (cmd ^ "\r\n"));
+    Raw.settle 0.05;
+    (Caller.data c 1, Caller.has c 1 3)
+  in
+  let c = Caller.start ctx in
+  ignore (control_open c 1);
+  let refused = [ "SETCONF SocksPort=1"; "RESETCONF SocksPort"; "GETCONF SocksPort"; "GETINFO address"; "GETINFO config-text"; "GETINFO entry-guards";
+      "GETINFO stream-status"; "GETINFO ns/all"; "GETINFO ns/id/zz"; "GETINFO orconn-status"; "GETINFO version address"; "SAVECONF"; "SIGNAL SHUTDOWN"; "SIGNAL"; "SIGNAL RELOAD";
+      "TAKEOWNERSHIP"; "SETEVENTS CIRC ADDRMAP"; "SETEVENTS ORCONN"; "ATTACHSTREAM 1 2"; "EXTENDCIRCUIT 0"; "CLOSECIRCUIT 1"; "MAPADDRESS 1.2.3.4=a"; "ADD_ONION NEW:BEST"; "" ] in
+  let taken = List.filter (fun cmd -> let r = ask c 1 [ cmd ] in not (String.length r > 4 && r.[0] = '5' && String.ends_with ~suffix:"\r\n" r && String.index r '\n' = String.length r - 1)) refused in
+  let known = ask c 1 [ "GETINFO version"; "getinfo status/bootstrap-phase"; "GETINFO status/circuit-established consensus/valid-after"; "PROTOCOLINFO 1" ] in
+  let valid = Control.time ~sep:" " tor.consensus.valid_after in
+  let quit = ask c 1 [ "QUIT"; "GETINFO version" ] in
+  let d = Caller.start ctx in
+  ignore (control_open d 1);
+  let plus = ask d 1 [ "+LOADCONF"; "SocksPort 1"; "." ] in
+  let e = Caller.start ctx in
+  ignore (control_open e 1);
+  e.send (Caller.frame 1 2 (String.make 5000 'a'));
+  Raw.settle 0.1;
+  (* pipelined, and cut anywhere *)
+  let g = Caller.start ctx in
+  g.send (Caller.frame 1 1 "");
+  String.iter (fun ch -> g.send (Caller.frame 1 2 (String.make 1 ch))) "authenticate \"x\"\r\nGETINFO version\nGETINFO version\r\n";
+  Raw.settle 0.1;
+  let v = "250-version=" ^ Control.version ^ "\r\n250 OK\r\n" in
+  let first cmd = let r, closed = fresh cmd in String.starts_with ~prefix:"514 " r && closed in
+  check_rules "control_refused"
+    [ Printf.sprintf "refused with one 5xx line (not: %s)" (String.concat "; " taken), taken = []; "first AUTHENTICATE", first "GETINFO version" && first "SIGNAL NEWNYM" && first "SETEVENTS CIRC";
+      "PROTOCOLINFO before it", contains (fst (fresh "PROTOCOLINFO")) "METHODS=NULL";
+      "what sdwdate asks", known = v ^ "250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY=\"Done\"\r\n250 OK\r\n250-status/circuit-established=1\r\n250-consensus/valid-after=" ^ valid ^ "\r\n250 OK\r\n250-PROTOCOLINFO 1\r\n250-AUTH METHODS=NULL\r\n250-VERSION Tor=\"" ^ Control.version ^ "\"\r\n250 OK\r\n";
+      "QUIT ends it", quit = "250 closing connection\r\n" && Caller.has c 1 3; "data commands end it", String.starts_with ~prefix:"510 " plus && String.index plus '\n' = String.length plus - 1 && Caller.has d 1 3;
+      "so does an endless line", Caller.has e 1 3; "commands in pieces", Caller.data g 1 = "250 OK\r\n" ^ v ^ v ] ""
+
+(* each client sees and changes its own *)
+let control_apart () =
+  let ctx, tor, r = mux_world () in
+  let a = Caller.start ctx and b = Caller.start ctx in
+  ignore (control_open a 1);
+  ignore (control_open b 1);
+  ignore (ask a 1 [ "SETEVENTS CIRC STREAM" ]);
+  ignore (ask b 1 [ "SETEVENTS CIRC STREAM" ]);
+  let seen (c : Caller.t) = Caller.data c 1 in
+  let quiet = seen b in
+  Caller.connect a 2;
+  ignore (until (fun () -> Caller.connected a 2));
+  Raw.settle 0.05;
+  let b_hears_nothing = seen b = quiet and b_sees_none = ask b 1 [ "GETINFO circuit-status" ] = "250-circuit-status=\r\n250 OK\r\n" in
+  Caller.connect b 2;
+  ignore (until (fun () -> Caller.connected b 2));
+  let circ_of () = fst (List.hd r.begin_data) in
+  let b1 = circ_of () in
+  Caller.connect a 3;
+  ignore (until (fun () -> Caller.connected a 3));
+  let a1 = circ_of () in
+  (* one that is still being built when NEWNYM comes is not used after it either *)
+  Caller.connect ~auth:(Some ("new", "p")) ~port:80 a 4;
+  a.send (Caller.frame 1 2 "SIGNAL NEWNYM\r\n");
+  Caller.connect ~auth:(Some ("new", "p")) ~port:80 a 5;
+  ignore (until (fun () -> Caller.connected a 4 && Caller.connected a 5));
+  let racing = match r.begin_data with (x, _) :: (y, _) :: _ -> x <> y | _ -> false in
+  Caller.connect a 6;
+  ignore (until (fun () -> Caller.connected a 6));
+  let a2 = circ_of () in
+  Caller.connect b 3;
+  ignore (until (fun () -> Caller.connected b 3));
+  let b2 = circ_of () in
+  let streams_live = Caller.connected a 2 && not (Caller.has a 2 3 || Caller.has a 2 4) in
+  let n c = List.length (T.Client.circuits tor ~user:c) in
+  let before = n "qube gvp-backend/1" in
+  a.send (Caller.frame 2 3 "" ^ Caller.frame 3 3 "");
+  Raw.settle 0.1;
+  T.Client.sweep tor;
+  let after = n "qube gvp-backend/1" in
+  check_rules "control_apart"
+    [ "no events of another call", b_hears_nothing; "nor its circuits", b_sees_none; "NEWNYM gives new circuits", a2 <> a1; "also past one being built", racing;
+      "streams go on", streams_live; "the other call keeps its own", b2 = b1; "an old circuit goes with its last stream", after = before - 1;
+      "CLOSED is told", contains (seen a) " CLOSED $" ]
+    " (circuits of the call that asked: %d, then %d)" before after
+
+(* on port 9051 for attached qubes, only where it is asked for *)
+let control_tcp () =
+  let try_ control_port =
+    let t = Raw.create ~tor:fake_ready ~dport:Control.port () in
+    let t = if control_port then { t with ctx = Term.make_ctx ~control_port ~gw:Raw.gw ~tor:fake_ready ~now:Mock.now ~sleep:Mock.sleep () } else t in
+    let p = 41000 in
+    ignore (Raw.handshake t ~sport:p);
+    Raw.settle 0.1;
+    let cmd = "AUTHENTICATE\r\nGETINFO version\r\n" in
+    Raw.seg t ~sport:p ~seq:(Int32.succ Raw.c0) ~ack:(Int32.succ (Raw.isn t p)) ~flags:(Raw.ack lor Raw.psh) cmd;
+    Raw.settle 0.2;
+    let got = String.concat "" (List.rev_map (fun (o : Raw.out) -> o.data) (Raw.outs t p)) in
+    (contains got Control.version, Raw.any t p (fun o -> o.flags land Raw.rst <> 0))
+  in
+  let on, on_rst = try_ true and off, off_rst = try_ false in
+  check "control_tcp" (on && (not on_rst) && (not off) && off_rst) "port 9051 with the option: answers %b; without it: answers %b, reset %b" on off off_rst
+
+(* a client that takes no events, too many connections, silence *)
+let control_limits () =
+  let ctx, _, _ = mux_world () in
+  let c = Caller.start ctx in
+  let conns = List.init 6 succ in
+  List.iter (fun i -> ignore (control_open c i)) conns;
+  let open_ = count (fun i -> Caller.data c i = "250 OK\r\n" && not (Caller.has c i 4)) conns in
+  ignore (ask c 1 [ "SETEVENTS STREAM" ]);
+  (* its window is used up, nothing is given back, events go on *)
+  let subs () = List.length (Control.subs ctx.control "qube gvp-backend/1") in
+  let before = subs () in
+  for _ = 1 to 3000 do Control.publish ctx.control ~id:"qube gvp-backend/1" "STREAM" (fun () -> String.make 200 'e') done;
+  Raw.settle 0.3;
+  let dropped = Caller.has c 1 4 && subs () = before - 1 in
+  c.send (Caller.frame 10 1 "" ^ Caller.frame 10 2 "P");
+  run_wait (Control.auth_timeout +. 5.);
+  let silent = Caller.has c 10 3 in
+  let stays = Caller.data c 2 = "250 OK\r\n" && not (Caller.has c 2 3) in
+  c.hang_up ();
+  let none = until (fun () -> Hashtbl.length ctx.control = 0) in
+  check_rules "control_limits"
+    [ "4 connections a client", open_ = Control.max_connections; "one that takes no events is dropped", dropped; "one that says nothing ends", silent;
+      "one that has authenticated stays", stays; "all gone with the call", none ] " (%d of 6 open)" open_
+
 (* ---------- driver ---------- *)
 
 let tests =
@@ -1427,7 +2047,12 @@ let tests =
     ("review_http_leak", 1., review_http_leak); ("review_padded", 1., review_padded);
     ("review_automap_hog", 1., review_automap_hog); ("review_padded_ooo", 1., review_padded_ooo);
     ("review_primary_return", 100., review_primary_return); ("review_guard_budget", 100., review_guard_budget);
-    ("stale_abort", 1., stale_abort); ("ooo_scaled", 1., ooo_scaled); ("socks_leftover", 20., socks_leftover) ]
+    ("stale_abort", 1., stale_abort); ("ooo_scaled", 1., ooo_scaled); ("socks_leftover", 20., socks_leftover);
+    ("mux_streams", 1., mux_streams); ("mux_isolation", 1., mux_isolation); ("mux_violations", 10., mux_violations);
+    ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
+    ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_refused", 30., mux_refused);
+    ("control_browser", 1., control_browser); ("control_refused", 1., control_refused); ("control_apart", 1., control_apart);
+    ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

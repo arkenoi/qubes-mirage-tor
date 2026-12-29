@@ -59,6 +59,9 @@ type relay = {
   mutable dir_requests : (int * string) list; (* (hop, path), newest first *)
   mutable trickle : float option; (* seconds between bytes of a directory reply *)
   mutable error_status : string; (* the status line when [serve] has nothing *)
+  (* when set, an exit of its own: it gets every BEGIN, DATA, END and SENDME
+     (circuit id, circuit, hop, the cell's digest), see exitsim.ml *)
+  mutable exit : (int32 -> circ -> hop:int -> digest:string -> R.msg -> unit) option;
 }
 
 let send_cell r c = r.to_client (T.Cell.encode ~circid_len:4 c)
@@ -136,9 +139,12 @@ let on_cell r (c : T.Cell.t) =
     | Some ci -> (
         match T.Crypto.unseal ci.layers c.body with
         | None -> prerr_endline "mock: unrecognised relay cell"
-        | Some (hop, plain, _) -> (
+        | Some (hop, plain, digest) -> (
             match R.decode_plain plain with
             | Error _ -> ()
+            | Ok m when r.exit <> None && List.mem m.rcmd [ R.begin_; R.data; R.end_; R.sendme ] && not (Hashtbl.mem ci.dirs m.stream) ->
+                if m.rcmd = R.begin_ then (r.begins <- r.begins + 1; r.begin_data <- (c.circ, m.data) :: r.begin_data);
+                Option.iter (fun f -> f c.circ ci ~hop ~digest m) r.exit
             | Ok m ->
                 if m.rcmd = R.extend2 then begin
                   let n = String.length m.data in
@@ -199,7 +205,7 @@ let mk_link ?(stall = ref false) () =
     { circs = Hashtbl.create 7; to_client = (fun s -> r2c_push (Some s)); creates = 0; destroys = 0; begins = 0; begin_data = [];
       ends_from_client = 0; data_from_client = 0; on_begin = (fun ~circ:_ ~n:_ -> `Connected);
       begins_per_circ = Hashtbl.create 7; fill = 0; sent_cells = Hashtbl.create 7; fill_end = false; last_begin = None; serve = (fun ~hop:_ _ -> None); dir_requests = [];
-      trickle = None; error_status = "HTTP/1.0 404 Not found" }
+      trickle = None; error_status = "HTTP/1.0 404 Not found"; exit = None }
   in
   let buf = ref "" in
   let rec loop () =

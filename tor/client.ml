@@ -18,7 +18,10 @@ type pooled = {
   exit_md : Netdoc.microdesc;
   mutable refused : int list; (* ports its exit refused or timed out on *)
   mutable owner : string; (* the client it was built for ("" if none was named) *)
+  mutable user : string; (* who may see it on the control port: see [connect] *)
   mutable dirty_at : float; (* new streams go on it for max_dirtiness after this *)
+  path : Netdoc.relay list; (* guard, middle, exit *)
+  cid : string; (* its name on the control port: random, so it does not tell how many circuits others have *)
 }
 
 (* Limits for a 96 MB unikernel, totals over all clients. *)
@@ -80,6 +83,7 @@ type t = {
   mutable refresh_failures : int;
   mutable md_failures : int; (* consecutive rounds that left too few microdescriptors *)
   mutable md_retry_at : float;
+  mutable on_circuit : [ `Built | `Closed ] -> pooled -> unit; (* for the control port: a circuit came into the pool, or died *)
 }
 
 let trusted = List.map (fun (_, v3, _, _, _) -> v3) Dirs_data.authorities
@@ -551,7 +555,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       building = 0; waiting = 0; open_streams = 0; client_streams = Hashtbl.create 7; client_waiting = Hashtbl.create 7;
       client_building = Hashtbl.create 7;
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
-      md_failures = 0; md_retry_at = 0. }
+      md_failures = 0; md_retry_at = 0.; on_circuit = (fun _ _ -> ()) }
   in
   let* () = if blocked = None then update_mds t else Lwt.return_unit in
   Lwt.return t
@@ -605,6 +609,8 @@ let status t =
   | None, Ok () -> "ready " ^ tail
 
 (* Exits are chosen among those whose policy allows the port. *)
+let random_id () = String.lowercase_ascii (Wire.hex (Wire.random 8))
+
 let build_circuit t ~port =
   let c = t.consensus in
   let g = t.guard in
@@ -622,7 +628,9 @@ let build_circuit t ~port =
               match r with
               | Some (circ, me) ->
                   Log.info (fun m -> m "circuit built: %s -> %s -> %s (port %d)" g.nickname mid.nickname ex.nickname port);
-                  Lwt.return { circ; exit_md = me; refused = []; owner = ""; dirty_at = circ.Circuit.created_at }
+                  Lwt.return
+                    { circ; exit_md = me; refused = []; owner = ""; user = ""; dirty_at = circ.Circuit.created_at;
+                      path = [ g; mid; ex ]; cid = random_id () }
               | None -> attempt (n - 1)))
   in
   attempt 8
@@ -1031,7 +1039,7 @@ let usable_for t p port = fresh t p && Netdoc.policy_allows p.exit_md port && no
    shared; at most [max_building] run at once and [max_waiting] wait. A
    named [owner] (every key it uses is its own) has its share of the
    pool and of the builds. *)
-let circuit_for ?(owner = "") t ~isolation ~port =
+let circuit_for ?(owner = "") ?(user = owner) t ~isolation ~port =
   match ready t with
   | Error why -> Lwt.fail_with why
   | Ok () -> (
@@ -1070,9 +1078,14 @@ let circuit_for ?(owner = "") t ~isolation ~port =
                                 (fun () -> release_slot ~owner t; Lwt.return_unit)
                             in
                             p.owner <- owner;
+                            p.user <- user;
                             if make_room ~owner t then begin
                               let live = List.filter (fun q -> Circuit.alive q.circ) (Option.value ~default:[] (Hashtbl.find_opt t.pool isolation)) in
                               Hashtbl.replace t.pool isolation (p :: live);
+                              if Circuit.alive p.circ then begin
+                                p.circ.on_dead <- (fun () -> t.on_circuit `Closed p);
+                                t.on_circuit `Built p
+                              end;
                               Lwt.wakeup_later u p
                             end
                             else begin
@@ -1088,6 +1101,19 @@ let circuit_for ?(owner = "") t ~isolation ~port =
                         Lwt.return_unit));
                 result
               end))
+
+(* The circuits [user] sees on the control port, oldest first. *)
+let circuits t ~user =
+  Hashtbl.fold
+    (fun _ ps acc -> List.fold_left (fun a p -> if p.user = user && Circuit.alive p.circ then p :: a else a) acc ps)
+    t.pool []
+  |> List.sort (fun a b -> compare a.circ.Circuit.created_at b.circ.Circuit.created_at)
+
+(* No new stream goes on a circuit [user] has now: those without streams
+   are closed, the others once their streams have ended. *)
+let retire_circuits t ~user =
+  Hashtbl.iter (fun _ ps -> List.iter (fun p -> if p.user = user then p.dirty_at <- neg_infinity) ps) t.pool;
+  sweep t
 
 let rec janitor t =
   let* () = t.net.sleep 60. in
@@ -1110,28 +1136,38 @@ let retry_reasons =
    [keepalive] (C tor's KeepAliveIsolateSOCKSAuth, for a stream with SOCKS
    credentials) keeps the circuit taking new streams for max_dirtiness
    after this one, as C tor's link_apconn_to_circ does. [flags] go in the
-   BEGIN cell (tor-spec 6.2: 1 IPv6 okay, 4 IPv6 preferred). *)
-let connect t ?(owner = "") ?(keepalive = false) ?(flags = 0) ?(isolation = "") ~host ~port () =
-  if t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
-  else if owner <> "" && count t.client_streams owner >= max_streams_per_client then
+   BEGIN cell (tor-spec 6.2: 1 IPv6 okay, 4 IPv6 preferred).
+
+   With [counted] false the stream takes no slot: its caller has a limit of
+   its own (Term's, for the streams of a qrexec call, which cost no TCP
+   connection). [user] is who sees the stream's circuit on the control port,
+   where one owner's clients are told apart: every key it uses is its own.
+   [on_attach] is called with the circuit before each BEGIN. *)
+let connect t ?(owner = "") ?(user = owner) ?(counted = true) ?(on_attach = fun (_ : pooled) -> ()) ?(keepalive = false)
+    ?(flags = 0) ?(isolation = "") ~host ~port () =
+  if counted && t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
+  else if counted && owner <> "" && count t.client_streams owner >= max_streams_per_client then
     Lwt.fail_with "too many open streams for this client"
   else begin
-    t.open_streams <- t.open_streams + 1;
-    if owner <> "" then bump t.client_streams owner 1;
+    if counted then begin
+      t.open_streams <- t.open_streams + 1;
+      if owner <> "" then bump t.client_streams owner 1
+    end;
     let released = ref false in
     let release () =
-      if not !released then begin
+      if counted && not !released then begin
         released := true;
         t.open_streams <- t.open_streams - 1;
         if owner <> "" then bump t.client_streams owner (-1)
       end
     in
     let rec go n =
-      let* p = circuit_for ~owner t ~isolation ~port in
+      let* p = circuit_for ~owner ~user t ~isolation ~port in
       if keepalive then p.dirty_at <- Float.max p.dirty_at (t.net.now ());
       (* as C tor's connection_ap_get_begincell_flags: IPv6 is offered (and
          preferred) only to an exit whose IPv6 policy allows the port *)
       let flags = if flags land 1 <> 0 && not (Netdoc.policy6_allows p.exit_md port) then flags land lnot 5 else flags in
+      on_attach p;
       Lwt.catch (fun () -> Circuit.connect ~flags ~owner p.circ ~host ~port)
         (fun e ->
           match e with

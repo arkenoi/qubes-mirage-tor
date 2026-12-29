@@ -57,6 +57,7 @@ and t = {
   mutable next_sid : int;
   created_at : float;
   name : string;
+  mutable on_dead : unit -> unit; (* run once, when the circuit is closed for whatever reason *)
 }
 
 let hops t = Array.length t.layers
@@ -131,7 +132,10 @@ let kill ?(destroy = true) t reason =
     if destroy && Channel.alive t.chan then
       Lwt.async (fun () ->
           Lwt.catch (fun () -> Channel.send t.chan { Cell.circ = t.id; cmd = Cell.destroy; body = "\000" })
-            (fun _ -> Lwt.return_unit))
+            (fun _ -> Lwt.return_unit));
+    let f = t.on_dead in
+    t.on_dead <- ignore;
+    f ()
   end
 
 (* [sent] is set once the cell is encoded and on its way (under the
@@ -320,7 +324,7 @@ let make net chan name =
     { net; chan; id = Channel.alloc_circ_id chan; layers = [||]; handshake = None; extending = None;
       streams = Hashtbl.create 7; dead = None; cdeliver = circ_window; cpackage = circ_window;
       ccond = Lwt_condition.create (); sent_digests = Queue.create (); data_sent = 0; early_left = 8;
-      next_sid = 1 + Wire.random_int 0xffff; created_at = net.Io.now (); name }
+      next_sid = 1 + Wire.random_int 0xffff; created_at = net.Io.now (); name; on_dead = ignore }
   in
   Channel.register chan t.id (handler t);
   t

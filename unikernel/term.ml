@@ -364,6 +364,20 @@ let dns_reply automap ~(ip : Ipv4_packet.t) ~(udp : Udp_packet.t) query =
           Cstruct.blit payload 0 buf 28 (Cstruct.length payload);
           20 + total)
 
+let of_tcp flow =
+  { Conn.read =
+      (fun () ->
+        let* r = TT.read flow in
+        match r with Ok (`Data b) -> Lwt.return_some (Cstruct.to_string b) | Ok `Eof | Error _ -> Lwt.return_none);
+    write =
+      (fun s ->
+        let* r = TT.write flow (Cstruct.of_string s) in
+        match r with Ok () -> Lwt.return_unit | Error _ -> Lwt.fail Conn.Gone);
+    (* a FIN once everything is flushed *)
+    close = (fun () -> TT.close flow);
+    abort = (fun () -> TT.abort flow);
+    gone = TT.gone flow }
+
 (* TCP keep-alive for client connections: a client that has been silent
    for 5 minutes is probed, and one that does not answer 5 probes a minute
    apart is gone (a killed qube, a restarted fw-tor): its connection and
@@ -411,7 +425,18 @@ let tcp_input ?(admit = fun () -> true) tcp listening ~on_flow ~src ~dst seg =
   end
   else Lwt.return_unit
 
-(* ---- TCP -> Tor: what clients.ml does with each terminated flow ---- *)
+(* ---- a client's connections -> Tor ---- *)
+
+(* Who a connection is from: an attached qube ([qube_client]), or one call
+   of qtb.SocksMux ([serve_call]). *)
+type client = {
+  id : string; (* in isolation keys, and whose circuits the control port shows *)
+  owner : string; (* whose share of every limit it counts against *)
+  label : string; (* in the log *)
+  virt : Ipaddr.V4.t -> string option; (* the name DNS gave it for a virtual address *)
+  call : bool; (* its connections are streams of a call, which cost little: see [socks_flow] and [tor_stream] *)
+  mutable over : bool; (* the call has ended: nobody comes back for a circuit *)
+}
 
 (* Limits for a 96 MB unikernel, totals over all clients. Each half-open
    connection costs about 6 KB in the TCP stack until it times out, so new
@@ -432,6 +457,7 @@ let syn_burst = 100.
 let client_share = Tor.Client.client_share
 let socks_timeout = 10. (* the whole SOCKS handshake; an honest client needs milliseconds *)
 let reply_timeout = 10. (* a SOCKS reply, and a graceful close after a refusal *)
+let ready_timeout = 120. (* a call's connections wait this long for Tor to be ready: C tor's SocksTimeout *)
 
 (* What remains of a stream once it is over (the exit's END, or the
    client's EOF: Tor has no half-close) may take this long without any
@@ -457,7 +483,7 @@ let take2 a b now =
 (* A terminated connection we keep track of, until it is gone. *)
 type flow_rec = {
   fid : int;
-  cli : Ipaddr.V4.t;
+  cli : string; (* the client's [owner] *)
   abort : unit -> unit;
   since : float;
   mutable socks_pending : bool; (* still in the SOCKS handshake *)
@@ -475,23 +501,32 @@ type ctx = {
   max_flows : int;
   memory : unit -> [ `Ok | `Critical ]; (* the VM's memory (unikernel/memory_pressure.ml) *)
   flows : (int, flow_rec) Hashtbl.t;
-  client_flows : (Ipaddr.V4.t, int) Hashtbl.t; (* flows per client *)
+  client_flows : (string, int) Hashtbl.t; (* flows per [owner] *)
   mutable next_flow : int;
   syn : bucket;
   client_syn : (Ipaddr.V4.t, bucket) Hashtbl.t; (* each client's share of [syn] *)
   client_gen : (Ipaddr.V4.t, int) Hashtbl.t; (* which attachment of a qube this address is now: see [client_id] *)
   mutable next_gen : int;
+  calls : (string, Mux.share) Hashtbl.t; (* qtb.SocksMux calls that are open, per [owner] *)
+  mutable next_call : int;
+  nyms : (string, int) Hashtbl.t; (* by client [id]: how often it asked for new circuits, see [nym] *)
+  control : Control.hub;
+  control_port : bool; (* attached qubes may use it too, on port 9051 *)
   mutable log_window : float;
   mutable log_count : int;
   mutable suppressed : int;
 }
 
-let make_ctx ?(max_flows = max_flows) ?(memory = fun () -> `Ok) ?mono ~gw ~tor ~now ~sleep () =
+let make_ctx ?(max_flows = max_flows) ?(memory = fun () -> `Ok) ?(control_port = false) ?mono ~gw ~tor ~now ~sleep () =
   let mono = match mono with Some m -> m | None -> now in
+  let control = Control.create_hub () in
+  Lwt.on_success tor (fun (t : Tor.Client.t) ->
+      t.on_circuit <- (fun what p -> Control.publish control ~id:p.user "CIRC" (fun () -> Control.circuit_line p what)));
   { gw; tor; automap = Automap.create ~now:mono (); now; mono; sleep; n_streams = 0; n_flows = 0; max_flows; memory;
     flows = Hashtbl.create 64; client_flows = Hashtbl.create 7; next_flow = 0;
     syn = { rate = syn_rate; burst = syn_burst; tokens = syn_burst; last = mono () }; client_syn = Hashtbl.create 7;
-    client_gen = Hashtbl.create 7; next_gen = 1;
+    client_gen = Hashtbl.create 7; next_gen = 1; calls = Hashtbl.create 7; next_call = 1; nyms = Hashtbl.create 7;
+    control; control_port;
     log_window = mono (); log_count = 0; suppressed = 0 }
 
 let max_flows_per_client ctx = ctx.max_flows / client_share
@@ -540,11 +575,11 @@ exception Deadline
 
 let with_deadline ctx secs p = Lwt.pick [ p; (let* () = ctx.sleep secs in Lwt.fail Deadline) ]
 
-let flows_of ctx ip = Option.value ~default:0 (Hashtbl.find_opt ctx.client_flows ip)
+let flows_of ctx owner = Option.value ~default:0 (Hashtbl.find_opt ctx.client_flows owner)
 
-let count_flow ctx ip d =
-  let n = flows_of ctx ip + d in
-  if n <= 0 then Hashtbl.remove ctx.client_flows ip else Hashtbl.replace ctx.client_flows ip n
+let count_flow ctx owner d =
+  let n = flows_of ctx owner + d in
+  if n <= 0 then Hashtbl.remove ctx.client_flows owner else Hashtbl.replace ctx.client_flows owner n
 
 (* the flow leaves the table, if it is still there *)
 let untrack ctx r =
@@ -557,15 +592,15 @@ let untrack ctx r =
 (* Every flow is registered under its client until it is gone. Whatever
    [body] does, the flow is aborted when it fails, and the slot is given
    back exactly once. *)
-let tracked ?(socks = false) ctx ~cli_ip flow body =
+let tracked ?(socks = false) ctx c (conn : Conn.t) body =
   let fid = ctx.next_flow in
   ctx.next_flow <- ctx.next_flow + 1;
-  let r = { fid; cli = cli_ip; abort = (fun () -> TT.abort flow); since = ctx.mono (); socks_pending = socks } in
+  let r = { fid; cli = c.owner; abort = conn.abort; since = ctx.mono (); socks_pending = socks } in
   Hashtbl.replace ctx.flows fid r;
   ctx.n_flows <- ctx.n_flows + 1;
-  count_flow ctx cli_ip 1;
+  count_flow ctx c.owner 1;
   Lwt.finalize
-    (fun () -> Lwt.catch body (fun _ -> TT.abort flow; Lwt.return_unit))
+    (fun () -> Lwt.catch (fun () -> body r) (fun _ -> conn.abort (); Lwt.return_unit))
     (fun () -> untrack ctx r; Lwt.return_unit)
 
 (* A client is a qube attached here, by its address, and by which
@@ -582,19 +617,66 @@ let new_client ctx ip =
 let client_id ctx ip =
   Printf.sprintf "%s#%d" (Ipaddr.V4.to_string ip) (Option.value ~default:0 (Hashtbl.find_opt ctx.client_gen ip))
 
+let qube_client ctx ip =
+  let id = client_id ctx ip in
+  { id; owner = id; label = Ipaddr.V4.to_string ip; virt = (fun v -> Automap.lookup ctx.automap ~client:ip v); call = false; over = false }
+
 (* A client that is gone takes its flows with it: each is aborted, which
    ends its splice and so its Tor stream (RELAY_END). *)
 let drop_client ctx ip =
+  let id = client_id ctx ip in
   Hashtbl.remove ctx.client_syn ip;
   Hashtbl.remove ctx.client_gen ip;
+  Hashtbl.remove ctx.nyms id;
   Automap.forget_client ctx.automap ip;
-  Hashtbl.fold (fun _ r acc -> if ip_eq r.cli ip then r :: acc else acc) ctx.flows []
+  Hashtbl.fold (fun _ r acc -> if r.cli = id then r :: acc else acc) ctx.flows []
   |> List.iter (fun r -> r.abort ());
   Lwt.return_unit
 
+let tor_now ctx = match Lwt.state ctx.tor with Lwt.Return t -> Some t | Lwt.Sleep | Lwt.Fail _ -> None
+
+(* The client's part of an isolation key. It changes when the client asks
+   for new circuits (the control port's SIGNAL NEWNYM), so what comes after
+   shares no circuit with what was before, not even one that is still being
+   built then. *)
+let nym ctx c = match Hashtbl.find_opt ctx.nyms c.id with None -> c.id | Some n -> Printf.sprintf "%s~%d" c.id n
+
+let newnym ctx c =
+  Hashtbl.replace ctx.nyms c.id (1 + Option.value ~default:0 (Hashtbl.find_opt ctx.nyms c.id));
+  Option.iter (fun tor -> Tor.Client.retire_circuits tor ~user:c.id) (tor_now ctx)
+
+(* A Tor stream for [c]; its control connections hear of it. The streams of
+   a call are limited as connections only ([max_flows] and Mux.max_streams):
+   Tor.Client's limit is for those that hold TCP buffers too. *)
+let tor_stream ctx c tor ?keepalive ?flags ?credentials ~(conn : Conn.t) ~isolation ~host ~port () =
+  let sid = Tor.Client.random_id () and circ = ref None in
+  let tell state =
+    Control.publish ctx.control ~id:c.id "STREAM" (fun () ->
+        Control.stream_line ~sid ~circ:!circ ~host ~port ~credentials state)
+  in
+  Lwt.catch
+    (fun () ->
+      let* s =
+        Tor.Client.connect tor ~owner:c.owner ~user:c.id ~counted:(not c.call) ?keepalive ?flags ~isolation ~host ~port
+          ~on_attach:(fun p ->
+            (* nobody waits for it any more: no further try on another circuit,
+               and no use for the one built meanwhile *)
+            if Lwt.state conn.gone <> Lwt.Sleep then begin
+              if c.over then Tor.Client.retire_circuits tor ~user:c.id;
+              raise Conn.Gone
+            end;
+            circ := Some p;
+            tell "SENTCONNECT") ()
+      in
+      tell "SUCCEEDED";
+      let release = s.Tor.Circuit.on_done in
+      s.on_done <- Some (fun () -> Option.iter (fun f -> f ()) release; tell "CLOSED");
+      Lwt.return (Ok s))
+    (fun e -> tell "FAILED"; Lwt.return (Error e))
+
 (* A graceful close if the client lets us within [secs], else a reset. *)
-let close_within ctx secs flow =
-  Lwt.catch (fun () -> with_deadline ctx secs (TT.close flow)) (fun _ -> TT.abort flow; Lwt.return_unit)
+let close_within ctx secs (conn : Conn.t) =
+  Lwt.catch (fun () -> with_deadline ctx secs (conn.close ())) (fun _ -> conn.abort (); Lwt.return_unit)
 
 (* Tor has no half-close: whichever side ends first ends the stream, as
    tor's own connection_edge_reached_eof does. A client EOF sends RELAY_END
@@ -606,23 +688,23 @@ let close_within ctx secs flow =
    ends it. [leftover] (what a SOCKS client sent along with its request)
    goes first, as client data under the same watch: with the circuit's
    window used up, its write waits like any other. *)
-let splice ?(leftover = "") ctx flow s =
+let splice ?(leftover = "") ctx (conn : Conn.t) s =
   let finished = ref false and last = ref (ctx.mono ()) and client_eof = ref false in
   let over () = !client_eof || (match s.Tor.Circuit.state with `Eof _ | `Failed _ -> true | `Open | `Opening -> false) in
   let rec watchdog () =
     let* () = ctx.sleep drain_check in
     if !finished then Lwt.return_unit
-    else if over () && ctx.mono () -. !last > drain_timeout then (TT.abort flow; Lwt.return_unit)
+    else if over () && ctx.mono () -. !last > drain_timeout then (conn.abort (); Lwt.return_unit)
     else watchdog ()
   in
   Lwt.async watchdog;
-  (* the TCP connection going, for whatever reason, ends the stream *)
-  Lwt.async (fun () -> let* () = TT.gone flow in Tor.Circuit.close s);
+  (* the connection going, for whatever reason, ends the stream *)
+  Lwt.async (fun () -> let* () = conn.gone in Tor.Circuit.close s);
   let rec up () =
-    let* r = TT.read flow in
+    let* r = conn.read () in
     match r with
-    | Ok (`Data b) -> last := ctx.mono (); let* () = Tor.Circuit.write s (Cstruct.to_string b) in up ()
-    | Ok `Eof | Error _ -> client_eof := true; Tor.Circuit.close s
+    | Some d -> last := ctx.mono (); let* () = Tor.Circuit.write s d in up ()
+    | None -> client_eof := true; Tor.Circuit.close s
   in
   let first () = if leftover = "" then up () else let* () = Tor.Circuit.write s leftover in up () in
   Lwt.async (fun () -> Lwt.catch first (fun _ -> Tor.Circuit.close s));
@@ -630,9 +712,7 @@ let splice ?(leftover = "") ctx flow s =
     let* d = Tor.Circuit.read s in
     match d with
     | None -> Lwt.return_unit
-    | Some d -> (
-        let* r = TT.write flow (Cstruct.of_string d) in
-        match r with Ok () -> last := ctx.mono (); down () | Error _ -> Lwt.fail Exit)
+    | Some d -> let* () = conn.write d in last := ctx.mono (); down ()
   in
   ctx.n_streams <- ctx.n_streams + 1;
   Lwt.finalize
@@ -640,83 +720,86 @@ let splice ?(leftover = "") ctx flow s =
       Lwt.catch
         (fun () ->
           let* () = down () in
-          (* over and handed to TCP: a FIN once it is flushed (the watchdog
-             bounds the wait) *)
-          TT.close flow)
-        (fun _ -> TT.abort flow; Lwt.return_unit))
+          (* over and handed on; the watchdog bounds the wait until it is flushed *)
+          conn.close ())
+        (fun _ -> conn.abort (); Lwt.return_unit))
     (fun () ->
       finished := true;
       ctx.n_streams <- ctx.n_streams - 1;
       (* the stream's slot is free only now that nothing waits in it *)
       Tor.Circuit.finish s)
 
-let socks_flow ?(on_handshake = ignore) ?(listener = Option.get (Socks.listener Socks.port)) ctx flow ~cli_ip =
-  let read () =
-    let* r = TT.read flow in
-    match r with Ok (`Data b) -> Lwt.return_some b | _ -> Lwt.return_none
-  in
-  let write s =
-    let* r = TT.write flow (Cstruct.of_string s) in
-    match r with Ok () -> Lwt.return_unit | Error _ -> Lwt.fail_with "socks: client gone"
-  in
+let socks_flow ctx c (conn : Conn.t) ~(listener : Socks.listener) ~on_handshake =
+  let read () = Lwt.map (Option.map Cstruct.of_string) (conn.read ()) in
   (* the failure reply and a graceful close, each bounded; then a reset *)
   let refuse host port why =
-    note ctx (fun f -> f "socks %a -> %S:%d refused: %s" Ipaddr.V4.pp cli_ip host port why);
-    let* () = Lwt.catch (fun () -> with_deadline ctx reply_timeout (write Socks.reply_fail)) (fun _ -> Lwt.return_unit) in
-    close_within ctx reply_timeout flow
+    note ctx (fun f -> f "socks %s -> %S:%d refused: %s" c.label host port why);
+    let* () = Lwt.catch (fun () -> with_deadline ctx reply_timeout (conn.write Socks.reply_fail)) (fun _ -> Lwt.return_unit) in
+    close_within ctx reply_timeout conn
   in
   let* hs =
     Lwt.catch
-      (fun () -> Lwt.map Result.ok (with_deadline ctx socks_timeout (Socks.handshake ~read ~write)))
+      (fun () -> Lwt.map Result.ok (with_deadline ctx socks_timeout (Socks.handshake ~read ~write:conn.write)))
       (fun e -> Lwt.return (Error e))
   in
   match hs with
   | Error e ->
-      note ctx (fun f -> f "socks %a: %s" Ipaddr.V4.pp cli_ip (match e with Deadline -> "handshake timed out" | e -> Printexc.to_string e));
-      TT.abort flow;
+      note ctx (fun f -> f "socks %s: %s" c.label (match e with Deadline -> "handshake timed out" | e -> Printexc.to_string e));
+      conn.abort ();
       Lwt.return_unit
   | Ok (auth, host, port, leftover) -> (
       on_handshake ();
       let host =
         (* allow SOCKS clients to use their own virtual addresses too *)
         match Ipaddr.V4.of_string host with
-        | Ok ip when Ipaddr.V4.Prefix.mem ip Automap.prefix ->
-            Option.value ~default:host (Automap.lookup ctx.automap ~client:cli_ip ip)
+        | Ok ip when Ipaddr.V4.Prefix.mem ip Automap.prefix -> Option.value ~default:host (c.virt ip)
         | _ -> host
       in
-      match acceptable_host host, Lwt.state ctx.tor with
+      let target = acceptable_host host in
+      (* a browser may come before Tor is ready (its call can be what starts
+         this qube), so a call's connections wait for it, as with C tor; those
+         of attached qubes are refused, and tried again by them *)
+      let* tor =
+        match tor_now ctx with
+        | None when c.call && Result.is_ok target ->
+            Lwt.pick
+              [ Lwt.map Option.some (Lwt.protected ctx.tor); Lwt.map (fun () -> None) (Lwt.protected conn.gone);
+                Lwt.map (fun () -> None) (ctx.sleep ready_timeout) ]
+        | t -> Lwt.return t
+      in
+      match target, tor with
       | Error why, _ -> refuse host port why
-      | Ok _, (Lwt.Sleep | Lwt.Fail _) -> refuse host port "Tor is not ready yet"
-      | Ok host, Lwt.Return tor -> (
+      | Ok _, None -> refuse host port "Tor is not ready yet"
+      | Ok host, Some tor -> (
           let* r =
-            Lwt.catch
-              (fun () ->
-                let client = client_id ctx cli_ip in
-                Lwt.map Result.ok
-                  (Tor.Client.connect tor ~owner:client
-                     ~keepalive:(listener.Socks.keep_alive && Socks.has_credentials auth)
-                     ~flags:(Socks.begin_flags listener)
-                     ~isolation:(Socks.isolation listener ~client ~auth ~host ~dport:port)
-                     ~host ~port ()))
-              (fun e -> Lwt.return (Error e))
+            tor_stream ctx c tor ~conn
+              ~keepalive:(listener.keep_alive && Socks.has_credentials auth)
+              ~flags:(Socks.begin_flags listener) ?credentials:(Socks.credentials auth)
+              ~isolation:(Socks.isolation listener ~client:(nym ctx c) ~auth ~host ~dport:port)
+              ~host ~port ()
           in
           match r with
           | Error e -> refuse host port (Printexc.to_string e)
           | Ok s ->
               (* after the success reply, a failure ends the stream and the flow, nothing more is written *)
               let* ok =
-                Lwt.catch (fun () -> let* () = with_deadline ctx reply_timeout (write Socks.reply_ok) in Lwt.return_true)
+                Lwt.catch
+                  (fun () -> let* () = with_deadline ctx reply_timeout (conn.write Socks.reply_ok) in Lwt.return_true)
                   (fun _ -> Lwt.return_false)
               in
-              if not ok then (TT.abort flow; Tor.Circuit.finish s)
-              else Lwt.catch (fun () -> splice ~leftover ctx flow s) (fun _ -> TT.abort flow; Tor.Circuit.finish s)))
+              if not ok then (conn.abort (); Tor.Circuit.finish s)
+              else Lwt.catch (fun () -> splice ~leftover ctx conn s) (fun _ -> conn.abort (); Tor.Circuit.finish s)))
+
+let control_flow ctx c conn =
+  Control.serve ctx.control ~sleep:ctx.sleep conn
+    { Control.id = c.id; tor = (fun () -> tor_now ctx); newnym = (fun () -> newnym ctx c) }
 
 (* The oldest SOCKS handshake that has taken more than a second (an honest
    one takes milliseconds), of [cli] if given. *)
 let stale_handshake ?cli ctx now =
   Hashtbl.fold
     (fun _ r acc ->
-      if r.socks_pending && now -. r.since > 1. && match cli with None -> true | Some c -> ip_eq c r.cli then
+      if r.socks_pending && now -. r.since > 1. && match cli with None -> true | Some c -> c = r.cli then
         match acc with Some o when o.since <= r.since -> acc | _ -> Some r
       else acc)
     ctx.flows None
@@ -740,57 +823,107 @@ let make_room ctx ~cli =
   in
   room ~cli (flows_of ctx cli >= max_flows_per_client ctx) && room (ctx.n_flows >= ctx.max_flows)
 
+let refuse_full ctx c (conn : Conn.t) =
+  note ctx (fun f -> f "%s: too many open connections, refusing one" c.label);
+  conn.abort ();
+  Lwt.return_unit
+
+let socks_service ctx c conn ~listener =
+  tracked ~socks:true ctx c conn (fun r ->
+      socks_flow ctx c conn ~listener ~on_handshake:(fun () -> r.socks_pending <- false))
+
+(* torrc parity: TransPort ... IsolateClientAddr IsolateDestPort *)
+let transparent ctx c conn ~dst_ip ~dst_port =
+  match tor_now ctx with
+  | None ->
+      (* not parked until Tor is ready: refused now (a reset), the client retries *)
+      conn.Conn.abort ();
+      Lwt.return_unit
+  | Some tor ->
+      tracked ctx c conn (fun _ ->
+          let host =
+            if Ipaddr.V4.Prefix.mem dst_ip Automap.prefix then
+              match c.virt dst_ip with Some name -> acceptable_host name | None -> Error "unmapped virtual address"
+            else if internal_ip4 dst_ip then Error "internal address"
+            else Ok (Ipaddr.V4.to_string dst_ip)
+          in
+          match host with
+          | Error why ->
+              note ctx (fun f -> f "%s -> %a:%d refused: %s" c.label Ipaddr.V4.pp dst_ip dst_port why);
+              conn.abort ();
+              Lwt.return_unit
+          | Ok host -> (
+              let isolation = Printf.sprintf "%s/%d" (nym ctx c) dst_port in
+              let* r = tor_stream ctx c tor ~conn ~isolation ~host ~port:dst_port () in
+              match r with
+              | Error e ->
+                  note ctx (fun f -> f "%s -> %S:%d failed: %s" c.label host dst_port (Printexc.to_string e));
+                  conn.abort ();
+                  Lwt.return_unit
+              | Ok s ->
+                  Log.debug (fun f -> f "%s -> %S:%d" c.label host dst_port);
+                  splice ctx conn s))
+
+(* What clients.ml does with each TCP connection of an attached qube. *)
 let on_flow ctx flow =
   let dst_ip, dst_port = TT.src flow in
   let cli_ip, _ = TT.dst flow in
-  let socks = if ip_eq dst_ip ctx.gw || ip_eq dst_ip Socks.whonix_gateway then Socks.listener dst_port else None in
-  if not (make_room ctx ~cli:cli_ip) then begin
-    note ctx (fun f -> f "%a: too many open connections, refusing one" Ipaddr.V4.pp cli_ip);
-    TT.abort flow;
-    Lwt.return_unit
-  end
+  let c = qube_client ctx cli_ip and conn = of_tcp flow in
+  let ours = ip_eq dst_ip ctx.gw || ip_eq dst_ip Socks.whonix_gateway in
+  if not (make_room ctx ~cli:c.owner) then refuse_full ctx c conn
+  else if ours && ctx.control_port && dst_port = Control.port then tracked ctx c conn (fun _ -> control_flow ctx c conn)
   else
-    match socks with
-    | Some listener ->
-        let fid = ctx.next_flow in
-        tracked ~socks:true ctx ~cli_ip flow (fun () ->
-            socks_flow ctx flow ~cli_ip ~listener ~on_handshake:(fun () ->
-                match Hashtbl.find_opt ctx.flows fid with Some r -> r.socks_pending <- false | None -> ()))
-    | None -> (
-    match Lwt.state ctx.tor with
-    | Lwt.Sleep | Lwt.Fail _ ->
-        (* not parked until Tor is ready: refused now (a reset), the client retries *)
-        TT.abort flow;
-        Lwt.return_unit
-    | Lwt.Return tor ->
-        tracked ctx ~cli_ip flow (fun () ->
-            let host =
-              if Ipaddr.V4.Prefix.mem dst_ip Automap.prefix then
-                match Automap.lookup ctx.automap ~client:cli_ip dst_ip with
-                | Some name -> acceptable_host name
-                | None -> Error "unmapped virtual address"
-              else if internal_ip4 dst_ip then Error "internal address"
-              else Ok (Ipaddr.V4.to_string dst_ip)
-            in
-            match host with
-            | Error why ->
-                note ctx (fun f -> f "%a -> %a:%d refused: %s" Ipaddr.V4.pp cli_ip Ipaddr.V4.pp dst_ip dst_port why);
-                TT.abort flow;
-                Lwt.return_unit
-            | Ok host -> (
-                (* torrc parity: TransPort ... IsolateClientAddr IsolateDestPort *)
-                let client = client_id ctx cli_ip in
-                let isolation = Printf.sprintf "%s/%d" client dst_port in
-                let* r =
-                  Lwt.catch
-                    (fun () -> Lwt.map Result.ok (Tor.Client.connect tor ~owner:client ~isolation ~host ~port:dst_port ()))
-                    (fun e -> Lwt.return (Error e))
-                in
-                match r with
-                | Error e ->
-                    note ctx (fun f -> f "%a -> %S:%d failed: %s" Ipaddr.V4.pp cli_ip host dst_port (Printexc.to_string e));
-                    TT.abort flow;
-                    Lwt.return_unit
-                | Ok s ->
-                    Log.debug (fun f -> f "%a -> %S:%d" Ipaddr.V4.pp cli_ip host dst_port);
-                    splice ctx flow s)))
+    match if ours then Socks.listener dst_port else None with
+    | Some listener -> socks_service ctx c conn ~listener
+    | None -> transparent ctx c conn ~dst_ip ~dst_port
+
+(* ---- qtb.SocksMux ---- *)
+
+(* A browser in a qube that has no network: one qrexec call carries all its
+   connections (mux.ml). Each call is a client of its own, so two browsers
+   of one qube never share a circuit. For the limits, all calls of a qube
+   are one client, like the qubes behind a firewall. *)
+let max_calls = 64
+let max_calls_per_qube = max_calls / client_share
+
+(* A stream of a call is a SOCKS connection, or, if it begins with a
+   letter, one to the control port: nothing has to be agreed on with the
+   browser's side, and what the control port tells is about this call. *)
+let call_stream ctx c conn =
+  if not (make_room ctx ~cli:c.owner) then refuse_full ctx c conn
+  else
+    tracked ~socks:true ctx c conn (fun r ->
+        let* first = with_deadline ctx socks_timeout (conn.Conn.read ()) in
+        match first with
+        | None -> conn.abort (); Lwt.return_unit
+        | Some d -> (
+            let conn = Conn.unread d conn and on_handshake () = r.socks_pending <- false in
+            match d.[0] with
+            | 'A' .. 'Z' | 'a' .. 'z' -> on_handshake (); control_flow ctx c conn
+            | _ -> socks_flow ctx c conn ~listener:Socks.mux ~on_handshake))
+
+(* One call of [qube], until it ends. *)
+let serve_call ctx ~qube ~read ~write =
+  let owner = "qube " ^ qube in
+  let share = match Hashtbl.find_opt ctx.calls owner with Some s -> s | None -> Mux.new_share () in
+  let all = Hashtbl.fold (fun _ (s : Mux.share) n -> n + s.calls) ctx.calls 0 in
+  if share.calls >= max_calls_per_qube || all >= max_calls then Lwt.return (Error "too many calls")
+  else begin
+    let n = ctx.next_call in
+    ctx.next_call <- n + 1;
+    share.calls <- share.calls + 1;
+    Hashtbl.replace ctx.calls owner share;
+    let id = Printf.sprintf "%s/%d" owner n in
+    let c = { id; owner; label = Printf.sprintf "%s (call %d)" qube n; virt = (fun _ -> None); call = true; over = false } in
+    Lwt.finalize
+      (fun () -> Mux.serve ~share ~sleep:ctx.sleep ~read ~write (call_stream ctx c))
+      (fun () ->
+        share.calls <- share.calls - 1;
+        if share.calls = 0 then Hashtbl.remove ctx.calls owner;
+        c.over <- true;
+        (* once its streams have ended *)
+        let* () = Lwt.pause () in
+        Option.iter (fun tor -> Tor.Client.retire_circuits tor ~user:id) (tor_now ctx);
+        Hashtbl.remove ctx.nyms id;
+        Lwt.return_unit)
+  end
