@@ -12,7 +12,7 @@
 # mtime must not be missed (RU6). pack-tor.sh refuses to write it while a
 # growth site in tor/ or unikernel/ has no bound note (README "Bounded growth").
 .PHONY: tor.ml
-build:: tor.ml libs-checked
+build:: tor.ml libs-checked bss-loaded
 	@:
 
 tor.ml:
@@ -78,3 +78,16 @@ tls-patched:
 asn1-patched:
 	@if [ -d duniverse/ocaml-asn1-combinators ]; then ../scripts/patch-asn1.sh duniverse/ocaml-asn1-combinators; \
 	else echo "no duniverse/ocaml-asn1-combinators: run make pull first" >&2; exit 1; fi
+
+# solo5 before 0.13.1 links .bss into a segment without flags. Xen's loader
+# skips such a segment, so nobody clears it: static variables start with
+# whatever that memory held, and Solo5 can hang before its first message.
+# dune does not link again for a changed linker script: a program that has
+# such a segment (no flags between size and alignment) is removed first, and
+# dune's shared cache, which would bring it back, is not used.
+export DUNE_CACHE = disabled
+.PHONY: bss-loaded
+bss-loaded:
+	@sed -i 's/^\( *bss PT_LOAD\) FLAGS(0);/\1 FLAGS(6);/' "$(shell opam var lib)/x86_64-solo5-none-static/solo5_xen.lds"
+	@if [ -e _build/solo5/main.exe ] && readelf -lW _build/solo5/main.exe | \
+	    grep -q 'LOAD .* 0x[0-9a-f]*  *0x[0-9a-f]*$$'; then rm -f _build/solo5/main.exe; fi
