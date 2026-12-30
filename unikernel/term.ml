@@ -1397,7 +1397,8 @@ let tor_stream ctx c tor ?keepalive ?flags ?credentials ~gone ~isolation ~host ~
   Lwt.catch
     (fun () ->
       let* s =
-        Tor.Client.connect tor ~owner:c.owner ~user:c.id ~counted:(not (is_call c)) ?keepalive ?flags ~isolation ~gone ~host ~port
+        Tor.Client.connect tor ~owner:c.owner ~user:c.id ~counted:(not (is_call c))
+          ~joins:Tor.Client.(if is_call c then call_joins else qube_joins) ?keepalive ?flags ~isolation ~gone ~host ~port
           ~on_attach:(fun p -> circ := Some p; tell "SENTCONNECT") ()
       in
       tell "SUCCEEDED";

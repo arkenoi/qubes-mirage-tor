@@ -53,7 +53,8 @@ and t = {
   mutable dead : string option;
   mutable cdeliver : int;
   mutable csendmes : int; (* circuit SENDMEs spawned and not yet encoded (see [on_relay]) *)
-  mutable unknown_left : int; (* DATA cells to streams not open here still taken (see [on_relay]) *)
+  mutable unknown_left : int; (* DATA cells to streams not open here still taken (see [forget]) *)
+  mutable late_left : int; (* the same for other cells *)
   mutable cpackage : int;
   ccond : unit Lwt_condition.t;
   sent_digests : string Queue.t;
@@ -193,8 +194,12 @@ let end_stream t s reason =
 
 (* We end a stream the exit has not ended: what it may still send on it
    (the rest of its window, and what each SENDME on its way allows) is
-   owed, and taken as DATA to a stream that is not open (see on_relay) *)
-let forget t s = t.unknown_left <- t.unknown_left + max 0 s.deliver + (stream_increment * s.sendmes)
+   owed, and taken as DATA to a stream that is not open (see on_relay).
+   Besides DATA: its answer and its END, and a SENDME for each 50 of our
+   cells it has not acknowledged. *)
+let forget t s =
+  t.unknown_left <- t.unknown_left + max 0 s.deliver + (stream_increment * s.sendmes);
+  t.late_left <- t.late_left + 2 + ((stream_window - s.package) / stream_increment)
 
 (* The END we send to an exit, whatever our reason (done, a timeout, a
    stalled reader): MISC, as C tor's client sends on every client circuit
@@ -251,11 +256,9 @@ let () = shed_hook := fun () -> shed_to (!max_queued * 9 / 10)
 (* Incoming relay message for stream [s] *)
 let stream_msg t s (m : R.msg) =
   if m.rcmd = R.data && s.kind = `Resolve then
-    (* a RESOLVE stream never opens: DATA on it is dropped, neither queued
-       nor counted in its window, as C tor's
-       connection_edge_process_relay_cell_not_open drops it (the circuit's
-       window has counted it, in on_relay, as C counts it before) *)
-    Log.debug (fun f -> f "%s: DATA on a RESOLVE stream dropped" t.name)
+    (* a RESOLVE stream never opens. C tor drops the cell; no exit sends one
+       of its own accord (see on_relay) *)
+    kill t "DATA on a RESOLVE stream"
   else if m.rcmd = R.data then begin
     s.deliver <- s.deliver - 1;
     if s.deliver < 0 then kill t "stream deliver window violated"
@@ -275,6 +278,8 @@ let stream_msg t s (m : R.msg) =
   else if m.rcmd = R.resolved then begin
     if s.kind = `Resolve then (s.reply <- Some m.data; s.state <- `Eof "resolved")
     else s.state <- `Failed "unexpected RESOLVED";
+    (* the exit may end the stream it has answered *)
+    t.late_left <- t.late_left + 1;
     end_stream t s "resolved"
   end
   else if m.rcmd = R.end_ then begin
@@ -288,7 +293,8 @@ let stream_msg t s (m : R.msg) =
   else if m.rcmd = R.sendme then begin
     if s.package + stream_increment > stream_window then kill t "stream package window overflow"
     else s.package <- s.package + stream_increment
-  end;
+  end
+  else kill t (Printf.sprintf "relay command %d on a stream" m.rcmd);
   Lwt_condition.broadcast s.cond ()
 
 (* A circuit-level SENDME must come from the last hop and be version 1,
@@ -310,6 +316,11 @@ let circuit_sendme t ~hop (m : R.msg) =
           Lwt_condition.broadcast t.ccond ()
         end
 
+(* Every cell of a circuit is one we asked for or its protocol owes us; any
+   other closes it. C tor drops many of them and goes on, padding (DROP)
+   among them, so that a relay could mark a circuit with cells which its
+   user never notices, and a relay at the other end recognise it by them.
+   We negotiate no padding: nobody has a reason to send it to us. *)
 let on_relay t body =
   match Crypto.unseal t.layers body with
   | None -> kill t "unrecognised relay cell"
@@ -354,20 +365,24 @@ let on_relay t body =
               match t.control with
               | Some (cmds, from, u) when from = hop && List.mem m.rcmd cmds -> t.control <- None; Lwt.wakeup_later u m
               | _ -> kill t (Printf.sprintf "unexpected onion-service reply (relay command %d)" m.rcmd)
-            else (* DROP and commands we do not use: dropped, nothing kept *)
-              Log.debug (fun f -> f "%s: dropped relay command %d on stream 0" t.name m.rcmd)
+            else (* DROP and commands we do not use *)
+              kill t (Printf.sprintf "unexpected relay command %d" m.rcmd)
           end
           else
             match Hashtbl.find_opt t.streams m.stream with
             | Some s when hop = last t -> stream_msg t s m
-            | Some _ -> kill t "stream message from wrong hop"
-            | None ->
-                (* Late cells for a stream we ended are owed (forget); DATA
-                   beyond that, and beyond one stream window, is not *)
+            | None when hop = last t ->
+                (* Late cells for a stream we ended are owed (forget), no others *)
                 if m.rcmd = R.data then begin
                   t.unknown_left <- t.unknown_left - 1;
                   if t.unknown_left < 0 then kill t "DATA to streams that are not open"
-                end)
+                end
+                else if List.mem m.rcmd [ R.end_; R.connected; R.resolved; R.sendme ] then begin
+                  t.late_left <- t.late_left - 1;
+                  if t.late_left < 0 then kill t "cells to streams that are not open"
+                end
+                else kill t (Printf.sprintf "relay command %d on a stream" m.rcmd)
+            | _ -> kill t "stream message from wrong hop")
 
 let handle t (c : Cell.t) =
   if c.cmd = Cell.relay then on_relay t c.body
@@ -390,7 +405,7 @@ let handler t c = try handle t c with e -> kill t ("bad cell: " ^ Printexc.to_st
 let make net chan name =
   let t =
     { net; chan; id = Channel.alloc_circ_id chan; layers = [||]; handshake = None; extending = None; control = None;
-      streams = Hashtbl.create 7; dead = None; cdeliver = circ_window; csendmes = 0; unknown_left = stream_window; cpackage = circ_window;
+      streams = Hashtbl.create 7; dead = None; cdeliver = circ_window; csendmes = 0; unknown_left = 0; late_left = 0; cpackage = circ_window;
       ccond = Lwt_condition.create (); sent_digests = Queue.create (); data_sent = 0; early_left = 8;
       next_sid = 1 + Wire.random_int 0xffff; created_at = net.Io.now (); name; on_dead = ignore }
   in

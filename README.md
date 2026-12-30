@@ -309,9 +309,10 @@ netvm of the torified qubes:
   - 20 new connections a second (burst 100), 10 (burst 50) per client, of
     attached qubes; streams of `qtb.SocksMux` calls are not limited in this
     way; no new ones of either while memory is short;
-  - 2 new joins with onion services a second (burst 16) per attached client
-    and per call, and four times that for all calls of one qube together;
-    past that a connection that needs one is refused, before the service's
+  - new joins with onion services: 32 at once and then 2 a minute for each
+    call (a browser), four times that for all calls of one qube together;
+    16 at once and then 2 a second for an attached client, which may be a
+    gateway for many. Past that a connection that needs one is refused, before the service's
     key is checked. One that finds a circuit, or a join under way, is not
     counted (`regress onion_join_rate`, `onion_key_once`);
   - open connections: a share of the memory (512 in a 96 MB VM, 325 at
@@ -2870,8 +2871,13 @@ design, so 28 fail before:
   - *Credit.* The window is credited when the SENDME is encoded. At most
     10 are pending per circuit and per stream.
   - *What kills the circuit:* an exit sending past the window; DATA on
-    stream 0; DATA to streams that are not open beyond one window plus
-    what the streams we ended were still owed.
+    stream 0; DATA to streams that are not open beyond what the streams we
+    ended were still owed. Since then any other cell that nothing asked
+    for does too: padding (none is negotiated here), commands no client
+    gets, DATA on a `RESOLVE` stream, and cells to streams that are not
+    open, except the answer, the END and the SENDMEs that a stream we
+    ended may still get (`circuit_strict`). C tor drops most of these and
+    goes on.
   - *Not done.* There is no "kill beyond 10 pending" rule: an honest
     circuit's SENDMEs pile up during a write stall.
   - *Checks:* `sendme_unknown_flood`, `sendme_window`, and
