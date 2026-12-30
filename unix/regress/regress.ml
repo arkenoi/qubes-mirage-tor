@@ -9676,20 +9676,23 @@ let onion_key_once () =
 
 (* New joins with onion services: 16 at once for each user (a call, or an
    attached qube), then 2 a second; what is past that is refused before the
-   key is checked. Before, nothing limited how fast a call asked. The
-   client's clock stands still but for the steps made here; each join ends
-   at once, as no HSDir is known. *)
+   key is checked. Before, nothing limited how fast a call asked. The calls
+   of one qube have four times that together, so that new calls bring no
+   more. The client's clock stands still but for the steps made here; each
+   join ends at once, as no HSDir is known. *)
 let onion_join_rate () =
   let clock = ref (Mock.now ()) in
   let t = Compat.mk_client ~net:{ Mock.net with T.Io.now = (fun () -> !clock) } () in
   let pubkey = Lazy.force an_onion in
   let n = ref 0 in
-  let ask user =
+  let ask owner user =
     incr n;
     Lwt_main.run
-      (outcome (T.Client.hs_circuit_for ~owner:"qube" ~user t ~isolation:(Printf.sprintf "%s socks%d" user !n) ~pubkey))
+      (outcome (T.Client.hs_circuit_for ~owner ~user t ~isolation:(Printf.sprintf "%s socks%d" user !n) ~pubkey))
   in
-  let limited user k = count (fun s -> contains s "too many new onion-service connections") (List.init k (fun _ -> ask user)) in
+  let limited ?(owner = "qube") user k =
+    count (fun s -> contains s "too many new onion-service connections") (List.init k (fun _ -> ask owner user))
+  in
   let before = !T.Hs.key_checks in
   let burst = limited "qube/1" 16 in
   let past = limited "qube/1" 1 in
@@ -9703,10 +9706,15 @@ let onion_join_rate () =
   let second = limited "qube/1" 3 in
   clock := !clock +. 60.;
   T.Client.sweep_hs t;
-  let left = Hashtbl.length t.hs_joins in
+  let left = Hashtbl.length t.hs_joins + Hashtbl.length t.hs_owner_joins in
+  (* four new calls use up what their qube has; a fifth gets nothing, another qube's call does *)
+  let together = List.fold_left (fun r i -> r + limited (Printf.sprintf "qube/%d" i) 16) 0 [ 3; 4; 5; 6 ] in
+  let fifth = limited "qube/7" 1 in
+  let elsewhere = limited ~owner:"other" "other/1" 1 in
   check_rules "onion_join_rate"
     [ "16 at once", burst = 0; "the 17th is refused", past = 1; "its key is not checked", checks = 16; "another call has its own", other = 0;
-      "a NEWNYM gives no more", newnym = 1; "2 more after a second", second = 1; "nothing is kept once it is full again", buckets = 2 && left = 0 ]
+      "a NEWNYM gives no more", newnym = 1; "2 more after a second", second = 1; "nothing is kept once it is full again", buckets = 2 && left = 0;
+      "the calls of one qube: 64 at once together", together = 0 && fifth = 1; "another qube has its own", elsewhere = 0 ]
     " (refused of 16: %d; of 3 a second later: %d; key checks: %d; buckets: %d, then %d)" burst second checks buckets left
 
 (* NEWNYM is rate limited here as on Whonix's port: one at once, then one

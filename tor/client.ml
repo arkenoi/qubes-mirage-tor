@@ -130,6 +130,7 @@ type t = {
   hs_circs : (string, (Circuit.t * float * string) list) Hashtbl.t;
   hs_inflight : (string, Circuit.t Lwt.t * hs_job) Hashtbl.t;
   hs_joins : (string, float * float) Hashtbl.t; (* by user: the new joins it may still begin, and when that was counted (see join_allowed) *)
+  hs_owner_joins : (string, float * float) Hashtbl.t; (* by owner: the same for all its users together *)
   (* proof of work: introduction-circuit failures per client, service and
      introduction point (C's unreachable_count); one solve at a time, and
      per client one waiting for its turn *)
@@ -1133,7 +1134,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
       md_failures = 0; md_retry_at = 0.; gmd_asked = 0; gmd_rounds = 0; gmd_next = 0.; gmd_pos = 0;
       hs_descs = Hashtbl.create 7; hs_asked = Hashtbl.create 7; hs_fetching = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
-      hs_inflight = Hashtbl.create 7; hs_joins = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
+      hs_inflight = Hashtbl.create 7; hs_joins = Hashtbl.create 7; hs_owner_joins = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
       pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false; dir_busy = 0;
       pow_min_effort = max 0 pow_min_effort; on_circuit = (fun _ _ -> ()) }
   in
@@ -1675,20 +1676,31 @@ let hs_desc_in_use t key =
    of the only thread, Hs.check_key) and circuits, and the streams of a
    qrexec call pass no limit on new connections (Term.admit_syn is for
    attached qubes'). Connections that share a circuit, or wait for a join
-   under way, are not counted. *)
+   under way, are not counted. The users of one owner have [owner_joins]
+   times as much together: a new call begins with a full bucket, and a
+   qube gains nothing by ending its calls and making new ones. *)
 let join_rate = 2.
 let join_burst = 16.
+let owner_joins = 4.
 
-(* what a bucket of hs_joins holds [now], a wall clock: a step back takes
-   nothing away *)
-let join_tokens ~now (tokens, last) = Float.min join_burst (tokens +. (Float.max 0. (now -. last) *. join_rate))
+(* what a bucket holds [now], a wall clock: a step back takes nothing
+   away. [times]: an owner's, of a user's burst and rate *)
+let join_tokens ?(times = 1.) ~now (tokens, last) =
+  Float.min (times *. join_burst) (tokens +. (Float.max 0. (now -. last) *. times *. join_rate))
 
-let join_allowed t user =
+let join_allowed t ~owner user =
   user = ""
   ||
   let now = t.net.now () in
   let tokens = match Hashtbl.find_opt t.hs_joins user with Some b -> join_tokens ~now b | None -> join_burst in
-  let ok = tokens >= 1. in
+  let owners =
+    match Hashtbl.find_opt t.hs_owner_joins owner with
+    | Some b -> join_tokens ~times:owner_joins ~now b
+    | None -> owner_joins *. join_burst
+  in
+  let ok = tokens >= 1. && (owner = "" || owners >= 1.) in
+  (* bound: one per owner whose users asked for a new join in the last join_burst / join_rate (8) seconds (attached clients, and the qubes of open calls); removed by sweep_hs once full again *)
+  if owner <> "" then Hashtbl.replace t.hs_owner_joins owner ((if ok then owners -. 1. else owners), now);
   (* bound: one per user that asked for a new join in the last join_burst / join_rate (8) seconds (open calls and attached clients, each by its one name); removed by sweep_hs once full again *)
   Hashtbl.replace t.hs_joins user ((if ok then tokens -. 1. else tokens), now);
   ok
@@ -1731,7 +1743,11 @@ let sweep_hs t =
   (* a bucket that is full again says nothing (nor does one from the future: the clock was stepped back) *)
   Hashtbl.filter_map_inplace
     (fun _ ((_, last) as b) -> if last > now || join_tokens ~now b >= join_burst then None else Some b)
-    t.hs_joins
+    t.hs_joins;
+  Hashtbl.filter_map_inplace
+    (fun _ ((_, last) as b) ->
+      if last > now || join_tokens ~times:owner_joins ~now b >= owner_joins *. join_burst then None else Some b)
+    t.hs_owner_joins
 
 (* What is remembered of the onion services of [user]: its descriptors,
    its requests to HSDirs and its introduction points' failures *)
@@ -3057,7 +3073,7 @@ let wait_join job result ?gone () =
    be any 32 bytes: it is checked here, once, when a setup is about to begin
    and nothing else refuses it (Hs.check_key: over 1 ms), so only checked
    keys come into the tables, and one that is none finds nothing there.
-   Before that, the user's rate of new joins (join_allowed).
+   Before that, the user's rate of new joins, and its owner's (join_allowed).
    bounds: one setup per key in hs_inflight, at most max_waiting at once
    (the owner's share each), removed when it ends; its waits: the slot
    within build_deadline, the join within build_deadline + pow_budget + 10 s *)
@@ -3105,7 +3121,7 @@ let hs_circuit_for ?(owner = "") ?(user = owner) ?gone t ~isolation ~pubkey =
                 Lwt.fail_with "too many circuits waiting to be built for this client"
               else if t.waiting + 1 + reserved t t.client_waiting ~limit:max_waiting owner > max_waiting then
                 Lwt.fail_with "too many circuits waiting to be built (the rest is kept for other clients)"
-              else if not (join_allowed t user) then Lwt.fail_with "too many new onion-service connections from this client just now"
+              else if not (join_allowed t ~owner user) then Lwt.fail_with "too many new onion-service connections from this client just now"
               else if (room (); all_full ()) then Lwt.fail_with "too many onion-service circuits"
               else if own_full () then Lwt.fail_with "too many onion-service circuits for this client"
               else match Hs.check_key pubkey with

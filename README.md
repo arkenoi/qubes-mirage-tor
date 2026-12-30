@@ -307,9 +307,10 @@ netvm of the torified qubes:
     attached qubes; streams of `qtb.SocksMux` calls are not limited in this
     way; no new ones of either while memory is short;
   - 2 new joins with onion services a second (burst 16) per attached client
-    and per call; past that a connection that needs one is refused, before
-    the service's key is checked. One that finds a circuit, or a join under
-    way, is not counted (`regress onion_join_rate`, `onion_key_once`);
+    and per call, and four times that for all calls of one qube together;
+    past that a connection that needs one is refused, before the service's
+    key is checked. One that finds a circuit, or a join under way, is not
+    counted (`regress onion_join_rate`, `onion_key_once`);
   - open connections: a share of the memory (512 in a 96 MB VM, 325 at
     64 MB; see [Memory](#memory)), half per client; a full table, or a
     client at its share, makes room by resetting a SOCKS handshake older
