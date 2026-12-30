@@ -297,7 +297,8 @@ let acceptable_host host =
             else if Tor.Hs.is_onion name then
               (* a v3 onion address goes to its service (Tor.Client.connect),
                  never to an exit; anything else ending in .onion is refused *)
-              match Tor.Hs.parse_address name with Ok _ -> Ok name | Error why -> Error why
+              (* its key is checked there too, if nothing refuses the connection before *)
+              match Tor.Hs.parse_spelling name with Ok _ -> Ok name | Error why -> Error why
             else Ok name)
 
 (* For callers that only need the yes/no. *)
@@ -356,10 +357,10 @@ let dns_question q =
     | exception Invalid_argument _ -> None (* cut short *)
 
 (* A name spelled as a v3 onion address: 56 base32 characters with the right
-   version and checksum. Whether its key is one (Tor.Hs.parse_address: over
-   1 ms) is left to the connection to it, which acceptable_host checks, as
-   it checks every other: connections are limited (admit_syn), questions are
-   not. *)
+   version and checksum. Whether its key is one (Tor.Hs.check_key: over
+   1 ms) is left to the connection to it, where it is checked once, before
+   a new join with the service: those are limited (Tor.Client.join_allowed),
+   questions are not. *)
 let onion_spelling name =
   (* bound: the labels of one name of at most 253 bytes (clean_name); transient *)
   match List.rev (String.split_on_char '.' name) with
@@ -1773,7 +1774,8 @@ let on_flow ctx flow =
    connections (mux.ml). Each call is a client of its own, so two browsers
    of one qube never share a circuit, nor what is remembered of the onion
    services they visit. For the limits, all calls of a qube are one client,
-   like the qubes behind a firewall. *)
+   like the qubes behind a firewall, but each has a rate of new onion-service
+   joins of its own (Tor.Client.join_allowed). *)
 let max_calls = 64
 let max_calls_per_qube = max_calls / client_share
 

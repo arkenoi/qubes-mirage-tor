@@ -103,11 +103,15 @@ let clamp param =
   Bytes.set b 31 (Char.chr (Char.code (Bytes.get b 31) land 63 lor 64));
   Bytes.unsafe_to_string b
 
+(* how often validate_pubkey ran: for the checks in unix/regress *)
+let key_checks = ref 0
+
 (* A service's key as C tor takes it (crypto_ed25519.c
    ed25519_validate_pubkey): on the curve; not the identity, under which
    anybody can sign; and without a torsion component (l A must be the
    identity), or one service would have several addresses. Costs over 1 ms. *)
 let validate_pubkey pubkey =
+  incr key_checks;
   match Point.decode pubkey with
   | None -> Error "is not a curve point"
   | Some a when Point.is_zero a -> Error "is the identity"
@@ -153,9 +157,9 @@ let is_onion host =
   h = "onion" || String.ends_with ~suffix:".onion" h
 
 (* The service's identity key A from "[subdomains.]<56 chars>.onion".
-   Refused: another version, a bad checksum, a key validate_pubkey refuses
-   (hs_common.c hs_address_is_valid). *)
-let parse_address host =
+   Refused: another version, a bad checksum. Whether the key is one is not
+   looked at here (check_key). *)
+let parse_spelling host =
   let h = String.lowercase_ascii host in
   let h = if String.ends_with ~suffix:"." h then String.sub h 0 (String.length h - 1) else h in
   (* bound: the labels of one SOCKS host name (at most 255 bytes); transient *)
@@ -167,10 +171,17 @@ let parse_address host =
           if raw.[34] <> '\003' then Error "unsupported onion address version"
           else if not (Crypto.ct_equal cks (String.sub (sha3 (".onion checksum" ^ pubkey ^ "\003")) 0 2)) then
             Error "bad onion address checksum"
-          else (match validate_pubkey pubkey with Ok () -> Ok pubkey | Error why -> Error ("onion address key " ^ why))
+          else Ok pubkey
       | _ -> Error "bad onion address")
   | "onion" :: _ -> Error "not a v3 onion address (56 characters)"
   | _ -> Error "not an onion address"
+
+(* The key of an address, before anything is asked for its service: over
+   1 ms (validate_pubkey) *)
+let check_key pubkey = Result.map_error (( ^ ) "onion address key ") (validate_pubkey pubkey)
+
+(* Both (hs_common.c hs_address_is_valid) *)
+let parse_address host = Result.bind (parse_spelling host) (fun pubkey -> Result.map (fun () -> pubkey) (check_key pubkey))
 
 (* ---- Time periods and the hash ring (rend-spec-v3 2.2) ---- *)
 

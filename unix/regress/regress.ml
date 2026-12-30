@@ -7341,7 +7341,8 @@ let dns_onion_key () =
         Raw.any t p (fun o -> o.flags land Raw.rst <> 0)
   in
   let keys = tor_keys tor in
-  check "dns_onion_key" (mapped && again && by_name > 0 && by_address > 0 && resolved = 0 && reset && keys = [] && Term.acceptable_host name = Error "onion address key is not a curve point")
+  check "dns_onion_key" (mapped && again && by_name > 0 && by_address > 0 && resolved = 0 && reset && keys = [] && Term.acceptable_host name = Ok name
+     && T.Hs.parse_address name = Error "onion address key is not a curve point")
     "an onion name with a key that is no point: mapped %b, answered the same past the client's rate %b; SOCKS by name: reply %d, by address: reply %d, RESOLVE: reply %d (its address); the transparent connection reset %b; circuits asked for: %d"
     mapped again by_name by_address resolved reset (List.length keys)
 
@@ -9625,6 +9626,89 @@ let mux_onion () =
       "a descriptor in use is kept, for its call only", has idb && not (has idc) ]
     " (HSDirs asked by the first call %d, the second %d, one after the first had ended %d)" first second third
 
+(* The key of an onion name is checked (over 1 ms) once for each join that
+   begins, and not at all for a connection that shares a circuit or waits
+   for a join, or that a cap refuses. Before, it was checked twice for every
+   connection, ahead of everything that could refuse it. *)
+let onion_key_once () =
+  let t, r = eight_hsdirs () in
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(Lwt.return t) ~now:Mock.now ~sleep:Mock.sleep () in
+  let owner = "qube gvp-backend" in
+  let first = Lazy.force an_onion in
+  let second = Result.get_ok (T.Hs.parse_address "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion") in
+  (* on the curve, of order 4 *)
+  let torsion = String.make 32 '\000' in
+  let c = Caller.start ctx in
+  let visit id key =
+    let before = !T.Hs.key_checks in
+    Caller.connect ~host:(onion_of_key key ^ ".onion") ~port:80 c id;
+    run_wait 2.;
+    !T.Hs.key_checks - before
+  in
+  let refused id = Caller.data c id = "\005\002\001\000" ^ Socks.reply_fail in
+  let joins () = Hashtbl.length t.hs_inflight in
+  (* every answer of an HSDir takes 50 s: the join lasts *)
+  r.dir_delay <- 50.;
+  let begins = visit 1 first in
+  let begun = joins () = 1 && not (refused 1) in
+  let waits = visit 2 first in
+  let waiting = joins () = 1 && not (refused 2) in
+  let bad = visit 3 torsion in
+  let kept_out = joins () = 1 && refused 3 in
+  (* the client's share of circuits waiting to be built is full *)
+  let now_waiting = T.Client.count t.client_waiting owner in
+  Hashtbl.replace t.client_waiting owner T.Client.max_waiting_per_client;
+  let capped = visit 4 second in
+  let capped_out = joins () = 1 && refused 4 in
+  Hashtbl.replace t.client_waiting owner now_waiting;
+  (* a circuit to the second service is there *)
+  let key = Hashtbl.fold (fun k _ _ -> k) t.hs_inflight "" in
+  let flow, _ = Mock.mk_link () in
+  let circ = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+  let held = T.Client.hs_hold t ~key:(String.sub key 0 (max 0 (String.length key - 32)) ^ second) ~owner circ in
+  let shares = visit 5 second in
+  let shared = held && joins () = 1 in
+  check_rules "onion_key_once"
+    [ "a join begins: one check", begins = 1 && begun; "another connection waits for it: none", waits = 0 && waiting;
+      "a key that is none: one, and it is refused", bad = 1 && kept_out; "refused by a cap: none", capped = 0 && capped_out;
+      "on a circuit that is there: none", shares = 0 && shared ]
+    " (checks: %d, %d, %d, %d, %d)" begins waits bad capped shares
+
+(* New joins with onion services: 16 at once for each user (a call, or an
+   attached qube), then 2 a second; what is past that is refused before the
+   key is checked. Before, nothing limited how fast a call asked. The
+   client's clock stands still but for the steps made here; each join ends
+   at once, as no HSDir is known. *)
+let onion_join_rate () =
+  let clock = ref (Mock.now ()) in
+  let t = Compat.mk_client ~net:{ Mock.net with T.Io.now = (fun () -> !clock) } () in
+  let pubkey = Lazy.force an_onion in
+  let n = ref 0 in
+  let ask user =
+    incr n;
+    Lwt_main.run
+      (outcome (T.Client.hs_circuit_for ~owner:"qube" ~user t ~isolation:(Printf.sprintf "%s socks%d" user !n) ~pubkey))
+  in
+  let limited user k = count (fun s -> contains s "too many new onion-service connections") (List.init k (fun _ -> ask user)) in
+  let before = !T.Hs.key_checks in
+  let burst = limited "qube/1" 16 in
+  let past = limited "qube/1" 1 in
+  let checks = !T.Hs.key_checks - before in
+  let other = limited "qube/2" 1 in
+  (* no way around it for a call that sends NEWNYM *)
+  T.Client.forget_user t "qube/1";
+  let newnym = limited "qube/1" 1 in
+  let buckets = Hashtbl.length t.hs_joins in
+  clock := !clock +. 1.;
+  let second = limited "qube/1" 3 in
+  clock := !clock +. 60.;
+  T.Client.sweep_hs t;
+  let left = Hashtbl.length t.hs_joins in
+  check_rules "onion_join_rate"
+    [ "16 at once", burst = 0; "the 17th is refused", past = 1; "its key is not checked", checks = 16; "another call has its own", other = 0;
+      "a NEWNYM gives no more", newnym = 1; "2 more after a second", second = 1; "nothing is kept once it is full again", buckets = 2 && left = 0 ]
+    " (refused of 16: %d; of 3 a second later: %d; key checks: %d; buckets: %d, then %d)" burst second checks buckets left
+
 (* NEWNYM is rate limited here as on Whonix's port: one at once, then one
    deferred to 10 s after it, more fold into that; for each call, and the
    timer goes with the call. Before, every one acted at once. *)
@@ -9802,7 +9886,7 @@ let tests =
     ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
     ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_yields", 1., mux_yields); ("mux_refused", 30., mux_refused);
     ("control_browser", 1., control_browser); ("control_refused", 1., control_refused); ("control_apart", 1., control_apart);
-    ("mux_onion", 5., mux_onion); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
+    ("mux_onion", 5., mux_onion); ("onion_key_once", 5., onion_key_once); ("onion_join_rate", 1., onion_join_rate); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

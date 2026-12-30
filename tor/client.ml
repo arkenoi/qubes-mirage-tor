@@ -129,6 +129,7 @@ type t = {
   hs_fetching : (string, (Hs.descriptor * string, exn) result Lwt.t) Hashtbl.t; (* by user and service key: the fetches under way *)
   hs_circs : (string, (Circuit.t * float * string) list) Hashtbl.t;
   hs_inflight : (string, Circuit.t Lwt.t * hs_job) Hashtbl.t;
+  hs_joins : (string, float * float) Hashtbl.t; (* by user: the new joins it may still begin, and when that was counted (see join_allowed) *)
   (* proof of work: introduction-circuit failures per client, service and
      introduction point (C's unreachable_count); one solve at a time, and
      per client one waiting for its turn *)
@@ -1132,7 +1133,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
       slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
       md_failures = 0; md_retry_at = 0.; gmd_asked = 0; gmd_rounds = 0; gmd_next = 0.; gmd_pos = 0;
       hs_descs = Hashtbl.create 7; hs_asked = Hashtbl.create 7; hs_fetching = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
-      hs_inflight = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
+      hs_inflight = Hashtbl.create 7; hs_joins = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
       pow_queue = Hashtbl.create 7; pow_parked = 0; pow_parked_by = Hashtbl.create 7; pow_ctx = None; pow_ctx_used = 0.; pow_test_effort = None; pow_test_tamper = false; dir_busy = 0;
       pow_min_effort = max 0 pow_min_effort; on_circuit = (fun _ _ -> ()) }
   in
@@ -1669,6 +1670,29 @@ let hs_desc_in_use t key =
   Hashtbl.fold (fun k l used -> used || (its user k && (is_users ~user k || List.exists (fun (_, _, owner) -> owner = user) l))) t.hs_circs false
   || Hashtbl.fold (fun k (_, job) used -> used || its job.j_user k) t.hs_inflight false
 
+(* New joins of one [user] ([connect]): [join_burst] at once, [join_rate] a
+   second after that. A join costs a check of the service's key (over 1 ms
+   of the only thread, Hs.check_key) and circuits, and the streams of a
+   qrexec call pass no limit on new connections (Term.admit_syn is for
+   attached qubes'). Connections that share a circuit, or wait for a join
+   under way, are not counted. *)
+let join_rate = 2.
+let join_burst = 16.
+
+(* what a bucket of hs_joins holds [now], a wall clock: a step back takes
+   nothing away *)
+let join_tokens ~now (tokens, last) = Float.min join_burst (tokens +. (Float.max 0. (now -. last) *. join_rate))
+
+let join_allowed t user =
+  user = ""
+  ||
+  let now = t.net.now () in
+  let tokens = match Hashtbl.find_opt t.hs_joins user with Some b -> join_tokens ~now b | None -> join_burst in
+  let ok = tokens >= 1. in
+  (* bound: one per user that asked for a new join in the last join_burst / join_rate (8) seconds (open calls and attached clients, each by its one name); removed by sweep_hs once full again *)
+  Hashtbl.replace t.hs_joins user ((if ok then tokens -. 1. else tokens), now);
+  ok
+
 (* Destroy circuits past max_dirtiness that carry no streams, and drop dead
    ones, across all isolation keys. *)
 (* Joined rendezvous circuits: the dead go, and one past max_dirtiness
@@ -1703,7 +1727,11 @@ let sweep_hs t =
     t.hs_descs;
   Hashtbl.filter_map_inplace
     (fun _ l -> match List.filter (asked_lately ~now) l with [] -> None | l -> Some l)
-    t.hs_asked
+    t.hs_asked;
+  (* a bucket that is full again says nothing (nor does one from the future: the clock was stepped back) *)
+  Hashtbl.filter_map_inplace
+    (fun _ ((_, last) as b) -> if last > now || join_tokens ~now b >= join_burst then None else Some b)
+    t.hs_joins
 
 (* What is remembered of the onion services of [user]: its descriptors,
    its requests to HSDirs and its introduction points' failures *)
@@ -3025,7 +3053,11 @@ let wait_join job result ?gone () =
    oldest one without streams is closed to make room). A setup gives its
    slot up while it solves a proof of work, and that time does not count
    toward its build deadline (the solve has its own, pow_budget). [gone]:
-   resolved if the caller's client goes away (see wait_join).
+   resolved if the caller's client goes away (see wait_join). [pubkey] may
+   be any 32 bytes: it is checked here, once, when a setup is about to begin
+   and nothing else refuses it (Hs.check_key: over 1 ms), so only checked
+   keys come into the tables, and one that is none finds nothing there.
+   Before that, the user's rate of new joins (join_allowed).
    bounds: one setup per key in hs_inflight, at most max_waiting at once
    (the owner's share each), removed when it ends; its waits: the slot
    within build_deadline, the join within build_deadline + pow_budget + 10 s *)
@@ -3073,9 +3105,12 @@ let hs_circuit_for ?(owner = "") ?(user = owner) ?gone t ~isolation ~pubkey =
                 Lwt.fail_with "too many circuits waiting to be built for this client"
               else if t.waiting + 1 + reserved t t.client_waiting ~limit:max_waiting owner > max_waiting then
                 Lwt.fail_with "too many circuits waiting to be built (the rest is kept for other clients)"
+              else if not (join_allowed t user) then Lwt.fail_with "too many new onion-service connections from this client just now"
               else if (room (); all_full ()) then Lwt.fail_with "too many onion-service circuits"
               else if own_full () then Lwt.fail_with "too many onion-service circuits for this client"
-              else begin
+              else match Hs.check_key pubkey with
+              | Error why -> Lwt.fail (Circuit.Stream_error why)
+              | Ok () -> begin
                 let result, u = Lwt.wait () in
                 let job = new_job ~user owner in
                 Hashtbl.replace t.hs_inflight key (result, job);
@@ -3251,7 +3286,8 @@ let connect t ?(owner = "") ?(user = owner) ?(counted = true) ?(on_attach = fun 
     (* .onion never goes to an exit: its own path, no fallback *)
     let open_stream () =
       if Hs.is_onion host then
-        match Hs.parse_address host with
+        (* the key itself is checked where a join begins (hs_circuit_for) *)
+        match Hs.parse_spelling host with
         | Error e -> Lwt.fail (Circuit.Stream_error e)
         | Ok pubkey -> onion_stream ?gone t ~owner ~user ~isolation ~pubkey ~port
       else exit_stream ()
