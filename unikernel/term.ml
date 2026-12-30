@@ -635,7 +635,7 @@ type control = {
   sessions : (int, control_session) Hashtbl.t; (* by sid: at most Control.max_sessions *)
   mutable next_sid : int;
   epochs : (Ipaddr.V4.t, epoch) Hashtbl.t; (* clients that sent a NEWNYM, until drop_client *)
-  mutable timers : int; (* deferred NEWNYMs armed: at most one per client *)
+  mutable timers : int; (* deferred NEWNYMs armed, Browserctl's too: at most one per client *)
 }
 
 type ctx = {
@@ -668,7 +668,7 @@ type ctx = {
   calls : (string, Mux.share) Hashtbl.t; (* qtb.SocksMux calls that are open, per [owner] *)
   live_calls : (string, unit) Hashtbl.t; (* the same, by client [id] *)
   mutable next_call : int;
-  nyms : (string, int) Hashtbl.t; (* by client [id]: how often it asked for new circuits through Browserctl, see [nym] *)
+  nyms : (string, epoch) Hashtbl.t; (* by client [id]: its NEWNYMs through Browserctl, see [nym] *)
   hub : Browserctl.hub;
   browser_control : bool; (* port 9051 of attached qubes is Browserctl's (--control-port), not Control's *)
   mutable stack : TT.t option; (* the clients' TCP stack, from the first SYN it was asked for (admit_syn), for drop_client *)
@@ -1022,25 +1022,67 @@ let virt ctx c v = Option.bind c.ip (fun ip -> Automap.lookup ctx.automap ~clien
    not even one that is still being built then. *)
 let nym ctx c =
   let base = match c.ip with Some ip -> isolation_id ctx ip | None -> c.id in
-  match Hashtbl.find_opt ctx.nyms c.id with None -> base | Some n -> Printf.sprintf "%s~b%d" base n
+  match Hashtbl.find_opt ctx.nyms c.id with
+  | Some e when e.nym.epoch > 0 -> Printf.sprintf "%s~b%d" base e.nym.epoch
+  | _ -> base
 
 let tor_now ctx = match Lwt.state ctx.tor with Lwt.Return t -> Some t | Lwt.Sleep | Lwt.Fail _ -> None
 
-(* Browserctl's NEWNYM: no new stream goes on a circuit [c] has now, and
-   what is remembered of its onion services goes *)
-let renew ctx c =
-  (* bound: one per client (an attached qube or an open call); removed in drop_client and at the end of serve_call *)
-  Hashtbl.replace ctx.nyms c.id (1 + Option.value ~default:0 (Hashtbl.find_opt ctx.nyms c.id));
-  Option.iter
-    (fun tor ->
-      Tor.Client.forget_user tor c.id;
-      Tor.Client.retire_circuits tor ~user:c.id)
-    (tor_now ctx)
+(* The deferred NEWNYM of [key], whose [e] in [tbl] it is: after [d]
+   seconds its epoch moves and [act] is called *)
+let newnym_later ctx tbl key (e : epoch) d act =
+  let c = ctx.control in
+  c.timers <- c.timers + 1;
+  (* bound: one per client: armed only when no NEWNYM of its is pending (Control.Newnym.request); cancelled by forget_epoch *)
+  let p = ctx.sleep d in
+  e.timer <- Some p;
+  Lwt.async (fun () ->
+      Lwt.finalize
+        (fun () ->
+          Lwt.catch
+            (fun () ->
+              let* () = p in
+              (* only if the client is still the one it was for *)
+              (match Hashtbl.find_opt tbl key with
+               | Some e' when e' == e -> Control.Newnym.fire e.nym ~now:(ctx.mono ()); act ()
+               | _ -> ());
+              Lwt.return_unit)
+            (fun _ -> Lwt.return_unit))
+        (fun () ->
+          c.timers <- c.timers - 1;
+          e.timer <- None;
+          Lwt.return_unit))
 
-(* its epoch, and a deferred NEWNYM's timer, go with the client *)
-let forget_epoch ctx ip =
-  Option.iter (fun e -> Option.iter Lwt.cancel e.timer) (Hashtbl.find_opt ctx.control.epochs ip);
-  Hashtbl.remove ctx.control.epochs ip
+(* Browserctl's NEWNYM: no new stream goes on a circuit [c] has now, and
+   what is remembered of its onion services goes; at once, or as [newnym]
+   once 10 s since its last one have passed *)
+let renew ctx c =
+  let e =
+    match Hashtbl.find_opt ctx.nyms c.id with
+    | Some e -> e
+    | None ->
+        let e = { nym = Control.Newnym.create (); timer = None } in
+        (* bound: one per client (an attached qube or an open call); removed in drop_client and at the end of serve_call *)
+        Hashtbl.replace ctx.nyms c.id e;
+        e
+  in
+  let act () =
+    Option.iter
+      (fun tor ->
+        Tor.Client.forget_user tor c.id;
+        Tor.Client.retire_circuits tor ~user:c.id)
+      (tor_now ctx)
+  in
+  match Control.Newnym.request e.nym ~now:(ctx.mono ()) with
+  | `Applied -> act ()
+  | `Pending -> ()
+  | `Defer d -> newnym_later ctx ctx.nyms c.id e d act
+
+(* a client's epoch in [tbl] (control.epochs, or nyms), and a deferred
+   NEWNYM's timer, go with the client *)
+let forget_epoch tbl key =
+  Option.iter (fun (e : epoch) -> Option.iter Lwt.cancel e.timer) (Hashtbl.find_opt tbl key);
+  Hashtbl.remove tbl key
 
 (* what is remembered of its onion services *)
 let forget_onions ctx ip =
@@ -1053,12 +1095,12 @@ let forget_onions ctx ip =
    acts for it later (a NEWNYM whose reply is still being written:
    control_flow). *)
 let drop_client ctx ip =
-  forget_epoch ctx ip;
+  forget_epoch ctx.control.epochs ip;
   Hashtbl.filter_map_inplace (fun _ s -> if ip_eq s.owner_ip ip then None else Some s) ctx.control.sessions;
   Hashtbl.remove ctx.client_syn ip;
   (* by the name it has until client_gen forgets it *)
   forget_onions ctx ip;
-  Hashtbl.remove ctx.nyms (client_id ctx ip);
+  forget_epoch ctx.nyms (client_id ctx ip);
   Hashtbl.remove ctx.client_gen ip;
   Automap.forget_client ctx.automap ip;
   Option.iter (TT.drop_peer ~from:(ip_eq ip)) ctx.stack;
@@ -1536,26 +1578,7 @@ let newnym ctx ip =
   | `Pending -> ()
   | `Defer d ->
       note ctx (fun f -> f "control %a: NEWNYM rate limited: delaying by %.0f s" Ipaddr.V4.pp ip d);
-      c.timers <- c.timers + 1;
-      (* bound: one per client: armed only when no NEWNYM of its is pending (Control.Newnym.request); cancelled by forget_epoch *)
-      let p = ctx.sleep d in
-      e.timer <- Some p;
-      Lwt.async (fun () ->
-          Lwt.finalize
-            (fun () ->
-              Lwt.catch
-                (fun () ->
-                  let* () = p in
-                  (* only if the client is still the one it was for *)
-                  (match Hashtbl.find_opt c.epochs ip with
-                   | Some e' when e' == e -> Control.Newnym.fire e.nym ~now:(ctx.mono ()); forget_onions ctx ip
-                   | _ -> ());
-                  Lwt.return_unit)
-                (fun _ -> Lwt.return_unit))
-            (fun () ->
-              c.timers <- c.timers - 1;
-              e.timer <- None;
-              Lwt.return_unit))
+      newnym_later ctx c.epochs ip e d (fun () -> forget_onions ctx ip)
 
 (* Every reply that is the same for every session, as one buffer that
    every write of it shares: the stack holds views of these, not a buffer
@@ -1803,6 +1826,6 @@ let serve_call ctx ~qube ~read ~write =
             Tor.Client.retire_circuits tor ~user:id;
             Tor.Client.forget_user tor id)
           (tor_now ctx);
-        Hashtbl.remove ctx.nyms id;
+        forget_epoch ctx.nyms id;
         Lwt.return_unit)
   end

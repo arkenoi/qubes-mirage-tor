@@ -9592,6 +9592,35 @@ let mux_onion () =
       "a descriptor in use is kept, for its call only", has idb && not (has idc) ]
     " (HSDirs asked by the first call %d, the second %d, one after the first had ended %d)" first second third
 
+(* NEWNYM is rate limited here as on Whonix's port: one at once, then one
+   deferred to 10 s after it, more fold into that; for each call, and the
+   timer goes with the call. Before, every one acted at once. *)
+let control_newnym () =
+  let ctx, _, _ = mux_world () in
+  let ida = "qube gvp-backend/1" and idb = "qube gvp-backend/2" in
+  let a = Caller.start ctx in
+  let b = Caller.start ctx in
+  ignore (control_open a 1);
+  ignore (control_open b 1);
+  let state id = (match Hashtbl.find_opt ctx.nyms id with Some (e : Term.epoch) -> e.nym.epoch | None -> 0), ctx.control.timers in
+  let told = ask a 1 [ "SIGNAL NEWNYM"; "SIGNAL NEWNYM"; "SIGNAL NEWNYM" ] in
+  let at_once = state ida in
+  ignore (ask b 1 [ "SIGNAL NEWNYM" ]);
+  let other = state idb in
+  run_wait 11.;
+  let later = state ida in
+  (* the next one waits from the deferred one on, and its call ends first *)
+  ignore (ask a 1 [ "SIGNAL NEWNYM" ]);
+  let waits = state ida in
+  a.hang_up ();
+  let over = until (fun () -> not (Caller.alive a)) in
+  Raw.settle 0.05;
+  let gone = ctx.control.timers = 0 && not (Hashtbl.mem ctx.nyms ida) in
+  check_rules "control_newnym"
+    [ "each is answered", told = "250 OK\r\n250 OK\r\n250 OK\r\n"; "one acts at once, one waits", at_once = (1, 1); "another call's is its own", other = (1, 1);
+      "the one that waits acts after 10 s", later = (2, 0); "10 s count from it", waits = (2, 1); "nothing left with the call", over && gone ]
+    " (epoch and timers: %d/%d, then %d/%d)" (fst at_once) (snd at_once) (fst later) (snd later)
+
 (* on port 9051 for attached qubes only where it is asked for; without it
    Whonix's (Control) answers there, which lists no client's circuits *)
 let control_tcp () =
@@ -9740,7 +9769,7 @@ let tests =
     ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
     ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_refused", 30., mux_refused);
     ("control_browser", 1., control_browser); ("control_refused", 1., control_refused); ("control_apart", 1., control_apart);
-    ("mux_onion", 5., mux_onion); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
+    ("mux_onion", 5., mux_onion); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
