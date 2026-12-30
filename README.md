@@ -22,7 +22,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | Tor client library (`tor/`) | works against the live network (evidence below) |
 | client side of the unikernel (`unikernel/term.ml`: TCP termination, DNS, SOCKS, splice) | tested on unix by `unix/termtest.ml`, including against the live network |
 | the same Tor client in a solo5 unikernel (`unikernel-virtio/`, QEMU) | boots, bootstraps, serves SOCKS, passes `IsTor:true`; used for the memory measurements; rebuilt and rerun after the audit fixes (bulk microdescriptors, 8 MB download, consensus refresh) |
-| Xen/Qubes unikernel (`unikernel/`, `dist/qubes-tor.xen`) | boots on Xen 4.17 in an emulator (QEMU without KVM) with R4.3's qrexec and qubesdb, and answers `qtb.SocksMux` there; no network behind it, so **it has not bootstrapped on Xen**; **never run on a real Qubes system** |
+| Xen/Qubes unikernel (`unikernel/`, `dist/qubes-tor.xen`) | boots on Xen 4.17 in an emulator (QEMU without KVM) with R4.3's qrexec and qubesdb, and answers `qtb.SocksMux` there; runs as `core-tor-u` on one real Qubes R4.3 system with live Tor, for Whonix and for Tor Browser through `qtb.SocksMux`, onion sites included |
 | liteqube integration (`liteqube/lq-mirage-tor.sh`, branch `feat/mirage-tor`) | written and syntax-checked (`bash -n`); **never run in dom0** |
 | clock measurement (`tor/timesync.ml`, `torcat time`) | works against the live network (see [Clock](#clock)); measures only, nothing sets or serves time yet; not in the Xen image |
 | security audit (2026-12-14) | 52 findings, including one critical; fixed on branch `fix/mythos-audit`; a recheck found 37 more and 19 of the 40 earlier issues only partly fixed: fixed on branch `fix/mythos-recheck`; an independent review of that round found 9 more, fixed there too; see [Audit](#audit-2026-12-14) |
@@ -4236,7 +4236,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     mirage configure -t xen --extra-repos=opam-overlays:https://github.com/dune-universe/opam-overlays.git#3320932b74afc1d049ceeaf60dfe501d664bb143,mirage-overlays:https://github.com/dune-universe/mirage-opam-overlays.git#797cb363df3ff763c43c8fbec5cd44de2878757e
     git checkout mirage/qubes-tor-xen.opam.locked   # the committed lock (configure leaves it as it is)
     opam install --no-depexts -y ./mirage/qubes-tor-xen.opam --deps-only
-    env OPAMVAR_monorepo=opam-monorepo opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r .
+    env OPAMVAR_monorepo=opam-monorepo opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r "$PWD"   # an absolute path is needed
     make                                        # -> dist/qubes-tor.xen (Makefile.user repacks tor/*.ml into tor.ml,
                                                 #    refusing while a growth site lacks its bound note, patches the
                                                 #    nine libraries below and checks them, first)
