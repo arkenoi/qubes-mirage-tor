@@ -24,8 +24,9 @@
 # us never fails: what the caller made the last writes raise was an
 # uncaught exception. And a call to us is given up when its caller does
 # not connect, say hello or take the call's end in time (with a sleep from
-# the unikernel), and there are at most 96 at a time, 48 of one domain. See
-# the patch's PATCH comments.
+# the unikernel), and there are at most 96 at a time, 48 of one domain. Its
+# handler can ask for its domain id (Flow.domid). See the patch's PATCH
+# comments.
 set -euo pipefail
 dir=${1:?usage: patch-qubes.sh MIRAGE_QUBES_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-qubes-2.1.0.patch")

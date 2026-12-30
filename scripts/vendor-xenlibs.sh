@@ -133,5 +133,5 @@ if grep -q 'rx_oversize' "$x/gen/netxen/netif.ml"; then marker xr_rx_oversize; f
 if grep -q 'tx_aggregated' "$x/gen/netxen/netif.ml"; then marker xr_tx_gso; fi
 if grep -q 'set_frontend_tx_gso' "$x/gen/netxen/netif.ml"; then marker xr_tx_gso_switch; fi
 if grep -q 'tx_answers' "$x/gen/netxen/netif.ml"; then marker xr_tx_answers; fi
-if grep -q '?sleep' "$x/gen/qubes/rExec.mli"; then marker xr_rexec_sleep; fi
+if grep -q 'val domid' "$x/gen/qubes/rExec.mli"; then marker xr_rexec_api; fi
 echo "vendor-xenlibs: $x/gen ready; dune build ./$x/xenregress.exe ./unix/libregress/uplink/uplinkregress.exe"

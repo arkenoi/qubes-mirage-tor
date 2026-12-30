@@ -1357,6 +1357,27 @@ let rexec_call_cap () =
 
 let () = add [ ("rexec_deadline", rexec_deadline); ("rexec_call_cap", rexec_call_cap) ]
 
+(* The handler can tell a qube's domains apart: the id is the one that
+   dom0 gave with the call. *)
+let rexec_domid () =
+  let seen = ref [] in
+  let base =
+    answering (fun ~user:_ _ flow ->
+        (match Api_rexec.domid with Some domid -> seen := domid flow :: !seen | None -> ());
+        Lwt.return 0)
+  in
+  List.iteri
+    (fun i domid ->
+      call_from base ~domid ~port:(513 + i);
+      V.peer_write (Option.get (V.find ~port:(string_of_int (513 + i)))) hello;
+      settle ())
+    [ 7; 0; 31000 ];
+  let seen = List.rev !seen in
+  check "rexec_domid" (seen = [ 7; 0; 31000 ]) "calls from the domains 7, 0 and 31000: their handler saw [%s]"
+    (String.concat "; " (List.map string_of_int seen))
+
+let () = add [ ("rexec_domid", rexec_domid) ]
+
 (* ==== msgchan ==== *)
 
 let vport n = match Vchan.Port.of_string n with Ok p -> p | Error (`Msg m) -> failwith m

@@ -22,6 +22,36 @@ type socks_mux = qube:string -> read:(unit -> string option Lwt.t) -> write:(str
 (* bound: one, for the VM's life; Unikernel fills it once the clients' side is up *)
 let (socks_mux : socks_mux Lwt.t), set_socks_mux = Lwt.wait ()
 
+(* qtb.SocksMux's calls that are open: the qube, its domain id, and what
+   ends the call. A domain that is destroyed, or powers off with its call
+   open, tells us nothing: the call would hold its slot for good. But a
+   qube has one domain at a time, so when a call comes from a newer domain
+   of the same name (both are dom0's word), those of its older ones are
+   over. (Ids begin again after 32751: a call from before that stays.) *)
+let mux_calls : (string * int * unit Lwt.u) list ref = ref []
+
+let serve_mux ~qube flow =
+  let domid = Flow.domid flow in
+  (* bound: one per open call (RExec's max_calls), gone with it *)
+  let gone, over = Lwt.task () in
+  let call = (qube, domid, over) in
+  let older, others = List.partition (fun (q, d, _) -> q = qube && d < domid) !mux_calls in
+  (* bound: the open calls (RExec's max_calls); removed below, or by a newer domain's call *)
+  mux_calls := call :: others;
+  List.iter (fun (_, _, over) -> Lwt.wakeup_later over ()) older;
+  let read () = Flow.read flow >|= function `Ok s -> Some s | `Eof -> None in
+  Lwt.finalize
+    (fun () ->
+      (* the older calls' slots are free by then *)
+      Lwt.pause () >>= fun () ->
+      (* bound: one per call; no timer *)
+      Lwt.pick
+        [ (socks_mux >>= fun serve -> serve ~qube ~read ~write:(Flow.write flow));
+          (gone >|= fun () -> Error "its domain is gone: the qube was started again") ])
+    (fun () ->
+      mux_calls := List.filter (fun c -> c != call) !mux_calls;
+      Lwt.return_unit)
+
 let handler ~user:_ cmd flow =
   let error fmt =
     fmt
@@ -43,9 +73,7 @@ let handler ~user:_ cmd flow =
   | [ "QUBESRPC"; svc; _ ] when service svc = "liteqube.TorMonitor" -> !tor_monitor (); Lwt.return 0
   (* a browser in a qube without a network; dom0's policy says whose *)
   | [ "QUBESRPC"; svc; qube ] when service svc = "qtb.SocksMux" -> (
-      socks_mux >>= fun serve ->
-      let read () = Flow.read flow >|= function `Ok s -> Some s | `Eof -> None in
-      serve ~qube ~read ~write:(Flow.write flow) >|= function
+      serve_mux ~qube flow >|= function
       | Ok () -> 0
       | Error why -> Log.warn (fun f -> f "qtb.SocksMux from %s: %s" qube why); 1)
   | _ -> error "Unknown command %S" cmd

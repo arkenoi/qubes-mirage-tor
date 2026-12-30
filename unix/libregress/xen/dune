@@ -65,5 +65,5 @@
   (select
    api_rexec.ml
    from
-   (xr_rexec_sleep qubes -> api_rexec.patched.ml)
+   (xr_rexec_api qubes -> api_rexec.patched.ml)
    (-> api_rexec.pristine.ml))))

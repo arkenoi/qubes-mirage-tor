@@ -2798,6 +2798,12 @@ design, so 28 fail before:
     96 calls are being set up, running or being closed, 48 of one domain;
     dom0's own are not limited.
   - *Check:* `rexec_deadline`, `rexec_call_cap`.
+- **A handler knows its caller's domain** (`RExec.Flow.domid`, the same
+  patch, 2026-12-30). A `qtb.SocksMux` call from a qube that was started
+  again ends the calls of its older domains, which nothing else tells us
+  are gone (`unikernel/command.ml`). A qube that does not come back under
+  its name (a disposable with a number) is not seen. Check: `rexec_domid`,
+  the id only.
 
 ### The glue (`unikernel/`)
 
@@ -4258,7 +4264,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
     ./_build/default/unix/regress/regress.exe   # the regression checks (260, SocksMux and the browsers' control port among them; about 18 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (53; a few seconds)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (54; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes

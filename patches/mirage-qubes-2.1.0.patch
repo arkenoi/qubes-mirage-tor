@@ -86,7 +86,24 @@ diff -ruN a/lib/msg_chan.ml b/lib/msg_chan.ml
 diff -ruN a/lib/rExec.ml b/lib/rExec.ml
 --- a/lib/rExec.ml
 +++ b/lib/rExec.ml
-@@ -140,11 +140,33 @@
+@@ -65,10 +65,14 @@
+     mutable stdin_buf : string;
+     ty : [`Just_exec | `Exec_cmdline];
+     version : Formats.Qrexec.version;
++    domid : int;
+   }
+ 
+-  let create ~version ~ty dstream =
+-    {dstream; stdin_buf = ""; ty; version}
++  let create ~version ~ty ~domid dstream =
++    {dstream; stdin_buf = ""; ty; version; domid}
++
++  (* PATCH (qubes-mirage-tor): whose call it is, for the handler *)
++  let domid flow = flow.domid
+ 
+   let push ~stream flow buf =
+     match flow.ty with
+@@ -140,11 +144,33 @@
      mutable stdout_buf : string;
      mutable stderr_buf : string;
      version : Formats.Qrexec.version;
@@ -121,7 +138,7 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
  
    let write t data = send ~version:t.version ~ty:`Data_stdin t.dstream data
  
-@@ -165,13 +187,13 @@
+@@ -165,13 +191,13 @@
      | `Ok (ty, _) ->
        Log.err Formats.Qrexec.(fun f -> f "unexpected message of type %ld (%s) received; \
                                            closing connection" (int_of_type ty) (string_of_type ty));
@@ -137,7 +154,7 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
        | `Ok t ->
          let drain_stdout () =
            let output = t.stdout_buf in
-@@ -200,6 +222,7 @@
+@@ -200,6 +226,7 @@
    t : QV.t;
    clients : (identifier, client) Hashtbl.t;
    mutable counter : int;
@@ -145,7 +162,7 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
    version : version;
  }
  
-@@ -237,19 +260,62 @@
+@@ -237,31 +264,74 @@
    version
  
  
@@ -214,9 +231,11 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
 +            recv_hello client >>= fun peer_version ->
 +            send_hello client >|= fun () -> peer_version) >|= fun peer_version ->
            let version = negotiate_version peer_version in
-           Flow.create ~version ~ty client
+-          Flow.create ~version ~ty client
++          Flow.create ~version ~ty ~domid client
          )
-@@ -258,10 +324,10 @@
+         (fun ex -> QV.disconnect client >>= fun () -> Lwt.reraise ex)
+     )
      (fun flow ->
        Lwt.try_bind
          (fun () -> fn flow)
@@ -229,7 +248,7 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
          )
      )
      (fun ex ->
-@@ -285,16 +351,37 @@
+@@ -285,16 +355,37 @@
      | Some (user, cmd) -> Lwt.return (user, cmd)
    )
  
@@ -269,7 +288,7 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
            parse_cmdline cmdline >>= fun (user, cmd) ->
            handler ~user cmd flow >>= fun return_code ->
            Log.debug (fun f -> f "%S returned exit status %d" cmd return_code);
-@@ -302,6 +389,7 @@
+@@ -302,6 +393,7 @@
          )
        )
        (fun () ->
@@ -277,7 +296,7 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
          let reply = String.sub msg 0 sizeof_exec_params in
          send t.t ~version:t.version ~ty:`Connection_terminated reply >|= function
          | `Ok () | `Eof -> ()
-@@ -346,11 +434,11 @@
+@@ -346,11 +438,11 @@
        Log.warn (fun f -> f "Unknown command %S" cmd);
        Lwt.return 1
  
@@ -291,7 +310,7 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
      | `Ok (`Service_refused, data) ->
        let request_id = data in
        Log.debug (fun f -> f "Service refused for %S" request_id);
-@@ -420,4 +508,4 @@
+@@ -420,4 +512,4 @@
    recv_hello t >>= fun peer_version ->
    let version = negotiate_version peer_version in
    Log.info (fun f -> f "client connected, using protocol version %ld" (int_of_version version));
@@ -300,7 +319,22 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
 diff -ruN a/lib/rExec.mli b/lib/rExec.mli
 --- a/lib/rExec.mli
 +++ b/lib/rExec.mli
-@@ -19,7 +19,16 @@
+@@ -6,7 +6,13 @@
+ 
+ type t
+ 
+-module Flow : S.FLOW
++module Flow : sig
++  include S.FLOW
++
++  val domid : t -> int
++  (** PATCH (qubes-mirage-tor): the domain that calls, by dom0's word (0:
++      dom0 itself). A qube that is started again has another. *)
++end
+ 
+ module Client_flow : sig
+   type t
+@@ -19,7 +25,16 @@
  
    val read : t -> [`Stdout of string | `Stderr of string
                    | `Eof | `Exit_code of int32] Lwt.t
@@ -318,7 +352,7 @@ diff -ruN a/lib/rExec.mli b/lib/rExec.mli
  end
  
  type handler = user:string -> string -> Flow.t -> int Lwt.t
-@@ -38,11 +47,18 @@
+@@ -38,11 +53,18 @@
      Internally, it creates a server endpoint and places the endpoint information
      in XenStore, then waits for a client to connect. *)
  
