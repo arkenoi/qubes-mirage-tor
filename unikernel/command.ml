@@ -68,7 +68,7 @@ let handler ~user:_ cmd flow =
   | [ "QUBESRPC"; svc; _ ] when service svc = "qubes.WaitForSession" -> Lwt.return 0
   | [ "QUBESRPC"; svc; _ ] when service svc = "qubes.SetDateTime" -> Lwt.return 0
   (* qvm-run --service core-tor-u liteqube.TorStatus -> one line of status *)
-  | [ "QUBESRPC"; svc; _ ] when service svc = "liteqube.TorStatus" -> Flow.writef flow "%s" (!status ()) >|= fun () -> 0
+  | [ "QUBESRPC"; svc; _ ] when service svc = "liteqube.TorStatus" -> Flow.writef flow "%s calls=%d" (!status ()) (List.length !mux_calls) >|= fun () -> 0
   (* as core-tor's: the state again, as liteqube.SignalTor to dom0 *)
   | [ "QUBESRPC"; svc; _ ] when service svc = "liteqube.TorMonitor" -> !tor_monitor (); Lwt.return 0
   (* a browser in a qube without a network; dom0's policy says whose *)
