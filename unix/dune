@@ -1,4 +1,31 @@
 (executables
- (names torcat termtest timetest doctest)
- (libraries tor lwt lwt.unix tls tls-lwt tls-mirage x509 mirage-crypto-rng.unix logs logs.fmt fmt.tty
+ (names torcat termtest timetest doctest hstest powtest controltest)
+ (libraries tor str unix lwt lwt.unix tls tls-lwt tls-mirage x509 mirage-crypto-rng.unix logs logs.fmt fmt.tty
   ipaddr cstruct tcpip tcpip.ipv4 tcpip.tcp tcpip.udp tcpip.checksum dns domain-name ptime mirage-sleep.unix mirage-mtime.unix))
+
+; dune runtest: every growth site in the image's code says what bounds it
+; (scripts/check-bounds.sh -default: tor/ as scripts/pack-tor.sh packs it,
+; and unikernel/), against scripts/bounds-baseline.tsv, which may only
+; shrink; and the checker's own self-test. scripts/pack-tor.sh runs the
+; same check before every Xen build.
+(rule
+ (alias runtest)
+ (deps
+  %{project_root}/scripts/check-bounds.sh
+  %{project_root}/scripts/bounds-baseline.tsv
+  %{project_root}/scripts/pack-tor.sh
+  (glob_files %{project_root}/tor/*.ml)
+  (glob_files %{project_root}/unikernel/*.ml))
+ (action
+  (run sh %{project_root}/scripts/check-bounds.sh -baseline %{project_root}/scripts/bounds-baseline.tsv -default)))
+
+(rule
+ (alias runtest)
+ (deps
+  %{project_root}/scripts/check-bounds.sh
+  (glob_files %{project_root}/scripts/check-bounds-selftest/*))
+ (action
+  (progn
+   (with-stdout-to check-bounds-selftest.out
+    (run sh %{project_root}/scripts/check-bounds-selftest/run.sh))
+   (diff %{project_root}/scripts/check-bounds-selftest/expected.txt check-bounds-selftest.out))))

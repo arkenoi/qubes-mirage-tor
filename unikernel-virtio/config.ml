@@ -13,6 +13,9 @@ let main =
         package "digestif"; package "base64"; package "eqaf"; package "ptime"; package "zarith";
         package "duration";
       ]
-    "Unikernel.Main" (stackv4v6 @-> job)
+    "Unikernel.Main" (network @-> stackv4v6 @-> job)
 
-let () = register "tor-socks" [ main $ generic_stackv4v6 default_network ]
+(* the network device twice: to the stack, and to the unikernel for its
+   counters (the [net] line); the build's dune also needs
+   (foreign_stubs (language c) (names manifest memstat_stubs)) *)
+let () = register "tor-socks" [ main $ default_network $ generic_stackv4v6 default_network ]

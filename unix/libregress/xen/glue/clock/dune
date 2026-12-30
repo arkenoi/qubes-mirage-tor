@@ -1,0 +1,5 @@
+; The clock of the image's code in the checks: mirage-sleep's and
+; mirage-mtime's functions, [speed] times as fast as the wall clock.
+(library
+ (name xr_clock)
+ (libraries lwt lwt.unix unix))

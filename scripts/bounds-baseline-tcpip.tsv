@@ -1,0 +1,53 @@
+# Growth sites of mirage-tcpip 9.0.1 as released, tolerated in the patched tree
+# (scripts/check-bounds.sh -lib tcpip): upstream code, not annotated there. The
+# growth audit read the parts the image uses (README "Bounded growth"). A site
+# the patch adds or changes carries a PATCH note with "bound:" instead.
+# Regenerate only with a new version of the library or of its patch.
+src/tcp/ack.ml	wait	Lwt_mvar.put t.send_ack ack_number	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/ack.ml	wait	Lwt_mvar.put r.send_ack ack_number	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	table	Hashtbl.replace t.listeners port (keepalive, cb)	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	wait	Lwt_mvar.take send_ack >>= fun _ ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	wait	Lwt_mvar.take rx_ack >>= fun ack_number ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	wait	Lwt_mvar.take rx_data >>= fun (data, winadv) ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	wait	Lwt_mvar.take tx_wnd_update >>= fun tx_wnd ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	spawn	let th = Lwt.join threads in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	table	Hashtbl.add t.listens id (params.tx_isn, (pushf, (pcb, th)));	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	table	Hashtbl.add t.channels id (pcb, th);	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	table	Hashtbl.add t.channels id newconn;	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	timer	Mirage_sleep.ns (Duration.of_sec rxtime) >>= fun () ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	wait	let th, wakener = Lwt.wait () in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	table	Hashtbl.add t.connects id (wakener, tx_isn, keepalive);	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	spawn	Lwt.async (fun () -> connecttimer t id tx_isn options window 0);	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/flow.ml	spawn	Lwt_list.iter_p close conns >|= fun () ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/segment.ml	queue	let (_:'a Lwt_dllist.node) = Lwt_dllist.add_l s seq in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/segment.ml	queue	let (_:'a Lwt_dllist.node) = Lwt_dllist.add_r s seq in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/segment.ml	wait	Lwt_mvar.put q.rx_data (Some elems, w) >>= fun () ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/segment.ml	wait	Lwt_mvar.put q.rx_data (None, Some Sequence.zero)	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/segment.ml	wait	Lwt_mvar.put q.rx_data (None, Some Sequence.zero)	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/segment.ml	wait	Lwt_mvar.take tx_ack >>= fun _ ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/segment.ml	wait	Lwt_mvar.put q.tx_wnd_update win >>= fun () ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/segment.ml	wait	Lwt_mvar.put q.rx_ack ack	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/state.ml	timer	Mirage_sleep.ns timeout >>= fun () ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/state.ml	timer	Mirage_sleep.ns twomsl >>= fun () ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/state.ml	spawn	Lwt.async (fun () -> timewait t time_wait_time);	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/state.ml	spawn	Lwt.async (fun () -> finwait2timer t count fin_wait_2_time);	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/tcp_packet.ml	alloc	let buf = Cstruct.create (sizeof_tcp + 40) in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/tcptimer.ml	timer	Mirage_sleep.ns t.period_ns >>= fun () ->	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/tcptimer.ml	spawn	Lwt.async (fun () -> timerloop t s);	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	let (_:'a Lwt_dllist.node) = Lwt_dllist.add_l s seq in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	wait	|Some w -> Lwt_mvar.put w t.cur_size	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	wait	let th,u = Lwt.wait () in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	let node = Lwt_dllist.add_r u t.writers in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	ignore(Lwt_dllist.add_r s t.q);	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	ignore(Lwt_dllist.add_r s t.q);	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	wait	let th,u = Lwt.wait () in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	let node = Lwt_dllist.add_r u t.readers in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	wait	let th,u = Lwt.wait () in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	let node = Lwt_dllist.add_r u t.writers in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	alloc	let compactbufs bl = Cstruct.concat bl	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	wait	let th,u = Lwt.wait () in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	let node = Lwt_dllist.add_r u t.writers in	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	List.iter (fun data -> ignore(Lwt_dllist.add_r data t.buffer)) datav;	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	List.iter (fun data -> ignore(Lwt_dllist.add_r data t.buffer)) datav;	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	List.iter (fun data -> ignore(Lwt_dllist.add_r data t.buffer)) datav;	# upstream mirage-tcpip 9.0.1 as released, not annotated there
+src/tcp/user_buffer.ml	queue	List.iter (fun data -> ignore(Lwt_dllist.add_r data t.buffer)) datav;	# upstream mirage-tcpip 9.0.1 as released, not annotated there

@@ -1,0 +1,2448 @@
+diff -ruN a/lib/assemble.ml b/lib/assemble.ml
+--- a/lib/assemble.ml
++++ b/lib/assemble.ml
+@@ -39,9 +39,12 @@
+   extra_ids: int list;
+ }
+ 
+-(* [Error frags] reports the fragments of a packet that could not be assembled,
+-   so the caller can release their pages and grants rather than leak them. *)
+-type assembled = (packet, fragment list) result
++(* [Error (frags, extra_ids, why)] reports the fragments of a packet that could
++   not be assembled, so the caller can release their pages and grants rather
++   than leak them, and (PATCH, qubes-mirage-tor) the slots its extra_info
++   descriptors took, which cost as much (see [extra_ids]), and what was wrong:
++   the caller logs it, since only it knows how often it has. *)
++type assembled = (packet, fragment list * int list * string) result
+ 
+ (* The rings differ in the first message only. A transmit request announces the
+    whole packet, since the sender knows it; a receive response cannot, being
+@@ -52,6 +55,7 @@
+   type error
+ 
+   val name : string
++  val bad_size : string (* what an error of [size] says *)
+ 
+   val compute_sizes_read :
+     declared_size:int -> rest_sizes:int list -> (int * int)
+@@ -71,6 +75,7 @@
+   type t = RX.Response.t and type error = int = struct
+ 
+   let name = "RX"
++  let bad_size = "a piece with an error status"
+ 
+ (* Every response reports the bytes written in its own page, the first one
+    included, so the packet is their sum.
+@@ -98,6 +103,7 @@
+   type t = TX.Request.t and type error = TX.Request.error = struct
+ 
+   let name = "TX"
++  let bad_size = "a piece that begins past its page"
+ 
+ (* Here declared_size is the whole packet and the following requests carry only
+    their own fragment, so the first fragment is what remains. Same subtraction
+@@ -168,7 +174,8 @@
+     if with_extras then (
+       match !pending_msg with
+       | Some base_msg ->
+-          Log.warn (fun f -> f "[%s] Orphan message recovered" C.name);
++          (* PATCH (qubes-mirage-tor): not a warning, the peer can have one each time it signals *)
++          Log.debug (fun f -> f "[%s] Orphan message recovered" C.name);
+           messages := C.set_extras base_msg (List.rev !pending_extras) :: !messages
+       | None -> ());
+     List.rev !messages
+@@ -177,6 +184,17 @@
+   let fragment_of_msg msg =
+     { id = C.id msg; offset = C.offset msg; size = 0; gref = C.gref msg }
+ 
++  (* PATCH (qubes-mirage-tor): the slots the descriptors after each of these
++     messages took (by position, see [extra_ids]), for an error packet too,
++     and for any message that announced them, not only the first: the
++     reader consumed those slots either way. *)
++  let extra_ids_of msgs =
++    List.concat_map
++      (fun msg -> List.mapi (fun k _ -> (C.id msg + k + 1) land 0xffff) (C.extras msg))
++      msgs
++
++  let dropped why msgs = Error (List.map fragment_of_msg msgs, extra_ids_of msgs, why)
++
+   let rec group_into_packets = function
+     | [] -> []
+     | msg :: rest ->
+@@ -186,9 +204,7 @@
+               make_packet msg frags :: group_into_packets remaining
+           | Error frags ->
+               (* Nothing left to resynchronise on: report what we hold and stop. *)
+-              Log.warn (fun f -> f "[%s] Truncated fragment chain, dropping %d messages"
+-                C.name (1 + List.length frags));
+-              [ Error (List.map fragment_of_msg (msg :: frags)) ]
++              [ dropped "a last piece that never came" (msg :: frags) ]
+         end else
+           make_packet msg [] :: group_into_packets rest
+ 
+@@ -206,28 +222,17 @@
+     let rest_sizes = List.map C.size continuation_msgs in
+     (* A non-positive status is a normal outcome, not a reason to abort the poll. *)
+     match declared_size, List.partition_map (function Ok x -> Left x | Error e -> Right e) rest_sizes with
+-    | Ok _, (_, (_ :: _ as es))
+-    | Error _, (_, es) ->
+-      Log.warn (fun f -> f "[%s] Dropping packet: %d/%d messages carry an error status"
+-        C.name
+-        (List.length es + if Result.is_error declared_size then 1 else 0)
+-        (List.length rest_sizes + 1));
+-      Error (List.map fragment_of_msg (first_msg :: continuation_msgs))
++    | Ok _, (_, _ :: _)
++    | Error _, _ -> dropped C.bad_size (first_msg :: continuation_msgs)
+     | Ok declared_size, (rest_sizes, []) ->
+-      let extra_ids =
+-        List.mapi
+-          (fun k _ -> (C.id first_msg + k + 1) land 0xffff)
+-          (C.extras first_msg)
+-      in
++      let extra_ids = extra_ids_of (first_msg :: continuation_msgs) in
+       let total_size, first_fragment_size =
+         C.compute_sizes_read ~declared_size ~rest_sizes in
+       (* The TX subtraction goes negative if the peer announces sizes that do
+          not add up. *)
+-      if total_size < 0 || first_fragment_size < 0 then begin
+-        Log.warn (fun f -> f "[%s] Dropping packet with inconsistent sizes (total=%d first=%d)"
+-          C.name total_size first_fragment_size);
+-        Error (List.map fragment_of_msg (first_msg :: continuation_msgs))
+-      end else
++      if total_size < 0 || first_fragment_size < 0 then
++        dropped "pieces of more bytes than the frame" (first_msg :: continuation_msgs)
++      else
+         let first_fragment = {
+           id = C.id first_msg;
+           offset = C.offset first_msg;
+diff -ruN a/lib/assemble.mli b/lib/assemble.mli
+--- a/lib/assemble.mli
++++ b/lib/assemble.mli
+@@ -39,9 +39,12 @@
+           for a backend reading ids its peer chose. *)
+ }
+ 
+-type assembled = (packet, fragment list) result
+-(** [Error frags] reports the fragments of a packet that could not be assembled,
+-    so the caller can release their pages and grants rather than leak them.
++type assembled = (packet, fragment list * int list * string) result
++(** [Error (frags, extra_ids, why)] reports the fragments of a packet that could not
++    be assembled, so the caller can release their pages and grants rather than
++    leak them, and (PATCH, qubes-mirage-tor) the slots its extra_info
++    descriptors took, as [packet.extra_ids], and what was wrong, for the
++    caller to log.
+     Reading never raises on peer-controlled data. *)
+ 
+ module type IO = sig
+diff -ruN a/lib/netif.ml b/lib/netif.ml
+--- a/lib/netif.ml
++++ b/lib/netif.ml
+@@ -31,6 +31,123 @@
+ 
+ exception Netback_shutdown
+ 
++(* PATCH (qubes-mirage-tor): frames a backend dropped because its peer had
++   not posted receive requests for them in time: pushed out of the vif's
++   full backlog (see [backlog]), over all backends since boot. *)
++let rx_starved_count = ref 0
++let rx_starved () = !rx_starved_count
++
++(* PATCH (qubes-mirage-tor): a backend's frames for a client that has not
++   posted enough receive requests for them yet, in order, as Linux's
++   netback queues them (xenvif_rx_queue_tail: 512 KB a queue, then the
++   stack holds the rest). 2.1.9 waited for the requests, holding tx_mutex
++   (every later writer waited behind it, for good if the client never
++   posted); the first version of this patch dropped the frame at once,
++   which lost any burst longer than the requests a client had posted while
++   its vCPU was not running. Now the frame's bytes wait here, and go out
++   as requests come (each write, and the listen loop on each event). Each
++   frame is charged its length and [backlog_overhead] (its string's header
++   and padding, and its queue cell, about 48 bytes). At most
++   [backlog_vif_frames] frames and [backlog_vif_bytes] a vif: past those
++   the vif's oldest frame is dropped (counted in rx_starved). And
++   [backlog_max_bytes] for all vifs: past that, the oldest frame of the vif
++   that holds most is dropped, so a client whose vCPU is paused (its
++   frames older than anyone's) never keeps another's from being queued.
++   Nothing expires on a timer. *)
++type backlog = { frames : string Queue.t; mutable bytes : int }
++
++let backlog_vif_frames = 256
++let backlog_vif_bytes = 128 * 1024
++let backlog_max_bytes = 256 * 1024
++let backlog_overhead = 64
++let backlog_total = ref 0
++let backlogged () = !backlog_total
++
++(* PATCH (qubes-mirage-tor): what the backends of disconnected frontends
++   still map. Each grant the backend maps keeps its page (mirage-xen's
++   Export holds it until the access ends; disconnect retries every 10 s and
++   never waits), and a receive page keeps the whole 1 MB block it was cut
++   from. A backend that kept every page of each frontend it was given (the
++   netvm, which the uplink does not trust) pinned about 1.5 MB per uplink
++   rebuild until the grant table ran out, about 8 MB. connect makes no new
++   frontend while more than [max_held] bytes are held so: the pages of the
++   frontend just disconnected take the place of the next one's. The
++   transmit pools' pages are counted here too (Shared_page_pool's on_held).
++   An honest backend unmaps everything once the frontend says it closed
++   (disconnect), so this is about a backend that misbehaves, or is hung. *)
++let held_bytes = ref 0
++let max_held = 256 * 1024
++let held_after_disconnect () = !held_bytes
++
++(* PATCH (qubes-mirage-tor): the same by the backend's domain, so that a
++   refusal names the domains that keep them *)
++let held_by_domid : (int, int) Hashtbl.t = Hashtbl.create 4
++
++let charge_held domid n =
++  held_bytes := !held_bytes + n;
++  let now = n + Option.value ~default:0 (Hashtbl.find_opt held_by_domid domid) in
++  if now <= 0 then Hashtbl.remove held_by_domid domid
++  else
++    (* bound: one entry per domain that still maps pages of ours, removed
++       at 0 (connect's refusal bounds the pages, and each entry has one) *)
++    Hashtbl.replace held_by_domid domid now
++
++let held_by () =
++  List.sort compare (Hashtbl.fold (fun d n acc -> (d, n) :: acc) held_by_domid [])
++
++(* PATCH (qubes-mirage-tor): the longest frame a peer may hand us, as an
++   aggregated TCP/IPv4 packet: an IPv4 total length is 16 bits, and the
++   Ethernet header comes before it. Nothing in the ring protocol caps the
++   slots of one frame, so a peer could chain the whole receive ring (256
++   pages, 1 MB) into one, and 2.1.9 allocated a buffer of the frame's size
++   and copied every slot into it before anyone looked at it. A longer frame
++   is now dropped before it is assembled, its pages and descriptor slots
++   given back, as xen-netfront drops a frame of more slots than it can
++   take ("Too many slots"). Linux's netback and mirage-net-xen's own
++   backend fill each slot to its page, so an honest 64 KB frame takes 17. *)
++let max_rx_frame = 65535 + 14
++
++(* frames dropped so, over all devices since boot (logged at 1, 10, 100, ...) *)
++let rx_oversize_count = ref 0
++let rx_oversize () = !rx_oversize_count
++
++(* PATCH (qubes-mirage-tor): frames lost for a fault of ours, most likely no
++   memory for one in one piece, over all devices (logged at 1, 10, 100, ...) *)
++let rx_lost_count = ref 0
++
++(* PATCH (qubes-mirage-tor): a frontend's aggregated (GSO) frames, sent only
++   if [set_frontend_tx_gso true] was called before it connected, and to a
++   backend that writes feature-gso-tcpv4 (a Linux netback always does; a
++   mirage firewall's writes 0 unless it was told to take them). The transmit
++   pool's blocks are half pages, so a 64 KB frame would take 33 slots:
++   Linux's netback drops a frame of more than 18 and disables the vif as
++   malicious past fatal_skb_slots (20). An aggregated frame goes in whole
++   pages from a pool of its own, [tx_gso_pages] of them (two frames of 16
++   pages in flight, 128 KB), ids from [tx_gso_first_id], after the half-page
++   pool's; while those are unanswered, one of up to [max_half_page_gso]
++   bytes goes in half-page blocks instead (16, and the descriptor), so that
++   it waits for ring slots only, as every frame. The first request's size is
++   the frame's and 16 bits, so a frame is at most [max_tx_aggregated] bytes:
++   16 pages and the descriptor, 17 slots. *)
++(* raised before anything is written: a frame longer than the link that
++   is not TCPv4, to a backend that takes aggregated frames (only TCPv4 is
++   segmented; written in half-page blocks it would be a chain netback
++   refuses); write answers Invalid_length *)
++exception Not_aggregable
++
++let tx_gso_pages = 32
++let tx_gso_first_id = 256
++let max_tx_aggregated = 65535
++let max_half_page_gso = 16 * Io_page.page_size / 2
++
++(* read when a frontend connects (create_frontend) *)
++let frontend_tx_gso = ref false
++let set_frontend_tx_gso on = frontend_tx_gso := on
++
++(* aggregated frames sent, over all frontends since boot *)
++let tx_aggregated_count = ref 0
++let tx_aggregated () = !tx_aggregated_count
++
+ (* NETIF_RSP_ERROR: the response slot could not be filled and the peer must
+    discard the frame. *)
+ let netif_rsp_error = -1
+@@ -38,13 +155,21 @@
+ type ending =
+   | Front of {
+       tx_pool: Shared_page_pool.t ;
++      (* PATCH (qubes-mirage-tor): whole pages for aggregated frames (see
++         [tx_gso_pages]) *)
++      tx_gso_pool: Shared_page_pool.t ;
+       rx_map: (int, Xen_os.Xen.Gntref.t * Io_page.t) Hashtbl.t ;
+       tx_ring : (TX.Response.t, int) Ring.Rpc.Front.t * (TX.Response.t, int) Lwt_ring.Front.t ;
+       rx_ring : (RX.Response.t, int) Ring.Rpc.Front.t * (RX.Response.t, int) Lwt_ring.Front.t ;
++      (* PATCH (qubes-mirage-tor): the backend's xenstore directory, as
++         connect read it (for close_frontend) *)
++      backend : string ;
+     }
+   | Back of {
+       peer_mac: Macaddr.t ;
+       rx_grants: RX.Request.t Lwt_dllist.t ;
++      (* PATCH (qubes-mirage-tor): see [backlog] *)
++      rx_backlog: backlog ;
+       tx_ring : (TX.Response.t, int) Ring.Rpc.Back.t ;
+       rx_ring : (RX.Response.t, int) Ring.Rpc.Back.t ;
+       (* Page aligned scratch for the transmit path. A grant copy names each
+@@ -74,6 +199,23 @@
+ 
+   evtchn: Xen_os.Eventchn.t;
+   stats: Mirage_net.stats;
++  (* PATCH (qubes-mirage-tor): this backend's frames dropped for want of
++     receive requests (logged at 1, 10, 100, ...) *)
++  mutable starved: int;
++  (* PATCH (qubes-mirage-tor): a frontend's grants and event channel have
++     been given back (disconnect) *)
++  mutable released: bool;
++  (* PATCH (qubes-mirage-tor): a frontend's receive grants whose access is
++     still being ended (the backend maps them: end_rx_access), and whether
++     its receive block is counted in held_bytes for them *)
++  mutable rx_ending: int;
++  mutable rx_block_held: bool;
++  (* PATCH (qubes-mirage-tor): a frontend's transmit requests its backend
++     answered OKAY, and its frames answered otherwise ([tx_answers]) *)
++  mutable tx_accepted: int;
++  mutable tx_refused: int;
++  (* PATCH (qubes-mirage-tor): see [bad_slots] *)
++  mutable bad_slots: int;
+   (* Set once the rings have been unmapped. The backend rings are the peer's
+      pages and touching them after that is a use after free. *)
+   mutable closed: bool;
+@@ -95,15 +237,53 @@
+   (* Only the frontend has anything to do here: it owns the pages behind the
+      receive ring and grants fresh ones as the ring is refilled. *)
+   get_rx_grants: transport -> int -> (Xen_os.Xen.Gntref.t * Io_page.t) list Lwt.t;
++  (* PATCH (qubes-mirage-tor): what to do when the peer breaks the ring
++     protocol (Ring.Ring_overflow): a backend turns its switch off, which
++     tears the vif down; a frontend's listen ends with an error and its
++     user disconnects it. *)
++  mutable on_overflow: unit -> unit;
++  connection: connection option; (* a backend's *)
++}
++
++(* PATCH (qubes-mirage-tor): a backend's connection: what ends it, how it
++   ended, and when what it held is given back (see netif.mli) *)
++and connection = {
++  switch: Lwt_switch.t;
++  ended: [ `Closed | `Broke_ring ] Lwt.t;
++  given_back: unit Lwt.t;
+ }
+ 
++(* PATCH (qubes-mirage-tor): what can happen as often as the peer likes is
++   logged for the 1st, the 10th, the 100th time and so on *)
++let rec power_of_ten n = n = 1 || (n mod 10 = 0 && power_of_ten (n / 10))
++
++(* PATCH (qubes-mirage-tor): what the peer wrote into its slots lost a frame,
++   one it sent or one it was sent. 2.1.9 logged each time, up to three lines
++   a frame. *)
++let bad_slots t why =
++  t.bad_slots <- t.bad_slots + 1;
++  if power_of_ten t.bad_slots then
++    Log.warn (fun f -> f "[%s] dom%d vif %d: frame dropped for what its slots say (%d so far): %s"
++      (match t.ending with Front _ -> "Frontend" | Back _ -> "Backend") t.peer_domid t.vif_id t.bad_slots why)
++
++let no_page id = Printf.sprintf "no receive page is out for id %d" id
++
+ (* Whether this end may hand the peer a frame larger than the link, which needs
+    both that the peer agreed to segment it and that we are the side attaching the
+    descriptor saying how. Everything that promises an oversized frame and
+-   everything that emits one asks this same question. *)
+-let may_aggregate t =
+-  (match t.ending with Front _ -> false | Back _ -> true) && t.peer_accepts_gso_v4
+-
++   everything that emits one asks this same question. PATCH
++   (qubes-mirage-tor): the frontend too, now that a NULL response wakes no
++   frame (shared-memory-ring's poll_filtered) and an aggregated frame goes
++   in whole pages, but only if told to: create_frontend sets the field to
++   false unless [frontend_tx_gso]. *)
++let may_aggregate t = t.peer_accepts_gso_v4
++
++(* PATCH (qubes-mirage-tor): also at the start of everything that touches a
++   ring on the receive path (Unified_RX_Ops): closing a backend's device
++   unmaps its rings at once, and it can happen in a packet's own callback
++   (an answer that finds the client's receive ring broken), or while one
++   waits. 2.1.9 looked only when it read the ring, and wrote the next
++   answer, or read the receive ring, where nothing was mapped. *)
+ let check_open t = if t.closed then raise Netback_shutdown
+ 
+ module Cleanup : sig
+@@ -129,16 +309,55 @@
+     if Stack.is_empty t then Lwt.return_unit
+     else (
+       let fn = Stack.pop t in
+-      fn () >>= fun () ->
++      (* PATCH (qubes-mirage-tor): one that fails does not keep the others
++         from being performed *)
++      Lwt.catch fn (fun ex ->
++        Log.err (fun f -> f "[Backend] teardown: %s" (Printexc.to_string ex));
++        Lwt.return_unit) >>= fun () ->
+       perform t
+     )
+ end
+ 
+ let h = Xen_os.Eventchn.init ()
+ 
++(* PATCH (qubes-mirage-tor): a frontend's receive pages are one block,
++   kept whole while the backend maps any of them *)
++let rx_block_bytes = 256 * Io_page.page_size
++
++(* PATCH (qubes-mirage-tor): end a receive page's grant. While the backend
++   still maps it (end_access retries every 10 s) it is counted in
++   t.rx_ending; once the frontend is disconnected, the block is in
++   held_bytes until the last of them ends. The receive path ends grants
++   this way too, so a page the backend answered but still maps, taken out
++   of rx_map before disconnect, is not missed. The wait is not cancelled
++   with its caller (the listen loop, when the uplink is torn down): with it
++   the retry would end, and rx_ending never come down again. *)
++let end_rx_access t gref =
++  t.rx_ending <- t.rx_ending + 1;
++  Lwt.no_cancel (Xen_os.Xen.Export.end_access ~release_ref:true gref) >|= fun () ->
++  t.rx_ending <- t.rx_ending - 1;
++  if t.rx_ending = 0 && t.rx_block_held then begin
++    t.rx_block_held <- false;
++    charge_held t.peer_domid (- rx_block_bytes)
++  end
++
++(* PATCH (qubes-mirage-tor): end the grant of a page of its own (a ring),
++   counted in held_bytes while the backend maps it *)
++let end_page_access ~domid gref =
++  match Xen_os.Xen.Export.try_end_access ~release_ref:true gref with
++  | Ok () -> ()
++  | Error `Busy ->
++    charge_held domid Io_page.page_size;
++    (* bound: one retry thread per ring page the backend still maps (two
++       a netfront, and one per failed connect), ended with the grant *)
++    Lwt.async (fun () ->
++      Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
++      charge_held domid (- Io_page.page_size))
++
+ let frontend_allocate_ring ~domid =
+   let page = Io_page.get 1 in
+   let x = Io_page.to_cstruct page in
++  (* PATCH (qubes-mirage-tor): fails, never waits, with no grant free *)
+   Xen_os.Xen.Export.get () >>= fun gnt ->
+   Cstruct.memset x 0;
+   Xen_os.Xen.Export.grant_access ~domid ~writable:true gnt page;
+@@ -159,8 +378,15 @@
+   let bring = Ring.Rpc.Back.init ~sring in
+   Lwt.return (bring, mapping)
+ 
+-(* Collect [n] receive requests the peer has posted, waiting on the event
+-   channel for more if it has not posted enough yet. *)
++(* PATCH (qubes-mirage-tor): [Some reqs], the first [n] receive requests
++   the peer has posted, or [None] if it has posted fewer: then nothing is
++   taken and the frame waits in the vif's backlog. 2.1.9 waited on the
++   event channel for more, holding tx_mutex, so a client that stopped
++   posting receive buffers (a full ring it never reads, or one it never
++   refills) held every later writer, and the frame each one carries, for
++   good. It never waits. rx_grants holds at most what the ring has slots
++   for: Ring.Rpc.Back.ack_requests refuses more requests unanswered than
++   that. *)
+ let backend_get_n_grefs t rx_ring rx_grants n =
+   (* Bind the head before recursing. OCaml evaluates the arguments of a
+      constructor right to left, so [take_l seq :: take seq (n - 1)] drains the
+@@ -172,22 +398,21 @@
+         let head = Lwt_dllist.take_l seq in
+         head :: take seq (n - 1)
+   in
+-
+-  let rec loop after =
+-    check_open t;
+-    let n' = Lwt_dllist.length rx_grants in
+-    if n' >= n then Lwt.return (take rx_grants n)
++  check_open t;
++  (* Lwt_dllist.length walks the list: once when there are enough *)
++  let avail = Lwt_dllist.length rx_grants in
++  let avail =
++    if avail >= n then avail
+     else begin
++      (* bound: rx_grants <= the ring's slots (ack_requests refuses more) *)
+       Ring.Rpc.Back.ack_requests rx_ring (fun slot ->
+         let req = RX.Request.read slot in
+         ignore(Lwt_dllist.add_r req rx_grants)
+       );
+-      if Lwt_dllist.length rx_grants <> n'
+-      then loop after
+-      else Xen_os.Activations.after t.evtchn after >>= loop
++      Lwt_dllist.length rx_grants
+     end
+   in
+-  loop Xen_os.Activations.program_start
++  if avail >= n then Some (take rx_grants n) else None
+ 
+ module Unified_TX_Ops = struct
+   (* Frame lengths count this, mtu does not. The two are not interchangeable. *)
+@@ -228,7 +453,11 @@
+     match ending with
+     | Front { tx_ring = fring, _ ; _ } ->
+         let slot_id = Ring.Rpc.Front.next_req_id fring in
+-        Extra.write extra (Ring.Rpc.Front.slot fring slot_id)
++        let slot = Ring.Rpc.Front.slot fring slot_id in
++        (* PATCH (qubes-mirage-tor): the slot held an earlier request, and
++           the descriptor's fields past gso_pad (features) are read too *)
++        Cstruct.memset slot 0;
++        Extra.write extra slot
+     | Back { rx_ring ; _ } ->
+         let slot_id = Ring.Rpc.Back.next_res_id rx_ring in
+         Extra.write extra (Ring.Rpc.Back.slot rx_ring slot_id)
+@@ -255,10 +484,12 @@
+        always does. [size] is a frame length and [mtu] a payload length, hence
+        the header between them.
+ 
+-       Only the backend aggregates. On the frontend transmit path a descriptor
+-       claims a request slot and the peer answers by skipping the matching
+-       response slot; Lwt_ring, which owns the waker table, would read that stale
+-       slot as a response. Filtering it out needs a waker table of our own. *)
++       PATCH (qubes-mirage-tor): the frontend aggregates too. On its transmit
++       path a descriptor claims a request slot and the peer answers it with a
++       NETIF_RSP_NULL response, which the poll now skips (poll_filtered). The
++       mss is the MTU less the frame's own headers: the caller sends an
++       aggregated TCP segment only when that is its connection's MSS (the
++       uplink's TCP stack: mirage-tcpip's patch). *)
+     let gso_mss =
+       if may_aggregate t && size > t.mtu + ethernet_header_size then
+         tcpv4_mss ~mtu:t.mtu data
+@@ -266,6 +497,77 @@
+     in
+     let use_gso = gso_mss <> None in
+     match t.ending with
++    | Front { tx_pool ; tx_gso_pool ; tx_ring = (_, client) ; _ } when use_gso ->
++        (* PATCH (qubes-mirage-tor): an aggregated frame, in the slots of
++           xen-netfront's: the first request (the frame's size, extra_info
++           and, if more follow, more_data), the GSO descriptor in the next
++           slot, then a request a block, each slot within its page; every
++           block and every slot there before the first request is written
++           (so it is never left half on the ring), and the whole frame
++           pushed at once by the caller (the backend reads the descriptor
++           and the chain from one push: Linux's netback disables the vif on
++           a descriptor or a slot it is told of and cannot see).
++
++           In whole pages, or in half-page blocks if it fits one of them or
++           the pages are in flight: tx_mutex is held here, and an answer
++           that is late must not keep every other frame from the ring. A
++           frame longer than [max_half_page_gso] has its pages reserved
++           before tx_mutex is taken (write_locked).
++
++           Checksums complete and the frame data_validated, as every frame
++           we send. xen-netfront sends csum_blank as well, with only the
++           pseudo-header's sum in the TCP header; Linux's netback takes the
++           form we send too: it makes the frame CHECKSUM_PARTIAL and writes
++           that sum itself (checksum_setup, counted in the vif's
++           rx_gso_checksum_fixup). *)
++        let mss = Option.get gso_mss in
++        let npages = Io_page.round_to_page_size size / Io_page.page_size in
++        let nblocks = Shared_page_pool.blocks_needed size in
++        let half_pages () =
++          Lwt_ring.Front.wait_for_free client (nblocks + 1) >>= fun () ->
++          Shared_page_pool.try_reserve tx_pool nblocks >>= function
++          | true -> Lwt.return (tx_pool, nblocks)
++          | false -> Lwt.fail Shared_page_pool.No_grant (* cannot be: a block for each slot of the ring *)
++        in
++        (if nblocks = 1 then half_pages ()
++         else begin
++           Shared_page_pool.try_reserve tx_gso_pool npages >>= function
++           | true ->
++             Lwt_ring.Front.wait_for_free client (npages + 1) >|= fun () ->
++             (tx_gso_pool, npages)
++           | false when size <= max_half_page_gso -> half_pages ()
++           | false -> Lwt.fail Shared_page_pool.No_grant (* cannot be: reserved *)
++         end)
++        >>= fun (pool, n) ->
++        incr tx_aggregated_count;
++        let rec copy_to_blocks datav k acc_frags =
++          if k = n then Lwt.return (List.rev acc_frags)
++          else
++            Shared_page_pool.use pool (fun ~id gref block ->
++              let len, datav' = Cstruct.fillv ~src:datav ~dst:block in
++              let frag = Assemble.{
++                id; offset = block.Cstruct.off; size = len;
++                gref = Xen_os.Xen.Gntref.to_int32 gref;
++              } in
++              let is_first = k = 0 in
++              let flags = Flags.(tx_data_validated
++                                 ++ (if k < n - 1 then more_data else empty)
++                                 ++ (if is_first then extra_info else empty)) in
++              let request = { TX.Request.id; gref = Xen_os.Xen.Gntref.to_int32 gref;
++                              offset = block.Cstruct.off; flags;
++                              size = (if is_first then size else len); extras = [] } in
++              Lwt_ring.Front.write client (fun slot ->
++                  TX.Request.write request slot; id
++                ) >>= fun replied ->
++              if is_first then write_gso_extra t.ending mss Extra.gso_type_tcpv4;
++              Lwt.return ((datav', frag), check_reply replied))
++            >>= fun ((datav', frag), release) ->
++            copy_to_blocks datav' (k + 1) ((frag, release) :: acc_frags)
++        in
++        copy_to_blocks [data] 0 []
++    | Front _ when size > t.mtu + ethernet_header_size ->
++        (* PATCH (qubes-mirage-tor): see Not_aggregable *)
++        Lwt.fail Not_aggregable
+     | Front { tx_pool ; tx_ring = (_, client) ; _ } -> (* Frontend *)
+         let nfrags = Shared_page_pool.blocks_needed size in
+         Lwt_ring.Front.wait_for_free client nfrags >>= fun () ->
+@@ -319,7 +621,9 @@
+            Writing one more response than we consume requests is what puts the
+            two streams permanently out of step. *)
+         let slots_needed = if use_gso then pages_needed + 1 else pages_needed in
+-        backend_get_n_grefs t rx_ring rx_grants slots_needed >>= fun reqs ->
++        match backend_get_n_grefs t rx_ring rx_grants slots_needed with
++        | None -> Lwt.return [] (* dropped: no fragment, nothing to wait for *)
++        | Some reqs ->
+         (* The descriptor follows the first response, so the second consumed
+            request is the one spent on it. *)
+         let reqs =
+@@ -351,9 +655,7 @@
+                 match copied with
+                 | Ok () -> Ok to_copy
+                 | Error (`Msg m) ->
+-                    Log.err (fun f ->
+-                        f "[Backend-TX] grant copy failed for id %d: %s"
+-                          req.RX.Request.id m);
++                    bad_slots t m;
+                     Error netif_rsp_error
+               in
+ 
+@@ -425,6 +727,124 @@
+ 
+ end
+ 
++(* PATCH (qubes-mirage-tor): a backend's frames waiting for receive
++   requests (see [backlog]); only under tx_mutex *)
++module Backlog = struct
++  let dropped t frames =
++    rx_starved_count := !rx_starved_count + frames;
++    let before = t.starved in
++    t.starved <- t.starved + frames;
++    (* logged as the count passes 1, 10, 100, ... *)
++    let rec crossed p = p <= t.starved && (p > before || crossed (p * 10)) in
++    if crossed 1 then
++      Log.warn (fun f -> f "[Backend-TX] domid %d vif %d: frames queued for the client until it posts receive requests, the queue full: %d dropped so far on this vif"
++        t.peer_domid t.vif_id t.starved)
++
++  let charge frame = String.length frame + backlog_overhead
++
++  (* bound: one entry per backend vif that is up (dom0 decides the vifs),
++     removed when it goes (clear) *)
++  let live : transport list ref = ref []
++
++  (* the vif whose backlog holds most *)
++  let largest () =
++    List.fold_left
++      (fun acc t ->
++        match t.ending, acc with
++        | Back { rx_backlog = b ; _ }, Some (_, b') when b.bytes <= b'.bytes -> acc
++        | Back { rx_backlog = b ; _ }, _ when b.bytes > 0 -> Some (t, b)
++        | _ -> acc)
++      None !live
++
++  let pop b =
++    let f = Queue.pop b.frames in
++    b.bytes <- b.bytes - charge f;
++    backlog_total := !backlog_total - charge f
++
++  (* the vif goes: everything it had queued *)
++  let clear t =
++    live := List.filter (fun t' -> t' != t) !live;
++    match t.ending with
++    | Back { rx_backlog = b ; _ } ->
++      backlog_total := !backlog_total - b.bytes;
++      b.bytes <- 0;
++      Queue.clear b.frames
++    | Front _ -> ()
++
++  (* [frame] goes behind those already queued, its bytes copied: the
++     caller's buffer is reused *)
++  let add t b frame =
++    let c = Cstruct.length frame + backlog_overhead in
++    let own_full () = Queue.length b.frames >= backlog_vif_frames || b.bytes + c > backlog_vif_bytes in
++    let rec make_room n = if own_full () && not (Queue.is_empty b.frames) then (pop b; make_room (n + 1)) else n in
++    let n = make_room 0 in
++    if n > 0 then dropped t n;
++    let rec all_room () =
++      if !backlog_total + c > backlog_max_bytes then
++        match largest () with
++        | Some (t', b') -> pop b'; dropped t' 1; all_room ()
++        | None -> ()
++    in
++    all_room ();
++    if own_full () || !backlog_total + c > backlog_max_bytes then dropped t 1
++    else begin
++      (* bound: backlog_vif_frames and backlog_vif_bytes a vif, and
++         backlog_max_bytes for all (above); cleared when the vif goes *)
++      let copy = Cstruct.to_string frame in
++      (* bound: as the line above *)
++      Queue.push copy b.frames;
++      b.bytes <- b.bytes + c;
++      backlog_total := !backlog_total + c
++    end
++
++  (* the queued frames, oldest first, as long as the client has posted
++     receive requests for them *)
++  let drain t =
++    match t.ending with
++    | Front _ -> Lwt.return_unit
++    | Back { rx_backlog = b ; tx_scratch ; _ } ->
++      let rec go sent =
++        match Queue.peek_opt b.frames with
++        | None -> Lwt.return sent
++        | Some frame ->
++          let len = String.length frame in
++          let src_page =
++            if len <= Io_page.page_size then tx_scratch
++            (* bound: one frame's pages (a frame over a page needs GSO, so
++               64 KB at most), garbage once it is written *)
++            else Io_page.get (Io_page.round_to_page_size len / Io_page.page_size)
++          in
++          let data = Cstruct.sub (Io_page.to_cstruct src_page) 0 len in
++          Cstruct.blit_from_string frame 0 data 0 len;
++          Unified_TX_Ops.fragment_data t ~src_page data >>= function
++          | [] -> Lwt.return sent
++          | _ ->
++            pop b;
++            Stats.tx t.stats (Int64.of_int len);
++            go (sent + 1)
++      in
++      if Queue.is_empty b.frames then Lwt.return_unit
++      else
++        go 0 >|= fun sent ->
++        if sent > 0 then Unified_TX_Ops.notify_if_needed t
++
++  (* a new frame: behind those queued (copied first, as draining reuses
++     the scratch page it is in), or written now; the fragments written for
++     it here, [] if it went through the backlog *)
++  let send t ?src_page frame =
++    match t.ending with
++    | Front _ -> Unified_TX_Ops.fragment_data t ?src_page frame
++    | Back { rx_backlog = b ; _ } ->
++      if not (Queue.is_empty b.frames) then begin
++        add t b frame;
++        drain t >|= fun () -> []
++      end
++      else
++        Unified_TX_Ops.fragment_data t ?src_page frame >|= function
++        | [] -> add t b frame; []
++        | fragments -> fragments
++end
++
+ module Unified_RX_Ops = struct
+   let read_packets nf =
+     check_open nf.t;
+@@ -444,22 +864,27 @@
+     unsafe_fill_bigstring page 0 Io_page.page_size 0;
+     nf.t.free_pages <- page :: nf.t.free_pages
+ 
++  (* PATCH (qubes-mirage-tor): a page whose slot was answered goes back to
++     the pool once its grant has ended *)
++  let take_back nf gref page = end_rx_access nf.t gref >|= fun () -> return_page nf page
++
+   (* Release what is behind a packet we are not going to deliver. Otherwise an
+      error response leaks its page on the frontend, and leaves the peer waiting
+      for an acknowledgement on the backend. *)
+   let discard_fragments nf frags =
++    check_open nf.t;
+     match nf.t.ending with
+     | Front { rx_map ; _ } -> (* Frontend: the pages are ours, take them back *)
+       frags |> Lwt_list.iter_s (fun frag ->
++        check_open nf.t; (* the page before may have taken a while *)
+         let id = frag.Assemble.id in
+         match Hashtbl.find_opt rx_map id with
+         | None ->
+-          Log.warn (fun f -> f "[Frontend-RX] No page registered for id %d" id);
++          bad_slots nf.t (no_page id);
+           Lwt.return_unit
+         | Some (gref, page) ->
+           Hashtbl.remove rx_map id;
+-          Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
+-          return_page nf page)
++          take_back nf gref page)
+     | Back { tx_ring ; _ } -> (* Backend: answer so the peer can reuse its blocks *)
+       List.iter (fun frag ->
+           let slot = Ring.Rpc.Back.(slot tx_ring (next_res_id tx_ring)) in
+@@ -481,17 +906,18 @@
+      undone and the peer's transmit ring fills up and it stops sending. A NULL
+      status is what says "nothing here". *)
+   let release_extra_slots nf ids =
++    check_open nf.t;
+     match nf.t.ending with
+     | Front { rx_map ; _ } -> (* Frontend: the page is ours *)
+       ids |> Lwt_list.iter_s (fun id ->
++        check_open nf.t;
+         match Hashtbl.find_opt rx_map id with
+         | None ->
+-          Log.warn (fun f -> f "[Frontend-RX] no page for descriptor slot %d" id);
++          bad_slots nf.t (no_page id);
+           Lwt.return_unit
+         | Some (gref, page) ->
+           Hashtbl.remove rx_map id;
+-          Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
+-          return_page nf page)
++          take_back nf gref page)
+     | Back { tx_ring ; _ } -> (* Backend: only the slot, answered so the peer reclaims it *)
+       List.iter (fun _id ->
+         let slot = Ring.Rpc.Back.(slot tx_ring (next_res_id tx_ring)) in
+@@ -504,18 +930,20 @@
+      torn down straight after. That is what keeps the fragment from having to be
+      copied to a buffer of its own first. *)
+   let with_page nf frag read =
++    check_open nf.t;
+     match nf.t.ending with
+     | Front { rx_map ; _ } -> (* Frontend: the page is ours, found from the id *)
+       let id = frag.Assemble.id in
+       (match Hashtbl.find_opt rx_map id with
+        | None ->
+-         Log.err (fun f -> f "[Frontend-RX] No page registered for id %d" id);
+-         Lwt.fail_with (Printf.sprintf "Netif: no RX page registered for id %d" id)
++         Lwt.fail_with (no_page id)
+        | Some (gref, page) ->
+-         read (Io_page.to_cstruct page);
++         (* PATCH (qubes-mirage-tor): the page goes back even if [read]
++            raises; it used to stay in rx_map, out of the ring for good *)
+          Hashtbl.remove rx_map id;
+-         Xen_os.Xen.Export.end_access ~release_ref:true gref >|= fun () ->
+-         return_page nf page)
++         Lwt.finalize
++           (fun () -> read (Io_page.to_cstruct page); Lwt.return_unit)
++           (fun () -> take_back nf gref page))
+ 
+     | Back { tx_ring ; rx_scratch ; _ } -> (* Backend: the page is the peer's, reached through its grant *)
+       (* Only frag.size bytes move, where the mapping cost a whole page plus the
+@@ -541,6 +969,7 @@
+         | Ok () -> Lwt.return_unit)
+ 
+   let notify_if_needed nf =
++    check_open nf.t;
+     match nf.t.ending with
+     | Front _ -> ()   (* post_receive pushes, it knows if anything was added *)
+     | Back { tx_ring ; _ } -> (* Backend pushes the TX responses it just wrote *)
+@@ -550,6 +979,7 @@
+   (* Frontend: hand the peer more pages to fill. Backend: bank the requests the
+      peer has posted, so a later write has grants to copy into. *)
+   let post_receive nf =
++    check_open nf.t;
+     match nf.t.ending with
+     | Front { rx_map ; rx_ring = ring, _ ; _ } ->
+       let free_slots = Ring.Rpc.Front.get_free_requests ring in
+@@ -585,6 +1015,9 @@
+       Lwt.return_unit
+ end
+ 
++exception Vif_removed = S.Vif_removed
++exception Frontend_closed = S.Frontend_closed
++
+ module Make(C: S.CONFIGURATION) = struct
+   type error = Mirage_net.Net.error
+   let pp_error = Mirage_net.Net.pp_error
+@@ -594,21 +1027,120 @@
+   (** Set of active block devices *)
+   let devices : (int, t) Hashtbl.t = Hashtbl.create 1
+ 
+-  let create_frontend ~vif_id ~backend_id ~mac ~mtu ~peer_accepts_gso_v4 =
++  (* PATCH (qubes-mirage-tor): xenstore answers EACCES for the nodes of a
++     domain that is gone (xenstored drops a dead domain's permission
++     entries, XSA-322: its nodes are dom0's alone then). At a netvm's
++     restart that is the old backend, and telling it, or connecting to it,
++     fails so as expected: a line at info, not a warning *)
++  let backend_gone = function Xs_protocol.Error "EACCES" -> true | _ -> false
++
++  (* PATCH (qubes-mirage-tor): for a vif, the frontend before the current
++     one telling its backend that it closed (close_frontend) *)
++  let closing : (int, unit Lwt.t) Hashtbl.t = Hashtbl.create 1
++
++  (* PATCH (qubes-mirage-tor): tell [backend], the backend of [vif_id],
++     through xenstore, that its frontend closed (C.close_frontend: Closed,
++     if the vif still names that backend; it resolves once the backend has
++     left Connected, or is gone). A Linux netback then unmaps the rings
++     and any page it maps; 2.1.9 never wrote it, so a backend that stayed
++     up kept them until the toolstack removed the vif, and connect counts
++     those pages (held_bytes). Never waited for here: the next frontend for
++     the vif waits for it (plug_frontend), as Linux's netback ignores a
++     Connected while it is Connected, and would go on with the old rings. *)
++  let close_frontend vif_id ~backend =
++    let p =
++      Lwt.catch
++        (fun () -> C.close_frontend (`Client vif_id) ~backend)
++        (function
++          | Lwt.Canceled as ex -> Lwt.fail ex
++          | ex when backend_gone ex ->
++            Log.info (fun f -> f "netfront %d: the backend is gone (%s): nothing to tell it" vif_id (Printexc.to_string ex));
++            Lwt.return_unit
++          | ex ->
++            Log.warn (fun f -> f "netfront %d: telling the backend it closed: %s" vif_id (Printexc.to_string ex));
++            Lwt.return_unit)
++    in
++    (* bound: one entry per vif id, the next close's replacing it; removed
++       once it is over *)
++    Hashtbl.replace closing vif_id p;
++    Lwt.on_termination p (fun () ->
++      match Hashtbl.find_opt closing vif_id with
++      | Some q when q == p -> Hashtbl.remove closing vif_id
++      | _ -> ())
++
++  (* PATCH (qubes-mirage-tor): what a frontend gives back when it is
++     disconnected, or when it fails to connect: 2.1.9 only shut the
++     transmit pool, so each netvm restart (the uplink is rebuilt on a new
++     netfront) left about 258 grant references (256 receive pages, two
++     rings), the 1 MB block behind the receive pages and an event channel,
++     and a writer waiting for a slot waited for good. Now: closed first, so
++     whatever the shutdown below wakes sees it; both rings shut down
++     (writers and frames awaiting an answer fail, and end with
++     [Disconnected]); every receive page's grant and both rings' ended and
++     released; the transmit pool shut; the event channel unbound; the
++     backend told (close_frontend). A grant the peer still maps is retried
++     in the background (Export.end_access, every 10 s), never waited for
++     here, and its page is counted in held_bytes until it ends: connect
++     makes the next frontend only once at most max_held bytes are held. *)
++  let release_frontend t =
++    match t.ending with
++    | Back _ -> ()
++    | Front _ when t.released -> ()
++    | Front { tx_pool ; tx_gso_pool ; rx_map ; tx_ring = (_, tx_client) ; rx_ring = (_, rx_client) ; backend } ->
++      t.closed <- true;
++      t.released <- true;
++      Lwt_ring.Front.shutdown tx_client;
++      Lwt_ring.Front.shutdown rx_client;
++      Hashtbl.iter (fun _id (gref, _page) ->
++          match Xen_os.Xen.Export.try_end_access ~release_ref:true gref with
++          | Ok () -> ()
++          | Error `Busy ->
++            (* bound: one retry thread per receive grant the netvm still
++               maps (256 at most per netfront), ended with the grant *)
++            Lwt.async (fun () -> end_rx_access t gref))
++        rx_map;
++      Hashtbl.reset rx_map;
++      t.free_pages <- [];
++      (* the receive block stays while any of its grants is mapped: those
++         above, and any the receive path was already ending *)
++      if t.rx_ending > 0 then begin
++        t.rx_block_held <- true;
++        charge_held t.peer_domid rx_block_bytes
++      end;
++      end_page_access ~domid:t.peer_domid t.tx_gnt;
++      end_page_access ~domid:t.peer_domid t.rx_gnt;
++      Shared_page_pool.shutdown tx_pool;
++      Shared_page_pool.shutdown tx_gso_pool;
++      (try Xen_os.Eventchn.unbind h t.evtchn
++       with ex -> Log.warn (fun f -> f "disconnect: unbinding the event channel: %s" (Printexc.to_string ex)));
++      close_frontend t.vif_id ~backend
++
++  let create_frontend ~vif_id ~backend_id ~backend ~mac ~mtu ~peer_accepts_gso_v4 =
+     Log.info (fun f -> f "[Frontend] Creating: id=%d domid=%d" vif_id backend_id);
+     frontend_create_ring ~domid:backend_id ~idx_size:TX.total_size
+       (Printf.sprintf "Netif.TX.%d" vif_id)
+     >>= fun (tx_gnt, tx_ring) ->
+-    frontend_create_ring ~domid:backend_id ~idx_size:RX.total_size
+-      (Printf.sprintf "Netif.RX.%d" vif_id)
++    (* PATCH (qubes-mirage-tor): no grant free for the second ring gives the
++       first one's back *)
++    Lwt.catch
++      (fun () ->
++        frontend_create_ring ~domid:backend_id ~idx_size:RX.total_size
++          (Printf.sprintf "Netif.RX.%d" vif_id))
++      (fun ex ->
++        end_page_access ~domid:backend_id tx_gnt;
++        Lwt.fail ex)
+     >>= fun (rx_gnt, rx_ring) ->
+     let evtchn = Xen_os.Eventchn.bind_unbound_port h backend_id in
+     Log.info (fun f -> f "[Frontend] Event channel: %d"
+       (Xen_os.Eventchn.to_int evtchn));
+     Xen_os.Eventchn.unmask h evtchn;
+     let grant_tx_page = Xen_os.Xen.Export.grant_access ~domid:backend_id ~writable:false in
+-    let tx_pool = Shared_page_pool.make grant_tx_page in
+-    let ending = Front { tx_pool ; rx_map = Hashtbl.create 256 ; rx_ring ; tx_ring } in
++    let tx_pool = Shared_page_pool.make ~on_held:(charge_held backend_id) grant_tx_page in
++    (* bound: tx_gso_pages pages, made as aggregated frames need them *)
++    let tx_gso_pool =
++      Shared_page_pool.make ~on_held:(charge_held backend_id) ~whole_pages:true
++        ~first_id:tx_gso_first_id ~max_blocks:tx_gso_pages grant_tx_page in
++    let ending = Front { tx_pool ; tx_gso_pool ; rx_map = Hashtbl.create 256 ; rx_ring ; tx_ring ; backend } in
+     Lwt.return {
+       vif_id; peer_domid = backend_id;
+       mac; mtu;
+@@ -616,9 +1148,12 @@
+       rx_gnt;
+       rx_id = 0;
+       free_pages = Io_page.to_pages (Io_page.get 256);
+-      evtchn; stats = Mirage_net.Stats.create (); closed = false;
++      evtchn; stats = Mirage_net.Stats.create (); closed = false; starved = 0; released = false; rx_ending = 0; rx_block_held = false;
++      tx_accepted = 0; tx_refused = 0; bad_slots = 0;
+       ending;
+-      peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
++      (* PATCH (qubes-mirage-tor): kept for this device's life, so what its
++         user was told of (max_frame_size) and what it sends agree *)
++      peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4 && !frontend_tx_gso;
+       accepts_gso_v4 = Features.supported.gso_tcpv4;
+     }
+ 
+@@ -639,6 +1174,7 @@
+     Log.info (fun f -> f "[Backend] Bound to event channel: %s" event_channel);
+     Xen_os.Eventchn.unmask h channel;
+     let ending = Back { peer_mac = frontend_mac ; rx_grants = Lwt_dllist.create () ; tx_ring ; rx_ring ;
++                        rx_backlog = { frames = Queue.create () ; bytes = 0 } ;
+                         tx_scratch = Io_page.get 1 ; rx_scratch = Io_page.get 1 } in
+     Lwt.return {
+       vif_id = device_id; peer_domid = domid;
+@@ -648,7 +1184,8 @@
+       rx_gnt = Xen_os.Xen.Gntref.of_int32 rx_ring_ref;
+       rx_id = 0;
+       free_pages = [];
+-      evtchn = channel; stats = Mirage_net.Stats.create (); closed = false;
++      evtchn = channel; stats = Mirage_net.Stats.create (); closed = false; starved = 0; released = false; rx_ending = 0; rx_block_held = false;
++      tx_accepted = 0; tx_refused = 0; bad_slots = 0;
+       ending;
+       peer_accepts_gso_v4 = peer_accepts_gso_v4 && Features.supported.gso_tcpv4;
+       accepts_gso_v4;
+@@ -656,11 +1193,22 @@
+ 
+   let plug_frontend vif_id =
+     let id = `Client vif_id in
++    (* PATCH (qubes-mirage-tor): the backend has seen the frontend before
++       this one close (close_frontend). A caller that gives up (the uplink's
++       rebuild has a deadline) cancels that wait too; if the backend is
++       still Connected at the next attempt (a netvm that hangs), it is told
++       again and waited for (release_backend): Linux's netback takes no new
++       rings while it is Connected *)
++    (match Hashtbl.find_opt closing vif_id with
++     | None -> Lwt.return_unit
++     | Some p -> Lwt.catch (fun () -> p) (function Lwt.Canceled as ex -> Lwt.fail ex | _ -> Lwt.return_unit))
++    >>= fun () ->
++    C.release_backend id >>= fun () ->
+     C.read_backend id >>= fun backend_conf ->
+     let backend_id = backend_conf.S.backend_id in
+     C.read_frontend_mac id >>= fun mac ->
+     C.read_mtu id >>= fun mtu ->
+-    create_frontend ~vif_id ~backend_id ~mac ~mtu
++    create_frontend ~vif_id ~backend_id ~backend:backend_conf.S.backend ~mac ~mtu
+       ~peer_accepts_gso_v4:backend_conf.S.features_available.gso_tcpv4
+     >>= fun transport ->
+     let front_conf = { S.
+@@ -669,9 +1217,25 @@
+       event_channel = string_of_int (Xen_os.Eventchn.to_int transport.evtchn);
+       feature_requests = Features.supported;
+     } in
+-    C.write_frontend_configuration id front_conf >>= fun () ->
+-    C.connect id >>= fun () ->
+-    C.wait_until_backend_connected backend_conf >>= fun () ->
++    (* PATCH (qubes-mirage-tor): a frontend that does not get connected (an
++       error, or the caller giving up: the wait for the backend has no end
++       of its own) gives back what it holds, as disconnect does; 2.1.9 kept
++       its grants and event channel *)
++    Lwt.catch
++      (fun () ->
++        C.write_frontend_configuration id front_conf >>= fun () ->
++        C.connect id >>= fun () ->
++        C.wait_until_backend_connected backend_conf)
++      (fun ex ->
++        (if backend_gone ex then
++           Log.info (fun f -> f "[Frontend] vif %d: dom%d is gone (%s): given back"
++             vif_id backend_id (Printexc.to_string ex))
++         else
++           Log.warn (fun f -> f "[Frontend] vif %d not connected to dom%d (%s): given back"
++             vif_id backend_id (Printexc.to_string ex)));
++        release_frontend transport;
++        Lwt.fail ex)
++    >>= fun () ->
+     (* packets are dropped until listen is called *)
+     Log.info (fun f -> f "[Frontend] Connected to backend dom:%d/vif:%d"
+       backend_id vif_id);
+@@ -683,17 +1247,31 @@
+       in
+       let to_grant, remaining = take [] n t.free_pages in
+       t.free_pages <- remaining;
+-      Lwt_list.map_s (fun page ->
+-        Xen_os.Xen.Export.get () >>= fun gnt ->
+-        Xen_os.Xen.Export.grant_access ~domid:backend_id ~writable:true gnt page;
+-        Lwt.return (gnt, page)
+-      ) to_grant
++      (* PATCH (qubes-mirage-tor): as many as there are grants free for, the
++         rest back to free_pages (2.1.9 waited for a free grant; Export.get
++         now fails instead, and a failure half way leaked the pages already
++         taken) *)
++      let rec grant acc = function
++        | [] -> List.rev acc
++        | page :: rest as pages ->
++          match Xen_os.Xen.Export.get_nonblock () with
++          | None ->
++            (* bound: the device's 256 receive pages, back where they were taken from *)
++            t.free_pages <- pages @ t.free_pages;
++            List.rev acc
++          | Some gnt ->
++            Xen_os.Xen.Export.grant_access ~domid:backend_id ~writable:true gnt page;
++            grant ((gnt, page) :: acc) rest
++      in
++      Lwt.return (grant [] to_grant)
+     in
+     Lwt.return {
+       t = transport;
+       l = Lwt_mutex.create ();
+       c = Lwt_condition.create ();
+       get_rx_grants;
++      on_overflow = (fun () -> transport.closed <- true);
++      connection = None;
+     }
+ 
+   let connect id =
+@@ -703,6 +1281,15 @@
+     | Some id' -> begin
+         if Hashtbl.mem devices id' then
+           Lwt.return (Hashtbl.find devices id')
++        else if held_after_disconnect () > max_held then
++          (* PATCH (qubes-mirage-tor): see held_bytes; the caller tries again
++             (the uplink's rebuild loop, every 5 to 60 s, which logs this
++             each time) *)
++          Lwt.fail_with (Printf.sprintf
++            "netfront %d: %d KB of earlier netfronts' pages are still mapped by their backend (%s); a new one is made once at most %d KB are; the netvm that keeps them misbehaves, and shutting it down gives them back"
++            id' (held_after_disconnect () / 1024)
++            (String.concat ", " (List.map (fun (d, n) -> Printf.sprintf "dom%d %d KB" d (n / 1024)) (held_by ())))
++            (max_held / 1024))
+         else begin
+           Log.info (fun f -> f "connect %d" id');
+           plug_frontend id' >>= fun dev ->
+@@ -722,7 +1309,14 @@
+     let id = `Server (domid, device_id) in
+     let cleanup = Cleanup.create () in
+     Lwt_switch.add_hook (Some switch) (fun () -> Cleanup.perform cleanup);
++    (* PATCH (qubes-mirage-tor): first pushed, last performed.
++       bound: one per connection of a backend vif, woken by its cleanup *)
++    let given_back, all_given_back = Lwt.wait () in
++    Cleanup.push cleanup (fun () -> Lwt.wakeup_later all_given_back (); Lwt.return_unit);
+     Cleanup.push cleanup (fun () -> C.disconnect_backend id);
++    (* PATCH (qubes-mirage-tor): one still closing the last connection would
++       answer init_backend's InitWait with another close *)
++    C.wait_frontend_ready id >>= fun () ->
+     C.read_backend_mac id >>= fun mac ->
+     C.read_frontend_mac id >>= fun frontend_mac ->
+     (* Do not invite the peer to send what we could not pass on. Only a backend
+@@ -740,8 +1334,15 @@
+       ~peer_accepts_gso_v4:f.S.feature_requests.gso_tcpv4
+       ~accepts_gso_v4:backend_features.Features.gso_tcpv4
+     >>= fun transport ->
++    (* PATCH (qubes-mirage-tor): its backlog among the others (Backlog).
++       bound: one per backend vif, removed by the cleanup below *)
++    Backlog.live := transport :: !Backlog.live;
++    Cleanup.push cleanup (fun () -> Backlog.clear transport; Lwt.return_unit);
+     C.connect id >>= fun () ->
+     Log.info (fun f -> f "[Backend] Connected to frontend");
++    (* bound: one per connection, woken by its cleanup *)
++    let ended, end_now = Lwt.wait () in
++    let broke_ring = ref false in
+     (* The backend owns no shared pages: the peer grants them and we copy into
+        them, so the ring is never refilled from this side. *)
+     let dev = {
+@@ -749,14 +1350,40 @@
+       l = Lwt_mutex.create ();
+       c = Lwt_condition.create ();
+       get_rx_grants = (fun _t _n -> Lwt.return []);
++      (* PATCH (qubes-mirage-tor): the vif goes, as when its frontend closes *)
++      on_overflow = (fun () ->
++        broke_ring := true;
++        transport.closed <- true;
++        (* bound: once per connection (the switch turns off once) *)
++        Lwt.async (fun () -> Lwt_switch.turn_off switch));
++      connection = Some { switch; ended; given_back };
+     } in
++    (* PATCH (qubes-mirage-tor): the wait for the frontend's close goes with
++       the connection, or its watch would stay when that ends for another
++       reason, one more each time the vif is connected again; and one that
++       fails ends the connection. *)
++    let closing = C.wait_for_frontend_closing id in
++    Cleanup.push cleanup (fun () -> Lwt.cancel closing; Lwt.return_unit);
+     (* Last pushed, first performed: stop anyone touching the rings before they
+        are unmapped. *)
+-    Cleanup.push cleanup (fun () -> transport.closed <- true; Lwt.return_unit);
++    Cleanup.push cleanup (fun () ->
++      transport.closed <- true;
++      Lwt.wakeup_later end_now (if !broke_ring then `Broke_ring else `Closed);
++      Lwt.return_unit);
++    (* bound: one per connection, ends with it *)
+     Lwt.async (fun () ->
+-      C.wait_for_frontend_closing id >>= fun () ->
+-      Log.info (fun f -> f "Frontend asked to close network device dom:%d/vif:%d"
+-        domid device_id);
++      Lwt.try_bind (fun () -> closing)
++        (fun () ->
++          Log.info (fun f -> f "[Backend] dom:%d/vif:%d: its frontend closes, or dom0 takes the vif away"
++            domid device_id);
++          Lwt.return_unit)
++        (function
++          | Lwt.Canceled -> Lwt.return_unit
++          | ex ->
++            Log.warn (fun f -> f "[Backend] dom:%d/vif:%d: cannot tell its frontend's state, closing it: %s"
++              domid device_id (Printexc.to_string ex));
++            Lwt.return_unit)
++      >>= fun () ->
+       Lwt_switch.turn_off switch
+     );
+     Lwt.return dev
+@@ -767,13 +1394,17 @@
+       (fun () -> create_backend_device ~switch ~domid ~device_id)
+       (fun ex -> Lwt_switch.turn_off switch >>= fun () -> Lwt.fail ex)
+ 
+-  (* Returns a thread that completes once the peer has answered for every
+-     fragment. Nothing waits on it here: the caller decides. *)
+-  let write_locked nf ~size fillf =
+-    Lwt_mutex.with_lock nf.t.tx_mutex (fun () ->
+-      check_open nf.t;
++  (* One frame, with tx_mutex held. Returns a thread that completes once the
++     peer has answered for every fragment. Nothing waits on it here: the
++     caller decides. *)
++  let write_frame nf ~size fillf =
+       (match nf.t.ending with
+-       | Front _ when Shared_page_pool.blocks_needed size = 1 ->
++       (* PATCH (qubes-mirage-tor): a frame longer than the link that fits a
++          block is an aggregated frame too, with its descriptor: without one
++          the netvm drops it for its length (it is not to be fragmented) *)
++       | Front _ when Shared_page_pool.blocks_needed size = 1
++                      && not (may_aggregate nf.t
++                              && size > nf.t.mtu + Unified_TX_Ops.ethernet_header_size) ->
+          Unified_TX_Ops.write_single_block nf.t ~size fillf
+        | _ ->
+          (* Several blocks, or the backend, which writes into the peer's pages:
+@@ -800,11 +1431,78 @@
+          in
+          let len = fillf data in
+          if len > size then failwith "length exceeds total size";
+-         Unified_TX_Ops.fragment_data nf.t ?src_page (Cstruct.sub data 0 len)
++         (* PATCH (qubes-mirage-tor): a backend's frame goes behind those
++            queued for the client (Backlog) *)
++         Backlog.send nf.t ?src_page (Cstruct.sub data 0 len)
+          >|= fun fragments -> (len, fragments)) >|= fun (total_size, fragments) ->
+-      Unified_TX_Ops.notify_if_needed nf.t;
+-      Stats.tx nf.t.stats (Int64.of_int total_size);
+-      Lwt.join (List.map snd fragments))
++      (* PATCH (qubes-mirage-tor): no fragment is a frame the backend queued *)
++      if fragments <> [] then begin
++        Unified_TX_Ops.notify_if_needed nf.t;
++        Stats.tx nf.t.stats (Int64.of_int total_size)
++      end;
++      (* bound: one frame's fragments, a ring slot each *)
++      Lwt.join (List.map snd fragments)
++
++  let write_locked nf ~size fillf =
++    match nf.t.ending with
++    | Front { tx_gso_pool ; _ } when may_aggregate nf.t && size > max_half_page_gso ->
++      (* PATCH (qubes-mirage-tor): this one goes in whole pages or not at
++         all. It waits for them without tx_mutex, so the frames after it go
++         first, and looks at the device again with it: a disconnect meanwhile
++         ends the wait (Lwt_ring.Shutdown) or the write (Netback_shutdown). *)
++      let npages = Io_page.round_to_page_size size / Io_page.page_size in
++      let rec go () =
++        Shared_page_pool.reserve tx_gso_pool npages >>= fun () ->
++        (* bound: the writers waiting for the ring, a promise each, as below *)
++        Lwt_mutex.with_lock nf.t.tx_mutex (fun () ->
++          check_open nf.t;
++          Shared_page_pool.try_reserve tx_gso_pool npages >>= function
++          | false -> Lwt.return_none (* another writer took them *)
++          | true -> write_frame nf ~size fillf >|= Option.some)
++        >>= function
++        | Some released -> Lwt.return released
++        | None -> go ()
++      in
++      go ()
++    | _ ->
++    Lwt_mutex.with_lock nf.t.tx_mutex (fun () ->
++      check_open nf.t;
++      write_frame nf ~size fillf)
++
++  (* An IPv4 total length is sixteen bits, so this is the most a peer could ever
++     be asked to segment, and it is above any MTU that field can describe. *)
++  let max_aggregated_frame = 65535 + Unified_TX_Ops.ethernet_header_size
++
++  (* A frame length, header included, which mtu is not. See netif.mli. *)
++  let max_frame_size nf =
++    match nf.t.ending with
++    (* PATCH (qubes-mirage-tor): a transmit request's size is 16 bits *)
++    | Front _ when may_aggregate nf.t -> max_tx_aggregated
++    | _ when may_aggregate nf.t -> max_aggregated_frame
++    | _ -> nf.t.mtu + Unified_TX_Ops.ethernet_header_size
++
++  (* PATCH (qubes-mirage-tor): the peer broke the ring protocol *)
++  let ring_overflow nf m =
++    Log.err (fun f -> f "[%s] dom%d vif %d: %s; closing it"
++      (match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend") nf.t.peer_domid nf.t.vif_id m);
++    nf.on_overflow ()
++
++  let tx_no_grant = ref 0
++
++  (* PATCH (qubes-mirage-tor): the backend answered a frame with a status
++     other than OKAY (Linux's: an error, when it has no memory for the frame
++     or cannot copy it): the frame is lost, as on a wire, and counted, once
++     whatever its slots. A warning at 1, 10, 100, ... frames of a frontend.
++     2.1.9 raised an exception, which ends a unikernel that does not catch
++     it at Lwt's async hook. *)
++  let refused t ex =
++    t.tx_refused <- t.tx_refused + 1;
++    if power_of_ten t.tx_refused then
++      Log.warn (fun f -> f "[Frontend-TX] dom%d vif %d refused a frame, which is lost (%d so far, %d requests accepted): %s"
++        t.peer_domid t.vif_id t.tx_refused t.tx_accepted
++        (match ex with Failure m -> m | ex -> Printexc.to_string ex))
++
++  let tx_answers nf = (nf.t.tx_accepted, nf.t.tx_refused)
+ 
+   let rec write nf ~size fillf =
+     match nf.t.ending with
+@@ -815,30 +1513,75 @@
+         (fun () -> write_locked nf ~size fillf >|= fun _released -> Ok ())
+         (function
+           | Netback_shutdown -> Lwt.return (Error `Disconnected)
++          | Ring.Ring_overflow m -> ring_overflow nf m; Lwt.return (Error `Disconnected)
+           | ex -> Lwt.fail ex)
++    | Front _ when nf.t.closed ->
++      (* PATCH (qubes-mirage-tor): after disconnect, never a ring access *)
++      Lwt.return (Error `Disconnected)
++    | Front _ when size > max_frame_size nf ->
++      (* PATCH (qubes-mirage-tor): longer than the link, where no aggregated
++         frame is sent (the backend takes none, or we were not told to:
++         set_frontend_tx_gso; 2.1.9 sent it in half-page blocks, a chain
++         Linux's netback refuses past 18 slots and takes for a malicious
++         frontend past 20), or longer than a transmit request can say *)
++      Lwt.return (Error `Invalid_length)
+     | Front _ ->
++      (* PATCH (qubes-mirage-tor): disconnect shuts the rings down, which
++         fails a writer waiting for a free slot and every frame waiting for
++         its answer with Lwt_ring.Shutdown: those end with [Disconnected]
++         (2.1.9 wrote the frame again, on a ring nobody reads), as does a
++         writer that gets tx_mutex afterwards (Netback_shutdown). A page
++         with no grant free for it (Export.get no longer waits) drops the
++         frame, as a NIC with no buffer does. *)
+       Lwt.catch
+-        (fun () -> write_locked nf ~size fillf)
++        (fun () -> write_locked nf ~size fillf >|= fun released -> `Sent released)
+         (function
+-          | Lwt_ring.Shutdown -> Lwt.return (Lwt.fail Lwt_ring.Shutdown)
++          | Netback_shutdown -> Lwt.return `Closed
++          | Not_aggregable -> Lwt.return `Not_aggregable
++          | Lwt_ring.Shutdown when nf.t.closed -> Lwt.return `Closed
++          | Lwt_ring.Shutdown -> Lwt.return (`Sent (Lwt.fail Lwt_ring.Shutdown))
++          | Shared_page_pool.No_grant ->
++            incr tx_no_grant;
++            if !tx_no_grant = 1 || !tx_no_grant mod 1000 = 0 then
++              Log.warn (fun f -> f "[Frontend-TX] no grant reference free for a transmit page: frame dropped (%d so far)" !tx_no_grant);
++            Lwt.return `Dropped
+           | e -> Lwt.fail e)
+-      >>= fun released ->
++      >>= function
++      | `Closed -> Lwt.return (Error `Disconnected)
++      | `Not_aggregable -> Lwt.return (Error `Invalid_length)
++      | `Dropped -> Lwt.return (Ok ())
++      | `Sent released ->
+       Lwt.on_failure released (function
+-          | Lwt_ring.Shutdown -> ignore (write nf ~size fillf)
+-          | ex -> raise ex
++          | Lwt_ring.Shutdown -> if not nf.t.closed then ignore (write nf ~size fillf)
++          | ex -> refused nf.t ex
+         );
+       Lwt.return (Ok ())
+ 
+-  let assemble_packet packet with_page_fn =
++  (* PATCH (qubes-mirage-tor): when a fragment fails, the ones after it are
++     released (frontend: their pages; backend: an answer each) before the
++     failure goes on; they used to be left behind. So are all of them if
++     there is no buffer for the packet: 64 KB in one piece is more than a
++     heap full of holes may have. *)
++  let assemble_packet nf packet =
+     let open Assemble in
+-    let data = Cstruct.create packet.total_size in
++    (* bound: one frame, no larger than the slots it came in; the callback's
++       from here on *)
++    match Cstruct.create packet.total_size with
++    | exception ex -> Unified_RX_Ops.discard_fragments nf packet.fragments >>= fun () -> Lwt.fail ex
++    | data ->
+     let next = ref 0 in
+-    packet.fragments |> Lwt_list.iter_s (fun frag ->
+-      with_page_fn frag (fun buf ->
+-        Cstruct.blit buf frag.offset data !next frag.size;
+-        next := !next + frag.size)
+-    ) >|= fun () ->
+-    data
++    let rec go = function
++      | [] -> Lwt.return data
++      | frag :: rest ->
++        Lwt.catch
++          (fun () ->
++             Unified_RX_Ops.with_page nf frag (fun buf ->
++               Cstruct.blit buf frag.offset data !next frag.size;
++               next := !next + frag.size))
++          (fun ex -> Unified_RX_Ops.discard_fragments nf rest >>= fun () -> Lwt.fail ex)
++        >>= fun () -> go rest
++    in
++    go packet.fragments
+ 
+   let direction nf = match nf.t.ending with Front _ -> "Frontend" | Back _ -> "Backend"
+ 
+@@ -847,27 +1590,66 @@
+        data the peer controls. *)
+     match Unified_RX_Ops.read_packets nf with
+     | exception Netback_shutdown -> Lwt.fail Netback_shutdown
++    (* PATCH (qubes-mirage-tor): not a bad frame but a broken ring; read
++       again, it would only raise again: [listen] closes the device *)
++    | exception (Ring.Ring_overflow _ as ex) -> Lwt.fail ex
+     | exception ex ->
+       Log.err (fun f -> f "[%s-RX] Failed to read the ring: %s"
+         (direction nf) (Printexc.to_string ex));
+       Lwt.return_unit
+     | packets ->
++    (* PATCH (qubes-mirage-tor): each packet's callback may close the device,
++       and then the packets behind it, and what [listen] does after them,
++       end with Netback_shutdown (check_open) *)
+     packets |> Lwt_list.iter_s (function
+-      | Error frags ->
+-        Log.warn (fun f -> f "[%s-RX] Dropping unassembled packet (%d fragments)"
+-          (direction nf) (List.length frags));
+-        Unified_RX_Ops.discard_fragments nf frags
++      | Error (frags, extra_ids, why) ->
++        bad_slots nf.t why;
++        (* PATCH (qubes-mirage-tor): its descriptor slots too *)
++        Unified_RX_Ops.discard_fragments nf frags >>= fun () ->
++        Unified_RX_Ops.release_extra_slots nf extra_ids
++      | Ok packet when packet.Assemble.total_size > max_rx_frame ->
++        (* PATCH (qubes-mirage-tor): see [max_rx_frame] *)
++        incr rx_oversize_count;
++        let n = !rx_oversize_count in
++        let rec power p = p = n || (p < n && power (p * 10)) in
++        if power 1 then
++          Log.warn (fun f -> f "[%s-RX] dom%d vif %d: dropping a %d-byte frame in %d slots, longer than any IPv4 packet (%d so far)"
++            (direction nf) nf.t.peer_domid nf.t.vif_id packet.Assemble.total_size
++            (List.length packet.Assemble.fragments) n);
++        Unified_RX_Ops.discard_fragments nf packet.Assemble.fragments >>= fun () ->
++        Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids
+       | Ok packet ->
++        (* PATCH (qubes-mirage-tor): a packet that fails to assemble is
++           dropped with its pages and descriptor slots given back; the
++           callback keeps its own catch below *)
++        Lwt.catch
++          (fun () -> assemble_packet nf packet >|= Option.some)
++          (function
++           | Netback_shutdown as ex -> Lwt.fail ex
++           | ex ->
++             (match ex with
++              | Failure m -> bad_slots nf.t m
++              | ex -> (* ours, not the peer's *)
++                incr rx_lost_count;
++                if power_of_ten !rx_lost_count then
++                  Log.err (fun f -> f "[%s-RX] Dropping a packet that failed to assemble (%d so far): %s"
++                    (direction nf) !rx_lost_count (Printexc.to_string ex)));
++             Lwt.return_none)
++        >>= fun data ->
++        Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids >>= fun () ->
++        match data with
++        | None -> Lwt.return_unit
++        | Some data ->
+         Lwt.catch (fun () ->
+-          assemble_packet packet (Unified_RX_Ops.with_page nf) >>= fun data ->
+-          Unified_RX_Ops.release_extra_slots nf packet.Assemble.extra_ids
+-          >>= fun () ->
+           Stats.rx nf.t.stats (Int64.of_int packet.Assemble.total_size);
+           (* Lwt.async here would let the next frame start before this one has
+              finished, and would put the callback outside the catch below. The
+              pages are already back in the pool, so waiting holds nothing. *)
+           callback data
+-        ) (fun ex ->
++        ) (function
++          (* our user ends the listen, not a frame that failed *)
++          | (Netback_shutdown | Lwt.Canceled) as ex -> Lwt.fail ex
++          | ex ->
+           Log.err (fun f -> f "[%s-RX] Callback FAILED with exception: %s"
+             (direction nf) (Printexc.to_string ex));
+           Lwt.return_unit))
+@@ -877,11 +1659,29 @@
+       rx_poll nf callback >>= fun () ->
+       Unified_RX_Ops.post_receive nf >>= fun () ->
+       Unified_RX_Ops.notify_if_needed nf;
++      (* PATCH (qubes-mirage-tor): a backend's queued frames, into the
++         receive requests the client has just posted *)
++      (match nf.t.ending with
++       | Back { rx_backlog ; _ } when not (Queue.is_empty rx_backlog.frames) ->
++         (* bound: the vif's one listen loop waits here, for writers that
++            never wait under tx_mutex *)
++         Lwt_mutex.with_lock nf.t.tx_mutex (fun () -> check_open nf.t; Backlog.drain nf.t)
++       | _ -> Lwt.return_unit) >>= fun () ->
+       (match nf.t.ending with
+        | Front { tx_ring = _fring, client ; _ } ->
+-           Lwt_ring.Front.poll client (fun slot ->
++           (* PATCH (qubes-mirage-tor): a NETIF_RSP_NULL answers the slot
++              of an extra-info request (a GSO descriptor), not a frame:
++              its id is the descriptor's bytes, which 2.1.9 took for the
++              id of a frame in flight, failing that frame's write (the
++              exception escaped to Lwt's async hook) and putting its block
++              back in the pool while the backend had not answered it.
++              shared-memory-ring's patch adds poll_filtered. *)
++           Lwt_ring.Front.poll_filtered client (fun slot ->
+              let resp = TX.Response.read slot in
+-             (resp.TX.Response.id, resp))
++             match resp.TX.Response.status with
++             | NULL -> None
++             | OKAY -> nf.t.tx_accepted <- nf.t.tx_accepted + 1; Some (resp.TX.Response.id, resp)
++             | ERROR | DROPPED -> Some (resp.TX.Response.id, resp))
+        | _ -> ());
+       Xen_os.Activations.after nf.t.evtchn after >>= loop
+     in
+@@ -889,6 +1689,11 @@
+       (fun () -> loop Xen_os.Activations.program_start)
+       (function
+         | Netback_shutdown -> Lwt.return (Ok ())
++        (* PATCH (qubes-mirage-tor): from rx_poll, post_receive or the
++           transmit ring's poll: the peer broke the ring protocol *)
++        | Ring.Ring_overflow m ->
++          ring_overflow nf m;
++          Lwt.return (match nf.t.ending with Back _ -> Ok () | Front _ -> Error `Disconnected)
+         | ex -> Lwt.fail ex)
+ 
+   let frontend_mac nf =
+@@ -899,32 +1704,34 @@
+   let mac nf = nf.t.mac
+   let mtu nf = nf.t.mtu
+ 
+-  (* An IPv4 total length is sixteen bits, so this is the most a peer could ever
+-     be asked to segment, and it is above any MTU that field can describe. *)
+-  let max_aggregated_frame = 65535 + Unified_TX_Ops.ethernet_header_size
+-
+-  (* A frame length, header included, which mtu is not. See netif.mli. *)
+-  let max_frame_size nf =
+-    if may_aggregate nf.t then max_aggregated_frame
+-    else nf.t.mtu + Unified_TX_Ops.ethernet_header_size
+-
+   let get_stats_counters nf = nf.t.stats
+   let reset_stats_counters nf = Mirage_net.Stats.reset nf.t.stats
+ 
+   (* Unplug shouldn't block, although the Xen one might need to due
+      to Xenstore? XXX *)
++  (* PATCH (qubes-mirage-tor): a frontend gives back everything it holds
++     (release_frontend) *)
+   let disconnect nf =
+     match nf.t.ending with
+-    | Front { tx_pool ; _ } ->
++    | Front _ when nf.t.released -> Lwt.return_unit
++    | Front _ ->
+       Log.info (fun f -> f "disconnect");
+-      (* TODO: free pages still in [rx_map] *)
+-      Shared_page_pool.shutdown tx_pool;
+-      Hashtbl.remove devices nf.t.vif_id;
++      release_frontend nf.t;
++      (* only this device: connect may have made a newer one for the id *)
++      (match Hashtbl.find_opt devices nf.t.vif_id with
++       | Some d when d == nf -> Hashtbl.remove devices nf.t.vif_id
++       | _ -> ());
+       Lwt.return_unit
+     | Back _ ->
+-      (* The switch created by [make_backend] performs the teardown. *)
++      (* The switch created by [make_backend] performs the teardown. PATCH
++         (qubes-mirage-tor): now, not when the frontend closes. *)
+       nf.t.closed <- true;
++      (* bound: once per connection (the switch turns off once) *)
++      Option.iter (fun c -> Lwt.async (fun () -> Lwt_switch.turn_off c.switch)) nf.connection;
+       Lwt.return_unit
++
++  let ended nf = match nf.connection with Some c -> c.ended | None -> Lwt.fail_with "not a backend"
++  let closed nf = match nf.connection with Some c -> c.given_back | None -> Lwt.fail_with "not a backend"
+ end
+ 
+ (* Mirage's [network] device emits Netif (and uses connect), so exposes it as
+@@ -942,3 +1749,4 @@
+ let get_stats_counters = Root.get_stats_counters
+ let reset_stats_counters = Root.reset_stats_counters
+ let max_frame_size = Root.max_frame_size
++let tx_answers = Root.tx_answers
+diff -ruN a/lib/netif.mli b/lib/netif.mli
+--- a/lib/netif.mli
++++ b/lib/netif.mli
+@@ -1,3 +1,10 @@
++exception Vif_removed
++(** PATCH (qubes-mirage-tor): a backend's vif is gone, see [make_backend]. *)
++
++exception Frontend_closed
++(** PATCH (qubes-mirage-tor): its frontend closed before it had connected,
++    see [make_backend]. *)
++
+ module Make (C : S.CONFIGURATION) : sig
+   include Mirage_net.S
+ 
+@@ -5,19 +12,84 @@
+   (** [max_frame_size t] is the largest [size] that {!write} will carry as a
+       single frame. It counts the ethernet header, unlike {!mtu}, and is not
+       part of [Mirage_net.S], so only a caller that knows this driver can use
+-      it. It exceeds the mtu only where the peer has agreed to segment for us.
++      it. It exceeds the mtu only where the peer has agreed to segment for us
++      (PATCH (qubes-mirage-tor): and, for a frontend, only if
++      [set_frontend_tx_gso true] was called before it connected).
+       It says nothing about receiving. *)
+ 
++  val tx_answers : t -> int * int
++  (** PATCH (qubes-mirage-tor): what a frontend's backend answered since it
++      connected: transmit requests answered OKAY, and frames refused (any
++      other status in one of its slots; the frame is lost, and nothing else
++      happens). *)
++
+   (* For Frontend *)
+   val connect : string -> t Lwt.t
+ 
+   (* For Backend *)
+   val make_backend : domid:int -> device_id:int -> t Lwt.t
++  (** PATCH (qubes-mirage-tor): one connection of the vif. A frontend can
++      close and come back, so a vif has several, one after another, each by
++      a call of this function, the next once [closed] of the last has
++      resolved. It waits as long as the vif is there without a frontend that
++      connects, and fails with [Vif_removed] once it is not, and with
++      [Frontend_closed] if the frontend closes instead of connecting. A call
++      that fails has given back what it held. *)
++
++  val ended : t -> [ `Closed | `Broke_ring ] Lwt.t
++  (** PATCH (qubes-mirage-tor): resolves when a backend's connection is over
++      and no frame comes or goes any more: its frontend closed it or is
++      gone, or [disconnect]; or the frontend broke the ring protocol. Fails
++      for a frontend, as [closed] does. *)
++
++  val closed : t -> unit Lwt.t
++  (** PATCH (qubes-mirage-tor): resolves after [ended], once what the
++      connection held is given back and the frontend has closed too. *)
++
+   val frontend_mac : t -> Macaddr.t
+ end
+ 
+ type t
+ 
++val rx_starved : unit -> int
++(** PATCH (qubes-mirage-tor): frames backends dropped because their peer had
++    not posted receive requests for them in time (pushed out of a full
++    backlog), since boot. A backend never waits for its peer to post more:
++    a frame waits in the vif's backlog, at most 256 frames and 128 KB a
++    vif and 256 KB for all. *)
++
++val rx_oversize : unit -> int
++(** PATCH (qubes-mirage-tor): received frames longer than any IPv4 packet
++    (65,549 bytes with the Ethernet header) dropped before they were
++    assembled, their pages given back, over all devices since boot. *)
++
++val tx_aggregated : unit -> int
++(** PATCH (qubes-mirage-tor): aggregated (GSO) frames frontends sent, over
++    all devices since boot. A frontend sends one, a frame longer than the
++    link with a TCPv4 descriptor, only if told to ([set_frontend_tx_gso])
++    and to a backend that writes feature-gso-tcpv4; at most 65,535 bytes, 17
++    slots. *)
++
++val set_frontend_tx_gso : bool -> unit
++(** PATCH (qubes-mirage-tor): whether the frontends that connect from now on
++    send aggregated frames to a backend that writes feature-gso-tcpv4. Off
++    until this is called: then [max_frame_size] is the MTU and the Ethernet
++    header, and a longer frame is refused ([`Invalid_length]). A frontend
++    already connected goes on as it was made. *)
++
++val backlogged : unit -> int
++(** PATCH (qubes-mirage-tor): bytes of the frames backends hold for clients
++    that have not posted receive requests for them yet (each charged 64
++    bytes more), over all vifs. *)
++
++val held_after_disconnect : unit -> int
++(** PATCH (qubes-mirage-tor): bytes of disconnected frontends' pages that
++    their backend still maps (each access retried every 10 s). [connect]
++    fails, making nothing, while this is over 256 KB, naming the domains
++    that keep them. A disconnected frontend tells its backend that it
++    closed, so an honest backend lets go of them at once. *)
++
+ include Mirage_net.S with type t := t
+ val connect : string -> t Lwt.t
+ val max_frame_size : t -> int
++val tx_answers : t -> int * int
+diff -ruN a/lib/rX.ml b/lib/rX.ml
+--- a/lib/rX.ml
++++ b/lib/rX.ml
+@@ -58,21 +58,27 @@
+   let set_resp_status c s = Cstruct.LE.set_uint16 c 6 s
+   let sizeof_resp = 8
+ 
+-  let within_page name x =
+-    if x < 0 || x > 4096
+-    then Error (Printf.sprintf "%s is corrupt: expected 0 <= %s <= 4096 but got %d" name name x)
+-    else Ok x
+-
++  (* PATCH (qubes-mirage-tor): the status is a signed 16-bit field
++     (NETIF_RSP_ERROR is -1, a failed grant copy a negative GNTST_ code); read
++     unsigned, an error came out as a size of up to 65535 and the frame was
++     assembled, out of a 4 KB page, until that raised and left the frame's
++     pages out of the ring for good. A slot with an offset or size outside
++     its page is an error too, as xen-netfront has it (rx->status < 0 ||
++     rx->offset + rx->status > XEN_PAGE_SIZE). Either is reported through
++     [size], never by refusing the slot: a refused slot's page would never
++     be found again, and its packet would lose a fragment. *)
+   let read slot =
+-    let ( let* ) = Result.bind in
+     let id = get_resp_id slot in
+     let offset = get_resp_offset slot in
+-    let* offset = within_page "RX.Response.offset" offset in
+     let flags = Flags.of_int (get_resp_flags slot) in
+-    let size =
+-      match get_resp_status slot with
+-      | status when status > 0 -> Ok status
+-      | status -> Error status in
++    let status = get_resp_status slot in
++    let status = if status >= 0x8000 then status - 0x10000 else status in
++    let netif_rsp_error = -1 in
++    let offset, size =
++      if offset > 4096 then 0, Error netif_rsp_error
++      else if status <= 0 then offset, Error status
++      else if offset + status > 4096 then offset, Error netif_rsp_error
++      else offset, Ok status in
+     Ok { id; offset; flags; size; extras = [] }
+ 
+   let write t slot =
+diff -ruN a/lib/s.ml b/lib/s.ml
+--- a/lib/s.ml
++++ b/lib/s.ml
+@@ -37,15 +37,35 @@
+   feature_requests: Features.t;
+ }
+ 
++(* PATCH (qubes-mirage-tor): how a backend's wait for its frontend ends when
++   the vif does: the client is gone, or dom0 takes the vif away or has *)
++exception Vif_removed
++
++(* PATCH (qubes-mirage-tor): the frontend closed before it had connected *)
++exception Frontend_closed
++
+ module type CONFIGURATION = sig
+   val read_frontend_mac: id -> Macaddr.t Lwt.t
+   val read_backend_mac: id -> Macaddr.t Lwt.t
+ 
+   val read_mtu: id -> int Lwt.t
+ 
++  val wait_frontend_ready: id -> unit Lwt.t
++  (** PATCH (qubes-mirage-tor): waits until the frontend is there for a new
++      connection: neither closed nor still closing the last one. If that
++      close has no answer yet (we are not Closed), it has one first, once:
++      the frontend may wait for it. Fails with [Vif_removed]. *)
++
++  val wait_removed: id -> unit Lwt.t
++  (** PATCH (qubes-mirage-tor): waits until the vif is gone, as the backend's
++      other waits see it ([Vif_removed]): for whoever pauses between two
++      connections. *)
++
+   val read_frontend_configuration: id -> frontend_configuration Lwt.t
+   (** Waits for the frontend configuration to become available
+-      and returns it. *)
++      and returns it. PATCH (qubes-mirage-tor): fails with [Vif_removed],
++      and with [Frontend_closed] for a frontend that closes instead of
++      connecting, once we are Closed too. *)
+ 
+   val write_frontend_configuration: id -> frontend_configuration -> unit Lwt.t
+ 
+@@ -57,8 +77,22 @@
+   val disconnect_frontend: id -> unit Lwt.t
+   (** Set the frontend state to Closed. *)
+ 
++  val close_frontend: id -> backend:string -> unit Lwt.t
++  (** PATCH (qubes-mirage-tor): set the frontend state to Closed if the
++      frontend's directory still names [backend] as its backend, and
++      resolve once that backend has left Connected, is gone, or the vif
++      names another backend. *)
++
++  val release_backend: id -> unit Lwt.t
++  (** PATCH (qubes-mirage-tor): for a frontend that is about to connect: if
++      its backend is Connected already, it has not seen the frontend before
++      this one close; [close_frontend] again, and its wait. *)
++
+   val disconnect_backend: id -> unit Lwt.t
+-  (** Delete the backend directory. *)
++  (** PATCH (qubes-mirage-tor): close the backend: its state goes to Closed,
++      for a frontend that is closing to Closing first, and to Closed once that
++      has closed. Its directory stays, the vif may be connected again. Does
++      not fail. *)
+ 
+   val wait_until_backend_connected: backend_configuration -> unit Lwt.t
+ 
+@@ -73,7 +107,9 @@
+ 
+   val wait_for_frontend_closing: id -> unit Lwt.t
+   (** [wait_for_frontend_closing id] is a thread that returns when
+-      [id]'s frontend moves to the closing state. *)
++      [id]'s frontend moves to the closing state. PATCH (qubes-mirage-tor):
++      or begins anew without that, or when dom0 takes the vif away. Fails
++      with an error of xenstore's. *)
+ 
+   val wait_for_backend_closing: id -> unit Lwt.t
+   (** [wait_for_backend_closing id] is a thread that returns when
+diff -ruN a/lib/shared_page_pool.ml b/lib/shared_page_pool.ml
+--- a/lib/shared_page_pool.ml
++++ b/lib/shared_page_pool.ml
+@@ -21,6 +21,8 @@
+ 
+ let return = Lwt.return
+ 
++exception No_grant
++
+ let max_pages = 256
+ 
+ type block = {
+@@ -29,6 +31,15 @@
+   data : Cstruct.t;
+ }
+ type t = {
++  (* PATCH (qubes-mirage-tor): told of each change to held_bytes this pool
++     makes (its owner counts the pages by peer) *)
++  on_held : int -> unit;
++  (* PATCH (qubes-mirage-tor): a block is a whole page, not half of one
++     (a pool for aggregated frames, whose slots must be few); the ids are
++     [first_id] to [first_id + max_blocks - 1] *)
++  whole : bool;
++  first_id : int;
++  max_blocks : int;
+   grant : Gntref.t -> Io_page.t -> unit;
+   mutable next_id : Cstruct.uint16;
+   mutable blocks : block list;
+@@ -40,7 +51,14 @@
+ let page_size = Io_page.round_to_page_size 1
+ let block_size = page_size / 2
+ 
+-let make grant = { next_id = 0; grant; blocks = []; shutdown = false; in_use = 0; avail = Lwt_condition.create () }
++let make ?(on_held = fun _ -> ()) ?(whole_pages = false) ?(first_id = 0) ?(max_blocks = max_pages) grant =
++  { on_held; whole = whole_pages; first_id; max_blocks; next_id = first_id; grant; blocks = []; shutdown = false; in_use = 0; avail = Lwt_condition.create () }
++
++(* PATCH (qubes-mirage-tor): bytes of the pages of shut-down pools that the
++   peer still maps (each kept by Export until its access ends), over all
++   pools; Netif.connect reads it (Netif.held_after_disconnect) *)
++let held_bytes = ref 0
++let held () = !held_bytes
+ 
+ let shutdown t =
+   t.shutdown <- true;
+@@ -48,17 +66,34 @@
+   if t.in_use = 0 then (
+     t.blocks |> List.iter (fun {id = _; gref; data} ->
+       if data.Cstruct.off = 0 then (
+-        Lwt.async (fun () -> Export.end_access ~release_ref:true gref)
++        (* PATCH (qubes-mirage-tor): a page the peer still maps is counted
++           in held_bytes until its access ends *)
++        match Export.try_end_access ~release_ref:true gref with
++        | Ok () -> ()
++        | Error `Busy ->
++          held_bytes := !held_bytes + page_size;
++          t.on_held page_size;
++          (* bound: a retry thread per page the peer still maps (at most
++             max_pages / 2, or a whole-page pool's max_blocks), ended with it;
++             held_bytes counts them, Netif.connect refuses past its limit *)
++          Lwt.async (fun () ->
++            Export.end_access ~release_ref:true gref >|= fun () ->
++            held_bytes := !held_bytes - page_size;
++            t.on_held (- page_size))
+       )
+     );
+     t.blocks <- []
+   )
+   (* Otherwise, shutdown gets called again when in_use becomes 0 *)
+ 
++(* PATCH (qubes-mirage-tor): [No_grant] when no grant reference is free
++   (2.1.9 waited for one, holding the writer and tx_mutex) *)
+ let alloc t =
++  match Export.get_nonblock () with
++  | None -> Lwt.fail No_grant
++  | Some gnt ->
+   let page = Io_page.get 1 in
+   (* (the Xen version of caml_alloc_pages clears the page, so we don't have to) *)
+-  Export.get () >>= fun gnt ->
+   t.grant gnt page;
+   return (gnt, Io_page.to_cstruct page)
+ 
+@@ -66,7 +101,10 @@
+   let was_empty = (t.blocks = []) in
+   t.blocks <- block :: t.blocks;
+   t.in_use <- t.in_use - 1;
+-  if was_empty then Lwt_condition.broadcast t.avail ();
++  (* PATCH (qubes-mirage-tor): [reserve] waits for several blocks, so a
++     pool of whole pages (the one waited on so) tells of every block put
++     back *)
++  if was_empty || t.whole then Lwt_condition.broadcast t.avail ();
+   if t.in_use = 0 && t.shutdown then shutdown t
+ 
+ let use_block t fn block =
+@@ -80,12 +118,22 @@
+     )
+     (fun ex -> put t block; Lwt.fail ex)
+ 
++(* PATCH (qubes-mirage-tor): a new page for a pool of whole pages *)
++let alloc_whole t =
++  alloc t >|= fun (gref, page) ->
++  let block = {id = t.next_id; gref; data = page} in
++  t.next_id <- t.next_id + 1;
++  block
++
+ let rec use t fn =
+   if t.shutdown then
+     failwith "Shared_page_pool.use after shutdown";
+   match t.blocks with
+-  | [] when t.next_id >= max_pages ->
++  | [] when t.next_id - t.first_id >= t.max_blocks ->
+       Lwt_condition.wait t.avail >>= fun () -> use t fn
++  | [] when t.whole ->
++      alloc_whole t >>= fun block ->
++      use_block t fn block
+   | [] ->
+       (* Frames normally fit within 2048 bytes, so we split each page in half. *)
+       alloc t >>= fun (gref, page) ->
+@@ -103,3 +151,38 @@
+ 
+ let blocks_needed bytes =
+   (bytes + block_size - 1) / block_size
++
++(* PATCH (qubes-mirage-tor): a new page's blocks *)
++let alloc_blocks t =
++  if t.whole then alloc_whole t >|= fun block -> [ block ]
++  else begin
++    alloc t >|= fun (gref, page) ->
++    let id = t.next_id in
++    t.next_id <- id + 2;
++    [ {id; gref; data = Cstruct.sub page 0 block_size};
++      {id = id + 1; gref; data = Cstruct.shift page block_size} ]
++  end
++
++(* PATCH (qubes-mirage-tor): whether [n] blocks are free, the pages made
++   first, so that the next [n] calls of [use] neither wait nor allocate: a
++   frame of several blocks is then never left half written on the ring,
++   waiting for a block (or failing for want of a grant) after its first
++   requests. *)
++let rec try_reserve t n =
++  if n > t.max_blocks then invalid_arg "Shared_page_pool.try_reserve";
++  if t.shutdown then Lwt.fail Lwt_ring.Shutdown (* as a writer waiting for a slot *)
++  else if List.compare_length_with t.blocks n >= 0 then Lwt.return_true
++  else if t.next_id - t.first_id >= t.max_blocks then Lwt.return_false
++  else begin
++    alloc_blocks t >>= fun blocks ->
++    (* bound: max_blocks blocks, the ids above *)
++    t.blocks <- blocks @ t.blocks;
++    try_reserve t n
++  end
++
++let rec reserve t n =
++  try_reserve t n >>= function
++  | true -> Lwt.return_unit
++  | false ->
++    (* bound: the writers whose frames wait for pages, a promise each *)
++    Lwt_condition.wait t.avail >>= fun () -> reserve t n
+diff -ruN a/lib/shared_page_pool.mli b/lib/shared_page_pool.mli
+--- a/lib/shared_page_pool.mli
++++ b/lib/shared_page_pool.mli
+@@ -20,9 +20,18 @@
+ 
+ type t
+ 
+-val make : (Xen_os.Xen.Gntref.t -> Io_page.t -> unit) -> t
++exception No_grant
++(** PATCH (qubes-mirage-tor): [use] fails with this when the pool needs a new
++    page and no grant reference is free. *)
++
++val make : ?on_held:(int -> unit) -> ?whole_pages:bool -> ?first_id:int -> ?max_blocks:int ->
++  (Xen_os.Xen.Gntref.t -> Io_page.t -> unit) -> t
+ (** [make grant_access] is a shared pool of blocks. When a new page is first
+-    allocated, [grant_access] is called to share it. *)
++    allocated, [grant_access] is called to share it. PATCH
++    (qubes-mirage-tor): [on_held n] is called with each change, in bytes,
++    to what this pool adds to [held ()]. With [whole_pages] a block is a
++    page (otherwise half of one); its ids are [first_id] (0) and up, at
++    most [max_blocks] of them (256). *)
+ 
+ val use : t -> (id:Cstruct.uint16 -> Xen_os.Xen.Gntref.t -> Cstruct.t -> ('a * unit Lwt.t) Lwt.t) -> ('a * unit Lwt.t) Lwt.t
+ (** [use t fn] calls [fn ~id gref block] with a free shared block of memory
+@@ -31,9 +40,26 @@
+     been added to the queue, by returning a result value and a second thread
+     indicating when the block can be returned to the pool. *)
+ 
++val try_reserve : t -> int -> bool Lwt.t
++(** PATCH (qubes-mirage-tor): [try_reserve t n] is whether [n] blocks are
++    free, allocating pages up to [max_blocks] for them: if they are, the
++    next [n] calls of [use] neither wait nor allocate (with nothing else
++    using the pool meanwhile). It never waits. Fails with [No_grant] if a
++    page needs a grant and none is free, and with [Lwt_ring.Shutdown] once
++    the pool is shut down. *)
++
++val reserve : t -> int -> unit Lwt.t
++(** PATCH (qubes-mirage-tor): [reserve t n], for a pool of whole pages,
++    resolves once [try_reserve t n] would answer [true], or fails as it
++    does. *)
++
+ val blocks_needed : int -> int
+ (** Rounds a size in bytes up to the number of blocks needed for it. *)
+ 
+ val shutdown : t -> unit
+ (** Unshare and free all the pages of the pool once all outstanding requests
+     have completed. Calling [use] after [shutdown] will return an error. *)
++
++val held : unit -> int
++(** PATCH (qubes-mirage-tor): bytes of the pages of shut-down pools that the
++    peer still maps (their access is retried every 10 s), over all pools. *)
+diff -ruN a/lib/tX.ml b/lib/tX.ml
+--- a/lib/tX.ml
++++ b/lib/tX.ml
+@@ -16,7 +16,7 @@
+  *)
+ 
+ module Request = struct
+-  type error = { impossible : 'a. 'a }
++  type error = Past_its_page
+ 
+   type t = {
+     gref: int32;
+@@ -52,16 +52,12 @@
+     set_req_id slot t.id;
+     set_req_size slot t.size
+ 
+-  let within_page name x =
+-    if x < 0 || x > 4096
+-    then Error (Printf.sprintf "%s is corrupt: expected 0 <= %s <= 4096 but got %d" name name x)
+-    else Ok x
+-
++  (* PATCH (qubes-mirage-tor): a request that begins past the end of its page
++     is an error of its [size], as in RX.Response, not a slot refused here:
++     that one was never answered, and its sender never had it back. *)
+   let read slot =
+-    let ( let* ) = Result.bind in
+     let gref = get_req_gref slot in
+     let offset = get_req_offset slot in
+-    let* offset = within_page "TX.Request.offset" offset in
+     let flags = Flags.of_int (get_req_flags slot) in
+     let id = get_req_id slot in
+     let size = get_req_size slot in
+@@ -69,7 +65,7 @@
+ 
+   let flags t = t.flags
+ 
+-  let size t = Ok t.size
++  let size t = if t.offset > 4096 then Error Past_its_page else Ok t.size
+ end
+ 
+ module Response = struct
+@@ -85,12 +81,14 @@
+     | OKAY -> 0
+     | NULL -> 1
+ 
++  (* PATCH (qubes-mirage-tor): a status there is not is an error too, never
++     an exception: it ended the listen, and the response was read again and
++     again *)
+   let int_to_status = function
+-    | 0xfffe -> Some DROPPED
+-    | 0xffff -> Some ERROR
+-    | 0 -> Some OKAY
+-    | 1 -> Some NULL
+-    | _ -> None
++    | 0xfffe -> DROPPED
++    | 0 -> OKAY
++    | 1 -> NULL
++    | _ -> ERROR
+ 
+   type t = {
+     id: int;
+@@ -109,10 +107,7 @@
+ 
+   let read slot =
+     let id = get_resp_id slot in
+-    let st = get_resp_status slot in
+-    match int_to_status st with
+-    | None -> failwith (Printf.sprintf "Invalid TX.Response.status %d" st)
+-    | Some status -> { id; status }
++    { id; status = int_to_status (get_resp_status slot) }
+ end
+ 
+ let total_size = max Request.sizeof_req Response.sizeof_resp
+diff -ruN a/lib/tX.mli b/lib/tX.mli
+--- a/lib/tX.mli
++++ b/lib/tX.mli
+@@ -16,7 +16,7 @@
+  *)
+ 
+ module Request : sig
+-  type error = { impossible : 'a. 'a }  (* No errors *)
++  type error = Past_its_page
+ 
+   type t = {
+     gref: int32;
+@@ -34,6 +34,8 @@
+   val flags: t -> Flags.t
+ 
+   val size: t -> (int, error) result
++  (** PATCH (qubes-mirage-tor): an error for a request that begins past the
++      end of its page. [read] refuses no slot: it has to be answered. *)
+ end
+ 
+ module Response : sig
+diff -ruN a/lib/xenstore.ml b/lib/xenstore.ml
+--- a/lib/xenstore.ml
++++ b/lib/xenstore.ml
+@@ -33,6 +33,16 @@
+ module Make(Xs: Xs_client_lwt.S) = struct
+   open S
+ 
++  (* PATCH (qubes-mirage-tor): xenstored keeps a transaction whose body fails,
++     and gives a domain only so many. It ends first, then the error is
++     raised. *)
++  let transaction xsc body =
++    Xs.transaction xsc (fun h ->
++      Lwt.catch (fun () -> body h >|= fun x -> Ok x) (fun ex -> return (Error ex)))
++    >>= function
++    | Ok x -> return x
++    | Error ex -> fail ex
++
+   let read_int x =
+     try
+       return (int_of_string x)
+@@ -149,38 +159,154 @@
+     >>= fun frontend ->
+     Xs.make ()
+     >>= fun xsc ->
+-    Xs.(transaction xsc (fun h ->
+-      let wrfn k v = write h (frontend / k) v in
++    transaction xsc (fun h ->
++      let wrfn k v = Xs.write h (frontend / k) v in
+       wrfn "tx-ring-ref" (Int32.to_string f.tx_ring_ref) >>= fun () ->
+       wrfn "rx-ring-ref" (Int32.to_string f.rx_ring_ref) >>= fun () ->
+       wrfn "event-channel" f.event_channel >>= fun () ->
+       write_features h frontend `Client f.feature_requests
+-    ))
++    )
++
++  (* PATCH (qubes-mirage-tor): what xenstored says of a path that is gone.
++     EACCES if what is left above it is not ours to read, as with a
++     directory of another domain's: nobody but that domain and dom0 may read
++     what a vif's directory is in. *)
++  let is_gone = function
++    | Xs_protocol.Enoent _ | Xs_protocol.Error "EACCES" -> true
++    | _ -> false
++
++  (* PATCH (qubes-mirage-tor), from here to read_frontend_configuration
++     (2.1.9 waited there for Initialised or Connected and nothing else, for
++     ever if the frontend's directory was gone). A vif outlives a connection
++     over it: a frontend closes and comes back when its driver is loaded
++     again, Windows' at every start, and dom0 changes nothing then.
++
++     Each wait of the backend's for a state of its frontend's is this one.
++     It ends when the vif does: the frontend's state is gone, our directory
++     is, or dom0 has set our "online" key to 0, as it does before it asks us
++     to close (without that key, "frontend" says that the directory is
++     there). *)
++  let wait_frontend id wanted =
++    let removed ex = fail (if is_gone ex then Vif_removed else ex) in
++    (* [protected]: a cancel is not lost in the requests before the wait *)
++    Lwt.protected
++      (Lwt.catch (fun () -> frontend id) removed >>= fun frontend ->
++       backend id >>= fun backend ->
++       Xs.make () >|= fun xsc -> (frontend, backend, xsc))
++    >>= fun (frontend, backend, xsc) ->
++    Xs.wait xsc (fun h ->
++      Lwt.catch
++        (fun () ->
++          Lwt.catch
++            (fun () -> Xs.read h (backend / "online"))
++            (function
++              | Xs_protocol.Enoent _ -> Xs.read h (backend / "frontend")
++              | ex -> fail ex)
++          >>= fun online ->
++          if String.trim online = "0" then fail Vif_removed
++          else
++            Xs.read h (frontend / "state")
++            >>= fun state ->
++            let state = Xen_os.Device_state.of_string state in
++            if wanted state then return state else fail Xs_protocol.Eagain)
++        removed)
++
++  let wait_removed id =
++    Lwt.catch
++      (fun () -> wait_frontend id (fun _ -> false) >|= ignore)
++      (function Vif_removed -> return () | ex -> fail ex)
++
++  (* Our state, unless dom0 has removed our directory: a write would make it
++     again. *)
++  let set_backend_state id state =
++    backend id
++    >>= fun backend ->
++    Xs.make ()
++    >>= fun xsc ->
++    transaction xsc (fun h ->
++      Lwt.catch
++        (fun () ->
++          Xs.read h (backend / "state")
++          >>= fun was ->
++          if Xen_os.Device_state.of_string was = state then return ()
++          else Xs.write h (backend / "state") (Xen_os.Device_state.to_string state))
++        (fun ex -> if is_gone ex then return () else fail ex))
++
++  let backend_state id =
++    backend id
++    >>= fun backend ->
++    Xs.make ()
++    >>= fun xsc ->
++    Lwt.catch
++      (fun () -> Xs.(immediate xsc (fun h -> read h (backend / "state"))))
++      (fun ex -> fail (if is_gone ex then Vif_removed else ex))
++    >|= Xen_os.Device_state.of_string
++
++  (* Out of a connection step by step, as Linux's netback goes, for a
++     frontend found in the state [was]. One that is Closing waits for our
++     Closing before it goes to Closed. Our Closed answers it as well, so an
++     error of xenstore's at the first step does not keep us from the second;
++     one at the second gets out, as the frontend has no answer then.
++
++     One that is not closing is not waited for: Windows' stays Connected
++     whatever we write, and the next connection takes its rings over as they
++     are. We are Closed at once then: one that is about to connect, its rings
++     written, would answer our Closing with its Closed, and wait there for
++     our InitWait while we wait for it to begin anew. *)
++  let close_backend id was =
++    let open Xen_os.Device_state in
++    begin
++      if was <> Closing then return ()
++      else
++        Lwt.catch
++          (fun () ->
++            set_backend_state id Closing >>= fun () ->
++            wait_frontend id
++              (function Closed | Initialising | Initialised | Connected -> true | _ -> false)
++            >|= ignore)
++          (function
++            | (Vif_removed | Lwt.Canceled) as ex -> fail ex
++            | ex ->
++              Log.warn (fun f -> f "Error closing %s: %a" (id_to_string id) Fmt.exn ex);
++              return ())
++    end
++    >>= fun () ->
++    set_backend_state id Closed
++
++  (* A frontend that is closing, or has closed, may be waiting for us: its
++     close began while nobody served the vif, or one of our requests was
++     refused at the end of the connection before. One that waits for our
++     Closing and our Closed, as Windows' does, would wait for them for ever,
++     and we for it. So its close is answered first, unless we are Closed;
++     once, as one that never goes on would have us do so without end. *)
++  let wait_frontend_ready id =
++    let open Xen_os.Device_state in
++    let ready = function Initialising | Initialised | Connected -> true | _ -> false in
++    wait_frontend id (function Closing | Closed -> true | state -> ready state)
++    >>= fun was ->
++    if ready was then return ()
++    else
++      backend_state id
++      >>= fun ours ->
++      begin if ours = Closed then return () else close_backend id was end
++      >>= fun () ->
++      wait_frontend id ready >|= ignore
+ 
+   let read_frontend_configuration id =
+     frontend id
+     >>= fun frontend ->
+     Xs.make ()
+     >>= fun xsc ->
+-    Xs.wait xsc (fun h ->
+-      Lwt.catch
+-        (fun () ->
+-          Xs.read h (frontend / "state")
+-          >>= fun state ->
+-          let open Xen_os.Device_state in
+-          match of_string state with
+-          | Initialised | Connected -> return ()
+-          | Unknown
+-          | Initialising
+-          | InitWait
+-          | Closing
+-          | Closed        (* XXX: stop waiting? *)
+-          | Reconfigured  (* XXX: stop waiting? *)
+-          | Reconfiguring -> fail Xs_protocol.Eagain
+-        ) (function
+-          | Xs_protocol.Enoent _ -> fail Xs_protocol.Eagain
+-          | e -> fail e)
+-    ) >>= fun () ->
++    let open Xen_os.Device_state in
++    begin
++      wait_frontend id (function Initialised | Connected | Closing | Closed -> true | _ -> false)
++      >>= function
++      | (Closing | Closed) as was ->
++        (* the next connection begins as any other: with wait_frontend_ready *)
++        close_backend id was >>= fun () -> fail Frontend_closed
++      | _ -> return ()
++    end
++    >>= fun () ->
+     Xs.(immediate xsc
+       (fun h ->
+         read h (frontend / "tx-ring-ref")
+@@ -224,12 +350,14 @@
+     )
+ 
+   let connect id =
++    match id with
++    (* PATCH (qubes-mirage-tor) *)
++    | `Server _ -> set_backend_state id Xen_os.Device_state.Connected
++    | `Client _ ->
+     Xs.make ()
+     >>= fun xsc ->
+     Xs.(immediate xsc (fun h ->
+-      ( match id with
+-        | `Client _ -> frontend id
+-        | `Server (_, _) -> backend id )
++      frontend id
+       >>= fun path ->
+       write h (path / "state") Xen_os.Device_state.(to_string Connected)
+     ))
+@@ -239,12 +367,23 @@
+     >>= fun backend ->
+     Xs.make ()
+     >>= fun xsc ->
+-    Xs.(transaction xsc (fun h ->
++    (* PATCH (qubes-mirage-tor): not in a directory that dom0 has removed;
++       a write would make it again *)
++    transaction xsc (fun h ->
++      Lwt.catch
++        (fun () -> Xs.read h (backend / "frontend-id") >|= fun _ -> true)
++        (function ex when is_gone ex -> return false | _ -> return true)
++      >>= function
++      | false -> return false
++      | true ->
+       write_features h backend `Server features
+       >>= fun () ->
+-      write h (backend / "state") Xen_os.Device_state.(to_string InitWait)
+-    ))
+-    >>= fun () ->
++      Xs.write h (backend / "state") Xen_os.Device_state.(to_string InitWait)
++      >|= fun () -> true
++    )
++    >>= function
++    | false -> fail Vif_removed
++    | true ->
+     Xs.(immediate xsc (fun h ->
+       read h (backend / "frontend-id")
+       >>= read_int
+@@ -313,9 +452,11 @@
+ 
+   let description = "Configuration information will be shared via Xenstore keys"
+ 
++  (* PATCH (qubes-mirage-tor): can be cancelled, and gives its watch back
++     then. [protected]: a cancel is not lost in the requests before it. *)
+   let closing path =
+-    Xs.make ()
+-    >>= fun xsc ->
++    Lwt.protected (path >>= fun path -> Xs.make () >|= fun xsc -> (path, xsc))
++    >>= fun (path, xsc) ->
+     Xs.wait xsc (fun h ->
+         Lwt.try_bind
+           (fun () ->
+@@ -327,13 +468,25 @@
+              | _ -> Lwt.fail Xs_protocol.Eagain
+           )
+           (fun ex ->
+-             Log.warn (fun f -> f "Error reading device state at %S: %a" path Fmt.exn ex);
++             (* PATCH (qubes-mirage-tor): a domain that is gone has closed *)
++             if not (is_gone ex) then
++               Log.warn (fun f -> f "Error reading device state at %S: %a" path Fmt.exn ex);
+              Lwt.return ()
+           )
+     )
+ 
+-  let wait_for_frontend_closing id = frontend id >>= closing
+-  let wait_for_backend_closing id = backend id >>= closing
++  (* PATCH (qubes-mirage-tor): a connection is over when its frontend closes,
++     or has begun anew without that, and when the vif goes: dom0 waits ten
++     seconds for our Closed then, whatever the client does. *)
++  let wait_for_frontend_closing id =
++    Lwt.catch
++      (fun () ->
++        wait_frontend id
++          Xen_os.Device_state.(function Closing | Closed | Initialising -> true | _ -> false)
++        >|= ignore)
++      (function Vif_removed -> return () | ex -> fail ex)
++
++  let wait_for_backend_closing id = closing (backend id)
+ 
+   let disconnect_frontend id =
+     Xs.make ()
+@@ -344,19 +497,89 @@
+       write h (path / "state") Xen_os.Device_state.(to_string Closed)
+     ))
+ 
+-  (* See: https://github.com/mirage/xen/commit/546678c6a60f64fb186640460dfa69a837c8fba5 *)
+-  let disconnect_backend id =
++  (* PATCH (qubes-mirage-tor): see S.CONFIGURATION.close_frontend. Closed
++     only while the vif still names [backend] (the toolstack may have
++     removed the vif, a write would then make a stray directory, or given
++     it to another netvm), and then a wait until that backend has left
++     Connected: its unmapping started, and it will see the next Connected
++     (Linux's netback ignores a Connected while it is Connected). The wait
++     ends too if the backend is gone or the vif names another one; it has
++     no other end (the caller's deadline cancels it). *)
++  let close_frontend id ~backend =
+     Xs.make ()
+     >>= fun xsc ->
+-    backend id
++    frontend id
+     >>= fun path ->
+-    Lwt.catch (fun () ->
+-        Xs.(immediate xsc (fun h -> write h (path / "state") Xen_os.Device_state.(to_string Closed))) >>= fun _ ->
+-        wait_for_frontend_closing id >>= fun () ->
+-        Xs.(immediate xsc (fun h -> rm h path))
+-      )
++    transaction xsc (fun h ->
++      Lwt.catch
++        (fun () ->
++          Xs.read h (path / "backend") >>= fun now ->
++          if now <> backend then return false
++          else
++            Xs.write h (path / "state") Xen_os.Device_state.(to_string Closed) >>= fun () ->
++            return true)
++        (function
++          | Xs_protocol.Enoent _ -> return false
++          | ex -> fail ex)
++    )
++    >>= function
++    | false -> return ()
++    | true ->
++      Xs.wait xsc (fun h ->
++        Lwt.catch
++          (fun () ->
++            Xs.read h (path / "backend") >>= fun now ->
++            if now <> backend then return ()
++            else
++              Xs.read h (backend / "state") >>= fun state ->
++              match Xen_os.Device_state.of_string state with
++              | Xen_os.Device_state.Connected -> fail Xs_protocol.Eagain
++              | _ -> return ())
++          (function
++            | Xs_protocol.Enoent _ -> return ()
++            | ex -> fail ex))
++
++  (* PATCH (qubes-mirage-tor): see S.CONFIGURATION.release_backend. A backend
++     that is not there is left to read_backend and
++     wait_until_backend_connected. *)
++  let release_backend id =
++    frontend id
++    >>= fun path ->
++    Xs.make ()
++    >>= fun xsc ->
++    Lwt.catch
++      (fun () ->
++        Xs.(immediate xsc (fun h ->
++          read h (path / "backend") >>= fun backend ->
++          read h (backend / "state") >|= fun state ->
++          if Xen_os.Device_state.(of_string state = Connected) then Some backend else None)))
++      (function
++        | Xs_protocol.Enoent _ -> return None
++        | ex -> fail ex)
++    >>= function
++    | Some backend -> close_frontend id ~backend
++    | None -> return ()
++
++  (* PATCH (qubes-mirage-tor): 2.1.9 wrote Closed, waited for the frontend to
++     close, for ever if it did not, and removed our directory: a client whose
++     driver was loaded again had no network until dom0 made the vif anew. A
++     frontend at Initialising never connected, or waits for us already. When
++     the vif is being taken away, dom0 waits for our Closed (what is to be
++     done with the directory then: unikernel/dao.ml). What xenstore refuses
++     here, the next connection makes good (wait_frontend_ready). *)
++  let disconnect_backend id =
++    Lwt.catch
++      (fun () ->
++        Lwt.catch
++          (fun () ->
++            wait_frontend id (fun _ -> true)
++            >>= function
++            | Xen_os.Device_state.Initialising -> return ()
++            | was -> close_backend id was)
++          (function
++            | Vif_removed -> set_backend_state id Xen_os.Device_state.Closed
++            | ex -> fail ex))
+       (fun ex ->
+-         Log.warn (fun f -> f "XenStore error removing %S: %a" path Fmt.exn ex);
+-         Lwt.return_unit
+-      )
++        Log.warn (fun f -> f "XenStore error closing %s: %a" (id_to_string id) Fmt.exn ex);
++        return ())
+ end

@@ -1,0 +1,621 @@
+diff -ruN a/lib/config.ml b/lib/config.ml
+--- a/lib/config.ml
++++ b/lib/config.ml
+@@ -192,6 +192,13 @@
+ 
+ let min_rsa_key_size = 1024
+ 
++(* PATCH (qubes-mirage-tor): the largest RSA key a peer may present *)
++let max_rsa_key_size = 4096
++
++(* PATCH (qubes-mirage-tor): the largest finite-field DH modulus a TLS 1.2
++   server may choose, in bits *)
++let max_dh_size = 8192
++
+ let supported_groups =
+   [ `X25519 ; `P384 ; `P256 ; `P521 ;
+     `FFDHE2048 ; `FFDHE3072 ; `FFDHE4096 ; `FFDHE6144 ; `FFDHE8192 ]
+diff -ruN a/lib/config.mli b/lib/config.mli
+--- a/lib/config.mli
++++ b/lib/config.mli
+@@ -125,6 +125,17 @@
+ (** [min_rsa_key_size] is minimal RSA modulus key size in bits (currently 1024) *)
+ val min_rsa_key_size : int
+ 
++(** PATCH (qubes-mirage-tor): [max_rsa_key_size] is the largest RSA modulus
++    a peer may present, in bits (4096): larger is refused. *)
++val max_rsa_key_size : int
++
++(** PATCH (qubes-mirage-tor): [max_dh_size] is the largest finite-field
++    Diffie-Hellman modulus a TLS 1.2 server may choose, in bits (8192, as
++    RFC 7919's largest group): larger is refused before the group is
++    checked, a primality test that costs time without bound in the
++    modulus's size and runs before the server's signature is. *)
++val max_dh_size : int
++
+ (** Cipher selection *)
+ module Ciphers : sig
+ 
+diff -ruN a/lib/engine.ml b/lib/engine.ml
+--- a/lib/engine.ml
++++ b/lib/engine.ml
+@@ -60,6 +60,9 @@
+     machina          = handshake_state ;
+     config           = config ;
+     hs_fragment      = "" ;
++    hs_pieces        = [] ;
++    hs_pieces_len    = 0 ;
++    key_updates      = 0 ;
+   }
+   in
+   {
+@@ -277,16 +280,25 @@
+     Ok (Some ctx', msg, ty)
+ 
+ (* party time *)
+-let rec separate_records : string -> ((tls_hdr * string) list * string, failure) result
++(* PATCH (qubes-mirage-tor): by offset. Each record split off copied the
++   rest of the buffer twice (Reader.parse_record's split_str), and the
++   recursion went a frame deeper per record: one read of many small records
++   cost its length times their count (128 KB of empty records: 3.3 GB
++   allocated).
++   bound: the records of one read (a TCP read, a segment at most) *)
++let separate_records : string -> ((tls_hdr * string) list * string, failure) result
+ = fun buf ->
+-  match Reader.parse_record buf with
+-  | Ok (`Fragment b) -> Ok ([], b)
+-  | Ok (`Record (packet, fragment)) ->
+-    let* tl, frag = separate_records fragment in
+-    Ok (packet :: tl, frag)
+-  | Error e ->
+-    Tracing.cs ~tag:"buf-in" buf ;
+-    Error (`Fatal e)
++  let rec go off acc =
++    match Reader.parse_record_at buf off with
++    | Ok (`Fragment off) ->
++      let rest = if off = 0 then buf else String.sub buf off (String.length buf - off) in
++      Ok (List.rev acc, rest)
++    | Ok (`Record (packet, off)) -> go off (packet :: acc)
++    | Error e ->
++      Tracing.cs ~tag:"buf-in" buf ;
++      Error (`Fatal e)
++  in
++  go 0 []
+ 
+ let encrypt_records encryptor version records =
+   let rec crypt st acc = function
+@@ -350,12 +362,38 @@
+   | Server13 (AwaitClientCertificate13 _) | Server13 (AwaitClientCertificateVerify13 _) -> true
+   | _ -> false
+ 
+-let rec separate_handshakes buf =
+-  match Reader.parse_handshake_frame buf with
+-  | None, rest -> [], rest
+-  | Some hs, rest ->
+-    let rt, frag = separate_handshakes rest in
+-    hs :: rt, frag
++(* PATCH (qubes-mirage-tor): a handshake message is at most
++   [max_handshake] bytes. The length a peer announced (up to 2^24 - 1) was
++   waited for, all it sent meanwhile kept: 16.7 MB a connection, from a
++   relay or a netvm in the middle, before any certificate is checked. A
++   Tor relay's largest is its Certificate, a few KB (OpenSSL's
++   max_cert_list, its ceiling, defaults to 100 KB). Now an announced
++   length over it is a fatal alert as soon as the message's header is in.
++   And the messages are split off by offset, not by copying the rest of
++   the buffer once per message. *)
++let max_handshake = 1 lsl 16
++
++(* [s] after [pieces] (newest first): a piece no larger than [s] before it
++   is joined to it, so the sizes grow strictly from the head *)
++let rec add_piece s = function
++  | p :: rest when String.length p <= String.length s -> add_piece (p ^ s) rest
++  | pieces -> s :: pieces
++
++let separate_handshakes buf =
++  let n = String.length buf in
++  (* bound: the complete messages of [buf], one copy each *)
++  let rec go off acc =
++    if n - off < 4 then Ok (List.rev acc, off)
++    else
++      let l = Packet.get_uint24_len ~off:(off + 1) buf in
++      if l > max_handshake then
++        Error (`Fatal (`Handshake (`Message
++          (Printf.sprintf "handshake message of %d bytes announced, more than %d" l max_handshake))))
++      else if n - off < l + 4 then Ok (List.rev acc, off)
++      else go (off + 4 + l) (String.sub buf off (l + 4) :: acc)
++  in
++  let* hss, off = go 0 [] in
++  Ok (hss, if off = 0 then buf else String.sub buf off (n - off))
+ 
+ let handle_change_cipher_spec = function
+   | Client cs -> Handshake_client.handle_change_cipher_spec cs
+@@ -404,8 +442,33 @@
+      Ok (hs, items, None, false)
+ 
+   | Packet.HANDSHAKE ->
+-     let hss, hs_fragment = separate_handshakes (hs.hs_fragment ^ buf) in
+-     let hs = { hs with hs_fragment } in
++     (* PATCH (qubes-mirage-tor): [hs_fragment ^ buf] copied everything
++        kept so far once per record, so a message sent a byte a record
++        cost its length squared (60,000 bytes, a record a read: 1.8 GB
++        allocated). Now a
++        record that does not complete the message waits in [hs_pieces]
++        (add_piece: pieces of growing sizes, a record copied about log2 of
++        the message's size times at most), and they are joined when it is
++        complete.
++        bound: max_handshake bytes, in at most 362 pieces (sizes growing,
++        64 KB in all); emptied by the join *)
++     let frag = hs.hs_fragment in
++     let need =
++       if String.length frag < 4 then max_int
++       else Packet.get_uint24_len ~off:1 frag + 4
++     in
++     let have = String.length frag + hs.hs_pieces_len + String.length buf in
++     if need <> max_int && have < need then
++       Ok ({ hs with hs_pieces = add_piece buf hs.hs_pieces ;
++                     hs_pieces_len = hs.hs_pieces_len + String.length buf },
++           [], None, false)
++     else
++     let all = match hs.hs_pieces with
++       | [] -> if frag = "" then buf else frag ^ buf
++       | pieces -> String.concat "" (frag :: List.rev (buf :: pieces))
++     in
++     let* hss, hs_fragment = separate_handshakes all in
++     let hs = { hs with hs_fragment ; hs_pieces = [] ; hs_pieces_len = 0 } in
+      let* hs, items =
+        List.fold_left (fun acc raw ->
+            let* hs, items = acc in
+@@ -478,12 +541,6 @@
+   let state' = { state with handshake ; encryptor ; decryptor ; read_closed } in
+   Ok (state', encs, data)
+ 
+-let maybe_app a b = match a, b with
+-  | Some x, Some y -> Some (x ^ y)
+-  | Some x, None   -> Some x
+-  | None  , Some y -> Some y
+-  | None  , None   -> None
+-
+ let assemble_records (version : tls_version) rs =
+   let version = match version with `TLS_1_3 -> `TLS_1_2 | x -> x in
+   String.concat "" (List.map (Writer.assemble_hdr version) rs)
+@@ -492,16 +549,27 @@
+ let handle_tls state buf =
+   Tracing.cs ~tag:"wire-in" buf ;
+ 
+-  let rec handle_records st = function
+-    | []    -> Ok (st, [], None)
++  (* PATCH (qubes-mirage-tor): a loop, what to send and the data kept in
++     lists, newest first, joined once: the data of each record was joined
++     to that of all the records after it ([maybe_app], recursion first),
++     the length of the read times the count of its records.
++     bound: the records of one read *)
++  let rec handle_records st outs datas = function
++    | []    ->
++      let data = match datas with
++        | [] -> None
++        | [ d ] -> Some d
++        | ds -> Some (String.concat "" (List.rev ds))
++      in
++      Ok (st, List.concat (List.rev outs), data)
+     | r::rs ->
+       let* st, raw_rs, data = handle_raw_record st r in
+-      let* st', raw_rs', data' = handle_records st rs in
+-      Ok (st', raw_rs @ raw_rs', maybe_app data data')
++      let datas = match data with Some d -> d :: datas | None -> datas in
++      handle_records st (raw_rs :: outs) datas rs
+   in
+   match
+     let* in_records, fragment = separate_records (state.fragment ^ buf) in
+-    let* state', out_records, data = handle_records state in_records in
++    let* state', out_records, data = handle_records state [] [] in_records in
+     let version = state'.handshake.protocol_version in
+     let resp = match out_records with
+       | [] -> None
+@@ -589,6 +657,9 @@
+         | _ -> None )
+     | _ -> None
+ 
++(* PATCH (qubes-mirage-tor) *)
++let key_updates_received state = state.handshake.key_updates
++
+ let key_update ?(request = true) state =
+   if state.write_closed then
+     Error (`Fatal (`Unexpected (`Message "write half already closed")))
+diff -ruN a/lib/engine.mli b/lib/engine.mli
+--- a/lib/engine.mli
++++ b/lib/engine.mli
+@@ -151,6 +151,11 @@
+     contains a request that the peer should update their traffic key as well. *)
+ val key_update : ?request:bool -> state -> (state * string, failure) result
+ 
++(** PATCH (qubes-mirage-tor): [key_updates_received state] is the count of
++    KeyUpdate messages [state] has taken from its peer (TLS 1.3), which
++    Tls_mirage limits to 10 a minute. *)
++val key_updates_received : state -> int
++
+ (** {1 Session information} *)
+ 
+ (** [epoch state] is [epoch], which contains the session
+diff -ruN a/lib/handshake_client.ml b/lib/handshake_client.ml
+--- a/lib/handshake_client.ml
++++ b/lib/handshake_client.ml
+@@ -273,6 +273,16 @@
+       let* dh_params, raw_dh_params, leftover =
+         map_reader_error (Reader.parse_dh_parameters kex)
+       in
++      (* PATCH (qubes-mirage-tor): the modulus's size first. Dh.group runs a
++         primality test on p, unauthenticated (the signature is checked
++         below) and in one call: 18 s of CPU for a 5.6 KB p, which the
++         64 KB handshake message lets be ten times longer. *)
++      let* () =
++        let p = dh_params.Core.dh_p in
++        let rec zeros i = if i < String.length p && p.[i] = '\000' then zeros (i + 1) else i in
++        guard ((String.length p - zeros 0) * 8 <= Config.max_dh_size)
++          (`Fatal (`Handshake (`BadDH "too large")))
++      in
+       let* group, shared = unpack_dh dh_params in
+       let* () =
+         guard (Mirage_crypto_pk.Dh.modulus_size group >= Config.min_dh_size)
+diff -ruN a/lib/handshake_client13.ml b/lib/handshake_client13.ml
+--- a/lib/handshake_client13.ml
++++ b/lib/handshake_client13.ml
+@@ -258,8 +258,18 @@
+         { session' with client_app_secret },
+         [ `Record (Packet.HANDSHAKE, ku_raw); `Change_enc client_ctx ]
+     in
+-    let session = `TLS13 session' :: state.session in
+-    let state' = { state with machina = Server13 Established13 ; session } in
++    (* PATCH (qubes-mirage-tor): the session with the new secrets replaces
++       the head of the list. Each KeyUpdate put one more in front, kept for
++       the connection's life (+176 B each, as many as a relay sent). And
++       the client stays a client: it went over to the server's state
++       machine (Server13 Established13), where the next KeyUpdate updated
++       the client's secret instead of the server's, and the data after it
++       failed (Bad_mac). Tls_mirage closes a connection whose peer sends
++       more than 10 a minute ([key_updates]).
++       bound: one session, whatever the count *)
++    let session = `TLS13 session' :: List.tl state.session in
++    let state' = { state with machina = Client13 Established13 ; session ;
++                              key_updates = state.key_updates + 1 } in
+     Ok (state', `Change_dec server_ctx :: out)
+   | _ -> Error (`Fatal (`Handshake (`Message "couldn't find an earlier session")))
+ 
+diff -ruN a/lib/handshake_common.ml b/lib/handshake_common.ml
+--- a/lib/handshake_common.ml
++++ b/lib/handshake_common.ml
+@@ -504,6 +504,19 @@
+   (* RFC5246: must be x509v3, take signaturealgorithms into account! *)
+   (* RFC2246/4346: is generally x509v3, signing algorithm for certificate _must_ be same as algorithm for certificate key *)
+   let* certs = parse_certificates certificates in
++  (* PATCH (qubes-mirage-tor): an RSA key over [max_rsa_key_size] bits is
++     refused, whatever the authenticator says (qubes-mirage-tor's accepts
++     any certificate: Tor checks the relay's identity itself). The peer's
++     key was used for its signature as it came, of any size (mirage-crypto
++     takes any modulus and any exponent), a cost of CPU without a bound.
++     Tor relays' TLS keys are RSA-2048 or smaller. *)
++  let* () =
++    let small c = match X509.Certificate.public_key c with
++      | `RSA key -> Mirage_crypto_pk.Rsa.pub_bits key <= Config.max_rsa_key_size
++      | _ -> true
++    in
++    guard (List.for_all small certs) (`Fatal (`Bad_certificate "RSA key over 4096 bits"))
++  in
+   let server = match certs with
+     | s::_ -> Some s
+     | [] -> None
+@@ -537,7 +550,10 @@
+         Ok ({ session with server_app_secret }, server_ctx)
+       | _ -> Error (`Fatal (`Handshake (`Message "invalid state for key update")))
+     in
+-    let handshake = { hs with session = `TLS13 session' :: hs.session } in
++    (* PATCH (qubes-mirage-tor): replaces the head of the list, as a
++       KeyUpdate received does (handshake_client13.ml).
++       bound: one session, whatever the count *)
++    let handshake = { hs with session = `TLS13 session' :: List.tl hs.session } in
+     let ku =
+       let p =
+         Packet.(if request then UPDATE_REQUESTED else UPDATE_NOT_REQUESTED)
+diff -ruN a/lib/handshake_server13.ml b/lib/handshake_server13.ml
+--- a/lib/handshake_server13.ml
++++ b/lib/handshake_server13.ml
+@@ -487,8 +487,12 @@
+         { session' with server_app_secret },
+         [ `Record (Packet.HANDSHAKE, ku_raw); `Change_enc server_ctx ]
+     in
+-    let session = `TLS13 session' :: state.session in
+-    let state' = { state with machina = Server13 Established13 ; session } in
++    (* PATCH (qubes-mirage-tor): replaces the head of the list, as the
++       client's (handshake_client13.ml).
++       bound: one session, whatever the count *)
++    let session = `TLS13 session' :: List.tl state.session in
++    let state' = { state with machina = Server13 Established13 ; session ;
++                              key_updates = state.key_updates + 1 } in
+     Ok (state', `Change_dec client_ctx :: out)
+   | _ -> Error (`Fatal (`Handshake (`Message "no session while handling key update")))
+ 
+diff -ruN a/lib/reader.ml b/lib/reader.ml
+--- a/lib/reader.ml
++++ b/lib/reader.ml
+@@ -45,20 +45,23 @@
+ 
+ let parse_any_version = catch parse_any_version_exn
+ 
+-let parse_record buf =
+-  if String.length buf < 5 then
+-    Ok (`Fragment buf)
++(* PATCH (qubes-mirage-tor): the record at [off] of [buf], and the offset
++   after it, or [`Fragment off] when what is left is not a whole record:
++   only the record's payload is copied (Engine.separate_records) *)
++let parse_record_at buf off =
++  if String.length buf - off < 5 then
++    Ok (`Fragment off)
+   else
+-    let typ = String.get_uint8 buf 0
+-    and version = parse_version_int (shift buf 1)
++    let typ = String.get_uint8 buf off
++    and version = (String.get_uint8 buf (off + 1), String.get_uint8 buf (off + 2))
+     in
+-    match String.get_uint16_be buf 3 with
++    match String.get_uint16_be buf (off + 3) with
+     | x when x > (1 lsl 14 + 2048) ->
+       (* 2 ^ 14 + 2048 for TLSCiphertext
+          2 ^ 14 + 1024 for TLSCompressed
+          2 ^ 14 for TLSPlaintext *)
+       Error (`Record_overflow x)
+-    | x when 5 + x > String.length buf -> Ok (`Fragment buf)
++    | x when off + 5 + x > String.length buf -> Ok (`Fragment off)
+     | x ->
+       match
+         tls_any_version_of_pair version,
+@@ -67,8 +70,14 @@
+       | None, _ -> Error (`Protocol_version (`Unknown_record version))
+       | _, None -> Error (`Unexpected (`Content_type typ))
+       | Some version, Some content_type ->
+-        let payload, rest = split_str ~start:5 buf x in
+-        Ok (`Record (({ content_type ; version }, payload), rest))
++        let payload = String.sub buf (off + 5) x in
++        Ok (`Record (({ content_type ; version }, payload), off + 5 + x))
++
++let parse_record buf =
++  match parse_record_at buf 0 with
++  | Ok (`Fragment _) -> Ok (`Fragment buf)
++  | Ok (`Record (r, off)) -> Ok (`Record (r, String.sub buf off (String.length buf - off)))
++  | Error e -> Error e
+ 
+ let validate_alert (lvl, typ) =
+   let open Packet in
+@@ -549,45 +558,68 @@
+     ServerHello { server_version ; server_random ; sessionid ; ciphersuite ; extensions }
+   end
+ 
+-let parse_certificates_exn buf =
+-  let parsef buf =
+-    let len = get_uint24_len ~off:0 buf in
+-    (Some (String.sub buf 3 len), shift buf (len + 3))
++(* PATCH (qubes-mirage-tor): a certificate list is refused before any of
++   it is split off when it is over [max_certificate_list] bytes, holds
++   more than [max_certificates] entries, or one over [max_certificate];
++   the entries are found by offset. Each entry split off copied the rest
++   of the list (shift), so 2 MB of empty entries took 305 s and 115 MB, and
++   every entry was then decoded (validate_chain). A Tor relay presents one
++   certificate of about 1 KB (two with the oldest link protocols).
++   bound: 4 entries of at most 8 KB each *)
++let max_certificates = 4
++let max_certificate = 8192
++let max_certificate_list = 1 lsl 16
++
++(* the (offset, length) of each certificate in the list of [len] bytes at
++   [off] of [buf]; [tls13]: each is followed by its extensions *)
++let certificate_entries ~tls13 buf off len =
++  if len > max_certificate_list then raise_unknown "certificate list over 64 KB";
++  let stop = off + len in
++  let rec go o count acc =
++    if o = stop then List.rev acc
++    else if count >= max_certificates then raise_unknown "more than 4 certificates"
++    else begin
++      if o + 3 > stop then raise_wrong_length "certificate";
++      let clen = get_uint24_len ~off:o buf in
++      if clen > max_certificate then raise_unknown "certificate over 8 KB";
++      let after = o + 3 + clen in
++      if after > stop then raise_wrong_length "certificate";
++      let next =
++        if not tls13 then after
++        else if after + 2 > stop then raise_wrong_length "certificate extensions"
++        else after + 2 + String.get_uint16_be buf after
++      in
++      if next > stop then raise_wrong_length "certificate extensions";
++      go next (count + 1) ((o + 3, clen) :: acc)
++    end
+   in
++  go off 0 []
++
++let parse_certificates_exn buf =
+   let len = get_uint24_len ~off:0 buf in
+   if String.length buf <> len + 3 then
+     raise_trailing_bytes "certificates"
+   else
+-    parse_list parsef (String.sub buf 3 len) []
++    List.map (fun (o, l) -> String.sub buf o l) (certificate_entries ~tls13:false buf 3 len)
+ 
+ let parse_certificates = catch @@ parse_certificates_exn
+ 
+-(* TODO finish implementation of certificate extensions *)
+-let parse_certificate_ext _ = None, ""
+-
+-let parse_certificate_ext_1_3_exn buf =
+-  let certlen = get_uint24_len ~off:0 buf in
+-  let cert, extbuf, rest =
+-    let cert, rt = split_str ~start:3 buf certlen in
+-    let ext_len = String.get_uint16_be rt 0 in
+-    let extbuf, rt = split_str ~start:2 rt ext_len in
+-    cert, extbuf, rt
+-  in
+-  let exts = parse_list parse_certificate_ext extbuf [] in
+-  (Some (cert, exts), rest)
+-
+-let parse_certificate_ext_list_1_3_exn buf =
+-  let len = get_uint24_len ~off:0 buf in
+-  if String.length buf <> len + 3 then
+-    raise_trailing_bytes "certificates"
+-  else
+-    parse_list parse_certificate_ext_1_3_exn (shift buf 3) []
+-
++(* PATCH (qubes-mirage-tor): as parse_certificates (certificate_entries);
++   the extensions of each entry were dropped (the TODO of
++   parse_certificate_ext, removed with what used it), and still are *)
+ let parse_certificates_1_3_exn buf =
+   let clen = String.get_uint8 buf 0 in
+-  let context, rt = split_str ~start:1 buf clen in
+-  let certs = parse_certificate_ext_list_1_3_exn rt in
+-  (context, certs)
++  let context = String.sub buf 1 clen in
++  let off = 1 + clen in
++  let len = get_uint24_len ~off buf in
++  if String.length buf <> off + 3 + len then
++    raise_trailing_bytes "certificates"
++  else
++    let certs =
++      List.map (fun (o, l) -> (String.sub buf o l, []))
++        (certificate_entries ~tls13:true buf (off + 3) len)
++    in
++    (context, certs)
+ 
+ let parse_certificates_1_3 = catch @@ parse_certificates_1_3_exn
+ 
+diff -ruN a/lib/reader.mli b/lib/reader.mli
+--- a/lib/reader.mli
++++ b/lib/reader.mli
+@@ -8,6 +8,16 @@
+       | `Protocol_version of [> `Unknown_record of int * int ]
+       | `Record_overflow of int ]) result
+ 
++(** PATCH (qubes-mirage-tor): [parse_record] at an offset, copying only the
++    record's payload: the record and the offset after it, or [`Fragment
++    off] when what is left from [off] is not a whole record. *)
++val parse_record_at   : string -> int ->
++  ([ `Record of (Core.tls_hdr * string) * int
++   | `Fragment of int
++   ], [> `Unexpected of [> `Content_type of int ]
++      | `Protocol_version of [> `Unknown_record of int * int ]
++      | `Record_overflow of int ]) result
++
+ val parse_handshake_frame : string -> (string option * string)
+ val parse_handshake : string -> (Core.tls_handshake, [> `Decode of string ]) result
+ 
+diff -ruN a/lib/state.ml b/lib/state.ml
+--- a/lib/state.ml
++++ b/lib/state.ml
+@@ -163,6 +163,19 @@
+   machina          : handshake_machina_state ; (* state machine state *)
+   config           : Config.config ; (* given config *)
+   hs_fragment      : string ; (* handshake messages can be fragmented, leftover from before *)
++  (* PATCH (qubes-mirage-tor): the records of a handshake message not yet
++     complete, after [hs_fragment] (which then holds its first ones,
++     never empty while these are not), newest first, and their length:
++     joined once the message is complete, instead of each record copying
++     all those before it.
++     bound: the message's announced length, at most Engine.max_handshake
++     (64 KB), in at most 362 pieces (Engine.add_piece: sizes growing
++     strictly); emptied when the message is complete *)
++  hs_pieces        : string list ;
++  hs_pieces_len    : int ;
++  (* PATCH (qubes-mirage-tor): KeyUpdates received (TLS 1.3), which
++     Tls_mirage counts per minute *)
++  key_updates      : int ;
+ }
+ 
+ (* connection state: initially None, after handshake a crypto context *)
+diff -ruN a/mirage/dune b/mirage/dune
+--- a/mirage/dune
++++ b/mirage/dune
+@@ -2,4 +2,4 @@
+  (name tls_mirage)
+  (public_name tls-mirage)
+  (wrapped false)
+- (libraries tls lwt ptime mirage-flow mirage-kv mirage-ptime mirage-crypto mirage-crypto-pk))
++ (libraries tls lwt ptime mirage-flow mirage-kv mirage-ptime mirage-mtime mirage-crypto mirage-crypto-pk))
+diff -ruN a/mirage/tls_mirage.ml b/mirage/tls_mirage.ml
+--- a/mirage/tls_mirage.ml
++++ b/mirage/tls_mirage.ml
+@@ -28,8 +28,32 @@
+                      | `Closed
+                      | `Error of error ] ;
+     mutable linger : string list ;
++    (* PATCH (qubes-mirage-tor): KeyUpdates taken (Engine.key_updates_received)
++       when last looked at; how many since [ku_since] (Mirage_mtime) *)
++    mutable ku_seen : int ;
++    mutable ku_since : int64 ;
++    mutable ku_window : int ;
+   }
+ 
++  (* PATCH (qubes-mirage-tor): a peer may send at most [max_key_updates]
++     KeyUpdates a minute; past it the connection fails. Each costs a key
++     derivation and, when it asks for ours, a message back, and nothing
++     else limited them (RFC 8446 4.6.3 lets an implementation do so; OpenSSL,
++     as Tor relays run it, sends none of its own). *)
++  let max_key_updates = 10
++  let key_update_window = 60_000_000_000L
++
++  (* PATCH (qubes-mirage-tor): what [drain_handshake] keeps for the first
++     [read] (data that came in the reads that finished the handshake) is at
++     most [max_linger] bytes; more is an error.
++     bound: max_linger bytes a flow, emptied by the first read *)
++  let max_linger = 65536
++
++  let fail_with flow m =
++    let e = `Tls_failure (`Fatal (`Handshake (`Message m))) in
++    flow.state <- `Error e;
++    e
++
+   let half_close state mode =
+     match state, mode with
+     | `Active tls, `read -> `Read_closed tls
+@@ -64,6 +88,21 @@
+     let handle tls buf =
+       match Tls.Engine.handle_tls tls buf with
+       | Ok (state, eof, `Response resp, `Data data) ->
++        (* PATCH (qubes-mirage-tor): KeyUpdates a minute *)
++        let kus = Tls.Engine.key_updates_received state in
++        let fresh = kus - flow.ku_seen in
++        flow.ku_seen <- kus;
++        if fresh > 0 then begin
++          let now = Mirage_mtime.elapsed_ns () in
++          if Int64.sub now flow.ku_since > key_update_window then begin
++            flow.ku_since <- now;
++            flow.ku_window <- 0
++          end;
++          flow.ku_window <- flow.ku_window + fresh
++        end;
++        if flow.ku_window > max_key_updates then
++          Lwt.return (`Error (fail_with flow "more than 10 KeyUpdates a minute"))
++        else
+         let state = inject_state state flow.state in
+         let state = Option.(value ~default:state (map (fun `Eof -> half_close state `read) eof)) in
+         flow.state <- state;
+@@ -141,6 +180,10 @@
+         read_react flow >>= function
+         | `Ok mbuf ->
+             flow.linger <- Option.(to_list (map Cstruct.to_string mbuf)) @ flow.linger ;
++            (* PATCH (qubes-mirage-tor): at most max_linger *)
++            if List.fold_left (fun n s -> n + String.length s) 0 flow.linger > max_linger then
++              Lwt.return (Error (fail_with flow "more than 64 KB of data during the handshake" :> write_error))
++            else
+             drain_handshake flow
+         | `Error e -> Lwt.return @@ Error (e :> write_error)
+         | `Eof     -> Lwt.return @@ Error `Closed
+@@ -224,6 +267,7 @@
+       flow   = flow ;
+       state  = `Active tls ;
+       linger = [] ;
++      ku_seen = 0 ; ku_since = 0L ; ku_window = 0 ;
+     } in
+     write_flow tls_flow init >>= fun _ ->
+     drain_handshake tls_flow
+@@ -234,6 +278,7 @@
+       flow   = flow ;
+       state  = `Active (Tls.Engine.server conf) ;
+       linger = [] ;
++      ku_seen = 0 ; ku_since = 0L ; ku_window = 0 ;
+     } in
+     drain_handshake tls_flow
+ 

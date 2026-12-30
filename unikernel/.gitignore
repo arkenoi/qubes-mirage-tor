@@ -1,6 +1,7 @@
 _build/
 duniverse/
-mirage/
+mirage/*
+!mirage/qubes-tor-xen.opam.locked
 dist/
 dune
 dune.build

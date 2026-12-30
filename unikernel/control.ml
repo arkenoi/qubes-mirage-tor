@@ -1,249 +1,318 @@
-(* A small part of tor's control port (control-spec), for what a browser
-   behind us does with it: show the circuit of a page, and ask for new
-   circuits. Every client sees its own circuits and streams only, and
-   changes nothing but them. What it can never get:
+(* Tor's control port for Whonix workstations, as they get it from
+   liteqube's core-tor today: not C tor's control port, but onion-grater
+   (Whonix/onion-grater 347c8f0, liteqube's pin) with Whonix's default
+   profile (anon-gw-anonymizer-config d498a4a,
+   onion-grater-merger.d/30_whonix-default.yml). The same lines are
+   accepted and the same bytes answered: what stem (sdwdate's pre-script,
+   systemcheck, tb-updater) and Tor Browser send, and 510 for the rest. No
+   event is ever sent, there is no authentication and no state shared
+   between clients but the epoch a NEWNYM moves (in Term).
 
-   - our guard, which is the same for every circuit for weeks, so it would
-     tell one disposable qube from the next that both are the same user. It
-     is shown as [hidden_guard], a relay that does not exist;
-   - other clients: ids are random, so not even their number shows;
-   - our configuration and addresses: nothing can be read or set.
+   Pure: bytes and a snapshot of the answers go in, one reply and what to
+   do next come out. No Lwt, no network; Term runs a session, and
+   unix/controltest checks it on its own. "og:N" is a line of the pinned
+   onion-grater (usr/lib/onion-grater in Whonix/onion-grater 347c8f0); a
+   .c file's line is C tor 0.4.8.25's (control_cmd.c, control_getinfo.c,
+   networkstatus.c, mainloop.c), version.py's is stem 1.8.2's. *)
 
-   The commands are those that Tor Browser 16 sends to a tor it did not
-   start (AUTHENTICATE, SETEVENTS CIRC STREAM, SIGNAL NEWNYM and four
-   questions), and what sdwdate asks (bootstrap state, consensus times). *)
+let port = 9051
 
-open Lwt.Syntax
+(* What PROTOCOLINFO and GETINFO version say. stem parses it with
+   VERSION_PATTERN (stem/version.py:104) and compares it with the versions
+   its event listeners need (at most 0.2.3.3-alpha on the helpers' paths) *)
+let version = "0.4.8.25 (qubes-mirage-tor)"
 
-let port = 9051 (* on the addresses SOCKS answers on *)
-let max_line = 4096
-let auth_timeout = 60.
-let max_connections = 4 (* per client *)
-let out_wait = 16 lsl 10 (* the next command waits until less than this is on its way *)
-let out_max = 128 lsl 10 (* a client that takes no more events is dropped here *)
+(* og's rewrite of every net/listeners/socks answer (the profile's
+   response pattern) *)
+let socks_listeners = "\"127.0.0.1:9150\""
 
-(* Replies name a version; this is no tor release. *)
-let version = "0.0.0-qubes-mirage-tor"
+(* og's MAX_LINESIZE: a line of more than this many bytes ends the session *)
+let max_line = 10240
 
-type sub = { mutable events : string list; push : string -> unit }
+(* A line must be complete this long after its first byte; a reply must be
+   taken by the TCP stack, and the client must acknowledge enough of what
+   it was sent (see [max_unacked]), within [write_timeout]. Neither is in
+   og; an honest client needs milliseconds. There is no idle timeout: Tor
+   Browser keeps one session for its whole life. *)
+let line_timeout = 30.
+let write_timeout = 60.
 
-(* the control connections, by client *)
-type hub = (string, sub list) Hashtbl.t
+(* The next line is answered only once the client has acknowledged all
+   but this many bytes of the replies it was sent: what a session holds in
+   the TCP stack is at most this plus one reply, whatever window the
+   client advertises (without it, a client that never acknowledges and
+   advertises a scaled window gets every reply sent and kept for
+   retransmission). stem and Tor Browser wait for each reply, so they
+   never come near it; nor does a client that sends a few lines at once. *)
+let max_unacked = 1024
 
-let create_hub () : hub = Hashtbl.create 7
-let subs (hub : hub) id = Option.value ~default:[] (Hashtbl.find_opt hub id)
+(* Sessions at once, from one client (a qube attached here: qubes behind a
+   firewall are one client) and in all. Real use is Tor Browser's one
+   session, plus stem helpers that come one after another (4 per
+   pre-script run). *)
+let max_sessions_per_client = 8
+let max_sessions = 32
 
-let publish hub ~id kind line =
-  List.iter (fun s -> if List.mem kind s.events then s.push (Printf.sprintf "650 %s %s\r\n" kind (line ()))) (subs hub id)
+(* C tor's MAX_SIGNEWNYM_RATE (mainloop.c:153) *)
+let newnym_interval = 10.
 
-(* ---- what it says about circuits and streams ---- *)
-
-let hidden_fp = String.make 40 '0'
-let hidden_name = "guard"
-
-let time ~sep t =
-  match Ptime.of_float_s t with
-  | None -> "1970-01-01" ^ sep ^ "00:00:00"
-  | Some t ->
-      let (y, m, d), ((hh, mm, ss), _) = Ptime.to_date_time t in
-      Printf.sprintf "%04d-%02d-%02d%s%02d:%02d:%02d" y m d sep hh mm ss
-
-let path (p : Tor.Client.pooled) =
-  List.mapi
-    (fun i (r : Tor.Netdoc.relay) ->
-      if i = 0 then Printf.sprintf "$%s~%s" hidden_fp hidden_name else Printf.sprintf "$%s~%s" (Tor.Wire.hex r.rsa_id) r.nickname)
-    p.path
-  |> String.concat ","
-
-let circuit_line (p : Tor.Client.pooled) state =
-  Printf.sprintf "%s %s %s PURPOSE=GENERAL TIME_CREATED=%s%s" p.cid
-    (match state with `Built -> "BUILT" | `Closed -> "CLOSED")
-    (path p)
-    (time ~sep:"T" p.circ.Tor.Circuit.created_at)
-    (match state with `Built -> "" | `Closed -> " REASON=FINISHED")
-
-(* a quoted string, as tor's esc_for_log writes it *)
-let quote s =
-  let b = Buffer.create (String.length s + 2) in
-  Buffer.add_char b '"';
-  String.iter
-    (function
-      | ('"' | '\\') as c -> Buffer.add_char b '\\'; Buffer.add_char b c
-      | ' ' .. '~' as c -> Buffer.add_char b c
-      | c -> Buffer.add_string b (Printf.sprintf "\\%03o" (Char.code c)))
-    s;
-  Buffer.add_char b '"';
-  Buffer.contents b
-
-(* [state]: SENTCONNECT when the exit is asked (what Tor Browser waits for:
-   it names the circuit and the credentials), then SUCCEEDED, then CLOSED;
-   or FAILED. *)
-let stream_line ~sid ~(circ : Tor.Client.pooled option) ~host ~port ~credentials state =
-  Printf.sprintf "%s %s %s %s:%d%s" sid state
-    (match circ with Some p -> p.cid | None -> "0")
-    host port
-    (match credentials with
-     | Some (user, pass) -> Printf.sprintf " SOCKS_USERNAME=%s SOCKS_PASSWORD=%s CLIENT_PROTOCOL=SOCKS5" (quote user) (quote pass)
-     | None -> "")
-
-(* A relay as "GETINFO ns/id/" tells it. Our consensus has no descriptor
-   digests (all zero here), nor publication times (since consensus method
-   33 they are all this one). *)
-let router_status tor fp =
-  let entry ~name ~id ~ip ~orport ~dirport ~flags ~bw =
-    Printf.sprintf "r %s %s %s 2038-01-01 00:00:00 %s %d %d\r\ns %s\r\nw Bandwidth=%d" name (Tor.Wire.b64_encode_nopad id)
-      (Tor.Wire.b64_encode_nopad (String.make 20 '\000')) ip orport dirport (String.concat " " flags) bw
-  in
-  let fp = String.uppercase_ascii (if String.length fp = 41 && fp.[0] = '$' then String.sub fp 1 40 else fp) in
-  let hex c = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') in
-  if String.length fp <> 40 || not (String.for_all hex fp) then None
-  else if fp = hidden_fp then
-    Some (entry ~name:hidden_name ~id:(Tor.Wire.of_hex fp) ~ip:"0.0.0.0" ~orport:0 ~dirport:0 ~flags:[ "Guard"; "Running"; "Valid" ] ~bw:0)
-  else
-    let id = Tor.Wire.of_hex fp in
-    Array.find_opt (fun (r : Tor.Netdoc.relay) -> String.equal r.rsa_id id) tor.Tor.Client.consensus.relays
-    |> Option.map (fun (r : Tor.Netdoc.relay) ->
-           entry ~name:r.nickname ~id ~ip:(Ipaddr.V4.to_string r.ip) ~orport:r.or_port ~dirport:r.dir_port ~flags:r.flags ~bw:r.bw)
-
-(* ---- commands ---- *)
-
-type client = {
-  id : string; (* whose circuits: Tor.Client.connect's [user] *)
-  tor : unit -> Tor.Client.t option; (* None until it is ready *)
-  newnym : unit -> unit;
-}
-
-let after ~prefix s =
-  if String.starts_with ~prefix s then Some (String.sub s (String.length prefix) (String.length s - String.length prefix)) else None
-
-(* One value: `Line, or `Lines (sent as a multi-line value). *)
-let getinfo c key =
-  let consensus f = Option.map (fun (t : Tor.Client.t) -> `Line (time ~sep:" " (f t.consensus))) (c.tor ()) in
-  let ready = match c.tor () with Some t -> Tor.Client.ready t = Ok () | None -> false in
-  match key with
-  | "version" -> Some (`Line version)
-  | "circuit-status" -> (
-      match c.tor () with
-      | None -> Some (`Line "")
-      | Some t -> (
-          match Tor.Client.circuits t ~user:c.id with
-          | [] -> Some (`Line "")
-          | ps -> Some (`Lines (String.concat "\r\n" (List.map (fun p -> circuit_line p `Built) ps)))))
-  | "status/circuit-established" -> Some (`Line (if ready then "1" else "0"))
-  | "status/bootstrap-phase" ->
-      Some
-        (`Line
-          (if ready then {|NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY="Done"|}
-           else {|NOTICE BOOTSTRAP PROGRESS=0 TAG=starting SUMMARY="Starting"|}))
-  | "consensus/valid-after" -> consensus (fun k -> k.valid_after)
-  | "consensus/fresh-until" -> consensus (fun k -> k.fresh_until)
-  | "consensus/valid-until" -> consensus (fun k -> k.valid_until)
-  | _ -> (
-      match after ~prefix:"ns/id/" key, after ~prefix:"ip-to-country/" key with
-      | Some fp, _ -> Option.bind (c.tor ()) (fun t -> Option.map (fun s -> `Lines s) (router_status t fp))
-      | _, Some _ -> Some (`Line "??") (* no database here *)
-      | None, None -> None)
-
-let known_events = [ "CIRC"; "STREAM" ]
+(* ---- replies: fixed bytes, never a byte of the client's ---- *)
 
 let ok = "250 OK\r\n"
+let filtered = "510 Command filtered\r\n" (* og:356-358 *)
+let closing = "250 closing connection\r\n" (* og:631-633 *)
+let no_consensus = "551 No consensus available\r\n" (* networkstatus.c:2715, control_getinfo.c:1765 *)
+let owning = "250 __OwningControllerProcess\r\n" (* C: an unset option, its canonical name (control_cmd.c:297-301) *)
 
-(* printable, and not longer than a line's worth *)
-let echo s = quote (if String.length s > 100 then String.sub s 0 100 else s)
+let protocolinfo v = "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=NULL\r\n250-VERSION Tor=\"" ^ v ^ "\"\r\n250 OK\r\n"
+let info key value = "250-" ^ key ^ "=" ^ value ^ "\r\n250 OK\r\n"
 
-(* The reply to one command, and whether the connection goes on. *)
-let command c sub ~authenticated line =
-  let words = List.filter (( <> ) "") (String.split_on_char ' ' line) in
-  let name, args = match words with [] -> ("", []) | w :: args -> (String.uppercase_ascii w, args) in
-  match name, args with
-  | "QUIT", _ -> ("250 closing connection\r\n", `Close)
-  | "PROTOCOLINFO", _ ->
-      (Printf.sprintf "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=NULL\r\n250-VERSION Tor=\"%s\"\r\n%s" version ok, `Go_on)
-  (* who may connect is decided by who can reach us, not by a password; so,
-     like a tor without one, take whatever comes *)
-  | "AUTHENTICATE", _ -> authenticated := true; (ok, `Go_on)
-  | _ when not !authenticated -> ("514 Authentication required.\r\n", `Close)
-  | "SETEVENTS", _ -> (
-      let events = List.map String.uppercase_ascii args |> List.filter (( <> ) "EXTENDED") in
-      match List.find_opt (fun e -> not (List.mem e known_events)) events with
-      | Some e -> (Printf.sprintf "552 Unrecognized event %s\r\n" (echo e), `Go_on)
-      | None -> sub.events <- events; (ok, `Go_on))
-  | "SIGNAL", [ s ] when String.uppercase_ascii s = "NEWNYM" -> c.newnym (); (ok, `Go_on)
-  | "SIGNAL", _ -> ("552 Unrecognized signal code\r\n", `Go_on)
-  | "GETINFO", _ -> (
-      let values = List.map (fun k -> (k, getinfo c k)) args in
-      match List.find_opt (fun (_, v) -> v = None) values with
-      | Some (k, _) -> (Printf.sprintf "552 Unrecognized key %s\r\n" (echo k), `Go_on)
-      | None ->
-          let one = function
-            | k, Some (`Line v) -> Printf.sprintf "250-%s=%s\r\n" k v
-            | k, Some (`Lines v) -> Printf.sprintf "250+%s=\r\n%s\r\n.\r\n" k v
-            | _, None -> ""
-          in
-          (String.concat "" (List.map one values) ^ ok, `Go_on))
-  (* "not set": Tor Browser asks which bridges are in use *)
-  | "GETCONF", [ k ] when String.uppercase_ascii k = "BRIDGE" -> ("250 Bridge\r\n", `Go_on)
-  | "GETCONF", _ -> ("552 Unrecognized configuration key\r\n", `Go_on)
-  | _ ->
-      (* what follows a "+COMMAND" is its data, not commands *)
-      (Printf.sprintf "510 Unrecognized command %s\r\n" (echo name), if String.starts_with ~prefix:"+" name then `Close else `Go_on)
+(* "YYYY-MM-DD HH:MM:SS", UTC, as C's format_iso_time; whole seconds
+   (days to a civil date: H. Hinnant's days_from_civil, inverted) *)
+let iso_time t =
+  let s = if Float.is_finite t then Float.to_int (Float.floor t) else 0 in
+  let fdiv a b = if a >= 0 then a / b else -((b - 1 - a) / b) in
+  let days = fdiv s 86400 in
+  let secs = s - (days * 86400) in
+  let z = days + 719468 in
+  let era = fdiv z 146097 in
+  let doe = z - (era * 146097) in
+  let yoe = (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365 in
+  let doy = doe - ((365 * yoe) + (yoe / 4) - (yoe / 100)) in
+  let mp = ((5 * doy) + 2) / 153 in
+  let d = doy - (((153 * mp) + 2) / 5) + 1 in
+  let m = if mp < 10 then mp + 3 else mp - 9 in
+  let y = yoe + (era * 400) + if m <= 2 then 1 else 0 in
+  Printf.sprintf "%04d-%02d-%02d %02d:%02d:%02d" y m d (secs / 3600) (secs mod 3600 / 60) (secs mod 60)
 
-(* ---- one connection ---- *)
+(* ---- the answers of the moment ---- *)
 
-let serve (hub : hub) ~sleep (conn : Conn.t) c =
-  if List.length (subs hub c.id) >= max_connections then (conn.abort (); Lwt.return_unit)
-  else begin
-    let out = Buffer.create 256 and changed = Lwt_condition.create () in
-    let push s =
-      if Buffer.length out + String.length s > out_max then conn.abort ()
-      else (Buffer.add_string out s; Lwt_condition.broadcast changed ())
-    in
-    let sub = { events = []; push } in
-    Hashtbl.replace hub c.id (sub :: subs hub c.id);
-    let writing = ref 0 in
-    let rec writer () =
-      if Buffer.length out = 0 then let* () = Lwt_condition.wait changed in writer ()
+type answers = {
+  version : string;
+  circuit_established : bool; (* Tor is up and Tor.Client.ready *)
+  consensus : (float * float * float) option; (* valid-after, fresh-until, valid-until (Unix time); None: no consensus yet *)
+  socks : string; (* net/listeners/socks *)
+  now : float; (* monotonic: when a partial line started *)
+}
+
+(* ---- a session ---- *)
+
+type action = Nothing | Newnym | Quit
+
+type event =
+  | Input (* all the input is taken; a partial line may be held (see [partial_since]) *)
+  | Reply of string * action (* one command answered: write this, then do that, then step again *)
+  | Close (* the session ends now, nothing more is written: a line over [max_line], a byte that is not ASCII *)
+
+type t = {
+  mutable buf : Bytes.t; (* bound: max_line bytes, grown by doubling; held while a line is partial *)
+  mutable len : int;
+  mutable since : float; (* when the partial line's first byte came; nan when none *)
+  mutable over : bool; (* closed: nothing more is read or answered *)
+  mutable commands : int; (* lines answered *)
+  mutable filtered : int; (* of them, 510s *)
+}
+
+let create () = { buf = Bytes.create 128; len = 0; since = Float.nan; over = false; commands = 0; filtered = 0 }
+let partial_since t = if t.len > 0 && not t.over then Some t.since else None
+let commands t = t.commands
+let filtered_count t = t.filtered
+let buffered t = Bytes.length t.buf
+
+(* Python's whitespace on ASCII (\s, str.isspace, str.split): 0x09-0x0D,
+   0x1C-0x1F and space *)
+let is_ws c = (c >= '\t' && c <= '\r') || (c >= '\028' && c <= ' ')
+
+(* SETEVENTS: the profile's events, every one suppressed (never sent) *)
+let events = [ "STREAM"; "SIGNAL"; "CONF_CHANGED"; "STATUS_SERVER"; "CIRC" ]
+
+let split_ws s =
+  let n = String.length s in
+  let rec go i acc =
+    if i >= n then List.rev acc
+    else if is_ws s.[i] then go (i + 1) acc
+    else
+      let j = ref i in
+      while !j < n && not (is_ws s.[!j]) do incr j done;
+      go !j (String.sub s i (!j - i) :: acc)
+  in
+  go 0 []
+
+let getinfo a arg =
+  match arg with
+  | "status/circuit-established" -> Some (info arg (if a.circuit_established then "1" else "0"))
+  | "version" -> Some (info arg a.version)
+  | "net/listeners/socks" -> Some (info arg a.socks)
+  | "consensus/valid-after" | "consensus/fresh-until" | "consensus/valid-until" -> (
+      match a.consensus with
+      | None -> Some no_consensus
+      | Some (va, fu, vu) ->
+          Some (info arg (iso_time (match arg with "consensus/valid-after" -> va | "consensus/fresh-until" -> fu | _ -> vu))))
+  | _ -> None
+
+(* One complete line (without its LF): None to skip it, as og does with a
+   whitespace-only line (og:585) and one its regex does not match
+   (og:588-597); else the reply. The regex
+   {|(\S+)(\s*)([^\r\n]*)\r?\n$|} matches exactly when, after the command word
+   and the whitespace that follows it, no CR is left but one at the very
+   end; the argument is what is left without that CR. *)
+let answer a line =
+  let n = String.length line in
+  if String.for_all is_ws line || is_ws line.[0] then None
+  else
+    let c = ref 0 in
+    while !c < n && not (is_ws line.[!c]) do incr c done;
+    let r = ref !c in
+    while !r < n && is_ws line.[!r] do incr r done;
+    (* og hands SIGNAL, GETINFO and GETCONF on to C tor, whose whitespace
+       (TOR_ISSPACE: 0x09-0x0D, space) lacks Python's 0x1C-0x1F: with one
+       of those between the command and its argument, C answers an error
+       that quotes the line (510 Unrecognized command, 552 Unrecognized
+       key); we answer og's 510 *)
+    let c_sep = ref true in
+    for i = !c to !r - 1 do if line.[i] >= '\028' && line.[i] <= '\031' then c_sep := false done;
+    let rest = String.sub line !r (n - !r) in
+    let k = String.length rest in
+    match String.index_opt rest '\r' with
+    | Some i when i <> k - 1 -> None
+    | cr ->
+        let arg = if cr = None then rest else String.sub rest 0 (k - 1) in
+        let cmd = String.uppercase_ascii (String.sub line 0 !c) in
+        Some
+          (match cmd with
+          | "PROTOCOLINFO" -> (protocolinfo a.version, Nothing) (* og:605-613 *)
+          | "AUTHENTICATE" | "TAKEOWNERSHIP" | "RESETCONF" -> (ok, Nothing) (* og:615-629 *)
+          | "QUIT" -> (closing, Quit)
+          | "SETEVENTS" ->
+              (* og:635-645 *)
+              if List.for_all (fun e -> List.mem (String.uppercase_ascii e) events) (split_ws arg) then (ok, Nothing)
+              else (filtered, Nothing)
+          | ("SIGNAL" | "GETINFO" | "GETCONF") when not !c_sep -> (filtered, Nothing)
+          | "SIGNAL" -> if arg = "NEWNYM" then (ok, Newnym) else (filtered, Nothing)
+          | "GETINFO" -> (match getinfo a arg with Some r -> (r, Nothing) | None -> (filtered, Nothing))
+          | "GETCONF" ->
+              (* the profile's confs: GETCONF of the key, in any case (og:787-827) *)
+              if String.lowercase_ascii arg = "__owningcontrollerprocess" then (owning, Nothing) else (filtered, Nothing)
+          | _ -> (filtered, Nothing))
+
+let take t s pos n =
+  let need = t.len + n in
+  if need > Bytes.length t.buf then begin
+    (* bound: max_line bytes (step closes the session before a line is longer) *)
+    let b = Bytes.create (min max_line (max need (2 * Bytes.length t.buf))) in
+    Bytes.blit t.buf 0 b 0 t.len;
+    t.buf <- b
+  end;
+  Bytes.blit_string s pos t.buf t.len n;
+  t.len <- need
+
+(* Takes [s] from [pos] on: up to and including the first line that gets a
+   reply, or all of it. Returns where it stopped and what happened. Bytes
+   are judged in order, so the same input cut into other chunks gives the
+   same replies. *)
+let rec step t a s pos =
+  let n = String.length s in
+  if t.over then (pos, Close)
+  else if pos >= n then (n, Input)
+  else
+    let stop = match String.index_from_opt s pos '\n' with Some i -> i | None -> n in
+    let room = max_line - t.len in
+    let look = min (stop - pos) (room + 1) in
+    let bad = ref (-1) and i = ref pos in
+    while !bad < 0 && !i < pos + look do
+      if Char.code s.[!i] >= 0x80 then bad := !i;
+      incr i
+    done;
+    if !bad >= 0 || stop - pos > room then begin
+      (* og:584 (not ASCII), og:558-562 and 574-575 (too long) *)
+      t.over <- true;
+      t.len <- 0;
+      (n, Close)
+    end
+    else begin
+      if stop > pos then begin
+        if t.len = 0 then t.since <- a.now;
+        take t s pos (stop - pos)
+      end;
+      if stop >= n then (n, Input)
       else begin
-        let s = Buffer.contents out in
-        Buffer.clear out;
-        writing := String.length s;
-        let* () = conn.write s in
-        writing := 0;
-        Lwt_condition.broadcast changed ();
-        writer ()
+        let line = Bytes.sub_string t.buf 0 t.len in
+        t.len <- 0;
+        t.since <- Float.nan;
+        (* a long line's buffer goes once the line is done *)
+        if Bytes.length t.buf > 1024 then t.buf <- Bytes.create 128;
+        match answer a line with
+        | None -> step t a s (stop + 1)
+        | Some (reply, eff) ->
+            t.commands <- t.commands + 1;
+            if reply == filtered then t.filtered <- t.filtered + 1;
+            if eff = Quit then t.over <- true;
+            (stop + 1, Reply (reply, eff))
       end
+    end
+
+(* ---- session caps ---- *)
+
+type 'k admission = Admit | Evict of 'k | Refuse of string
+
+(* A new session from [client], with [sessions] held now as (client, last
+   used, handle). A client at its own cap is refused. Under the total cap
+   it gets in. At the total cap the client holding the most sessions (on a
+   tie, the one whose least recently used session is the oldest) loses that
+   session, if it holds more than its fair share: the total over the
+   number of clients holding sessions, the newcomer counted. Otherwise the
+   newcomer is refused. So a client whose sessions, the new one included,
+   stay within the fair share is never refused because of others: the
+   others then hold more than theirs. With more clients than [total], every
+   holder is over its share, and a newcomer takes an idle session from one
+   of the largest holders. *)
+let admit ?(per_client = max_sessions_per_client) ?(total = max_sessions) ~sessions ~client () =
+  let count c = List.length (List.filter (fun (c', _, _) -> c' = c) sessions) in
+  if count client >= per_client then Refuse "this client's sessions are at their cap"
+  else if List.length sessions < total then Admit
+  else
+    let clients = List.sort_uniq compare (client :: List.map (fun (c, _, _) -> c) sessions) in
+    let n = List.length clients in
+    (* a client's least recently used session *)
+    let lru c =
+      List.fold_left
+        (fun acc (c', used, k) -> if c' <> c then acc else match acc with Some (u, _) when u <= used -> acc | _ -> Some (used, k))
+        None sessions
     in
-    let rec drained limit =
-      if !writing + Buffer.length out <= limit then Lwt.return_unit else let* () = Lwt_condition.wait changed in drained limit
-    in
-    let authenticated = ref false in
-    (* [buf] from [o] on: not cut after each line, or a chunk of empty lines
-       would cost its length squared *)
-    let rec lines ?(o = 0) buf =
-      match String.index_from_opt buf o '\n' with
-      | Some i -> (
-          let line = String.sub buf o ((if i > o && buf.[i - 1] = '\r' then i - 1 else i) - o) in
-          let reply, next = command c sub ~authenticated line in
-          push reply;
-          match next with `Close -> drained 0 | `Go_on -> let* () = drained out_wait in lines ~o:(i + 1) buf)
-      | None ->
-          let buf = String.sub buf o (String.length buf - o) in
-          if String.length buf > max_line then (push "500 Line too long\r\n"; drained 0)
-          else
-            let read = conn.read () in
-            let* d =
-              if !authenticated then read
-              else Lwt.pick [ read; (let* () = sleep auth_timeout in Lwt.return_none) ]
-            in
-            (match d with None -> Lwt.return_unit | Some d -> lines (buf ^ d))
-    in
-    Lwt.finalize
-      (fun () ->
-        let* () = Lwt.pick [ lines ""; writer () ] in
-        conn.close ())
-      (fun () ->
-        (match List.filter (fun s -> s != sub) (subs hub c.id) with
-         | [] -> Hashtbl.remove hub c.id
-         | l -> Hashtbl.replace hub c.id l);
-        Lwt.return_unit)
-  end
+    let holders = List.filter_map (fun c -> Option.map (fun (u, k) -> (count c, u, c, k)) (lru c)) clients in
+    (* the most sessions first; on a tie the oldest least recently used one *)
+    match List.sort (fun (n1, u1, c1, _) (n2, u2, c2, _) -> compare (n2, u1, c1) (n1, u2, c2)) holders with
+    | (k, _, _, victim) :: _ when k * n > total -> Evict victim
+    | _ -> Refuse "the session table is full and no client holds more than its share"
+
+(* ---- NEWNYM, per client, as C tor's do_signewnym (mainloop.c:1324-1345) ---- *)
+
+module Newnym = struct
+  type t = { mutable epoch : int; mutable last : float; mutable pending : bool }
+
+  let create () = { epoch = 0; last = Float.neg_infinity; pending = false }
+
+  (* A SIGNAL NEWNYM at [now]: applied (the epoch moves), or deferred until
+   [newnym_interval] after the last one (then the caller arms one timer to
+     [fire]), or folded into the one already deferred. *)
+  let request t ~now =
+    if t.last +. newnym_interval > now then
+      if t.pending then `Pending
+      else begin
+        t.pending <- true;
+        `Defer (t.last +. newnym_interval -. now)
+      end
+    else begin
+      t.epoch <- t.epoch + 1;
+      t.last <- now;
+      `Applied
+    end
+
+  (* the deferred one is due *)
+  let fire t ~now =
+    if t.pending then begin
+      t.pending <- false;
+      t.epoch <- t.epoch + 1;
+      t.last <- now
+    end
+end

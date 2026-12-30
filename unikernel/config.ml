@@ -13,7 +13,14 @@ let main =
         package ~min:"2.3.0" ~sublibs:[ "mirage" ] "arp";
         package ~min:"3.0.0" "ethernet";
         package "shared-memory-ring" ~min:"3.0.0";
-        package "mirage-net-xen" ~min:"2.1.4";
+        (* 2.1.9: one Netif for both ends (Backend.Make is gone), and the
+           netfront accepts aggregated TCP (feature-gso-tcpv4), which
+           fw-net's backend needs from us. Neither it nor mirage-xen 9.0.1,
+           which it requires (grant copy), is in the pinned opam-repository:
+           both are pinned to their release tarballs, whose sha256/sha512
+           the lock records (mirage/qubes-tor-xen.opam.locked). *)
+        package "mirage-net-xen" ~min:"2.1.9" ~pin_version:"2.1.9"
+          ~pin:"https://github.com/mirage/mirage-net-xen/releases/download/v2.1.9/mirage-net-xen-2.1.9.tbz";
         package "ipaddr" ~min:"5.2.0";
         (* 2.1.0 is not in the pinned opam-repository yet. Before it, calls
            the unikernel makes (the dom0 status notices) were broken: the
@@ -23,7 +30,8 @@ let main =
         package "mirage-qubes" ~min:"2.1.0" ~pin_version:"2.1.0"
           ~pin:"git+https://github.com/mirage/mirage-qubes.git#9196ab92f6d7cf9bf981d9afe6d32323eb0f8d15";
         package "mirage-logs";
-        package "mirage-xen" ~min:"8.0.0";
+        package "mirage-xen" ~min:"9.0.1" ~pin_version:"9.0.1"
+          ~pin:"https://github.com/mirage/mirage-xen/releases/download/v9.0.1/mirage-xen-9.0.1.tbz";
         package "dns";
         package "domain-name";
         package "duration";

@@ -9,6 +9,8 @@ type t = {
   close : unit -> unit Lwt.t; (* no more data from us; what was written still arrives *)
   abort : unit -> unit; (* a reset *)
   gone : unit Lwt.t; (* resolves when the connection is over, for whatever reason *)
+  held : unit -> int; (* what it holds in the TCP stack, bytes; 0 for a stream of a call (Mux has its own budget) *)
+  unacked : unit -> int; (* of that, what we wrote and the client has not acknowledged *)
 }
 
 (* [c] with [first], which was read from it already, in front *)

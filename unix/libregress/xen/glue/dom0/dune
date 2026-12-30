@@ -1,0 +1,6 @@
+; dom0's toolstack and the other ends of our vifs, as the checks play them
+; in glue/store's xenstore. Optional: it needs gen/ (vendor-xenlibs.sh).
+(library
+ (name xr_dom0)
+ (optional)
+ (libraries lwt cstruct mirage_net_xen xen_os xr_store xr_ring xr_io_page))

@@ -1,0 +1,54 @@
+diff -ruN a/src/asn_ber_der.ml b/src/asn_ber_der.ml
+--- a/src/asn_ber_der.ml
++++ b/src/asn_ber_der.ml
+@@ -130,31 +130,43 @@
+       let k = off + n in
+       String.sub cs off n, k
+ 
+-    let rec children cfg eof acc cs off =
++    (* PATCH (qubes-mirage-tor): nesting deeper than [max_depth] is an
++       error before anything below it is parsed. Each level copied the rest
++       of its contents (split_off) and recursed, so DER nested a thousand
++       times deep (a certificate's AlgorithmIdentifier holding another,
++       x509's recursive grammar) cost tens of MB and a stack frame a level:
++       23,829 bytes of it took 79.5 MB. No certificate, key or extension
++       the image reads nests deeper than about 10.
++       bound: depth 16, so at most 16 copies of the input and 16 frames *)
++    let max_depth = 16
++
++    let rec children cfg eof depth acc cs off =
+       if eof off cs then
+         List.rev acc, off
+       else
+-        let g, off' = node cfg cs off in
+-        children cfg eof (g::acc) cs off'
++        let g, off' = node cfg depth cs off in
++        children cfg eof depth (g::acc) cs off'
+ 
+-    and node cfg cs off =
++    and node cfg depth cs off =
+       let (tag, off, coding) = Header.parse cfg cs off in
+       match coding with
+       | Primitive n ->
+           let hd, off = split_off cs off n in
+           G.Prim (tag, hd), off
++      | Constructed _ | Constructed_indefinite when depth >= max_depth ->
++          parse_error "nested deeper than %d" max_depth
+       | Constructed n ->
+           let hd, off = split_off cs off n in
+-          let gs, _ = children cfg eof1 [] hd 0 in
++          let gs, _ = children cfg eof1 (depth + 1) [] hd 0 in
+           G.Cons (tag, gs), off
+       | Constructed_indefinite when cfg.strict ->
+           parse_error "Constructed indefinite form"
+       | Constructed_indefinite ->
+-          let gs, off = children cfg eof2 [] cs off in
++          let gs, off = children cfg eof2 (depth + 1) [] cs off in
+           G.Cons (tag, gs), off + 2
+ 
+     let parse cfg cs =
+-      try node cfg cs 0 with Invalid_argument msg ->
++      try node cfg 0 cs 0 with Invalid_argument msg ->
+         parse_error "Unexpected EOF (msg %s): %a" msg pp_octets cs
+   end
+ 

@@ -28,11 +28,18 @@ module VifMap = struct
   let find key t = try Some (find key t) with Not_found -> None
 end
 
+(* Nothing is in a directory that is not there: dom0 can take a client's
+   away between two of our reads. *)
 let directory ~handle dir =
-  Xen_os.Xs.directory handle dir >|= function
-  | [ "" ] -> [] (* XenStore client bug *)
-  | items -> items
+  Lwt.catch
+    (fun () ->
+      Xen_os.Xs.directory handle dir >|= function
+      | [ "" ] -> [] (* XenStore client bug *)
+      | items -> items)
+    (function Xs_protocol.Enoent _ -> Lwt.return [] | ex -> Lwt.fail ex)
 
+(* The vifs of one client that have an address. Fails if xenstore does not
+   say which these are. *)
 let vifs client domid =
   let open Lwt.Syntax in
   match int_of_string_opt domid with
@@ -55,6 +62,7 @@ let vifs client domid =
                 let* str =
                   Xen_os.Xs.read handle (Fmt.str "%s/%d/ip" path device_id)
                 in
+                (* bound: the words of one xenstore value written by dom0's toolstack (trusted); transient *)
                 let client_ip = List.hd (String.split_on_char ' ' str) in
                 (* NOTE(dinosaure): it's safe to use [List.hd] here,
                [String.split_on_char] can not return an empty list. *)
@@ -67,30 +75,83 @@ let vifs client domid =
                       f "Error parsing IP address of %a from %s: %s"
                         ClientVif.pp vif client_ip msg);
                   Lwt.return_none
-              | exn ->
-                  Log.err (fun f ->
-                      f "Error getting IP address of %a: %s" ClientVif.pp vif
-                        (Printexc.to_string exn));
-                  Lwt.return_none)
+              | exn -> Lwt.fail exn)
         in
+        (* bound: one read per vif listed in xenstore (dom0's, trusted); transient *)
         Lwt_list.filter_map_p ip_of_vif devices
       in
       Xen_os.Xs.immediate client vifs_of_domain
 
+(* [fn ~unsure vifs] is told of every client vif there is, each time
+   something changes; [unsure domid]: xenstore answered with an error about
+   that client, so what it has is not known. Never ends, but by a cancel: an
+   error, of a client's or of the watch itself, is logged, and all of them
+   are looked at again after a pause, by a new watch: 1 s, twice as long
+   each time up to 30 s, 1 s again once a watch is there and all answers
+   were good. *)
 let watch_clients fn =
-  Xen_os.Xs.make () >>= fun xs ->
   let backend_vifs = "backend/vif" in
-  Log.info (fun f -> f "Watching %s" backend_vifs);
-  Xen_os.Xs.wait xs (fun handle ->
-      Lwt.catch
-        (fun () -> directory ~handle backend_vifs)
-        (function Xs_protocol.Enoent _ -> Lwt.return [] | ex -> Lwt.fail ex)
-      >>= fun items ->
+  let pause = ref 1 in
+  let look xs ~watched handle =
+    directory ~handle backend_vifs >>= fun domids ->
+    (* bound: one listing per client in xenstore (dom0's, trusted); transient *)
+    Lwt_list.map_p
+      (fun domid ->
+        Lwt.catch
+          (fun () -> vifs xs domid >|= fun l -> Ok l)
+          (function Lwt.Canceled -> Lwt.fail Lwt.Canceled | ex -> Lwt.return (Error (int_of_string_opt domid, ex))))
+      domids
+    >>= fun answers ->
+    let known = List.concat_map (function Ok l -> l | Error _ -> []) answers in
+    let failed = List.filter_map (function Ok _ -> None | Error e -> Some e) answers in
+    fn ~unsure:(fun domid -> List.mem_assoc (Some domid) failed) (VifMap.of_list known) >>= fun () ->
+    match failed with
+    | [] ->
+        if !watched then pause := 1;
+        watched := true;
+        Lwt.fail Xs_protocol.Eagain (* wait for the next change; the watch, once made, says one at once *)
+    | (_, ex) :: _ -> Lwt.fail ex
+  in
+  let rec watch () =
+    Log.info (fun f -> f "Watching %s" backend_vifs);
+    Lwt.catch
+      (fun () ->
+        Xen_os.Xs.make () >>= fun xs ->
+        Xen_os.Xs.wait xs (look xs ~watched:(ref false)))
+      (function
+        | Lwt.Canceled -> Lwt.fail Lwt.Canceled
+        | ex ->
+            let wait = !pause in
+            pause := min 30 (2 * wait);
+            Log.err (fun f ->
+                f "xenstore does not say which clients there are (%s): asking again in %d s"
+                  (Printexc.to_string ex) wait);
+            (* bound: one sleeper, the next watch is made after it *)
+            Mirage_sleep.ns (Duration.of_sec wait) >>= watch)
+  in
+  watch ()
+
+(* Our part in a vif's removal, once its state is Closed and dom0 has asked
+   for that or the client's own directory is gone: libxl waits, up to 10 s,
+   for the driver domain to remove its directory. [Ok true] if it is not
+   Closed: another vif, which dom0 has made there since, or the same one, if
+   xenstore refused our Closed; that is written when it is served again. An
+   error if xenstore refused a step of the removal: nothing is done then. *)
+let finish_removal { ClientVif.domid; device_id } =
+  let path = Fmt.str "backend/vif/%d/%d" domid device_id in
+  Lwt.catch
+    (fun () ->
       Xen_os.Xs.make () >>= fun xs ->
-      Lwt_list.map_p (vifs xs) items >>= fun items ->
-      fn (List.concat items |> VifMap.of_list) >>= fun () ->
-      (* Wait for further updates *)
-      Lwt.fail Xs_protocol.Eagain)
+      Xen_os.Xs.transaction xs (fun handle ->
+          (* does not fail: xenstored would keep the transaction *)
+          Lwt.catch
+            (fun () ->
+              Xen_os.Xs.read handle (path ^ "/state") >>= fun state ->
+              if Xen_os.Device_state.(of_string state = Closed) then
+                Xen_os.Xs.rm handle path >|= fun () -> Ok false
+              else Lwt.return_ok true)
+            (function Xs_protocol.Enoent _ -> Lwt.return_ok false | ex -> Lwt.return_error ex)))
+    Lwt.return_error
 
 type network_config = {
   from_cmdline : bool;

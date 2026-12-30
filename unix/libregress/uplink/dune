@@ -1,0 +1,15 @@
+; Checks of the uplink's code of the image (see uplinkregress.real.ml), over
+; the patched netfront. Without ../xen/gen (scripts/vendor-xenlibs.sh), or
+; with a netfront older than --uplink-tx-gso, uplinkregress.exe is a stub
+; that says so.
+(executable
+ (name uplinkregress)
+ (libraries unix lwt lwt.unix cstruct logs fmt ipaddr macaddr
+  ethernet arp.mirage tcpip tcpip.ipv4 tcpip.tcp mirage-net
+  mirage-sleep.unix mirage-mtime.unix mirage-ptime.unix mirage-crypto-rng.unix
+  (select
+   uplinkregress.ml
+   from
+   (uplink_unix xr_netvm xr_dom0 xr_store xr_clock mirage_net_xen xen_os
+     -> uplinkregress.real.ml)
+   (-> uplinkregress.none.ml))))

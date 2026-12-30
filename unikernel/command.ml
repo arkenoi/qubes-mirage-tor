@@ -19,6 +19,7 @@ let tor_monitor : (unit -> unit) ref = ref ignore
    can come before that is there, since it can be what starts this VM. *)
 type socks_mux = qube:string -> read:(unit -> string option Lwt.t) -> write:(string -> unit Lwt.t) -> (unit, string) result Lwt.t
 
+(* bound: one, for the VM's life; Unikernel fills it once the clients' side is up *)
 let (socks_mux : socks_mux Lwt.t), set_socks_mux = Lwt.wait ()
 
 let handler ~user:_ cmd flow =
@@ -32,6 +33,7 @@ let handler ~user:_ cmd flow =
      "QUBESRPC liteqube.TorStatus+ dom0" (an empty argument), so match the
      name before any '+' *)
   let service s = match String.index_opt s '+' with Some i -> String.sub s 0 i | None -> s in
+  (* bound: the words of one qrexec command line from dom0 (trusted); transient *)
   match String.split_on_char ' ' cmd with
   | [ "QUBESRPC"; svc; _ ] when service svc = "qubes.WaitForSession" -> Lwt.return 0
   | [ "QUBESRPC"; svc; _ ] when service svc = "qubes.SetDateTime" -> Lwt.return 0

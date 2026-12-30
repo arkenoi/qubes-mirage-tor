@@ -1,0 +1,7 @@
+; Opened by mirage-net-xen's copy in the library checks (gen/netxen's
+; flags, scripts/vendor-xenlibs.sh): Cstruct with a [create] that counts
+; what it allocates, so that a check can bound the buffers the netfront
+; makes, not only see what it hands up.
+(library
+ (name xr_alloc)
+ (libraries cstruct))

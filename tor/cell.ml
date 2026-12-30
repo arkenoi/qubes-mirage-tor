@@ -37,6 +37,7 @@ let encode ~circid_len c =
   else begin
     let l = String.length c.body in
     if l > body_len then invalid_arg "Cell.encode: body too long";
+    (* bound: one fixed-size cell: the body is at most body_len (checked above); transient *)
     String.concat "" [ hdr; Wire.be8 c.cmd; c.body; String.make (body_len - l) '\000' ]
   end
 
@@ -91,6 +92,14 @@ module Relay = struct
   let extend2 = 14
   let extended2 = 15
 
+  (* onion services (rend-spec-v3 0.5), the client's side *)
+  let establish_rendezvous = 33
+  let introduce1 = 34
+  let rendezvous2 = 37
+  let rendezvous_established = 39
+  let introduce_ack = 40
+  let hs_replies = [ rendezvous2; rendezvous_established; introduce_ack ]
+
   let max_data = body_len - 11 (* 498 *)
 
   type msg = { rcmd : int; stream : int; data : string }
@@ -102,6 +111,7 @@ module Relay = struct
     if l > max_data then invalid_arg "Relay.encode_plain: too long";
     let pad_len = max_data - l in
     let padding =
+      (* bound: max_data - l bytes of padding (at most 498): one relay cell; transient *)
       if pad_len <= 4 then String.make pad_len '\000'
       else String.make 4 '\000' ^ Wire.random (pad_len - 4)
     in

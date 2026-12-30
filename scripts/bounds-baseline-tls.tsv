@@ -1,0 +1,20 @@
+# Growth sites of ocaml-tls 2.0.3 as released, tolerated in the patched tree
+# (scripts/check-bounds.sh -lib tls): upstream code, not annotated there. The
+# growth audit read the parts the image uses (README "Bounded growth"). A site
+# the patch adds or changes carries a PATCH note with "bound:" instead.
+# Regenerate only with a new version of the library or of its patch.
+lib/crypto.ml	alloc	let buf = Bytes.make l '\x00' in	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/crypto.ml	alloc	String.make cstruct_len (Char.unsafe_chr padding_length)	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/engine.ml	alloc	let b = Bytes.create (len + 1) in	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/engine.ml	alloc	String.make H.digest_size '\x00'	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/handshake_client13.ml	alloc	| None, _ | _, None -> Ok (String.make hlen '\x00', false)	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/handshake_client13.ml	alloc	Handshake_crypto13.derive hs_secret (String.make hlen '\x00')	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/handshake_common.ml	table	let of_list xs = List.fold_right GroupSet.add xs GroupSet.empty	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/handshake_common.ml	alloc	let buf = Bytes.create len in	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/handshake_crypto13.ml	alloc	let padding = String.make (bytes - String.length msg) '\x00' in	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/handshake_server13.ml	alloc	let secret ?(psk = String.make hlen '\x00') () = Handshake_crypto13.(derive (empty cipher) psk) in	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/handshake_server13.ml	alloc	let master_secret = Handshake_crypto13.derive hs_secret (String.make hlen '\x00') in	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/writer.ml	alloc	| `Padding x -> (String.make x '\x00', PADDING)	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/writer.ml	alloc	let buf = Bytes.create (len + 2) in	# upstream ocaml-tls 2.0.3 as released, not annotated there
+lib/writer.ml	alloc	let buf = Bytes.create (len + 1) in	# upstream ocaml-tls 2.0.3 as released, not annotated there
+mirage/tls_mirage.ml	cons	flow.linger <- Option.(to_list (map Cstruct.to_string mbuf)) @ flow.linger ;	# upstream ocaml-tls 2.0.3 as released, not annotated there

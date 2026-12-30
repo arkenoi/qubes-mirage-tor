@@ -1,0 +1,7 @@
+; The uplink's netvm as the checks play it: what netif asks of xenstore,
+; the netfront's two rings from the other end, and Linux's netback as a
+; reader of the transmit ring. Optional: it needs gen/ (vendor-xenlibs.sh).
+(library
+ (name xr_netvm)
+ (optional)
+ (libraries lwt cstruct macaddr xr_ring xr_io_page mirage_net_xen xen_os))

@@ -1,53 +1,56 @@
-(* Adapted from qubes-mirage-firewall's memory_pressure.ml
-   (Copyright (C) 2015, Thomas Leonard; BSD-2, see LICENSE.qubes-mirage-firewall.md).
+(* The Xen side of Tor.Membudget (tor/membudget.ml): the arena read from
+   mirage-xen, the pressure level for the client side, and the memory line.
 
-   The firewall treats < 50% free as pressure (full GC on every packet) and
-   < 60% free after GC as critical (drop packets). That fits a firewall's
-   tiny heap, not ours: measured under QEMU (scripts/memrefresh.sh) this
-   unikernel's OCaml heap peaks at ~42 MB (bootstrap, 8 MB downloads, a
-   consensus refresh), leaving 40-50% of the arena free at 64 MB and ~60% at
-   96 MB in normal operation. With the firewall's thresholds a 64 MB VM
-   would drop every client packet after its first download.
+   Started from qubes-mirage-firewall's memory_pressure.ml (Copyright (C)
+   2015, Thomas Leonard; BSD-2, see LICENSE.qubes-mirage-firewall.md), whose
+   policy (a full GC below 50% free) did not fit this unikernel. The
+   version before this one ran Gc.full_major and Memory.trim when a client
+   SYN found less than 25% free. On OCaml 5.3 a forced full major leaves
+   the GC's pacing ahead of the allocation, so automatic collection stopped
+   while the heap grew: under QEMU a copy of that policy took a VM from 62%
+   free to dead in 3 s (the "allocation failure during minor GC" of the Xen
+   crash). Nothing here forces a collection; Membudget tightens the GC's
+   pacing instead, and sheds load.
 
-   Here: below 25% free, run a full major GC (at most once per
-   [recheck_every] packets: a major GC of a ~40 MB heap per packet would
-   stall the VM); if still below 12% free, report critical so client
-   packets are dropped until memory recovers.
-
-   Never call Gc.compact here: on OCaml 5.3/solo5 it made the heap grow
-   with every byte forwarded until the VM ran out of memory (measured). *)
+   Gc.compact alone made the heap grow with every byte forwarded until the
+   VM ran out of memory (OCaml 5.3/solo5, measured): its work is credited
+   ahead of the allocation. The one compaction there is (Membudget's
+   Insurance, rare) pays that credit back (Membudget.compact). *)
 
 let src = Logs.Src.create "memory_pressure" ~doc:"Memory pressure monitor"
 
 module Log = (val Logs.src_log src : Logs.LOG)
+module B = Tor.Membudget
 
-let ok_above = 0.25
-let critical_below = 0.12
-let recheck_every = 256
+let bytes_of_words w = w * (Sys.word_size / 8)
 
-let fraction_free () =
-  let { Xen_os.Memory.free_words; heap_words; _ } = Xen_os.Memory.quick_stat () in
-  float free_words /. float heap_words
+(* mirage-xen: heap_words is the arena (solo5_heap_size), live_words what
+   malloc has handed out (ocaml-solo5's dlmalloc counter, O(1)), plus the
+   stack; Memory.stat (mallinfo) walks the heap and is not used *)
+let arena () = bytes_of_words (Xen_os.Memory.quick_stat ()).heap_words
+let used () =
+  let s = Xen_os.Memory.quick_stat () in
+  bytes_of_words (s.heap_words - s.free_words)
+let malloc_used () = bytes_of_words (Xen_os.Memory.quick_stat ()).live_words
 
-let init () = Gc.full_major ()
-let state = ref `Ok
-let countdown = ref 0
+(* the patched mirage-xen's counters (patches/mirage-xen-9.0.1.patch):
+   dlmalloc's footprint, and the OCaml runtime's pools *)
+let footprint () = (bytes_of_words (Xen_os.Memory.footprint_words ()), malloc_used ())
+let pools () = let p, m = Xen_os.Memory.ocaml_pool_words () in (bytes_of_words p, bytes_of_words m)
 
-let set s =
-  if s <> !state then
-    Log.warn (fun f ->
-        f "memory %s (%.0f%% free)"
-          (match s with `Ok -> "ok again" | `Memory_critical -> "CRITICAL: dropping client packets")
-          (100. *. fraction_free ()));
-  state := s
+let mono () = Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9
+let budget = lazy (B.create ~now:mono ~pools ~footprint ~arena:(arena ()) ~used ())
+let get () = Lazy.force budget
 
-let status () =
-  if fraction_free () > ok_above then (set `Ok; `Ok)
-  else if !countdown > 0 then (decr countdown; !state)
-  else begin
-    Gc.full_major ();
-    Xen_os.Memory.trim ();
-    countdown := recheck_every;
-    set (if fraction_free () < critical_below then `Memory_critical else `Ok);
-    !state
-  end
+let init () =
+  let b = get () in
+  Log.info (fun f ->
+      f "memory: arena %d KB; GC space_overhead %d (tightened past 55%% of the arena in use), custom_major_ratio %d; queued stream data %d KB, uplink frames in flight %d KB, all clients' %d KB (shared), uplink receive window %d KB; client connections %d (%d half-open), their data in the TCP stack %d KB, %d names"
+        (b.arena / 1024) b.base (Gc.get ()).Gc.custom_major_ratio (B.queued_budget b.arena / 1024)
+        (B.inflight_budget b.arena / 1024) (B.client_inflight_budget b.arena / 1024) (B.uplink_window b.arena / 1024)
+        (B.max_flows b.arena) (B.max_half_open b.arena) (B.client_stack_budget b.arena / 1024) (B.automap_cap b.arena));
+  b
+
+(* For Term.admit_syn: new connections are refused while memory is
+   critical; packets of existing connections always get through. *)
+let status () = match B.check (get ()) with B.Critical -> `Memory_critical | B.Normal | B.High -> `Ok
