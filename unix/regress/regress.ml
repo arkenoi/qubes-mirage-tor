@@ -3469,8 +3469,9 @@ let connect_data_kept () =
    the build-wait counts that exit circuits share: client a's 16 joins
    would otherwise refuse its own exit circuit ("too many circuits waiting
    to be built for this client"), and with client b's 16 more a third
-   client's. At most 4 per client and 8 in all are parked; the others go
-   on without a proof at once. *)
+   client's. At most 4 per client and 8 in all are parked, and once 4 are,
+   one for each client that has none (b's others are not: pow_users); the
+   others go on without a proof at once. *)
 let pow_parked_share () =
   let flow, _r = Mock.mk_link () in
   let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
@@ -3506,9 +3507,54 @@ let pow_parked_share () =
   let after = (t.pow_parked, Hashtbl.length t.pow_parked_by, t.waiting) in
   let p1, pa1, wa = pa and p2, pb2, w2 = pb in
   check "pow_parked_share"
-    (p1 = 4 && pa1 = 4 && p2 = 8 && pb2 = 4 && (not (contains exit_a "waiting")) && (not (contains exit_c "waiting")) && after = (0, 0, 0))
+    (p1 = 4 && pa1 = 4 && p2 = 5 && pb2 = 1 && (not (contains exit_a "waiting")) && (not (contains exit_c "waiting")) && after = (0, 0, 0))
     "16 onion joins of client a, the solver busy: parked %d (a: %d), a's build waits %d; a's exit circuit: %s; 16 more of client b: parked %d (b: %d), build waits %d; client c's exit circuit: %s; at the end parked %d, %d clients, build waits %d; the joins: %s"
     p1 pa1 wa exit_a p2 pb2 w2 exit_c (let x, _, _ = after in x) (let _, y, _ = after in y) (let _, _, z = after in z) states
+
+(* The places for joins parked for the solver, and its turns, are shared by
+   the calls of a qube, not taken by one: a call has at most 2 of its qube's
+   4 places, a client that has one no other once 4 of the 8 are taken, and
+   the calls take turns in their qube's queue. Before, one call took its
+   qube's 4, two clients all 8, and a call's next solve went before another
+   call's first. *)
+let pow_users () =
+  let t = Compat.mk_client () in
+  let hold = Lwt_main.run (T.Client.pow_turn t "x") in
+  let order = ref [] in
+  (* a join of [user] that holds its build slot and asks for a proof; whether it is parked *)
+  let ask owner user =
+    let job = T.Client.new_job ~user owner in
+    job.waiters <- 1;
+    Lwt_main.run (T.Client.acquire_slot ~owner t);
+    t.waiting <- t.waiting + 1;
+    T.Client.bump t.client_waiting owner 1;
+    let st = { T.Client.holding = true; solving = false; excluded = 0. } in
+    job.off_slot <- T.Client.off_slot ~user t ~owner st;
+    let p = T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1 in
+    let parked = Lwt.is_sleeping p in
+    Lwt.on_termination p (fun () ->
+        if parked then order := user :: !order;
+        T.Client.release_slot ~owner t;
+        t.waiting <- t.waiting - 1;
+        T.Client.bump t.client_waiting owner (-1));
+    parked
+  in
+  let one = List.map (ask "q") [ "q/1"; "q/1"; "q/1" ] in
+  let calls = List.map (ask "q") [ "q/2"; "q/3"; "q/4" ] in
+  let client = List.map (ask "c") [ "c"; "c" ] in
+  let rest = List.map (fun o -> ask o o) [ "d"; "e"; "f"; "g" ] in
+  let parked = t.pow_parked in
+  hold ();
+  let t0 = Mock.now () in
+  while t.pow_parked > 0 && Mock.now () -. t0 < 60. do run_wait 0.1 done;
+  let turns = String.concat " " (List.rev !order) in
+  let left = t.pow_parked + Hashtbl.length t.pow_parked_by + Hashtbl.length t.pow_queue + t.building + t.waiting in
+  let show l = String.concat "" (List.map (fun p -> if p then "p" else "-") l) in
+  check "pow_users"
+    (show one = "pp-" && show calls = "pp-" && show client = "p-" && show rest = "ppp-" && parked = 8
+    && turns = "q/1 c d e f q/2 q/3 q/1" && left = 0)
+    "parked: 3 joins of one call %s, three other calls of its qube %s, 2 of another client %s, four more clients %s, %d in all; the turns: %s; left at the end: %d"
+    (show one) (show calls) (show client) (show rest) parked turns left
 
 (* A join's rounds (join_rounds): a rendezvous-side failure is retried with
    the same descriptor, three rendezvous in all, and never marks it failed;
@@ -9206,6 +9252,85 @@ let mux_held () =
       "later one after the other is", late > 0 && late < n; "then the call goes on", again && bytes < Mux.held_max; "all given back at the end", zero ]
     " (held %d bytes; %d of %d streams reset)" held late n
 
+(* The calls of a qube once they hold 2 MB together: one holds 2.4 MB that
+   nobody takes, another 100 bytes that are taken after 40 s. The second is
+   read all the time, as it holds little (Mux.held_floor), and keeps its
+   stream. Before, it was not read while its 100 bytes waited, and its own
+   timer reset its stream after 30 s, though that made no room. *)
+let mux_stall () =
+  let call share on_stream =
+    let input, push = Lwt_stream.create () in
+    let got = Buffer.create 1024 in
+    let ended =
+      Mux.serve ~share ~sleep:Mock.sleep
+        ~read:(fun () -> Lwt_stream.get input)
+        ~write:(fun s -> Buffer.add_string got s; Lwt.return_unit)
+        on_stream
+    in
+    { Caller.send = (fun s -> push (Some s)); hang_up = (fun () -> push None); got; stuck = Lwt.return_unit; ended }
+  in
+  let upload id sizes = Caller.frame id 1 "" ^ String.concat "" (List.map (fun n -> Caller.frame id 2 (String.make n 'u')) sizes) in
+  let full = List.init 15 (fun _ -> Mux.max_payload) in
+  let nobody (_ : Conn.t) = Lwt.return_unit in
+  let resets c = count (fun (_, ty, _) -> ty = 4) (Caller.frames c) in
+  let share = Mux.new_share (Mux.new_pool ()) in
+  (* 16 KB of the big one's are taken after 10 s, so its timer begins anew at 30 s and resets a stream at 60 s *)
+  let opened = ref 0 in
+  let big =
+    call share (fun (c : Conn.t) ->
+        incr opened;
+        if !opened > 1 then Lwt.return_unit
+        else
+          let* () = wait 10. in
+          let* _ = c.read () in
+          Lwt.map ignore (c.read ()))
+  in
+  let taken = ref "" and streams = ref 0 in
+  let small =
+    call share (fun (c : Conn.t) ->
+        incr streams;
+        let* () = wait 40. in
+        let* d = c.read () in
+        taken := !taken ^ Option.value ~default:"" d;
+        Lwt.map ignore (c.read ()))
+  in
+  (* all of it in one read *)
+  big.send (Mux.greeting ^ String.concat "" (List.init 10 (fun i -> upload (i + 1) full)));
+  run_wait 5.;
+  let held = share.bytes in
+  small.send (Mux.greeting ^ upload 1 [ 100 ]);
+  run_wait 2.;
+  (* its next stream is opened while the 100 bytes still wait *)
+  small.send (Caller.frame 2 1 "");
+  run_wait 3.;
+  let meanwhile = !streams = 2 && !taken = "" in
+  run_wait 40.;
+  let kept = resets small = 0 && !taken = String.make 100 'u' and early = resets big in
+  run_wait 25.;
+  let late = resets big in
+  (* after its next one, at 90 s, it holds less than the limit and is read again: only then does it see that its caller is gone *)
+  run_wait 20.;
+  big.hang_up ();
+  small.hang_up ();
+  let nothing = until (fun () -> share.bytes = 0) in
+  (* a call that holds more than a little waits with the others, and loses its own stream when nothing of it moves *)
+  let share = Mux.new_share (Mux.new_pool ()) in
+  let big = call share nobody and more = call share nobody in
+  let rest = Mux.held_max - 50 - (8 * 15 * Mux.max_payload) in
+  let last = List.init (rest / Mux.max_payload) (fun _ -> Mux.max_payload) @ [ rest mod Mux.max_payload ] in
+  big.send (Mux.greeting ^ String.concat "" (List.init 8 (fun i -> upload (i + 1) full)) ^ upload 9 last);
+  run_wait 1.;
+  more.send (Mux.greeting ^ upload 1 [ Mux.held_floor + 100 ]);
+  run_wait 40.;
+  let own = resets more = 1 && resets big = 0 in
+  big.hang_up ();
+  more.hang_up ();
+  Raw.settle 0.05;
+  check_rules "mux_stall"
+    [ "the qube is at its limit", held >= Mux.held_max; "a call that holds little is read meanwhile", meanwhile; "its small upload is taken, not reset", kept;
+      "the big call loses one in its turn", early = 0 && late = 1; "nothing left at the end", nothing; "a call that holds more loses its own", own ]
+    " (%d bytes held; streams of the big call reset: %d, then %d)" held early late
+
 (* what the calls of all qubes hold together is inside the clients' stack
    budget: uploads nobody takes, downloads the callers do not take *)
 let mux_total () =
@@ -9674,6 +9799,48 @@ let onion_key_once () =
       "on a circuit that is there: none", shares = 0 && shared ]
     " (checks: %d, %d, %d, %d, %d)" begins waits bad capped shares
 
+(* What is remembered of onion services has room for all users together. A
+   user that fills a table loses its own oldest entries, and one that comes
+   later gets its part from it, not from a user that has only a few. The
+   calls of one qube have one such part together. Before, the oldest entry
+   went, whoever it was of. *)
+let onion_tables () =
+  let clock = ref (Mock.now ()) in
+  let t = Compat.mk_client ~net:{ Mock.net with T.Io.now = (fun () -> !clock) } () in
+  let drive tbl ~most insert =
+    let key u i = T.Client.user_key u (string_of_int i) in
+    let add u n = for i = 1 to n do clock := !clock +. 0.001; insert (key u i) done in
+    let held u = Hashtbl.fold (fun k _ n -> if String.starts_with ~prefix:(T.Client.user_key u "") k then n + 1 else n) tbl 0 in
+    add "few" 2;
+    add "many" (most + 6);
+    let own = held "few" = 2 && held "many" = most - 2 in
+    add "later" (most / 2);
+    let f = held "few" and m = held "many" and l = held "later" in
+    let part = f = 2 && l = most / 3 && m = most - 2 - l in
+    let oldest = (not (Hashtbl.mem tbl (key "later" 1))) && Hashtbl.mem tbl (key "later" (most / 2)) in
+    (* eight calls of one qube have one part together, a quarter with four owners there: it comes from the one that holds most *)
+    let calls = List.init 8 (fun c -> Printf.sprintf "qube/%d" (c + 1)) in
+    List.iter (fun u -> add u (most / 4)) calls;
+    let q = List.fold_left (fun sum u -> sum + held u) 0 calls in
+    let qube = held "few" = 2 && held "later" = l && q = most / 4 && held "many" = m - q in
+    (own && part && oldest && qube, Printf.sprintf "%d/%d/%d, then %d for the calls of a qube" f m l q)
+  in
+  let tp = T.Hs.current_period t.consensus in
+  let fetch ~accept:_ = Lwt.return ({ T.Hs.intro_points = []; single_onion = false; revision = 1L; pow = None }, String.make 32 'b') in
+  let descs, d =
+    drive t.hs_descs ~most:T.Client.max_hs_descs (fun key ->
+        ignore (Lwt_main.run (T.Client.hs_cached_descriptor ~now:!clock ~tp ~fresh:false ~fetch t.hs_descs key)))
+  in
+  let hsdir = (Mock.relays ()).(0) in
+  let asked, a = drive t.hs_asked ~most:T.Client.max_hs_descs (fun key -> T.Client.note_asked t key hsdir) in
+  let intro, i =
+    drive t.hs_intro ~most:T.Hs_pow.Intro_state.max_entries (fun key ->
+        T.Hs_pow.Intro_state.note_unreachable t.hs_intro ~now:!clock key)
+  in
+  check_rules "onion_tables"
+    [ "descriptors", descs; "HSDirs asked", asked; "introduction points' failures", intro ]
+    " (held by a user with 2, one that fills the table, a later one: %s, %s, %s)" d a i
+
 (* New joins with onion services: 16 at once for each user (a call, or an
    attached qube), then 2 a second; what is past that is refused before the
    key is checked. Before, nothing limited how fast a call asked. The calls
@@ -9855,7 +10022,7 @@ let tests =
     ("pow_intro_state", 100., pow_intro_state); ("pow_dir", 10., pow_dir); ("pow_ctx", 100., pow_ctx);
     ("gone_after_data", 1., gone_after_data); ("gone_transparent", 1., fun () -> gone_transparent ());
     ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 10., connect_data_kept);
-    ("pow_parked_share", 100., pow_parked_share); ("rendezvous_retry", 1., rendezvous_retry);
+    ("pow_parked_share", 100., pow_parked_share); ("pow_users", 1., pow_users); ("rendezvous_retry", 1., rendezvous_retry);
     (* the control port for Whonix workstations (2026-12-17) *)
     ("control_listen", 1., control_listen); ("control_uplink", 1., control_uplink); ("control_caps", 1., control_caps);
     ("control_drop", 1., control_drop); ("control_slowloris", 10., control_slowloris);
@@ -9891,10 +10058,10 @@ let tests =
     ("pow_min_effort_arg", 1., pow_min_effort_arg);
     (* qtb.SocksMux and the control port for browsers (2026-12-29) *)
     ("mux_streams", 1., mux_streams); ("mux_isolation", 1., mux_isolation); ("mux_violations", 10., mux_violations);
-    ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
+    ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_stall", 5., mux_stall); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
     ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_yields", 1., mux_yields); ("mux_refused", 30., mux_refused);
     ("control_browser", 1., control_browser); ("control_refused", 1., control_refused); ("control_apart", 1., control_apart);
-    ("mux_onion", 5., mux_onion); ("onion_key_once", 5., onion_key_once); ("onion_join_rate", 1., onion_join_rate); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
+    ("mux_onion", 5., mux_onion); ("onion_key_once", 5., onion_key_once); ("onion_join_rate", 1., onion_join_rate); ("onion_tables", 1., onion_tables); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

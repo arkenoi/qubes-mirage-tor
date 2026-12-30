@@ -202,6 +202,55 @@ let solve ?(ctx = Equix.create ()) ?(stats = new_stats ()) ~yield ~check ~blinde
    expired before [now] is not used for a new stream; it is fetched again *)
 let expired ~now (p : params) = p.expiration < now
 
+(* Room in [tbl] for the new [key], once it has [most] entries: one of them
+   goes. The keys begin with a user's name and a zero byte (Client.user_key).
+   A user is an attached qube, or a call of a qube: then its name is its
+   owner's, a slash and a number (Term.serve_call), and the calls of one
+   owner share that owner's part. Each owner there has the same part of the
+   table, and each user of an owner the same part of that. The entry that
+   goes is the oldest
+   - of the new key's own user, if that user holds its part or more;
+   - else of the users of its owner that hold their part or more, if the
+     owner holds its part or more;
+   - else of the owners that hold their part or more, and among their users
+     of those that hold theirs or more.
+   So neither a user nor an owner with many users pushes out what one with
+   little has there. [at]: when an entry was made. *)
+let evict_for tbl ~most ~(at : _ -> float) key =
+  if Hashtbl.length tbl >= most then begin
+    let user k = match String.index_opt k '\000' with Some i -> String.sub k 0 i | None -> k in
+    let owner u = match String.rindex_opt u '/' with Some i -> String.sub u 0 i | None -> u in
+    let n h name = Option.value ~default:0 (Hashtbl.find_opt h name) in
+    let by_user = Hashtbl.create 8 and by_owner = Hashtbl.create 8 and users_of = Hashtbl.create 8 in
+    (* bound: one per owner in [tbl] and of [key], dropped at the end of this call *)
+    let seen u = if not (Hashtbl.mem by_user u) then Hashtbl.replace users_of (owner u) (n users_of (owner u) + 1) in
+    Hashtbl.iter
+      (fun k _ ->
+        let u = user k in
+        seen u;
+        (* bound: one per user and one per owner in [tbl], dropped at the end of this call *)
+        Hashtbl.replace by_user u (n by_user u + 1);
+        Hashtbl.replace by_owner (owner u) (n by_owner (owner u) + 1))
+      tbl;
+    let me = user key in
+    let mine = owner me in
+    (* the new entry's user and owner have their parts before they hold anything *)
+    seen me;
+    let owners = Hashtbl.length by_owner + (if Hashtbl.mem by_owner mine then 0 else 1) in
+    let part = max 1 (most / owners) in
+    let part_in o = max 1 (part / max 1 (n users_of o)) in
+    let goes k =
+      let u = user k in
+      let o = owner u in
+      (if n by_owner mine >= part then o = mine else n by_owner o >= part)
+      && if o = mine && n by_user me >= part_in o then u = me else n by_user u >= part_in o
+    in
+    let oldest =
+      Hashtbl.fold (fun k e acc -> match acc with Some (_, a) when a <= at e -> acc | _ -> if goes k then Some (k, at e) else acc) tbl None
+    in
+    Option.iter (fun (k, _) -> Hashtbl.remove tbl k) oldest
+  end
+
 (* C's client intro-state cache (hs_cache.c, hs_client.c's
    intro_point_is_usable): per introduction point, the failures of its
    introduction circuits, of three kinds (rend_intro_point_failure_t):
@@ -215,8 +264,8 @@ let expired ~now (p : params) = p.expiration < now
    The entry is made at the first failure of any kind and forgotten 120 s
    later (HS_CACHE_CLIENT_INTRO_STATE_MAX_AGE; C's cleanup runs every 30 s,
    so its entries last 120 to 150 s). Keys name the client, the service and
-   the point's auth key; at most [max_entries] are kept, the oldest dropped
-   first. *)
+   the point's auth key; at most [max_entries] are kept, then evict_for
+   drops one for each new one. *)
 module Intro_state = struct
   let max_age = 120.
   let max_failures = 5
@@ -246,13 +295,9 @@ module Intro_state = struct
       | Some e -> e
       | None ->
           expire t ~now;
-          if Hashtbl.length t >= max_entries then begin
-            match Hashtbl.fold (fun k e acc -> match acc with Some (_, c) when c <= e.created -> acc | _ -> Some (k, e.created)) t None with
-            | Some (k, _) -> Hashtbl.remove t k
-            | None -> ()
-          end;
+          evict_for t ~most:max_entries ~at:(fun e -> e.created) key;
           let e = { created = now; unreachable = 0; error = false; timed_out = false } in
-          (* bound: max_entries (1024), the oldest dropped first; each expires after the failure window (expire) *)
+          (* bound: max_entries (1024), one dropped just above for one more; each expires after the failure window (expire) *)
           Hashtbl.replace t key e;
           e
     in
