@@ -325,8 +325,9 @@ netvm of the torified qubes:
     data for a reader still counts; a SOCKS `RESOLVE` takes one until it
     is answered;
   - onion-service proof of work: one solve at a time, at most 8
-    connections waiting for the solver or solving, 4 per client, and none
-    while memory is short (see [Proof of work](#proof-of-work-onion-services));
+    connections waiting for the solver or solving, 4 per client, half of
+    each kept for clients and calls that have none waiting, and none while
+    memory is short (see [Proof of work](#proof-of-work-onion-services));
   - data queued in Tor streams for readers that do not take it: a share
     of the memory (7.3 MB in a 96 MB VM, 4.7 MB at 64 MB; see
     [Memory](#memory)); above that the streams whose readers waited
@@ -2040,9 +2041,10 @@ the reserves do nothing to an honest client with a 1460-byte MSS).
 **Not yet**, besides the list above: a client that attaches after two
 others filled their shares waits for their streams to end (a `RESOLVE`
 within 120 s; an open stream lasts while it is used): nothing is taken
-back from a client over its share. Build slots (4) and proof-of-work
-joins parked for the solver (8) are too few for a reserve and keep their
-halves, and onion-service circuits keep their fixed share (8 of
+back from a client over its share. Build slots (4) are too few for a
+reserve and keep their halves (proof-of-work joins parked for the solver
+(8) did too, until half of them was kept for clients and calls that have
+none), and onion-service circuits keep their fixed share (8 of
 32 each): two clients can hold every build slot until their builds end (at
 most 180 s each; joins that hold a slot through rendezvous rounds are on
 the list above), and a request past the parked limit goes without a
@@ -3905,9 +3907,13 @@ proof a request comes last.
     goes without one; a C service queues it at effort 0, last.
   - **One solve at a time**, each client (qube) queued behind its own first
     request, so one qube's connections cannot hold the solver for the
-    others (C: a worker per CPU, no limit). At most 8 connections, 4 per
-    client, wait for the solver (or solve); a request past that goes
-    without a proof at once. While they wait they hold no build slot and
+    others (C: a worker per CPU, no limit); the calls of a qube take turns
+    in its queue in the same way. At most 8 connections, 4 per client, wait
+    for the solver (or solve). One that has a connection waiting gets
+    another only while fewer than 4 of the 8 wait, and a call only while
+    fewer than 2 of its qube's 4 do, so one browser cannot take every place
+    (`regress pow_users`). A request past that goes without a proof at
+    once. While they wait they hold no build slot and
     do not count among the circuits waiting to be built, which exit
     circuits share.
   - **One solver context**: the Equi-X tables and the HashX generator's

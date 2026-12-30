@@ -133,12 +133,12 @@ type t = {
   hs_owner_joins : (string, float * float) Hashtbl.t; (* by owner: the same for all its users together *)
   (* proof of work: introduction-circuit failures per client, service and
      introduction point (C's unreachable_count); one solve at a time, and
-     per client one waiting for its turn *)
+     per user and per owner one waiting for its turn (pow_turn) *)
   hs_intro : Hs_pow.Intro_state.t;
   pow_lock : Lwt_mutex.t;
   pow_queue : (string, Lwt_mutex.t) Hashtbl.t;
   mutable pow_parked : int; (* onion joins off their build slot for a proof of work (waiting for the solver, or solving) *)
-  pow_parked_by : (string, int) Hashtbl.t; (* the same, per named client *)
+  pow_parked_by : (string, int) Hashtbl.t; (* the same, per named client, and per user of one that has several (its names are longer) *)
   mutable pow_ctx : Equix.ctx option; (* the solver's tables and HashX scratch (2.2 MB), kept while solves follow one another *)
   mutable pow_ctx_used : float; (* last used at *)
   mutable pow_test_effort : int option; (* torcat's --pow-effort only: this effort whenever a descriptor has v1 parameters *)
@@ -2269,7 +2269,8 @@ let fetch_hs_descriptor ?(accept = fun _ -> Ok ()) ?(on_body = fun _ _ -> ()) ?(
      request whose proof is not done in time goes without one, which a C
      service queues at effort 0, last;
    - one proof is solved at a time, each client waiting its turn in a queue
-     of its own, so one client's joins cannot hold the solver for others;
+     of its own, and in that each of its users (the calls of a qube), so the
+     joins of one cannot hold the solver for others;
    - the solve yields every millisecond or so: everything else goes on
      between slices;
    - the join gives up its build slot while it waits for its turn and
@@ -2294,7 +2295,10 @@ let pow_dir_wait = 30. (* at most this long (half the budget left, if less) wait
    (max_waiting, max_waiting_per_client) and count here instead: at most 8,
    4 per client. Past that, a request goes without a proof at once (the
    solver could not get to it within the budget anyway: one solve at
-   effort 800 takes 36 s on average, 400 x 0.09 s). *)
+   effort 800 takes 36 s on average, 400 x 0.09 s). A user that has one
+   parked gets another only while less than half of the 8 are taken, and,
+   if its client may have more users (a call's), of the client's 4: the
+   rest is for users that have none (pow_no_room). *)
 let max_pow_parked = 8
 let max_pow_parked_per_client = max_pow_parked / Circuit.client_share
 
@@ -2376,23 +2380,41 @@ let pow_decision t ~user ~pubkey (params : Hs_pow.params option) ip =
 
 let pow_effort t ~user ~pubkey (params : Hs_pow.params) ip = fst (pow_decision t ~user ~pubkey (Some params) ip)
 
-(* The solver's turn: one solve at a time; a client's next request for a
-   turn waits behind its own first. Returns the release. *)
-let pow_turn t owner =
-  (* bound: one entry per client waiting for the solver (max_pow_parked in all), removed when its queue is empty (forget) *)
-  let m = match Hashtbl.find_opt t.pow_queue owner with Some m -> m | None -> let m = Lwt_mutex.create () in Hashtbl.replace t.pow_queue owner m; m in
-  let forget () = if (not (Lwt_mutex.is_locked m)) && Lwt_mutex.is_empty m then Hashtbl.remove t.pow_queue owner in
-  Lwt.catch
-    (fun () ->
-      (* bound: waiters: the client's joins parked for the solver (max_pow_parked_per_client) *)
-      let* () = Lwt_mutex.lock m in
-      Lwt.catch
-        (fun () ->
-          (* bound: one waiter per client (the head of its own queue), max_pow_parked in all *)
-          let* () = Lwt_mutex.lock t.pow_lock in
-          Lwt.return (fun () -> Lwt_mutex.unlock t.pow_lock; Lwt_mutex.unlock m; forget ()))
-        (fun e -> Lwt_mutex.unlock m; forget (); Lwt.fail e))
-    (fun e -> forget (); Lwt.fail e)
+(* The solver's turn: one solve at a time; the next request of a [user] for
+   a turn waits behind its own first, then the first of each user of a
+   client in the client's queue, then the first of each client. Returns the
+   release. *)
+let pow_turn ?user t owner =
+  let rec take release = function
+    | [] ->
+        (* bound: one waiter per client (the head of its own queue), max_pow_parked in all *)
+        let* () = Lwt_mutex.lock t.pow_lock in
+        Lwt.return (fun () -> Lwt_mutex.unlock t.pow_lock; release ())
+    | name :: rest ->
+        (* bound: one entry per client waiting for the solver, and one per user (twice max_pow_parked in all), removed when its queue is empty (forget) *)
+        let m = match Hashtbl.find_opt t.pow_queue name with Some m -> m | None -> let m = Lwt_mutex.create () in Hashtbl.replace t.pow_queue name m; m in
+        let forget () = if (not (Lwt_mutex.is_locked m)) && Lwt_mutex.is_empty m then Hashtbl.remove t.pow_queue name in
+        Lwt.catch
+          (fun () ->
+            (* bound: waiters: the user's joins parked for the solver, or one for each of the client's users (max_pow_parked_per_client) *)
+            let* () = Lwt_mutex.lock m in
+            Lwt.catch
+              (fun () -> take (fun () -> Lwt_mutex.unlock m; forget (); release ()) rest)
+              (fun e -> Lwt_mutex.unlock m; forget (); Lwt.fail e))
+          (fun e -> forget (); Lwt.fail e)
+  in
+  take ignore (match user with Some user when user <> owner -> [ user; owner ] | _ -> [ owner ])
+
+(* Whether no more joins of [user] may be parked for a proof: see
+   [max_pow_parked] *)
+let pow_no_room t ~owner user =
+  let first = count t.pow_parked_by user = 0 in
+  let full n limit = n >= (if first then limit else limit / 2) in
+  full t.pow_parked max_pow_parked
+  || owner <> ""
+     &&
+     let n = count t.pow_parked_by owner in
+     if user = owner then n >= max_pow_parked_per_client else full n max_pow_parked_per_client
 
 (* A proof at [effort], within what is left of the job's budget; None if
    it ran out. Fails with Abandoned when no client waits any more. While
@@ -2415,7 +2437,7 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
     Log.info (fun m -> m "proof of work: memory is short; the request goes without a proof");
     Lwt.return_none
   end
-  else if t.pow_parked >= max_pow_parked || (owner <> "" && count t.pow_parked_by owner >= max_pow_parked_per_client) then begin
+  else if pow_no_room t ~owner job.j_user then begin
     Log.info (fun m ->
         m "proof of work: %d connections already wait for the solver (%d of this client); the request goes without a proof"
           t.pow_parked (count t.pow_parked_by owner));
@@ -2457,7 +2479,7 @@ let solve_proof t ~job ~blinded (params : Hs_pow.params) ~effort =
             in
             (* the turn, unless the budget runs out or the clients go first;
                a turn granted as the wait is given up is released at once *)
-            let wait = pow_turn t job.j_owner in
+            let wait = pow_turn ~user:job.j_user t job.j_owner in
             (* a turn given up: released if it is granted anyway *)
             let give_up () = Lwt.on_success wait (fun release -> release ()); later (fun () -> Lwt.cancel wait) in
             let rec await_turn () =
@@ -2994,21 +3016,29 @@ type slot_state = { mutable holding : bool; mutable solving : bool; mutable excl
    unless the join is ending anyway; the time [f] takes is excluded from
    the build deadline (bounded, against a clock step). Meanwhile the join
    is parked: out of the build-wait counts, in pow_parked. *)
-let off_slot t ~owner st f =
+let off_slot ?user t ~owner st f =
+  let park d =
+    t.pow_parked <- t.pow_parked + d;
+    if owner <> "" then begin
+      bump t.pow_parked_by owner d;
+      (* bound: one more entry per user with a join parked, max_pow_parked of them at most; bump drops it at 0 *)
+      match user with Some user when user <> owner -> bump t.pow_parked_by user d | _ -> ()
+    end
+  in
   if not st.holding then f ()
   else begin
     release_slot ~owner t;
     st.holding <- false;
     st.solving <- true;
     t.waiting <- t.waiting - 1;
-    t.pow_parked <- t.pow_parked + 1;
-    if owner <> "" then (bump t.client_waiting owner (-1); bump t.pow_parked_by owner 1);
+    if owner <> "" then bump t.client_waiting owner (-1);
+    park 1;
     let t0 = t.net.now () in
     let back () =
       st.solving <- false;
       t.waiting <- t.waiting + 1;
-      t.pow_parked <- t.pow_parked - 1;
-      if owner <> "" then (bump t.client_waiting owner 1; bump t.pow_parked_by owner (-1));
+      if owner <> "" then bump t.client_waiting owner 1;
+      park (-1);
       st.excluded <- st.excluded +. Float.min (pow_budget +. 10.) (Float.max 0. (t.net.now () -. t0))
     in
     let regain () = let* () = acquire_slot ~owner t in st.holding <- true; Lwt.return_unit in
@@ -3136,7 +3166,7 @@ let hs_circuit_for ?(owner = "") ?(user = owner) ?gone t ~isolation ~pubkey =
                             let* () = Io.with_timeout t.net build_deadline (acquire_slot ~owner t) in
                             let st = { holding = true; solving = false; excluded = 0. } in
                             let start = t.net.now () in
-                            job.off_slot <- off_slot t ~owner st;
+                            job.off_slot <- off_slot ~user t ~owner st;
                             (* past the deadlines join_deadline and the
                                timeout below keep: checked before each
                                HSDir, introduction point and round, as a

@@ -3469,8 +3469,9 @@ let connect_data_kept () =
    the build-wait counts that exit circuits share: client a's 16 joins
    would otherwise refuse its own exit circuit ("too many circuits waiting
    to be built for this client"), and with client b's 16 more a third
-   client's. At most 4 per client and 8 in all are parked; the others go
-   on without a proof at once. *)
+   client's. At most 4 per client and 8 in all are parked, and once 4 are,
+   one for each client that has none (b's others are not: pow_users); the
+   others go on without a proof at once. *)
 let pow_parked_share () =
   let flow, _r = Mock.mk_link () in
   let t = Compat.mk_client ~chan:(Compat.mk_chan flow) () in
@@ -3506,9 +3507,54 @@ let pow_parked_share () =
   let after = (t.pow_parked, Hashtbl.length t.pow_parked_by, t.waiting) in
   let p1, pa1, wa = pa and p2, pb2, w2 = pb in
   check "pow_parked_share"
-    (p1 = 4 && pa1 = 4 && p2 = 8 && pb2 = 4 && (not (contains exit_a "waiting")) && (not (contains exit_c "waiting")) && after = (0, 0, 0))
+    (p1 = 4 && pa1 = 4 && p2 = 5 && pb2 = 1 && (not (contains exit_a "waiting")) && (not (contains exit_c "waiting")) && after = (0, 0, 0))
     "16 onion joins of client a, the solver busy: parked %d (a: %d), a's build waits %d; a's exit circuit: %s; 16 more of client b: parked %d (b: %d), build waits %d; client c's exit circuit: %s; at the end parked %d, %d clients, build waits %d; the joins: %s"
     p1 pa1 wa exit_a p2 pb2 w2 exit_c (let x, _, _ = after in x) (let _, y, _ = after in y) (let _, _, z = after in z) states
+
+(* The places for joins parked for the solver, and its turns, are shared by
+   the calls of a qube, not taken by one: a call has at most 2 of its qube's
+   4 places, a client that has one no other once 4 of the 8 are taken, and
+   the calls take turns in their qube's queue. Before, one call took its
+   qube's 4, two clients all 8, and a call's next solve went before another
+   call's first. *)
+let pow_users () =
+  let t = Compat.mk_client () in
+  let hold = Lwt_main.run (T.Client.pow_turn t "x") in
+  let order = ref [] in
+  (* a join of [user] that holds its build slot and asks for a proof; whether it is parked *)
+  let ask owner user =
+    let job = T.Client.new_job ~user owner in
+    job.waiters <- 1;
+    Lwt_main.run (T.Client.acquire_slot ~owner t);
+    t.waiting <- t.waiting + 1;
+    T.Client.bump t.client_waiting owner 1;
+    let st = { T.Client.holding = true; solving = false; excluded = 0. } in
+    job.off_slot <- T.Client.off_slot ~user t ~owner st;
+    let p = T.Client.solve_proof t ~job ~blinded:(String.make 32 'b') (pow_params ()) ~effort:1 in
+    let parked = Lwt.is_sleeping p in
+    Lwt.on_termination p (fun () ->
+        if parked then order := user :: !order;
+        T.Client.release_slot ~owner t;
+        t.waiting <- t.waiting - 1;
+        T.Client.bump t.client_waiting owner (-1));
+    parked
+  in
+  let one = List.map (ask "q") [ "q/1"; "q/1"; "q/1" ] in
+  let calls = List.map (ask "q") [ "q/2"; "q/3"; "q/4" ] in
+  let client = List.map (ask "c") [ "c"; "c" ] in
+  let rest = List.map (fun o -> ask o o) [ "d"; "e"; "f"; "g" ] in
+  let parked = t.pow_parked in
+  hold ();
+  let t0 = Mock.now () in
+  while t.pow_parked > 0 && Mock.now () -. t0 < 60. do run_wait 0.1 done;
+  let turns = String.concat " " (List.rev !order) in
+  let left = t.pow_parked + Hashtbl.length t.pow_parked_by + Hashtbl.length t.pow_queue + t.building + t.waiting in
+  let show l = String.concat "" (List.map (fun p -> if p then "p" else "-") l) in
+  check "pow_users"
+    (show one = "pp-" && show calls = "pp-" && show client = "p-" && show rest = "ppp-" && parked = 8
+    && turns = "q/1 c d e f q/2 q/3 q/1" && left = 0)
+    "parked: 3 joins of one call %s, three other calls of its qube %s, 2 of another client %s, four more clients %s, %d in all; the turns: %s; left at the end: %d"
+    (show one) (show calls) (show client) (show rest) parked turns left
 
 (* A join's rounds (join_rounds): a rendezvous-side failure is retried with
    the same descriptor, three rendezvous in all, and never marks it failed;
@@ -9975,7 +10021,7 @@ let tests =
     ("pow_intro_state", 100., pow_intro_state); ("pow_dir", 10., pow_dir); ("pow_ctx", 100., pow_ctx);
     ("gone_after_data", 1., gone_after_data); ("gone_transparent", 1., fun () -> gone_transparent ());
     ("gone_transparent_fin", 1., fun () -> gone_transparent ~send:false ()); ("connect_data_kept", 10., connect_data_kept);
-    ("pow_parked_share", 100., pow_parked_share); ("rendezvous_retry", 1., rendezvous_retry);
+    ("pow_parked_share", 100., pow_parked_share); ("pow_users", 1., pow_users); ("rendezvous_retry", 1., rendezvous_retry);
     (* the control port for Whonix workstations (2026-12-17) *)
     ("control_listen", 1., control_listen); ("control_uplink", 1., control_uplink); ("control_caps", 1., control_caps);
     ("control_drop", 1., control_drop); ("control_slowloris", 10., control_slowloris);
