@@ -262,8 +262,11 @@ netvm of the torified qubes:
     limit on new connections a second: a browser opens many at once. A call
     has at most 256 open. 64 calls, 32 per qube.
   - Uploads that Tor does not take yet are held up to 2 MB per qube, then
-    its calls are not read until some of it is gone; after 30 s without
-    progress the stream that holds most is reset.
+    its calls that hold more than 8 KB of that are not read until some of
+    it is gone; after 30 s without progress the largest stream of such a
+    call is reset. A call that holds 8 KB or less is always read, so what
+    one browser uploads neither stops another nor costs it a stream
+    (`regress mux_stall`).
   - After each read of a call everything else gets a turn, so a caller that
     never stops sending cannot keep the only thread (`regress mux_yields`).
   - All that calls hold, both ways, is inside the budget the clients'

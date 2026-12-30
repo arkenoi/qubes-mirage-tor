@@ -39,11 +39,16 @@ let out_max = 256 lsl 10
 
 (* What callers sent and Tor has not taken yet, for all calls of one qube.
    A caller may send a whole window on each of its streams without asking,
-   which would be 64 MB, so above this no more is read from it: all its
-   streams wait. When nothing moves for [stall_timeout], the stream of the
-   call that holds most is reset, so an upload that an exit does not take
-   cannot stop a browser for good. *)
+   which would be 64 MB, so above this no more is read from a call that
+   holds more than [held_floor] of it: all its streams wait. When nothing
+   of that call moves for [stall_timeout], its stream that holds most is
+   reset, so an upload that an exit does not take cannot stop a browser for
+   good. A call that holds [held_floor] or less is always read: what the
+   other calls of its qube hold neither stops it nor costs it a stream. So
+   a qube holds [held_max], and for each of its calls [held_floor] and what
+   one read brings, at most. *)
 let held_max = 2 lsl 20
+let held_floor = 8 lsl 10
 let stall_timeout = 30.
 
 (* What all calls hold beside their streams' uploads: frames on their way to
@@ -258,7 +263,7 @@ let open_stream t id ~on_stream =
   end
 
 (* bounds: the stream's window (rwin; more ends the call), and with all calls of
-   the qube held_max and one read each (wait_room); emptied by read, retire, close *)
+   the qube held_max, and held_floor and one read each (wait_room); emptied by read, retire, close *)
 let on_data t s payload =
   let n = String.length payload in
   if s.peer_eof then violation "DATA after EOF on stream %d" s.id;
@@ -327,11 +332,12 @@ let parse t buf ~on_stream =
   String.sub buf o (len - o)
 
 (* Until there is room for more input: see [out_max] and [held_max]. A call
-   that holds nothing may always read, whatever the qube's other calls hold.
+   that holds no more than [held_floor] may always read, whatever the qube's
+   other calls hold.
    bounds: one wait and one stall_timeout timer per call, cancelled when there is room *)
 let wait_room t =
   let out_full () = Buffer.length t.out >= out_max || pool_full t 2 in
-  let held_full () = t.t_held > 0 && t.share.bytes >= held_max in
+  let held_full () = t.t_held > held_floor && t.share.bytes >= held_max in
   let rec wait ~taken timer =
     if not (out_full () || held_full ()) then (Lwt.cancel timer; Lwt.return_unit)
     else

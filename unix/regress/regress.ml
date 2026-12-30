@@ -9206,6 +9206,84 @@ let mux_held () =
       "later one after the other is", late > 0 && late < n; "then the call goes on", again && bytes < Mux.held_max; "all given back at the end", zero ]
     " (held %d bytes; %d of %d streams reset)" held late n
 
+(* The calls of a qube once they hold 2 MB together: one holds 2.4 MB that
+   nobody takes, another 100 bytes that are taken after 40 s. The second is
+   read all the time, as it holds little (Mux.held_floor), and keeps its
+   stream. Before, it was not read while its 100 bytes waited, and its own
+   timer reset its stream after 30 s, though that made no room. *)
+let mux_stall () =
+  let call share on_stream =
+    let input, push = Lwt_stream.create () in
+    let got = Buffer.create 1024 in
+    let ended =
+      Mux.serve ~share ~sleep:Mock.sleep
+        ~read:(fun () -> Lwt_stream.get input)
+        ~write:(fun s -> Buffer.add_string got s; Lwt.return_unit)
+        on_stream
+    in
+    { Caller.send = (fun s -> push (Some s)); hang_up = (fun () -> push None); got; stuck = Lwt.return_unit; ended }
+  in
+  let upload id sizes = Caller.frame id 1 "" ^ String.concat "" (List.map (fun n -> Caller.frame id 2 (String.make n 'u')) sizes) in
+  let full = List.init 15 (fun _ -> Mux.max_payload) in
+  let nobody (_ : Conn.t) = Lwt.return_unit in
+  let resets c = count (fun (_, ty, _) -> ty = 4) (Caller.frames c) in
+  let share = Mux.new_share (Mux.new_pool ()) in
+  (* 16 KB of the big one's are taken after 10 s, so its timer begins anew at 30 s and resets a stream at 60 s *)
+  let opened = ref 0 in
+  let big =
+    call share (fun (c : Conn.t) ->
+        incr opened;
+        if !opened > 1 then Lwt.return_unit
+        else
+          let* () = wait 10. in
+          let* _ = c.read () in
+          Lwt.map ignore (c.read ()))
+  in
+  let taken = ref "" and streams = ref 0 in
+  let small =
+    call share (fun (c : Conn.t) ->
+        incr streams;
+        let* () = wait 40. in
+        let* d = c.read () in
+        taken := !taken ^ Option.value ~default:"" d;
+        Lwt.map ignore (c.read ()))
+  in
+  (* all of it in one read *)
+  big.send (Mux.greeting ^ String.concat "" (List.init 10 (fun i -> upload (i + 1) full)));
+  run_wait 5.;
+  let held = share.bytes in
+  small.send (Mux.greeting ^ upload 1 [ 100 ]);
+  run_wait 2.;
+  (* its next stream is opened while the 100 bytes still wait *)
+  small.send (Caller.frame 2 1 "");
+  run_wait 3.;
+  let meanwhile = !streams = 2 && !taken = "" in
+  run_wait 40.;
+  let kept = resets small = 0 && !taken = String.make 100 'u' and early = resets big in
+  run_wait 25.;
+  let late = resets big in
+  big.hang_up ();
+  small.hang_up ();
+  Raw.settle 0.05;
+  let nothing = share.bytes = 0 in
+  (* a call that holds more than a little waits with the others, and loses its own stream when nothing of it moves *)
+  let share = Mux.new_share (Mux.new_pool ()) in
+  let big = call share nobody and more = call share nobody in
+  let rest = Mux.held_max - 50 - (8 * 15 * Mux.max_payload) in
+  let last = List.init (rest / Mux.max_payload) (fun _ -> Mux.max_payload) @ [ rest mod Mux.max_payload ] in
+  big.send (Mux.greeting ^ String.concat "" (List.init 8 (fun i -> upload (i + 1) full)) ^ upload 9 last);
+  run_wait 1.;
+  more.send (Mux.greeting ^ upload 1 [ Mux.held_floor + 100 ]);
+  run_wait 40.;
+  let own = resets more = 1 && resets big = 0 in
+  big.hang_up ();
+  more.hang_up ();
+  Raw.settle 0.05;
+  check_rules "mux_stall"
+    [ "the qube is at its limit", held >= Mux.held_max; "a call that holds little is read meanwhile", meanwhile; "its small upload is taken, not reset", kept;
+      "the big call loses one in its turn", early = 0 && late = 1; "nothing left at the end", nothing; "a call that holds more loses its own", own ]
+    " (%d bytes held; streams of the big call reset: %d, then %d)" held early late
+
 (* what the calls of all qubes hold together is inside the clients' stack
    budget: uploads nobody takes, downloads the callers do not take *)
 let mux_total () =
@@ -9891,7 +9969,7 @@ let tests =
     ("pow_min_effort_arg", 1., pow_min_effort_arg);
     (* qtb.SocksMux and the control port for browsers (2026-12-29) *)
     ("mux_streams", 1., mux_streams); ("mux_isolation", 1., mux_isolation); ("mux_violations", 10., mux_violations);
-    ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
+    ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_stall", 5., mux_stall); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
     ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_yields", 1., mux_yields); ("mux_refused", 30., mux_refused);
     ("control_browser", 1., control_browser); ("control_refused", 1., control_refused); ("control_apart", 1., control_apart);
     ("mux_onion", 5., mux_onion); ("onion_key_once", 5., onion_key_once); ("onion_join_rate", 1., onion_join_rate); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
