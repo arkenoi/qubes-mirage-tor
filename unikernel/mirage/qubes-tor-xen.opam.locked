@@ -3,7 +3,7 @@ synopsis: "opam-monorepo generated lockfile"
 maintainer: "opam-monorepo"
 depends: [
   "angstrom" {= "0.16.1"}
-  "arp" {= "4.0.0" & ?vendor}
+  "arp" {= "4.1.0" & ?vendor}
   "asn1-combinators" {= "0.3.2" & ?vendor}
   "astring" {= "0.8.5+dune"}
   "base-bigarray" {= "base"}
@@ -27,9 +27,9 @@ depends: [
   "conf-pkg-config" {= "4"}
   "cppo" {= "1.8.0" & ?vendor}
   "csexp" {= "1.5.2" & ?vendor}
-  "cstruct" {= "6.2.0" & ?vendor}
-  "cstruct-lwt" {= "6.2.0" & ?vendor}
-  "digestif" {= "1.3.0" & ?vendor}
+  "cstruct" {= "6.3.0" & ?vendor}
+  "cstruct-lwt" {= "6.3.0" & ?vendor}
+  "digestif" {= "1.4.2" & ?vendor}
   "dns" {= "10.2.1" & ?vendor}
   "domain-name" {= "0.4.1" & ?vendor}
   "dune" {= "3.20.2"}
@@ -57,11 +57,11 @@ depends: [
   "metrics-lwt" {= "0.5.0" & ?vendor}
   "mirage" {= "4.10.1"}
   "mirage-bootvar" {= "1.0.1" & ?vendor}
-  "mirage-crypto" {= "2.0.2" & ?vendor}
-  "mirage-crypto-ec" {= "2.0.2" & ?vendor}
-  "mirage-crypto-pk" {= "2.0.2" & ?vendor}
-  "mirage-crypto-rng" {= "2.0.2" & ?vendor}
-  "mirage-crypto-rng-mirage" {= "2.0.2" & ?vendor}
+  "mirage-crypto" {= "2.4.1" & ?vendor}
+  "mirage-crypto-ec" {= "2.4.1" & ?vendor}
+  "mirage-crypto-pk" {= "2.4.1" & ?vendor}
+  "mirage-crypto-rng" {= "2.4.1" & ?vendor}
+  "mirage-crypto-rng-mirage" {= "2.4.1" & ?vendor}
   "mirage-flow" {= "5.0.0" & ?vendor}
   "mirage-kv" {= "6.1.1" & ?vendor}
   "mirage-logs" {= "3.0.0" & ?vendor}
@@ -102,8 +102,8 @@ depends: [
   "stdlib-shims" {= "0.3.0" & ?vendor}
   "stringext" {= "1.6.0"}
   "tcpip" {= "9.0.1" & ?vendor}
-  "tls" {= "2.0.3" & ?vendor}
-  "tls-mirage" {= "2.0.3" & ?vendor}
+  "tls" {= "2.0.4" & ?vendor}
+  "tls-mirage" {= "2.0.4" & ?vendor}
   "topkg" {= "1.1.0"}
   "uri" {= "4.4.0"}
   "uutf" {= "1.0.4"}
@@ -188,8 +188,8 @@ depexts: [
 ]
 pin-depends: [
   [
-    "arp.4.0.0"
-    "https://github.com/mirage/arp/releases/download/v4.0.0/arp-4.0.0.tbz"
+    "arp.4.1.0"
+    "https://github.com/mirage/arp/releases/download/v4.1.0/arp-4.1.0.tbz"
   ]
   [
     "asn1-combinators.0.3.2"
@@ -224,16 +224,16 @@ pin-depends: [
     "https://github.com/ocaml-dune/csexp/releases/download/1.5.2/csexp-1.5.2.tbz"
   ]
   [
-    "cstruct.6.2.0"
-    "https://github.com/mirage/ocaml-cstruct/releases/download/v6.2.0/cstruct-6.2.0.tbz"
+    "cstruct.6.3.0"
+    "https://github.com/mirage/ocaml-cstruct/releases/download/v6.3.0/cstruct-6.3.0.tbz"
   ]
   [
-    "cstruct-lwt.6.2.0"
-    "https://github.com/mirage/ocaml-cstruct/releases/download/v6.2.0/cstruct-6.2.0.tbz"
+    "cstruct-lwt.6.3.0"
+    "https://github.com/mirage/ocaml-cstruct/releases/download/v6.3.0/cstruct-6.3.0.tbz"
   ]
   [
-    "digestif.1.3.0"
-    "https://github.com/mirage/digestif/releases/download/v1.3.0/digestif-1.3.0.tbz"
+    "digestif.1.4.2"
+    "https://github.com/mirage/digestif/releases/download/v1.4.2/digestif-1.4.2.tbz"
   ]
   [
     "dns.10.2.1"
@@ -328,24 +328,24 @@ pin-depends: [
     "https://github.com/mirage/mirage-bootvar/releases/download/v1.0.1/mirage-bootvar-1.0.1.tbz"
   ]
   [
-    "mirage-crypto.2.0.2"
-    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+    "mirage-crypto.2.4.1"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.4.1/mirage-crypto-2.4.1.tbz"
   ]
   [
-    "mirage-crypto-ec.2.0.2"
-    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+    "mirage-crypto-ec.2.4.1"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.4.1/mirage-crypto-2.4.1.tbz"
   ]
   [
-    "mirage-crypto-pk.2.0.2"
-    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+    "mirage-crypto-pk.2.4.1"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.4.1/mirage-crypto-2.4.1.tbz"
   ]
   [
-    "mirage-crypto-rng.2.0.2"
-    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+    "mirage-crypto-rng.2.4.1"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.4.1/mirage-crypto-2.4.1.tbz"
   ]
   [
-    "mirage-crypto-rng-mirage.2.0.2"
-    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+    "mirage-crypto-rng-mirage.2.4.1"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.4.1/mirage-crypto-2.4.1.tbz"
   ]
   [
     "mirage-flow.5.0.0"
@@ -445,12 +445,12 @@ pin-depends: [
     "https://github.com/mirage/mirage-tcpip/releases/download/v9.0.1/tcpip-9.0.1.tbz"
   ]
   [
-    "tls.2.0.3"
-    "https://github.com/mirleft/ocaml-tls/releases/download/v2.0.3/tls-2.0.3.tbz"
+    "tls.2.0.4"
+    "https://github.com/mirleft/ocaml-tls/releases/download/v2.0.4/tls-2.0.4.tbz"
   ]
   [
-    "tls-mirage.2.0.3"
-    "https://github.com/mirleft/ocaml-tls/releases/download/v2.0.3/tls-2.0.3.tbz"
+    "tls-mirage.2.0.4"
+    "https://github.com/mirleft/ocaml-tls/releases/download/v2.0.4/tls-2.0.4.tbz"
   ]
   [
     "vchan.6.0.2"
@@ -615,11 +615,11 @@ x-opam-monorepo-duniverse-dirs: [
     ]
   ]
   [
-    "https://github.com/mirage/arp/releases/download/v4.0.0/arp-4.0.0.tbz"
+    "https://github.com/mirage/arp/releases/download/v4.1.0/arp-4.1.0.tbz"
     "arp"
     [
-      "sha256=0b6061ff637066a0891227429e487044ca16dc0b1b42dbf074587d2222640da5"
-      "sha512=101e54c5de0c49ee91f07d4fbf381938689b5391d287609e3a0e98f2d8dc99b5801cfa0bb91da399c47e89305ba924b29801dbe1defb566f768cfbde96bbccc0"
+      "sha256=02f8f1bde52049104d85942f0a9d686be25f117488ae89c40a4e27368b3c865d"
+      "sha512=9a602b22cc25becf8cc28248356931ffe4b37dc403881745ea73103165b0b8dab85007ab9e7bc024b59be92fc93165a996ca71a01d132aa79eb7c5b2a1839b90"
     ]
   ]
   [
@@ -631,11 +631,11 @@ x-opam-monorepo-duniverse-dirs: [
     ]
   ]
   [
-    "https://github.com/mirage/digestif/releases/download/v1.3.0/digestif-1.3.0.tbz"
+    "https://github.com/mirage/digestif/releases/download/v1.4.2/digestif-1.4.2.tbz"
     "digestif"
     [
-      "sha256=9a6cdcb332539c87f4723fc3bd73626b2675a7b1161fdf0fed309186ce18f427"
-      "sha512=986d98eeb79f75ff69842a7ed4b93b4ff3795df7c09d455ca0c41408d67415a6743253a96c7e0de653dc62db95cb1fd29b1c654472fa11259cddde65dd5dd352"
+      "sha256=0dff807a0e6f3752a1d07c796820c4a6730de3ba4789c9710befd9605138d32e"
+      "sha512=850265faf47b80c9cc5268129d180a14d7a0f8983a888c1ec4cec7942f898777ee077e9ad0797ce7d0854525d1d845eb9635327376cbcade34dbfaf3147f1dcd"
     ]
   ]
   [
@@ -687,11 +687,11 @@ x-opam-monorepo-duniverse-dirs: [
     ]
   ]
   [
-    "https://github.com/mirage/mirage-crypto/releases/download/v2.0.2/mirage-crypto-2.0.2.tbz"
+    "https://github.com/mirage/mirage-crypto/releases/download/v2.4.1/mirage-crypto-2.4.1.tbz"
     "mirage-crypto"
     [
-      "sha256=739a9d39f34027fbc93557f87c5cac4190a52bddadff72f212faa803d6215874"
-      "sha512=6b72c77026d91d3a8695012f229c54f8131c873955c1ac2177a5f4b26b38d6ff71627fdc264530556830d38e098fe8d9a8fc1504659b75a18c2bf565bb4d896f"
+      "sha256=332886c365c6035077e3ce676a63da8f7500c15a1628b3c07e139b0e551f1f6f"
+      "sha512=cb8f4de93241cde0582bcd0283766c681a02dbcb9f3b4786eb0656c651f42ba2db467ff63bff79c5eacfd410e410d77dc31bfc51049c39e1e86685ec0a884c1f"
     ]
   ]
   [
@@ -795,11 +795,11 @@ x-opam-monorepo-duniverse-dirs: [
     ]
   ]
   [
-    "https://github.com/mirage/ocaml-cstruct/releases/download/v6.2.0/cstruct-6.2.0.tbz"
+    "https://github.com/mirage/ocaml-cstruct/releases/download/v6.3.0/cstruct-6.3.0.tbz"
     "ocaml-cstruct"
     [
-      "sha256=9a78073392580e8349148fa3ab4b1b2e989dc9d30d07401b04c96b7c60f03e62"
-      "sha512=8d33fe6b3707a3994d0225cd33cadde0bb2ca834ef01096e3df33a08e4a8c6d02ebccddf558a73988b8a5595b65fdc10de61efbf872c6c9e55c719c7e19c463d"
+      "sha256=956b249ddfb55fd23584c1767af28f6487033d364888217a14275d898ebd7754"
+      "sha512=71a503c7017f2d143ec8af2b8f132d1f59a0526ee4602b9a3e307e904bc18867755f87f445e4a49d995c7ca0002adfc2e3dae2f5fa6e22fb71fe85db774dede1"
     ]
   ]
   [
@@ -867,11 +867,11 @@ x-opam-monorepo-duniverse-dirs: [
     ]
   ]
   [
-    "https://github.com/mirleft/ocaml-tls/releases/download/v2.0.3/tls-2.0.3.tbz"
+    "https://github.com/mirleft/ocaml-tls/releases/download/v2.0.4/tls-2.0.4.tbz"
     "ocaml-tls"
     [
-      "sha256=d7159ba745f3da2e73844353f020fdbc767393882b47565f8b61b941c351c3d7"
-      "sha512=fc136c13bd4c8ff1e69250809c63495299d6e00a58252ed2dd76bd704f7b95f8baa45bde3c5f0f27152767f9986fa3ba183f28d68d336dbf25a25482bd8b44b7"
+      "sha256=704f467af8a88c198f9162d0c0c44d823a16ecb1ebcb38d8e98ef48fe52eb5f1"
+      "sha512=87d7657d748470b8cb0137e04f4bad1c9ea0b9b68dfaca9d1b7807a379d2b50e27252b4fa9b8b2bd2052f12d5401390ecdaf05163b639cbc14a82efb98a62587"
     ]
   ]
   [

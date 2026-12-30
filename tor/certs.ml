@@ -99,7 +99,7 @@ let crosscert_prefix = "Tor TLS RSA/Ed25519 cross-certificate"
    thousand deep cost 79.5 MB (patches/asn1-combinators-0.3.2.patch now
    stops at 16 in the image). A relay's real one is about 500 bytes, five
    levels deep. So before decoding, as for the TLS certificates
-   (patches/tls-2.0.3.patch): at most [max_der] bytes, constructed values
+   (patches/tls-2.0.4.patch): at most [max_der] bytes, constructed values
    nested at most [max_der_depth] deep, every length inside its container;
    a walk over the bytes with a stack of the open values' ends, nothing
    copied. *)

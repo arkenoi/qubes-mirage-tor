@@ -1,4 +1,4 @@
-; Checks of patches/tls-2.0.3.patch and patches/asn1-combinators-0.3.2.patch
+; Checks of patches/tls-2.0.4.patch and patches/asn1-combinators-0.3.2.patch
 ; (see tlsregress.ml), on the libraries dune builds from vendor/
 ; (scripts/vendor-tls.sh: patched; --pristine: unpatched). Without vendor/,
 ; the installed (unpatched) ones. mirage-mtime.mock drives Tls_mirage's

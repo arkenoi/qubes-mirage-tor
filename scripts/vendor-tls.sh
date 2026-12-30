@@ -1,6 +1,6 @@
 #!/bin/bash
 # Make vendor/ocaml-tls, vendor/ocaml-x509 and vendor/ocaml-asn1-combinators
-# for the unix harness: tls 2.0.3 (its tls, tls.unix, tls-lwt and
+# for the unix harness: tls 2.0.4 (its tls, tls.unix, tls-lwt and
 # tls-mirage libraries; examples, tests and the async, eio and miou ports
 # left out), x509 1.0.6 and asn1-combinators 0.3.2 from the opam switch (or
 # `opam source`), patched by scripts/patch-tls.sh and scripts/patch-asn1.sh.
@@ -47,14 +47,14 @@ take() {
     find "vendor/$dir" -depth -type d \( -name examples -o -name 'example*' \) -exec rm -rf {} +
     chmod -R u+w "vendor/$dir"
 }
-take "$(src tls.2.0.3)" ocaml-tls lib unix lwt mirage dune-project tls.opam tls-lwt.opam tls-mirage.opam LICENSE.md
+take "$(src tls.2.0.4)" ocaml-tls lib unix lwt mirage dune-project tls.opam tls-lwt.opam tls-mirage.opam LICENSE.md
 take "$(src x509.1.0.6)" ocaml-x509 lib dune-project x509.opam LICENSE.md
 take "$(src asn1-combinators.0.3.2)" ocaml-asn1-combinators src dune-project asn1-combinators.opam LICENSE.md
 if $pristine; then
     echo "vendor-tls: vendor/ocaml-tls, ocaml-x509, ocaml-asn1-combinators unpatched (--pristine)"
     exit 0
 fi
-if [ -e patches/tls-2.0.3.patch ]; then scripts/patch-tls.sh vendor/ocaml-tls; fi
+if [ -e patches/tls-2.0.4.patch ]; then scripts/patch-tls.sh vendor/ocaml-tls; fi
 if [ -e patches/asn1-combinators-0.3.2.patch ]; then scripts/patch-asn1.sh vendor/ocaml-asn1-combinators; fi
 # growth sites the patches add carry their bound notes (README "Bounded growth")
 sh scripts/check-bounds.sh -lib tls vendor/ocaml-tls

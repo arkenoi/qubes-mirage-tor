@@ -2940,7 +2940,7 @@ design, so 28 fail before:
 
 ### The TCP and TLS stacks and the client side
 
-- **TLS and DER input** (new `patches/tls-2.0.3.patch` and
+- **TLS and DER input** (new `patches/tls-2.0.4.patch` and
   `patches/asn1-combinators-0.3.2.patch`). The relay, or the netvm in the
   middle, chooses this input before Tor authenticates anything.
   - *Handshake messages.* One announced over 64 KB is a fatal alert.
@@ -4259,7 +4259,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
                                      #   checked and what is not: the comment in bootstrap-toolchain.sh)
     . scripts/env.sh
     scripts/vendor-tcpip.sh          # vendor/mirage-tcpip: tcpip 9.0.1 + patches/, used instead of the installed one
-    scripts/vendor-tls.sh            # vendor/ocaml-tls (tls, tls-lwt, tls-mirage 2.0.3), vendor/ocaml-x509 (1.0.6),
+    scripts/vendor-tls.sh            # vendor/ocaml-tls (tls, tls-lwt, tls-mirage 2.0.4), vendor/ocaml-x509 (1.0.6),
                                      #   vendor/ocaml-asn1-combinators (0.3.2): tls and asn1 patched, used instead of
                                      #   the installed ones (--pristine: unpatched, what libregress/tls's checks fail on)
     scripts/vendor-xenlibs.sh DUNIVERSE  # unix/libregress/xen/{src,gen}: the Xen-side libraries the image links,
@@ -4321,7 +4321,10 @@ configure`), and that runs `opam repo add`. `make lock` should give the
 same lock through the pins; it has not been run with them. Nor has this
 pull: the GSO build tree was the v0.2.0 one with mirage-net-xen and
 mirage-xen replaced by hand from their release tarballs (hashes checked
-against opam-repository) and the lock edited to match. A pull brings both
+against opam-repository) and the lock edited to match. So were arp 4.1.0,
+cstruct 6.3.0, digestif 1.4.2, mirage-crypto 2.4.1 and tls 2.0.4 later:
+`scripts/bootstrap-toolchain.sh` installs the same ones for the unix tests,
+from a newer commit of opam-repository. A pull brings both
 patched libraries back pristine; `make` (`Makefile.user`) patches them again,
 or run these from `unikernel/` before `dune build --profile release --root . dist`:
 
@@ -4567,7 +4570,7 @@ without a network.
                          xenstore-2.4.0.patch (scripts/patch-xenstore.sh),
                          vchan-6.0.2.patch (scripts/patch-vchan.sh),
                          mirage-qubes-2.1.0.patch (scripts/patch-qubes.sh),
-                         tls-2.0.3.patch (scripts/patch-tls.sh),
+                         tls-2.0.4.patch (scripts/patch-tls.sh),
                          asn1-combinators-0.3.2.patch (scripts/patch-asn1.sh)
     vendor/mirage-tcpip  patched tcpip for the unix harness (scripts/vendor-tcpip.sh; not in git)
     vendor/ocaml-tls, vendor/ocaml-x509, vendor/ocaml-asn1-combinators
