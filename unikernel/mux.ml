@@ -347,11 +347,15 @@ let wait_room t =
   and start () = wait ~taken:t.taken_total (t.sleep stall_timeout) in
   if out_full () || held_full () then start () else Lwt.return_unit
 
+(* Each round lets everything else run once: while the caller has more for
+   us, [read] and wait_room return at once, and frames for streams that are
+   over cost it nothing, so one call could keep the only thread for good. *)
 let rec reader t ~read ~on_stream buf =
   let buf = parse t buf ~on_stream in
   let left = String.length buf in
   t.share.pool.beside <- t.share.pool.beside + left - t.partial;
   t.partial <- left;
+  let* () = Lwt.pause () in
   let* () = wait_room t in
   let* d = read () in
   match d with None -> Lwt.return_unit | Some d -> reader t ~read ~on_stream (buf ^ d)

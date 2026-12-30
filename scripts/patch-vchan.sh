@@ -11,12 +11,22 @@
 # Why: a vchan client read the server's ring orders from the shared page
 # and allocated one array entry per page of ring (2^(order-12)) before
 # anything checked them: an order of 33 to 40 took 16 MB to 2 GB at once.
-# The patch refuses an order above 20 (1 MB rings, the most this library
-# offers as a server and libxenvchan accepts), and grant references that
-# would not fit in the page, before that allocation.
+# The patch refuses an order above 16 (64 KB rings, the most Qubes' servers
+# ask for; seven vchans of order 20 filled the window that all pages of
+# other domains are mapped in), and grant references that would not fit in
+# the page, before that allocation.
 #
 # And an end that we had closed was still read and written: a client's
 # pages are unmapped by then, a page fault. It now says that it is closed.
+#
+# And what the peer wrote to the shared page after the set-up (a live byte
+# that is none, another ring order, indices that cannot be) made reads and
+# writes raise. The vchan is closed then, and the rings have the size they
+# were set up with.
+#
+# And a client whose set-up failed half way (a bad event channel port or
+# grant reference) kept what it had mapped and bound by then. It gives
+# that back.
 # See the patch's PATCH comments.
 set -euo pipefail
 dir=${1:?usage: patch-vchan.sh OCAML_VCHAN_DIR}

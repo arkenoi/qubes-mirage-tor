@@ -20,7 +20,12 @@
 # calls once the call has ended. And a message's body length is the
 # peer's word: read_exactly took up to 2 GB for one header. The patch
 # refuses a length past the protocol's (64 KB and the exec parameters for
-# qrexec, 3 KB for QubesDB) and closes that vchan. See the patch's PATCH
+# qrexec, 3 KB for QubesDB) and closes that vchan. And closing a call to
+# us never fails: what the caller made the last writes raise was an
+# uncaught exception. And a call to us is given up when its caller does
+# not connect, say hello or take the call's end in time (with a sleep from
+# the unikernel), and there are at most 96 at a time, 48 of one domain. Its
+# handler can ask for its domain id (Flow.domid). See the patch's PATCH
 # comments.
 set -euo pipefail
 dir=${1:?usage: patch-qubes.sh MIRAGE_QUBES_DIR}

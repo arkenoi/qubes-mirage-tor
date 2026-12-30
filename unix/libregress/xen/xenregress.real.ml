@@ -1220,6 +1220,164 @@ let rexec_close_slow () =
 
 let () = add [ ("rexec_close", rexec_close); ("rexec_close_slow", rexec_close_slow) ]
 
+(* The other direction: calls of other qubes to us, which [handler]
+   answers. dom0's vchan. [sleep] is for the calls' deadlines, where the
+   library has them. *)
+let answering ?(sleep = fun (_ : int) -> fst (Lwt.task ())) handler =
+  let conn = Qubes.RExec.connect ~domid:0 () in
+  settle ();
+  let base = Option.get (V.find ~port:"512") in
+  V.peer_write base hello;
+  settle ();
+  let t = match Lwt.state conn with Lwt.Return t -> t | _ -> failwith ("connect " ^ state conn) in
+  (match Api_rexec.listen with
+  | Some listen -> listen t ~handler ~sleep
+  | None -> ignore (Qubes.RExec.listen t ~handler () : unit Lwt.t));
+  base
+
+(* dom0 announces a call from [domid] on [port] *)
+let call_from base ~domid ~port =
+  V.peer_write base (qmsg 0x200 (le32 domid ^ le32 port ^ "user:QUBESRPC qtb.SocksMux browser\000"));
+  settle ()
+
+(* how many messages of type [ty] are in what we sent *)
+let messages ty s =
+  let rec go o n =
+    if o + 8 > String.length s then n
+    else
+      let t = Int32.to_int (String.get_int32_le s o) and len = Int32.to_int (String.get_int32_le s (o + 4)) in
+      go (o + 8 + len) (if t = ty then n + 1 else n)
+  in
+  go 0 0
+
+(* A caller whose shared page makes every write of ours raise by the time
+   its call is over: the call ends as any other does, and nothing of it is
+   an uncaught exception, 100 of which in a minute stop the unikernel. *)
+let rexec_close_raises () =
+  let uncaught = ref 0 in
+  Lwt.async_exception_hook := (fun _ -> incr uncaught);
+  let over, finish = Lwt.wait () in
+  let base = answering (fun ~user:_ _ _ -> Lwt.map (fun () -> 0) over) in
+  let calls = 3 in
+  for i = 0 to calls - 1 do
+    call_from base ~domid:7 ~port:(513 + i);
+    let data = Option.get (V.find ~port:(string_of_int (513 + i))) in
+    V.peer_write data hello;
+    settle ();
+    data.V.on_write <- (fun () -> raise (Invalid_argument "srv_live"))
+  done;
+  let during = V.open_now () in
+  Lwt.wakeup finish ();
+  settle ();
+  let terminated = messages 0x211 (V.peer_read base) and after = V.open_now () in
+  check "rexec_close_raises" (!uncaught = 0 && during = calls + 1 && after = 1 && terminated = calls)
+    "%d calls whose vchan raises at the last writes: %d uncaught exceptions; %d vchans open during them, %d after (the agent's own is 1); %d reported to dom0 as ended"
+    calls !uncaught during after terminated
+
+let () = add [ ("rexec_close_raises", rexec_close_raises) ]
+
+(* Three callers that leave us waiting: one that never writes its vchan's
+   nodes (and then does, when it is too late), one that never says hello,
+   and one that takes nothing any more when its call ends. Each call is
+   given up at its deadline and not before, and leaves nothing open. *)
+let rexec_deadline () =
+  let timers = ref [] in
+  let sleep s =
+    let p, u = Lwt.task () in
+    timers := (s, p, u) :: !timers;
+    p
+  in
+  (* [s] seconds pass for every sleep there is *)
+  let pass s =
+    List.iter (fun (d, p, u) -> if d <= s && Lwt.is_sleeping p then Lwt.wakeup u ()) !timers;
+    settle ()
+  in
+  let over, finish = Lwt.wait () in
+  let base = answering ~sleep (fun ~user:_ _ _ -> Lwt.map (fun () -> 0) over) in
+  let ended = ref 0 in
+  (* the calls ended just before the deadline, at it, and the vchans open then *)
+  let at_deadline s =
+    let count () = ended := !ended + messages 0x211 (V.peer_read base); !ended in
+    pass (s - 1);
+    let before = count () in
+    pass s;
+    let after = count () in
+    (before, after, V.open_now ())
+  in
+  let gate, connects = Lwt.wait () in
+  V.connect_gate := Some gate;
+  call_from base ~domid:7 ~port:513;
+  let b1, a1, _ = at_deadline 120 in
+  Lwt.wakeup connects ();
+  settle ();
+  V.connect_gate := None;
+  let late = V.open_now () in
+  call_from base ~domid:7 ~port:514;
+  let b2, a2, o2 = at_deadline 10 in
+  call_from base ~domid:7 ~port:515;
+  let data = Option.get (V.find ~port:"515") in
+  V.peer_write data hello;
+  settle ();
+  data.V.on_write <- (fun () -> fst (Lwt.task ()));
+  Lwt.wakeup finish ();
+  settle ();
+  let b3, a3, o3 = at_deadline 10 in
+  check "rexec_deadline"
+    ((b1, a1, late) = (0, 1, 1) && (b2, a2, o2) = (1, 2, 1) && (b3, a3, o3) = (2, 3, 1))
+    "calls ended before and at the deadline, and vchans open then (the agent's own is 1): no vchan in 120 s: %d, %d (%d once it connects after all); no hello in 10 s: %d, %d (%d); the end not taken in 10 s: %d, %d (%d)"
+    b1 a1 late b2 a2 o2 b3 a3 o3
+
+(* Calls that never get as far as their handler are counted: at most 48 of
+   one domain and 96 in all, the next ones refused at once; dom0's always
+   go through, and a call that is over makes room. *)
+let rexec_call_cap () =
+  let base = answering (fun ~user:_ _ _ -> Lwt.return 0) in
+  let port = ref 512 in
+  let refused ~domid n =
+    for _ = 1 to n do
+      incr port;
+      call_from base ~domid ~port:!port
+    done;
+    messages 0x211 (V.peer_read base)
+  in
+  let r7 = refused ~domid:7 60 in
+  let r8 = refused ~domid:8 60 in
+  let r9 = refused ~domid:9 1 in
+  let r0 = refused ~domid:0 1 in
+  let most = V.open_now () in
+  List.iter (fun f -> if f != base then V.peer_eof f) !V.all;
+  settle ();
+  ignore (V.peer_read base : string);
+  let left = V.open_now () in
+  let again = refused ~domid:9 1 in
+  check "rexec_call_cap"
+    (r7 = 12 && r8 = 12 && r9 = 1 && r0 = 0 && most = 98 && left = 1 && again = 0)
+    "calls that never say hello: %d refused of one domain's 60, %d of another's 60, %d of a third's 1, %d of dom0's 1; %d vchans open (the agent's own is 1), %d once they are over, and then %d of 1 refused"
+    r7 r8 r9 r0 most left again
+
+let () = add [ ("rexec_deadline", rexec_deadline); ("rexec_call_cap", rexec_call_cap) ]
+
+(* The handler can tell a qube's domains apart: the id is the one that
+   dom0 gave with the call. *)
+let rexec_domid () =
+  let seen = ref [] in
+  let base =
+    answering (fun ~user:_ _ flow ->
+        (match Api_rexec.domid with Some domid -> seen := domid flow :: !seen | None -> ());
+        Lwt.return 0)
+  in
+  List.iteri
+    (fun i domid ->
+      call_from base ~domid ~port:(513 + i);
+      V.peer_write (Option.get (V.find ~port:(string_of_int (513 + i)))) hello;
+      settle ())
+    [ 7; 0; 31000 ];
+  let seen = List.rev !seen in
+  check "rexec_domid" (seen = [ 7; 0; 31000 ]) "calls from the domains 7, 0 and 31000: their handler saw [%s]"
+    (String.concat "; " (List.map string_of_int seen))
+
+let () = add [ ("rexec_domid", rexec_domid) ]
+
 (* ==== msgchan ==== *)
 
 let vport n = match Vchan.Port.of_string n with Ok p -> p | Error (`Msg m) -> failwith m
@@ -1459,20 +1617,23 @@ let vchan_order () =
   in
   let r34, w34 = attempt 34 in
   let r21, w21 = attempt 21 in
+  let r17, _ = attempt 17 in
   let unmapped = !Hostile_memory.mapped = 0 in
-  (* an honest pair, 1 MB rings (order 20), still connects *)
+  (* refused for its order, before anything else is looked at *)
+  let refused17 = r17 = Printexc.to_string (Failure "Invalid ring order: 17") in
+  (* an honest pair, 64 KB rings (order 16) as Qubes' own, still connects *)
   let honest =
     Lwt_main.run
       (Lwt.catch
          (fun () ->
-           let s = Vchan.In_memory.server ~domid:0 ~port:(vport "701") ~read_size:(1 lsl 20) ~write_size:(1 lsl 20) () in
+           let s = Vchan.In_memory.server ~domid:0 ~port:(vport "701") ~read_size:(1 lsl 16) ~write_size:(1 lsl 16) () in
            Lwt.bind (Vchan.In_memory.client ~domid:0 ~port:(vport "701") ()) (fun c ->
                Lwt.bind s (fun s -> Lwt.bind (Vchan.In_memory.close c) (fun () -> Lwt.map (fun () -> true) (Vchan.In_memory.close s)))))
          (fun _ -> Lwt.return false))
   in
-  check "vchan_order" (w34 < 100_000 && w21 < 100_000 && r34 <> "connected" && r21 <> "connected" && unmapped && honest)
-    "a server announcing ring order 34: %s, %d words allocated; order 21: %s, %d words; its page unmapped %b; an honest pair with 1 MB rings connects %b"
-    r34 w34 r21 w21 unmapped honest
+  check "vchan_order" (w34 < 100_000 && w21 < 100_000 && r34 <> "connected" && r21 <> "connected" && refused17 && unmapped && honest)
+    "a server announcing ring order 34: %s, %d words allocated; order 21: %s, %d words; order 17: %s; its page unmapped %b; an honest pair with 64 KB rings connects %b"
+    r34 w34 r21 w21 r17 unmapped honest
 
 let () = add [ ("vchan_order", vchan_order) ]
 
@@ -1592,6 +1753,120 @@ let vchan_closed_end () =
   told "client's"
 
 let () = add [ ("vchan_closed_end", vchan_closed_end) ]
+
+(* A server that writes to its shared page what no honest one does, once
+   its client has connected: the client's reads and writes find the vchan
+   closed (or go on, where the ring as it was set up allows it), and raise
+   nothing. *)
+let vchan_peer_page () =
+  let module U = Unmapping in
+  let size = 4096 in
+  (* a client, and the page its server shares with it *)
+  let client port =
+    let port = vport port in
+    let _server = U.server ~domid:0 ~port ~read_size:size ~write_size:size () in
+    let c = Lwt_main.run (U.client ~domid:0 ~port ()) in
+    settle ();
+    let { Kept_config.ring_ref; _ } = Hashtbl.find Kept_config.kept port in
+    (c, Io_page.to_cstruct (Hashtbl.find Unmapping_memory.shared (Int32.of_string ring_ref)))
+  in
+  let write n c = Lwt.map (function Ok () -> "sent" | Error _ -> "closed") (U.write c (Cstruct.create n)) in
+  let read c =
+    Lwt.map (function Ok (`Data d) -> Printf.sprintf "%d bytes" (Cstruct.length d) | Ok `Eof -> "closed" | Error _ -> "an error") (U.read c)
+  in
+  let live v = Cstruct.set_uint8 v 21 3 in
+  let orders v = Cstruct.LE.set_uint16 v 16 20; Cstruct.LE.set_uint16 v 18 20 in
+  let cases =
+    [ ("720", "srv_live 3, then a read", live, read, "closed");
+      ("721", "srv_live 3, then a write", live, write 5, "closed");
+      ("722", "ring orders of 20 where 12 was agreed, then a write of 5000", orders, write 5000, "waits");
+      ("723", "more taken than we sent, then a write of 5000", (fun v -> Cstruct.LE.set_uint32 v 0 100l), write 5000, "closed");
+      ("724", "less sent than we took, then a read", (fun v -> Cstruct.LE.set_uint32 v 12 (-1l)), read, "closed");
+      ("725", "more sent than the ring holds, then a read", (fun v -> Cstruct.LE.set_uint32 v 12 5000l), read, "closed") ]
+  in
+  let bad =
+    List.filter_map
+      (fun (port, what, hostile, act, want) ->
+        let c, page = client port in
+        hostile page;
+        let got =
+          match Lwt.state (Lwt.catch (fun () -> act c) Lwt.fail) with
+          | Lwt.Return s -> s
+          | Lwt.Sleep -> "waits"
+          | Lwt.Fail e -> "raised " ^ Printexc.to_string e
+        in
+        if got = want then None else Some (Printf.sprintf "%s: %s, not %s" what got want))
+      cases
+  in
+  check "vchan_peer_page" (bad = []) "a client whose server rewrites the shared page, %d ways: %s" (List.length cases)
+    (if bad = [] then "closed, or as agreed when the vchan was set up" else "WRONG: " ^ String.concat "; " bad)
+
+let () = add [ ("vchan_peer_page", vchan_peer_page) ]
+
+(* A server whose event channel port, or one of whose rings' grant
+   references, is bad: [refuse] is the step of the client's set-up that
+   raises (0 the event channel, 1 the first ring, 2 the second). What the
+   client maps and binds is counted. *)
+module Refusing = struct
+  let refuse = ref (-1)
+  let step = ref 0
+  let next () =
+    let s = !step in
+    incr step;
+    if s = !refuse then failwith "refused"
+end
+
+module Refusing_memory = struct
+  include Hostile_memory
+
+  let mapped = ref 0
+
+  let map ~domid:_ ~grant:_ ~rw:_ =
+    let v = Io_page.to_cstruct (Lazy.force shared) in
+    Cstruct.LE.set_uint16 v 16 12;
+    Cstruct.LE.set_uint16 v 18 13;
+    incr mapped;
+    Lazy.force shared
+
+  let mapv ~grants ~rw:_ = Refusing.next (); incr mapped; Io_page.get (List.length grants)
+  let unmap _ = decr mapped
+end
+
+module Refusing_events = struct
+  include Bell
+
+  let bound = ref 0
+  let connect domid port = Refusing.next (); incr bound; Bell.connect domid port
+  let close c = decr bound; Bell.close c
+end
+
+module Refused = Vchan.Endpoint.Make (Refusing_events) (Refusing_memory) (Hostile_config)
+
+let vchan_client_undo () =
+  let attempt what refuse =
+    Refusing.refuse := refuse;
+    Refusing.step := 0;
+    Refusing_memory.mapped := 0;
+    Refusing_events.bound := 0;
+    let r =
+      Lwt_main.run
+        (Lwt.catch
+           (fun () -> Lwt.bind (Refused.client ~domid:0 ~port:(vport "730") ()) (fun c -> Lwt.map (fun () -> "connected, and closed") (Refused.close c)))
+           (fun e -> Lwt.return (Printexc.to_string e)))
+    in
+    (what, r, !Refusing_memory.mapped, !Refusing_events.bound)
+  in
+  let refused = [ attempt "a bad event channel port" 0; attempt "a bad first ring" 1; attempt "a bad second ring" 2 ] in
+  let honest = attempt "a good server" (-1) in
+  let why = Printexc.to_string (Failure "refused") in
+  let kept (_, _, m, b) = m <> 0 || b <> 0 in
+  check "vchan_client_undo"
+    (List.for_all (fun ((_, r, _, _) as a) -> r = why && not (kept a)) refused
+    && (let _, r, _, _ = honest in r = "connected, and closed") && not (kept honest))
+    "what a client still has mapped and bound after its set-up: %s"
+    (String.concat "; " (List.map (fun (what, r, m, b) -> Printf.sprintf "%s (%s): %d mappings, %d event channels" what r m b) (refused @ [ honest ])))
+
+let () = add [ ("vchan_client_undo", vchan_client_undo) ]
 
 (* ==== netfront-gso ==== *)
 

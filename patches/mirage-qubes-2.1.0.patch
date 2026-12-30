@@ -86,7 +86,24 @@ diff -ruN a/lib/msg_chan.ml b/lib/msg_chan.ml
 diff -ruN a/lib/rExec.ml b/lib/rExec.ml
 --- a/lib/rExec.ml
 +++ b/lib/rExec.ml
-@@ -140,11 +140,33 @@
+@@ -65,10 +65,14 @@
+     mutable stdin_buf : string;
+     ty : [`Just_exec | `Exec_cmdline];
+     version : Formats.Qrexec.version;
++    domid : int;
+   }
+ 
+-  let create ~version ~ty dstream =
+-    {dstream; stdin_buf = ""; ty; version}
++  let create ~version ~ty ~domid dstream =
++    {dstream; stdin_buf = ""; ty; version; domid}
++
++  (* PATCH (qubes-mirage-tor): whose call it is, for the handler *)
++  let domid flow = flow.domid
+ 
+   let push ~stream flow buf =
+     match flow.ty with
+@@ -140,11 +144,33 @@
      mutable stdout_buf : string;
      mutable stderr_buf : string;
      version : Formats.Qrexec.version;
@@ -121,7 +138,7 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
  
    let write t data = send ~version:t.version ~ty:`Data_stdin t.dstream data
  
-@@ -165,13 +187,13 @@
+@@ -165,13 +191,13 @@
      | `Ok (ty, _) ->
        Log.err Formats.Qrexec.(fun f -> f "unexpected message of type %ld (%s) received; \
                                            closing connection" (int_of_type ty) (string_of_type ty));
@@ -137,10 +154,187 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
        | `Ok t ->
          let drain_stdout () =
            let output = t.stdout_buf in
+@@ -200,6 +226,7 @@
+   t : QV.t;
+   clients : (identifier, client) Hashtbl.t;
+   mutable counter : int;
++  mutable calls : int list;
+   version : version;
+ }
+ 
+@@ -237,31 +264,74 @@
+   version
+ 
+ 
+-let try_close flow return_code =
+-  Flow.close flow return_code >|= function
+-  | `Ok () -> ()
+-  | `Eof -> Log.warn (fun f -> f "End-of-file while closing flow (with exit status %d)" return_code)
++(* PATCH (qubes-mirage-tor): what a call waits for from its caller outside
++   the handler has a deadline, in seconds: the vchan (the caller's nodes in
++   xenstore, which it may never write), the hello, and room for the last
++   two messages. Without one, such a call kept a watch, or a mapped vchan
++   and an event channel, for as long as the caller liked. [sleep] is the
++   unikernel's (listen); without it there are no deadlines. *)
++let connect_deadline = 120
++let hello_deadline = 10
++let close_deadline = 10
++
++let within ~sleep secs what f =
++  match sleep with
++  | None -> f ()
++  | Some sleep ->
++    (* bound: one timer per call (max_calls), cancelled with the pick *)
++    Lwt.pick [
++      Lwt.catch f Lwt.reraise;
++      (sleep secs >>= fun () -> Fmt.failwith "%s took more than %d s" what secs)
++    ]
++
++(* a vchan that connects after all, when its deadline has passed, is closed *)
++let connect_call ~sleep ~domid ~port =
++  let late = ref false in
++  Lwt.catch
++    (fun () ->
++      within ~sleep connect_deadline "connecting" (fun () ->
++        QV.client ~domid ~port () >>= fun client ->
++        if !late then (QV.disconnect client >>= fun () -> Lwt.fail End_of_file)
++        else Lwt.return client))
++    (fun ex -> late := true; Lwt.reraise ex)
++
++(* PATCH (qubes-mirage-tor): the close of a call never fails. [with_flow]
++   calls this where no handler of its own is left, so what a write to the
++   caller's vchan raised here went on to exec's Lwt.async, for the
++   unikernel an uncaught exception; and the caller decides whether it
++   raises (its shared page). The vchan is closed all the same: Flow.close
++   has done it by then, and doing it twice does nothing. *)
++let try_close ~sleep flow return_code =
++  Lwt.catch
++    (fun () ->
++      within ~sleep close_deadline "closing" (fun () -> Flow.close flow return_code) >|= function
++      | `Ok () -> ()
++      | `Eof -> Log.warn (fun f -> f "End-of-file while closing flow (with exit status %d)" return_code))
++    (fun ex ->
++      Log.warn (fun f -> f "closing flow (with exit status %d): %s" return_code (Printexc.to_string ex));
++      QV.disconnect flow.Flow.dstream)
+ 
+-let with_flow ~ty ~domid ~port fn =
++let with_flow ~sleep ~ty ~domid ~port fn =
+   Lwt.try_bind
+     (fun () ->
+-      QV.client ~domid ~port () >>= fun client ->
++      connect_call ~sleep ~domid ~port >>= fun client ->
+       Lwt.catch
+         (fun () ->
+-          recv_hello client >>= fun peer_version ->
+-          send_hello client >|= fun () ->
++          within ~sleep hello_deadline "the hello" (fun () ->
++            recv_hello client >>= fun peer_version ->
++            send_hello client >|= fun () -> peer_version) >|= fun peer_version ->
+           let version = negotiate_version peer_version in
+-          Flow.create ~version ~ty client
++          Flow.create ~version ~ty ~domid client
+         )
+         (fun ex -> QV.disconnect client >>= fun () -> Lwt.reraise ex)
+     )
+     (fun flow ->
+       Lwt.try_bind
+         (fun () -> fn flow)
+-        (fun return_code -> try_close flow return_code)
++        (fun return_code -> try_close ~sleep flow return_code)
+         (fun ex ->
+           Log.warn (fun f -> f "uncaught exception: %s" (Printexc.to_string ex));
+-          try_close flow 255
++          try_close ~sleep flow 255
+         )
+     )
+     (fun ex ->
+@@ -285,16 +355,37 @@
+     | Some (user, cmd) -> Lwt.return (user, cmd)
+   )
+ 
+-let exec t ~ty ~handler msg =
++(* PATCH (qubes-mirage-tor): the calls there are at a time, from the moment
++   dom0 announces one until it is told of its end: a handler's own limit
++   does not see those that are being set up or closed. One past a limit is
++   refused at once. dom0's own are not: it asks for the status. *)
++let max_calls = 96
++let max_calls_per_domain = 48
++
++let rec remove_one (x : int) = function
++  | [] -> []
++  | y :: l -> if y = x then l else y :: remove_one x l
++
++let exec t ~sleep ~ty ~handler msg =
+   Lwt.async (fun () ->
+     let domid = get_exec_params_connect_domain msg |> Int32.to_int in
+     let port = get_exec_params_connect_port msg |> port_of_int in
+     let len = String.length msg in
+     let cmdline = String.sub msg sizeof_exec_params (len - sizeof_exec_params) in
+     Log.debug (fun f -> f "Execute %S" cmdline);
++    let refused =
++      domid <> 0 &&
++      (List.length t.calls >= max_calls
++       || List.length (List.filter (Int.equal domid) t.calls) >= max_calls_per_domain) in
++    (* bound: max_calls (a refused one goes at once), and dom0's own *)
++    t.calls <- domid :: t.calls;
+     Lwt.finalize
+       (fun () ->
+-        with_flow ~ty ~domid ~port (fun flow ->
++        if refused then begin
++          Log.warn (fun f -> f "domain %d: too many qrexec calls, one more refused" domid);
++          Lwt.return_unit
++        end else
++        with_flow ~sleep ~ty ~domid ~port (fun flow ->
+           parse_cmdline cmdline >>= fun (user, cmd) ->
+           handler ~user cmd flow >>= fun return_code ->
+           Log.debug (fun f -> f "%S returned exit status %d" cmd return_code);
+@@ -302,6 +393,7 @@
+         )
+       )
+       (fun () ->
++        t.calls <- remove_one domid t.calls;
+         let reply = String.sub msg 0 sizeof_exec_params in
+         send t.t ~version:t.version ~ty:`Connection_terminated reply >|= function
+         | `Ok () | `Eof -> ()
+@@ -346,11 +438,11 @@
+       Log.warn (fun f -> f "Unknown command %S" cmd);
+       Lwt.return 1
+ 
+-let listen t ?(handler = noop_handler) () =
++let listen t ?(handler = noop_handler) ?sleep () =
+   let rec loop () =
+     recv t.t >>= function
+     | `Ok (`Just_exec | `Exec_cmdline as ty, data) ->
+-        exec t ~ty ~handler data; loop ()
++        exec t ~sleep ~ty ~handler data; loop ()
+     | `Ok (`Service_refused, data) ->
+       let request_id = data in
+       Log.debug (fun f -> f "Service refused for %S" request_id);
+@@ -420,4 +512,4 @@
+   recv_hello t >>= fun peer_version ->
+   let version = negotiate_version peer_version in
+   Log.info (fun f -> f "client connected, using protocol version %ld" (int_of_version version));
+-  Lwt.return { t; clients = Hashtbl.create 4; counter = 0; version; }
++  Lwt.return { t; clients = Hashtbl.create 4; counter = 0; calls = []; version; }
 diff -ruN a/lib/rExec.mli b/lib/rExec.mli
 --- a/lib/rExec.mli
 +++ b/lib/rExec.mli
-@@ -19,7 +19,16 @@
+@@ -6,7 +6,13 @@
+ 
+ type t
+ 
+-module Flow : S.FLOW
++module Flow : sig
++  include S.FLOW
++
++  val domid : t -> int
++  (** PATCH (qubes-mirage-tor): the domain that calls, by dom0's word (0:
++      dom0 itself). A qube that is started again has another. *)
++end
+ 
+ module Client_flow : sig
+   type t
+@@ -19,7 +25,16 @@
  
    val read : t -> [`Stdout of string | `Stderr of string
                    | `Eof | `Exit_code of int32] Lwt.t
@@ -158,3 +352,24 @@ diff -ruN a/lib/rExec.mli b/lib/rExec.mli
  end
  
  type handler = user:string -> string -> Flow.t -> int Lwt.t
+@@ -38,11 +53,18 @@
+     Internally, it creates a server endpoint and places the endpoint information
+     in XenStore, then waits for a client to connect. *)
+ 
+-val listen :  t -> ?handler:handler -> unit -> unit Lwt.t
++val listen :  t -> ?handler:handler -> ?sleep:(int -> unit Lwt.t) -> unit -> unit Lwt.t
+ (** [listen t handler ()] is a thread that reads incoming requests from [t]
+     and handles each one asynchronously with [handler]. The loop ends if
+     the client disconnects. The default [handler] function reply ready for command
+-    "QUBESRPC qubes.WaitForSession none" and nothing else. *)
++    "QUBESRPC qubes.WaitForSession none" and nothing else.
++
++    PATCH (qubes-mirage-tor): with [sleep] (a sleep of that many seconds,
++    which can be cancelled) a call whose caller does not connect its vchan
++    within 120 s, or say hello or take the end of the call within 10 s, is
++    given up. And of the calls that other domains make, being set up,
++    running or being closed, there are at most 96 at a time, 48 of one
++    domain; more are refused at once. *)
+ 
+ val qrexec : t -> vm:string -> service:string -> client -> [`Ok | `Closed] Lwt.t
+ (** [qrexec t ~vm ~service ~client] initiates a qrexec call to [vm]'s service

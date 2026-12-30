@@ -12,6 +12,7 @@ type t = {
   mutable outbox : Cstruct.t list; (* to the peer, newest first *)
   mutable closed : bool;
   mutable peer_eof : bool;
+  mutable on_write : unit -> unit Lwt.t; (* before each write of ours: what the peer does to it *)
 }
 
 type flow = t
@@ -29,14 +30,22 @@ let open_now () = List.length (List.filter (fun t -> not t.closed) !all)
 let make ~domid ~port =
   let t =
     { port = Vchan.Port.to_string port; domid; inbox = Queue.create (); arrived = Lwt_condition.create (); outbox = [];
-      closed = false; peer_eof = false }
+      closed = false; peer_eof = false; on_write = (fun () -> Lwt.return_unit) }
   in
   all := t :: !all;
   incr opened;
   t
 
 let server ~domid ~port ?read_size:_ ?write_size:_ () = Lwt.return (make ~domid ~port)
-let client ~domid ~port () = Lwt.return (make ~domid ~port)
+
+(* while [connect_gate] is a pending promise, a client connects only once
+   it resolves, as one whose server has not written its nodes yet *)
+let connect_gate : unit Lwt.t option ref = ref None
+
+let client ~domid ~port () =
+  match !connect_gate with
+  | None -> Lwt.return (make ~domid ~port)
+  | Some gate -> Lwt.map (fun () -> make ~domid ~port) gate
 
 let rec read t =
   if t.closed then Lwt.return (Ok `Eof)
@@ -48,10 +57,12 @@ let rec read t =
 
 let writev t bufs =
   if t.closed then Lwt.return (Error `Closed)
-  else begin
-    List.iter (fun b -> t.outbox <- Cstruct.of_string (Cstruct.to_string b) :: t.outbox) bufs;
-    Lwt.return (Ok ())
-  end
+  else
+    Lwt.map
+      (fun () ->
+        List.iter (fun b -> t.outbox <- Cstruct.of_string (Cstruct.to_string b) :: t.outbox) bufs;
+        Ok ())
+      (t.on_write ())
 
 let write t buf = writev t [ buf ]
 let shutdown _ _ = Lwt.return_unit

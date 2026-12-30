@@ -249,7 +249,8 @@ let start () =
   Option.iter (fun w -> Log.warn (fun f -> f "%s" w)) tx_gso_warning;
   Uplink.tx_gso := tx_gso;
   let* qrexec = RExec.connect ~domid:0 () in
-  let agent_listener = RExec.listen qrexec ~handler:Command.handler () in
+  (* bound: the sleeps are RExec's, one per call that is set up or closed (its max_calls) *)
+  let agent_listener = RExec.listen qrexec ~handler:Command.handler ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_sec s)) () in
   let* qubesDB = DB.connect ~domid:0 () in
   let shutdown_rq =
     let* (`Poweroff | `Reboot) = Xen_os.Lifecycle.await_shutdown_request () in
