@@ -28,11 +28,14 @@ if [ ! -e ~/.local/include/gmp.h ]; then
   make -j3 >/dev/null && make install >/dev/null
 fi
 export OPAMCONFIRMLEVEL=unsafe-yes
+# git tidies up a repository in the background, and opam, which copies it
+# meanwhile, stops at a file that has gone
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0 GIT_CONFIG_KEY_1=maintenance.auto GIT_CONFIG_VALUE_1=false
 export C_INCLUDE_PATH=$HOME/.local/include LIBRARY_PATH=$HOME/.local/lib LD_LIBRARY_PATH=$HOME/.local/lib PKG_CONFIG_PATH=$HOME/.local/lib/pkgconfig OPAMNODEPEXTS=1
 if [ ! -d ~/.opam ]; then
   ~/bin/opam init --disable-sandboxing -a --bare https://github.com/ocaml/opam-repository.git#a20cf55ad5f40faa4817b7e80ec43b935dda1d5a
 fi
-~/bin/opam switch list | grep -q mtor || ~/bin/opam switch create mtor 5.3.0
+[ -d ~/.opam/mtor ] || ~/bin/opam switch create mtor 5.3.0
 ~/bin/opam install --no-depexts --switch=mtor -y -j3 mirage opam-monorepo ocaml-solo5 \
    tls mirage-crypto mirage-crypto-ec mirage-crypto-pk mirage-crypto-rng digestif \
    x509 base64 lwt cstruct ptime alcotest dune tls-lwt eqaf zarith ipaddr logs fmt cmdliner dns
