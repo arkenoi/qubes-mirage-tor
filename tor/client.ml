@@ -977,10 +977,11 @@ let placeholder_guard fp =
 let guards_of_arg = function
   | None -> ([], None)
   | Some s ->
+      (* bound: once, at boot: the names in one option of the command line, which dom0 writes (kernelopts) *)
       let words = List.filter (fun w -> w <> "") (List.map String.trim (String.split_on_char ',' s)) in
       let fps = List.fold_left (fun acc w -> match valid_pin w with Some fp when not (List.mem fp acc) -> fp :: acc | _ -> acc) [] words in
       let kept = List.filteri (fun i _ -> i < max_guards) (List.rev fps) in
-      (kept, if List.length kept = List.length words && words <> [] then None
+      (kept, if List.length kept = List.length words then None
              else Some (Printf.sprintf "option guards: %d of %d names used" (List.length kept) (List.length words)))
 
 (* The guard for consensus [c]: the pinned one if it is usable (else no
