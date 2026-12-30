@@ -9342,6 +9342,39 @@ let mux_linger () =
   check "mux_linger" ((not early) && held = 0 && Caller.has c 1 4 && Caller.alive c)
     "the exit ends a stream, the caller does not: data after that held: %d bytes; reset at once: %b, after %.0f s: %b" held early (Mux.linger +. 10.) (Caller.has c 1 4)
 
+(* a caller whose pipe is never empty: its frames, for a stream that is
+   over, count against no window, and each read returns at once. Everything
+   else still gets its turns, one for each read. Before, it got none until
+   the caller stopped. *)
+let mux_yields () =
+  let total = 2000 in
+  let chunk = String.concat "" (List.init 100 (fun _ -> Caller.frame 1 4 "")) in
+  let reads = ref 0 and turns = ref 0 and over = ref false in
+  let read () =
+    incr reads;
+    if !reads = 1 then Lwt.return_some (Mux.greeting ^ Caller.frame 1 1 "" ^ Caller.frame 1 4 "")
+    else if !reads <= total then Lwt.return_some chunk
+    else Lwt.return_none
+  in
+  let rec other () =
+    let* () = Lwt.pause () in
+    if !over then Lwt.return_unit else (incr turns; other ())
+  in
+  let ended, others =
+    Lwt_main.run
+      (let beside = other () in
+       let* ended =
+         Mux.serve ~share:(Mux.new_share (Mux.new_pool ())) ~sleep:Mock.sleep ~read ~write:(fun _ -> Lwt.return_unit)
+           (fun (c : Conn.t) -> Lwt.map ignore (c.read ()))
+       in
+       let others = !turns in
+       over := true;
+       let* () = beside in
+       Lwt.return (ended, others))
+  in
+  check "mux_yields" (ended = Ok () && !reads = total + 1 && others >= total / 2)
+    "%d reads that were ready at once; another thread had %d turns meanwhile; the call ended well: %b" !reads others (ended = Ok ())
+
 (* internal addresses and onion names get a SOCKS answer, not a reset;
    before Tor is ready a connection waits for it, two minutes at most *)
 let mux_refused () =
@@ -9767,7 +9800,7 @@ let tests =
     (* qtb.SocksMux and the control port for browsers (2026-12-29) *)
     ("mux_streams", 1., mux_streams); ("mux_isolation", 1., mux_isolation); ("mux_violations", 10., mux_violations);
     ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
-    ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_refused", 30., mux_refused);
+    ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_yields", 1., mux_yields); ("mux_refused", 30., mux_refused);
     ("control_browser", 1., control_browser); ("control_refused", 1., control_refused); ("control_apart", 1., control_apart);
     ("mux_onion", 5., mux_onion); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
 
