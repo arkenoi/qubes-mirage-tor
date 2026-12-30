@@ -1128,7 +1128,7 @@ let () =
     in
     d_ "cache: compared at the store: a newer one stored during the fetch stays"
       (got = (101L, true) && (Hashtbl.find tbl "k2").Tor.Client.hd_desc.revision = 101L));
-   (* a NEWNYM during the fetch drops the cached one (forget_owner): the
+   (* a NEWNYM during the fetch drops the cached one (forget_user): the
       HSDirs asked after it are not held to its revision *)
    (let newnym ~accept = Hashtbl.remove tbl "k2"; hsdirs [ 90L ] ~accept in
     let got =

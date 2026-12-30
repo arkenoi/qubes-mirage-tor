@@ -44,7 +44,7 @@ share circuits can go through a firewall in front of it (`fw-tor`); see
 | proof-of-work diagnostics and the test option `--pow-min-effort` (2026-12-18, branch `feat/pow-diag`, from `feat/integrated2`) | the HSDir line says whether a descriptor asks for proof of work (suggested effort, seed expiry), each onion connection says once what it solved at and why; `--pow-min-effort=N` (kernelopts, testing only) makes the unikernel solve for services with v1 parameters, and a value that is not a number is ignored with a warning; `lq-mirage-tor.sh pin-guard` keeps it, and now passes its value to qvm-prefs after `--` (before, qvm-prefs refused `--guard=FP`); 4 new `unix/regress` checks and 1 `hstest` check, each failing with the change taken out; every unix suite passes; live against the Whonix forum and securedrop.org at efforts 20 to 800, all HTTP 200; **never booted** (see [Diagnostics](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) |
 | memory peaks, kept pools, notices (2026-12-20, branch `feat/mem-peaks`, from `feat/pow-diag`) | the consensus parsed as it arrives (the refresh's large blocks 12.1 -> 6.8 MB under the unix heavy load, the heap's high-water mark 26.2 -> 19.5 MB); the proof-of-work context 3.4 -> 2.2 MB, dropped after a solve, kept apart from directory work; a compaction when OCaml's kept pools (the runtime's counts) pass 8 MB, at most every 30 minutes; malloc's footprint and the kept pools in the `[mem]` line; a `[net]` line; dom0 notices for memory trouble and for the compaction (through liteqube's `liteqube.Error` and `liteqube.Message`); the netvm rebuild's EACCES lines at info; dom0's dnf proxy moved by `switch` and `rollback`; `--pow-min-effort` bare or twice no longer stops the boot; every unix suite passes (`unix/regress` 201, twice on the final code (seven passes in all: on a loaded machine three each had one timing check fail, `pow_dir` (since made to wait for the solve), `tcp_keepalive`, `closing_bytes`, the last two passing alone, here and at `c1fb1a3`), `libregress/xen` 20, `libregress/tls` 9, `hstest` 389, `powtest` 266, `controltest` 114, `termtest` offline 8 and live (one run of two failing at a TLS step to check.torproject.org, as on earlier commits), `timetest` 20, `doctest` 14, `dune runtest`; torcat cold and warm); throughput as `c1fb1a3`'s; the Xen image builds and links (16.3 MB); **never booted** (see [Memory peaks](#memory-peaks-2026-12-20-branch-featmem-peaks)) |
 | receiving aggregated frames, checked and measured (2026-12-22, branch `perf/rx-gso`, from `feat/mem-peaks`) | what was there: the netfront has taken fw-net's 64 KB frames since `feat/gso`; now its receive path is driven in `unix/libregress/xen` (6 new checks; `netfront_rx_oversize`, and a form of `netfront_rx_forms`, fail before the fix), and a frame longer than an IPv4 packet is dropped before it is assembled (a netvm could make it assemble 1 MB); per MB, 64 KB frames take 43 times fewer frames and events and 6.8 times fewer words in the netfront than 1514-byte ones; the worst case unchanged by it (62.5 MB, 71%); sending aggregated frames, on our side, **off by default** (`--uplink-tx-gso=on`; without it the uplink writes byte for byte what it wrote before): to a backend that writes `feature-gso-tcpv4` (a Linux netvm; fw-net only where told to) the netfront sends TCPv4 frames of up to 65,535 bytes, each one longer than the link with a GSO descriptor, in 17 slots at most, the ring skips the NULL response for the descriptor's slot, and the uplink's TCP stack makes segments of a whole number of MSS while the connection's MSS is the link's and sends what one loses again in slow start, an MSS a segment; about 7 times fewer segments a MB on a simulated upload, the rate unchanged; the worst case 62.8 MB (71%; the transmit pages' 192 KB, made only with the option on, and about 110 bytes more a connection); `unix/regress` 213 (8 new), `libregress/xen` 34 (8 new for sending, all but the one that shows the option's off failing before; `netfront_rx_oversize` now bounds what the netfront allocates), `libregress/uplink` 5 (new: the image's own uplink code, aggregated frames both ways), `doctest` 14, `dune runtest`; the Xen image builds and links; **never booted**, and the sending path has never met a real netback (see [Sending aggregated frames](#sending-aggregated-frames-2026-12-22-branch-perfrx-gso)) |
-| `qtb.SocksMux`, control port (2026-12-29, branch `feat/socks-mux-control`) | tested on unix on a mock Tor network: 16 checks in `unix/regress` (one of them random frames), qtb's real client (`unix/muxtest.py`), and Tor Browser 16.0.4 in gvpool's sandbox (circuit display, new circuit, New Identity); on emulated Xen the call itself; **not with the live network** |
+| `qtb.SocksMux`, control port (2026-12-29, branch `feat/socks-mux-control`) | tested on unix on a mock Tor network: 17 checks in `unix/regress` (one of them random frames), qtb's real client (`unix/muxtest.py`), and Tor Browser 16.0.4 in gvpool's sandbox (circuit display, new circuit, New Identity); on emulated Xen the call itself; **not with the live network** |
 
 Test images (not releases) of branch `feat/onion-gso`, which merges
 `feat/onion-client` into `feat/gso`, are built from its head: the onion
@@ -252,7 +252,10 @@ netvm of the torified qubes:
   policy says who may call.
   - Every call is a client of its own: two calls never share a circuit, not
     even from one qube. In gvpool that means one browser window, one call.
-    When the call ends, its circuits are closed.
+    When the call ends, its circuits are closed. What is remembered of the
+    onion services it visited (descriptors, fetches under way, the HSDirs
+    asked, introduction points that failed) is its own as well, and is
+    forgotten then.
   - The limits below count all calls of a qube as one client; its streams
     count as connections, not as Tor streams. 64 calls, 32 per qube.
   - Uploads that Tor does not take yet are held up to 2 MB per qube, then
@@ -968,7 +971,7 @@ names stay, as C's automapped ones do; what its NEWNYM clears there
 (`addressmap_clear_transient`: exits' DNS answers, tracked exits) is never
 kept here. `drop_client` takes the epoch, a deferred NEWNYM's timer and all
 that is remembered of the client's onion services
-(`Tor.Client.forget_owner`) with it, and nothing more is asked for a client
+(`Tor.Client.forget_user`) with it, and nothing more is asked for a client
 that is gone; a qube attached later with the address starts afresh.
 
 **Caps.** 8 sessions per client and 32 in all (`Control.max_sessions_per_client`,
@@ -3543,7 +3546,8 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   INTRODUCE1 through each introduction point over its own four-hop circuit
   until one acknowledges; RENDEZVOUS2; then a hop to the service with
   SHA3-256 digests and AES-256, and BEGIN `:port`. Descriptors are cached
-  per client (a shared cache would let one qube time another's visits) for
+  per client, and per call of `qtb.SocksMux` (a shared cache would let one
+  qube, or one browser of a qube, time another's visits) for
   the time period, an hour at most, 64 in all; the janitor drops one when
   its time period is over, or when it is older than an hour and its client
   has no joined circuit to the service (C tor keeps one until its period
@@ -4213,7 +4217,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (255, SocksMux and the browsers' control port among them; about 18 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (256, SocksMux and the browsers' control port among them; about 18 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (48; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client

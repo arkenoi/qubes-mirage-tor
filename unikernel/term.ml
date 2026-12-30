@@ -1033,7 +1033,7 @@ let renew ctx c =
   Hashtbl.replace ctx.nyms c.id (1 + Option.value ~default:0 (Hashtbl.find_opt ctx.nyms c.id));
   Option.iter
     (fun tor ->
-      Tor.Client.forget_owner tor c.owner;
+      Tor.Client.forget_user tor c.id;
       Tor.Client.retire_circuits tor ~user:c.id)
     (tor_now ctx)
 
@@ -1044,7 +1044,7 @@ let forget_epoch ctx ip =
 
 (* what is remembered of its onion services *)
 let forget_onions ctx ip =
-  match Lwt.state ctx.tor with Lwt.Return tor -> Tor.Client.forget_owner tor (client_id ctx ip) | _ -> ()
+  match Lwt.state ctx.tor with Lwt.Return tor -> Tor.Client.forget_user tor (client_id ctx ip) | _ -> ()
 
 (* A client that is gone takes its connections with it, half open or open:
    nothing more is sent to its address, which may be another qube's soon.
@@ -1748,8 +1748,9 @@ let on_flow ctx flow =
 
 (* A browser in a qube that has no network: one qrexec call carries all its
    connections (mux.ml). Each call is a client of its own, so two browsers
-   of one qube never share a circuit. For the limits, all calls of a qube
-   are one client, like the qubes behind a firewall. *)
+   of one qube never share a circuit, nor what is remembered of the onion
+   services they visit. For the limits, all calls of a qube are one client,
+   like the qubes behind a firewall. *)
 let max_calls = 64
 let max_calls_per_qube = max_calls / client_share
 
@@ -1800,7 +1801,7 @@ let serve_call ctx ~qube ~read ~write =
         Option.iter
           (fun tor ->
             Tor.Client.retire_circuits tor ~user:id;
-            if not (Hashtbl.mem ctx.calls owner) then Tor.Client.forget_owner tor owner)
+            Tor.Client.forget_user tor id)
           (tor_now ctx);
         Hashtbl.remove ctx.nyms id;
         Lwt.return_unit)

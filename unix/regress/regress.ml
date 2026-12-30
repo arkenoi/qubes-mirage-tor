@@ -2841,8 +2841,8 @@ let fake_ip n =
    torcat's forced one, capped too; an introduction point unusable at 5 *)
 let pow_effort () =
   let t = Compat.mk_client () in
-  let e ?(owner = "a") s ip = T.Client.pow_effort t ~owner ~pubkey:"P" (pow_params ~suggested:s ()) ip in
-  let key ?(owner = "a") ip = T.Client.intro_key ~owner ~pubkey:"P" ip in
+  let e ?(owner = "a") s ip = T.Client.pow_effort t ~user:owner ~pubkey:"P" (pow_params ~suggested:s ()) ip in
+  let key ?(owner = "a") ip = T.Client.intro_key ~user:owner ~pubkey:"P" ip in
   let note ip = T.Hs_pow.Intro_state.note_unreachable t.hs_intro ~now:(Mock.now ()) (key ip) in
   let ip0 = fake_ip 0 and ip1 = fake_ip 1 in
   let fresh = (e 0 ip0, e 64 ip0, e 5000 ip0) in
@@ -2874,8 +2874,8 @@ let pow_min_effort () =
   let ip0 = fake_ip 0 and ip1 = fake_ip 1 in
   let fresh ?suggested () = pow_params ?suggested ~expiration:(Mock.now () +. 3600.) () in
   let stale ?suggested () = pow_params ?suggested ~expiration:(Mock.now () -. 1.) () in
-  let e t ?(ip = ip0) p = T.Client.pow_effort t ~owner:"a" ~pubkey:"P" p ip in
-  let why t ?(ip = ip0) p = snd (T.Client.pow_decision t ~owner:"a" ~pubkey:"P" p ip) in
+  let e t ?(ip = ip0) p = T.Client.pow_effort t ~user:"a" ~pubkey:"P" p ip in
+  let why t ?(ip = ip0) p = snd (T.Client.pow_decision t ~user:"a" ~pubkey:"P" p ip) in
   let t0 = Compat.mk_client () and t50 = Compat.mk_client ~pow_min_effort:50 () in
   let t5000 = Compat.mk_client ~pow_min_effort:5000 () in
   let plain =
@@ -2883,13 +2883,13 @@ let pow_min_effort () =
       [ (fun s -> fresh ~suggested:s ()); (fun s -> stale ~suggested:s ()) ]
   in
   let raised =
-    let k = T.Client.intro_key ~owner:"a" ~pubkey:"P" ip1 in
+    let k = T.Client.intro_key ~user:"a" ~pubkey:"P" ip1 in
     List.iter (fun _ -> T.Hs_pow.Intro_state.note_unreachable t50.hs_intro ~now:(Mock.now ()) k) [ 1; 2; 3 ];
     (e t50 ~ip:ip1 (fresh ()), e t50 ~ip:ip1 (fresh ~suggested:40 ()))
   in
   let with50 = (e t50 (fresh ()), e t50 (fresh ~suggested:64 ()), e t50 (fresh ~suggested:5000 ()), e t50 (stale ()), e t50 (stale ~suggested:64 ())) in
   let clamped = e t5000 (fresh ()) in
-  let none = T.Client.pow_decision t50 ~owner:"a" ~pubkey:"P" None ip0 in
+  let none = T.Client.pow_decision t50 ~user:"a" ~pubkey:"P" None ip0 in
   let notes =
     [ why t0 (Some (fresh ())); why t0 (Some (fresh ~suggested:5000 ())); why t50 (Some (fresh ())); why t5000 (Some (fresh ()));
       why t50 (Some (stale ())); why t50 ~ip:ip1 (Some (fresh ~suggested:64 ())) ]
@@ -3254,7 +3254,7 @@ let pow_off_slot () =
    third at 5; all for 120 s. *)
 let pow_intro_state () =
   let t = Compat.mk_client () in
-  let key ip = T.Client.intro_key ~owner:"a" ~pubkey:"P" ip in
+  let key ip = T.Client.intro_key ~user:"a" ~pubkey:"P" ip in
   let entry ip =
     match Hashtbl.find_opt t.hs_intro (key ip) with
     | None -> "-"
@@ -3265,7 +3265,7 @@ let pow_intro_state () =
   let go ip f =
     Lwt_main.run
       (Lwt.catch
-         (fun () -> Lwt.map (function Ok () -> "ok" | Error e -> e) (T.Client.introduce_through t ~owner:"a" ~pubkey:"P" ip f))
+         (fun () -> Lwt.map (function Ok () -> "ok" | Error e -> e) (T.Client.introduce_through t ~user:"a" ~pubkey:"P" ip f))
          (fun e -> Lwt.return (Printexc.to_string e)))
   in
   let before e = fun ~sent:_ -> Lwt.fail e in
@@ -9520,6 +9520,78 @@ let control_apart () =
       "CLOSED is told", contains (seen a) " CLOSED $" ]
     " (circuits of the call that asked: %d, then %d)" before after
 
+(* What is remembered of onion services is a call's own, for another call
+   of the qube could time what it has: each fetches its descriptors itself,
+   its NEWNYM leaves the others' alone, and all of it goes when the call
+   ends, whatever other calls are open. The shares are the qube's. Before,
+   all of this was one for all calls of a qube, until the last had ended. *)
+let mux_onion () =
+  let t, r = eight_hsdirs () in
+  let ctx = Term.make_ctx ~gw:Raw.gw ~tor:(Lwt.return t) ~now:Mock.now ~sleep:Mock.sleep () in
+  let pubkey = Lazy.force an_onion in
+  let ida = "qube gvp-backend/1" and idb = "qube gvp-backend/2" and idc = "qube gvp-backend/3" in
+  let visit c id = Caller.connect ~host:(onion_of_key pubkey ^ ".onion") ~port:80 c id in
+  let asked () = List.length (hsdirs_asked r) in
+  let fetch id = Hashtbl.find_opt t.hs_fetching (id ^ "\000" ^ pubkey) in
+  let same p q = match (p, q) with Some p, Some q -> p == q | _ -> false in
+  let service c = String.make 32 c in
+  let desc ?(age = 0.) id c =
+    Hashtbl.replace t.hs_descs (id ^ "\000" ^ service c)
+      { T.Client.hd_tp = T.Hs.current_period t.consensus;
+        hd_desc = { T.Hs.intro_points = []; single_onion = false; revision = 1L; pow = None };
+        hd_blinded = service 'B'; hd_at = Mock.now () -. age; hd_failed = false; hd_pow_retry = 0. }
+  in
+  let left id =
+    let mine tbl = Hashtbl.fold (fun k _ n -> if String.starts_with ~prefix:(id ^ "\000") k then n + 1 else n) tbl 0 in
+    (mine t.hs_descs, mine (Compat.hs_asked t), mine t.hs_intro)
+  in
+  let a = Caller.start ctx in
+  let b = Caller.start ctx in
+  List.iter
+    (fun id ->
+      desc id 'k';
+      T.Hs_pow.Intro_state.note_unreachable t.hs_intro ~now:(Mock.now ()) (id ^ "\000" ^ service 'k' ^ "\000" ^ service 'A'))
+    [ ida; idb ];
+  (* every answer of an HSDir takes 50 s: the fetches last *)
+  r.dir_delay <- 50.;
+  visit a 1;
+  run_wait 5.;
+  let first = asked () in
+  visit b 1;
+  run_wait 5.;
+  let second = asked () in
+  let share = Hashtbl.find_opt t.client_waiting "qube gvp-backend" in
+  let fa = fetch ida and fb = fetch idb in
+  ignore (control_open b 2);
+  let told = ask b 2 [ "SIGNAL NEWNYM" ] in
+  run_wait 2.;
+  let goes_on = same fa (fetch ida) && left ida = (1, 1, 1) in
+  let anew = Option.is_some (fetch idb) && (not (same fb (fetch idb))) && asked () = 1 && left idb = (0, 1, 0) in
+  a.hang_up ();
+  let over = until (fun () -> not (Caller.alive a)) in
+  let at_end = left ida in
+  run_wait 5.;
+  let gone = at_end = (0, 0, 0) && left ida = (0, 0, 0) && Option.is_none (fetch ida) && asked () = 0 in
+  let stays = Caller.alive b && Option.is_some (fetch idb) && left idb = (0, 1, 0) in
+  let c = Caller.start ctx in
+  visit c 1;
+  run_wait 5.;
+  let third = asked () in
+  (* a descriptor over an hour old stays while its own call is connected to the service *)
+  let flow, _ = Mock.mk_link () in
+  let circ = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+  ignore (T.Client.hs_hold t ~key:(idb ^ " socks\000onion\000" ^ service 'u') ~owner:"qube gvp-backend" circ);
+  desc idb 'u' ~age:3700.;
+  desc idc 'u' ~age:3700.;
+  T.Client.sweep_hs t;
+  let has id = Hashtbl.mem t.hs_descs (id ^ "\000" ^ service 'u') in
+  check_rules "mux_onion"
+    [ "each call asks an HSDir itself", first = 1 && second = 1; "both count in the qube's share", share = Some 2;
+      "a NEWNYM leaves the other call's fetch and memory", told = "250 OK\r\n" && goes_on; "and begins its own anew", anew;
+      "a call that ends is forgotten, another still open", over && gone; "which keeps its own", stays; "a later call asks itself", third = 1;
+      "a descriptor in use is kept, for its call only", has idb && not (has idc) ]
+    " (HSDirs asked by the first call %d, the second %d, one after the first had ended %d)" first second third
+
 (* on port 9051 for attached qubes only where it is asked for; without it
    Whonix's (Control) answers there, which lists no client's circuits *)
 let control_tcp () =
@@ -9668,7 +9740,7 @@ let tests =
     ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
     ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_refused", 30., mux_refused);
     ("control_browser", 1., control_browser); ("control_refused", 1., control_refused); ("control_apart", 1., control_apart);
-    ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
+    ("mux_onion", 5., mux_onion); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));
