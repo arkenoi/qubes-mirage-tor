@@ -1,4 +1,4 @@
-(* Checks of patches/tls-2.0.3.patch and patches/asn1-combinators-0.3.2.patch,
+(* Checks of patches/tls-2.0.4.patch and patches/asn1-combinators-0.3.2.patch,
    on the libraries dune builds from vendor/ (scripts/vendor-tls.sh; with
    --pristine, the same libraries unpatched, on which every check here
    fails). The client is configured as unikernel/uplink.ml configures it

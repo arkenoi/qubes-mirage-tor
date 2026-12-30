@@ -72,4 +72,5 @@ let cache =
 
 let client ?pow_min_effort () =
   let guard_id = Sys.getenv_opt "TOR_GUARD" in
-  Tor.Client.create ~cache ?guard_id ?pow_min_effort net
+  let keep, _ = Tor.Client.guards_of_arg (Sys.getenv_opt "TOR_GUARDS") in
+  Tor.Client.create ~cache ?guard_id ~keep ?pow_min_effort net

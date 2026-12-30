@@ -36,4 +36,11 @@ fi
 ~/bin/opam install --no-depexts --switch=mtor -y -j3 mirage opam-monorepo ocaml-solo5 \
    tls mirage-crypto mirage-crypto-ec mirage-crypto-pk mirage-crypto-rng digestif \
    x509 base64 lwt cstruct ptime alcotest dune tls-lwt eqaf zarith ipaddr logs fmt cmdliner dns
+# The libraries that check signatures and hash and hold packets, as new as in
+# unikernel/mirage/qubes-tor-xen.opam.locked: the commit above is older than
+# they are. The rest stays as it was.
+~/bin/opam repository set-url default --set-default https://github.com/ocaml/opam-repository.git#f948af8079f381218a75ceaafcf9dc62dbd87889
+~/bin/opam install --no-depexts --switch=mtor -y -j3 arp.4.1.0 cstruct.6.3.0 cstruct-lwt.6.3.0 digestif.1.4.2 \
+   mirage-crypto.2.4.1 mirage-crypto-ec.2.4.1 mirage-crypto-pk.2.4.1 mirage-crypto-rng.2.4.1 \
+   tls.2.0.4 tls-lwt.2.0.4 tls-mirage.2.0.4 x509.1.0.6 asn1-combinators.0.3.2 tcpip.9.0.1
 echo BOOTSTRAP-OK

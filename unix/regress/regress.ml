@@ -1502,10 +1502,9 @@ let socks_resolve () =
   (* spellings Ipaddr and C tor's tor_inet_pton read differently *)
   let lit_mapped, lit_mapped_cells = via (socks_req 0xF0 3 "::ffff:01.2.3.4") in
   let lit_long, lit_long_cells = via (socks_req 0xF0 3 "00001::") in
-  (* an exit that sends DATA on the RESOLVE stream before its RESOLVED: the
-     DATA is dropped, as C tor drops it on a stream that is not open
-     (connection_edge_process_relay_cell_not_open); nothing is kept for
-     anyone (the counters are process-wide: compared before and after) *)
+  (* an exit that sends DATA on the RESOLVE stream before its RESOLVED: its
+     circuit is closed (C tor drops the cell); nothing is kept for anyone
+     (the counters are process-wide: compared before and after) *)
   let held () = (!T.Circuit.queued_total, Hashtbl.length T.Circuit.backlog, Hashtbl.length T.Circuit.queued_by) in
   let held0 = held () in
   r.resolve_data <- 3;
@@ -1555,8 +1554,8 @@ let socks_resolve () =
         replied_then_fin (v6_reply "::ffff:1.2.3.4") lit_mapped && lit_mapped_cells = [];
       "'00001::' (five hex digits: no address, and no host name): 05 01, no exit asked",
         replied_then_fin (c_error 1) lit_long && lit_long_cells = [];
-      "DATA before RESOLVED: dropped, nothing queued (queued_total, backlog, queued_by), the answer as usual",
-        replied_then_fin (v4_reply "93.184.215.14") dat && List.length dat_cells = 1 && held1 = held0;
+      "DATA before RESOLVED: no answer from that circuit, nothing queued (queued_total, backlog, queued_by)",
+        (not (replied_then_fin (v4_reply "93.184.215.14") dat)) && dat_cells <> [] && held1 = held0;
       "an onion name: the client's virtual address for it, no exit asked", oni_ok && oni_cells = [];
       "torsocks' RESOLVE and CONNECT share one circuit (9050, same credentials)", replied_then_fin (v4_reply "93.184.215.14") iso_res && same_circuit;
       "the CONNECT its client closed: one END to the exit, reason MISC (1), as C's client sends on its circuits",
@@ -8098,6 +8097,15 @@ let bootopts () =
   let bad = List.filter (fun (argv, want) -> parse all argv <> want) cases in
   let taken = List.filter (fun argv -> parse all argv <> Error "refused") refused in
   let bare = T.Client.pow_min_effort_of_arg (Some "") in
+  (* --guards beside --guard, of which it is no abbreviation *)
+  let both = Cmdliner.Term.(const (fun g l -> (g, l)) $ guard $ Bootopts.guards) in
+  let bad =
+    bad
+    @ List.filter_map
+        (fun (argv, want) -> if parse both argv = want then None else Some (argv, Error "guards"))
+        [ ([ "--guard=A"; "--guards=B,C" ], Ok (Some "A", Some "B,C")); ([ "--guards=B" ], Ok (None, Some "B")); ([ "--guard=A" ], Ok (Some "A", None));
+          ([ "--guards" ], Ok (None, Some "")); ([ "--guards=B"; "--guards=C" ], Ok (None, Some "C")) ]
+  in
   check "bootopts" (bad = [] && taken = [] && fst bare = 0 && snd bare <> None)
     "%d argument vectors parsed as expected (bare, twice: the last counts; a space before the value; a prefix of the name)%s; %d refused as at boot%s; --pow-min-effort bare: %d, %s"
     (List.length cases - List.length bad) (if bad = [] then "" else "; wrong: " ^ String.concat " | " (List.map (fun (a, _) -> String.concat " " a) bad))
@@ -8445,6 +8453,71 @@ let onion_middles () =
     (String.concat "; "
        (List.map (fun (d, miss, b) -> Printf.sprintf "to %s never %s, bad paths %d" d (if miss = [] then "(none missing)" else String.concat "," miss) b) dirs))
     (String.concat "; " (List.map (fun (d, w) -> Printf.sprintf "to %s bad paths %d" d w) intros))
+
+(* The relay after the guard in onion-service circuits is one of four, for
+   days: 300 circuits, the same after 23 hours, all others after 13 days,
+   and another in the place of one that has left the consensus. *)
+let onion_layer2 () =
+  let relays = Mock.relays ~middles:30 () in
+  let flow, m = Mock.mk_link () in
+  let shift = ref 0. in
+  let net = { Mock.net with T.Io.now = (fun () -> Mock.now () +. !shift) } in
+  let t = Compat.mk_client ~net ~chan:(Compat.mk_chan flow) ~relays () in
+  let seen n =
+    List.sort_uniq compare
+      (List.init n (fun _ ->
+           m.extended <- [];
+           Lwt_main.run (let* c, _, _ = T.Client.internal_circuit t in T.Circuit.destroy c);
+           snd (List.nth (List.rev m.extended) 0)))
+  in
+  let later days =
+    shift := days *. 86400.;
+    t.consensus <- { t.consensus with valid_until = Mock.now () +. !shift +. 7200. }
+  in
+  let first = seen 300 in
+  later (23. /. 24.);
+  let same = seen 300 in
+  let gone = List.hd first in
+  let without = Array.of_list (List.filter (fun (r : T.Netdoc.relay) -> r.rsa_id <> gone) (Array.to_list relays)) in
+  t.consensus <- { t.consensus with relays = without };
+  let replaced = seen 300 in
+  t.consensus <- { t.consensus with relays };
+  later 13.;
+  let new_ = seen 300 in
+  let common a b = List.length (List.filter (fun x -> List.mem x b) a) in
+  let untils = List.map (fun (_, u) -> (u -. t.net.now ()) /. 86400.) t.layer2 in
+  check "onion_layer2"
+    (List.length first = 4 && same = first && List.length replaced = 4 && common first replaced = 3 && List.length new_ = 4
+     && List.for_all (fun d -> d > 0.99 && d <= 12.) untils && not (List.mem relays.(0).rsa_id (first @ new_)))
+    "300 circuits use %d relays after the guard; 23 hours later the same: %b; one gone from the consensus: %d of them stay, %d in all; after 13 days %d, for %s days"
+    (List.length first) (same = first) (common first replaced) (List.length replaced) (List.length new_)
+    (String.concat ", " (List.map (Printf.sprintf "%.1f") untils))
+
+(* The guards of an earlier run: read from the option, the first usable one
+   taken, the others before any new one, and named again for the next run. *)
+let guards_kept () =
+  let relays = Mock.relays ~guards:4 () in
+  let c = Mock.consensus_of relays in
+  let fp i = T.Wire.hex relays.(i).rsa_id in
+  let gone = String.make 40 'A' and middle = fp 5 in
+  let parse s = T.Client.guards_of_arg (Some s) in
+  let read =
+    parse (String.concat "," [ fp 1; String.lowercase_ascii (fp 2); fp 1; "junk"; fp 3; fp 4 ]) = ([ fp 1; fp 2; fp 3 ], Some "option guards: 3 of 6 names used")
+    && parse "" = ([], None) && T.Client.guards_of_arg None = ([], None) && parse (" " ^ fp 2 ^ " ,") = ([ fp 2 ], None)
+  in
+  let chosen keep = List.init 40 (fun _ -> let g, why = T.Client.resolve_guard ~keep c ~pinned:None ~current:None in (T.Wire.hex g.rsa_id, why)) in
+  let first = List.for_all (fun x -> x = (fp 3, None)) (chosen [ gone; middle; fp 3; fp 1 ]) in
+  let new_ = List.length (List.sort_uniq compare (chosen [ gone; middle ])) > 1 in
+  let pinned = fst (T.Client.resolve_guard ~keep:[ fp 3 ] c ~pinned:(Some (Ok (fp 1))) ~current:None) in
+  let t = Compat.mk_client ~relays () in
+  t.tried_guards <- [ relays.(2).rsa_id; relays.(3).rsa_id; relays.(0).rsa_id ];
+  let named = T.Client.kept_guards t in
+  let in_status = contains (T.Client.status t) (" guards=" ^ String.concat "," named) in
+  let p = Compat.mk_client ~relays ~pin:(fp 0) () in
+  check "guards_kept"
+    (read && first && new_ && T.Wire.hex pinned.rsa_id = fp 1 && named = [ fp 0; fp 3; fp 2 ] && in_status && T.Client.kept_guards p = [])
+    "the option read: %b; the first usable of four taken: %b; a new one when none is: %b; the status names %d, the preferred one first: %b; none while one is pinned: %b"
+    read first new_ (List.length named) in_status (T.Client.kept_guards p = [])
 
 (* "Network down" ends with the first sign that it is not: after the first
    guard was taken back, after a consensus refreshed through a fallback
@@ -9841,27 +9914,27 @@ let onion_tables () =
     [ "descriptors", descs; "HSDirs asked", asked; "introduction points' failures", intro ]
     " (held by a user with 2, one that fills the table, a later one: %s, %s, %s)" d a i
 
-(* New joins with onion services: 16 at once for each user (a call, or an
-   attached qube), then 2 a second; what is past that is refused before the
-   key is checked. Before, nothing limited how fast a call asked. The calls
-   of one qube have four times that together, so that new calls bring no
-   more. The client's clock stands still but for the steps made here; each
-   join ends at once, as no HSDir is known. *)
+(* New joins with onion services: for each call 32 at once, then 2 a minute;
+   for an attached qube 16, then 2 a second. What is past that is refused
+   before the key is checked. The calls of one qube have four times that
+   together, so that new calls bring no more. The client's clock stands
+   still but for the steps made here; each join ends at once, as no HSDir is
+   known. *)
 let onion_join_rate () =
   let clock = ref (Mock.now ()) in
   let t = Compat.mk_client ~net:{ Mock.net with T.Io.now = (fun () -> !clock) } () in
   let pubkey = Lazy.force an_onion in
   let n = ref 0 in
-  let ask owner user =
-    incr n;
-    Lwt_main.run
-      (outcome (T.Client.hs_circuit_for ~owner ~user t ~isolation:(Printf.sprintf "%s socks%d" user !n) ~pubkey))
+  let limited ?(owner = "qube") ?(joins = T.Client.call_joins) user k =
+    count (fun s -> contains s "too many new onion-service connections")
+      (List.init k (fun _ ->
+           incr n;
+           Lwt_main.run
+             (outcome (T.Client.hs_circuit_for ~owner ~user ~joins t ~isolation:(Printf.sprintf "%s socks%d" user !n) ~pubkey))))
   in
-  let limited ?(owner = "qube") user k =
-    count (fun s -> contains s "too many new onion-service connections") (List.init k (fun _ -> ask owner user))
-  in
+  let attached = limited ~owner:"10.137.0.5" ~joins:T.Client.qube_joins "10.137.0.5" in
   let before = !T.Hs.key_checks in
-  let burst = limited "qube/1" 16 in
+  let burst = limited "qube/1" 32 in
   let past = limited "qube/1" 1 in
   let checks = !T.Hs.key_checks - before in
   let other = limited "qube/2" 1 in
@@ -9869,20 +9942,72 @@ let onion_join_rate () =
   T.Client.forget_user t "qube/1";
   let newnym = limited "qube/1" 1 in
   let buckets = Hashtbl.length t.hs_joins in
+  let qube = attached 16 in
+  let qube_past = attached 1 in
   clock := !clock +. 1.;
-  let second = limited "qube/1" 3 in
+  let qube_second = attached 3 and second = limited "qube/1" 1 in
   clock := !clock +. 60.;
+  let minute = limited "qube/1" 3 in
+  let kept = Hashtbl.mem t.hs_joins "qube/1" && not (Hashtbl.mem t.hs_joins "10.137.0.5") in
+  clock := !clock +. 1000.;
   T.Client.sweep_hs t;
   let left = Hashtbl.length t.hs_joins + Hashtbl.length t.hs_owner_joins in
   (* four new calls use up what their qube has; a fifth gets nothing, another qube's call does *)
-  let together = List.fold_left (fun r i -> r + limited (Printf.sprintf "qube/%d" i) 16) 0 [ 3; 4; 5; 6 ] in
+  let together = List.fold_left (fun r i -> r + limited (Printf.sprintf "qube/%d" i) 32) 0 [ 3; 4; 5; 6 ] in
   let fifth = limited "qube/7" 1 in
   let elsewhere = limited ~owner:"other" "other/1" 1 in
   check_rules "onion_join_rate"
-    [ "16 at once", burst = 0; "the 17th is refused", past = 1; "its key is not checked", checks = 16; "another call has its own", other = 0;
-      "a NEWNYM gives no more", newnym = 1; "2 more after a second", second = 1; "nothing is kept once it is full again", buckets = 2 && left = 0;
-      "the calls of one qube: 64 at once together", together = 0 && fifth = 1; "another qube has its own", elsewhere = 0 ]
-    " (refused of 16: %d; of 3 a second later: %d; key checks: %d; buckets: %d, then %d)" burst second checks buckets left
+    [ "32 at once", burst = 0; "the 33rd is refused", past = 1; "its key is not checked", checks = 32; "another call has its own", other = 0;
+      "a NEWNYM gives no more", newnym = 1; "none more after a second", second = 1; "2 more after a minute", minute = 1;
+      "an attached qube: 16 at once, 2 more after a second", qube = 0 && qube_past = 1 && qube_second = 1;
+      "nothing is kept once it is full again", buckets = 2 && kept && left = 0;
+      "the calls of one qube: 128 at once together", together = 0 && fifth = 1; "another qube has its own", elsewhere = 0 ]
+    " (refused of 32: %d; of 3 a minute later: %d; an attached qube's: %d, %d, %d; key checks: %d; buckets: %d, then %d)" burst minute qube
+    qube_past qube_second checks buckets left
+
+(* Every cell of a circuit was asked for or is owed; one that is not closes
+   it (C tor drops many of them and goes on): padding, a command that no
+   client gets, a cell to a stream that is not open. What an honest exit
+   may still send for a stream just closed is taken: here its END, and the
+   END after a RESOLVED. *)
+let circuit_strict () =
+  let fresh () =
+    let flow, r = Mock.mk_link () in
+    let c = Lwt_main.run (T.Circuit.create_fast Mock.net (Compat.mk_chan flow)) in
+    let send ?(n = 1) rcmd stream =
+      let ci = Hashtbl.find r.circs c.id in
+      for _ = 1 to n do Mock.reply r c.id ci ~hop:0 { T.Cell.Relay.rcmd; stream; data = "\006" } done;
+      Raw.settle 0.2
+    in
+    (c, send)
+  in
+  let module R = T.Cell.Relay in
+  let stream c = Lwt_main.run (T.Circuit.begin_dir c) in
+  let after f = let c, send = fresh () in f c send; Option.value ~default:"alive" c.T.Circuit.dead in
+  let closed c = let s = stream c in Lwt_main.run (T.Circuit.close s); Raw.settle 0.2; s.T.Circuit.sid in
+  let dies = [
+    "padding", after (fun _ send -> send R.drop 0);
+    "padding on a stream", after (fun c send -> send R.drop (stream c).sid);
+    "an unknown command", after (fun _ send -> send 99 0);
+    "an unknown command on a stream", after (fun c send -> send 99 (stream c).sid);
+    "one DATA cell to a stream never opened", after (fun _ send -> send R.data 77);
+    "END to a stream never opened", after (fun _ send -> send R.end_ 77);
+    "SENDME to a stream never opened", after (fun _ send -> send R.sendme 77);
+    "an unknown command to a closed stream", after (fun c send -> send 99 (closed c));
+    "more to a closed stream than it is owed", after (fun c send -> send ~n:3 R.end_ (closed c)) ]
+  in
+  let lives = [
+    "END to a closed stream", after (fun c send -> send R.end_ (closed c));
+    "a window of DATA and END to a closed stream", after (fun c send -> let sid = closed c in send ~n:500 R.data sid; send R.end_ sid);
+    "an answer, then END", after (fun c send ->
+        let p = T.Circuit.open_with c `Resolve R.resolve "a.example\000" in
+        Raw.settle 0.2;
+        let sid = Hashtbl.fold (fun sid _ _ -> sid) c.streams 0 in
+        send R.resolved sid; ignore (Lwt_main.run p); send R.end_ sid) ]
+  in
+  check_rules "circuit_strict"
+    (List.map (fun (n, r) -> (n ^ " closes the circuit", r <> "alive")) dies @ List.map (fun (n, r) -> (n ^ ": taken", r = "alive")) lives)
+    " (%s)" (String.concat "; " (List.map (fun (n, r) -> n ^ ": " ^ r) (dies @ lives)))
 
 (* NEWNYM is rate limited here as on Whonix's port: one at once, then one
    deferred to 10 s after it, more fold into that; for each call, and the
@@ -10009,7 +10134,7 @@ let tests =
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the Tor side: memory levels, onion services, the guard's link (2026-12-24) *)
-    ("mem_swings", 1., mem_swings); ("mem_after_peak", 1., mem_after_peak); ("onion_middles", 1., onion_middles); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale); ("hs_requery", 100., hs_requery); ("hs_requery_end", 100., hs_requery_end); ("hs_forget", 100., hs_forget); ("link_certs", 1., fun () -> let ok, m = Checks_link.link_certs () in check "link_certs" ok "%s" m); ("link_handshake", 10., fun () -> let ok, m = Checks_link.link_handshake () in check "link_handshake" ok "%s" m);
+    ("mem_swings", 1., mem_swings); ("mem_after_peak", 1., mem_after_peak); ("onion_middles", 1., onion_middles); ("onion_layer2", 1., onion_layer2); ("guards_kept", 1., guards_kept); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale); ("hs_requery", 100., hs_requery); ("hs_requery_end", 100., hs_requery_end); ("hs_forget", 100., hs_forget); ("link_certs", 1., fun () -> let ok, m = Checks_link.link_certs () in check "link_certs" ok "%s" m); ("link_handshake", 10., fun () -> let ok, m = Checks_link.link_handshake () in check "link_handshake" ok "%s" m);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
@@ -10061,7 +10186,7 @@ let tests =
     ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_stall", 5., mux_stall); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
     ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_yields", 1., mux_yields); ("mux_refused", 30., mux_refused);
     ("control_browser", 1., control_browser); ("control_refused", 1., control_refused); ("control_apart", 1., control_apart);
-    ("mux_onion", 5., mux_onion); ("onion_key_once", 5., onion_key_once); ("onion_join_rate", 1., onion_join_rate); ("onion_tables", 1., onion_tables); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
+    ("mux_onion", 5., mux_onion); ("onion_key_once", 5., onion_key_once); ("circuit_strict", 1., circuit_strict); ("onion_join_rate", 1., onion_join_rate); ("onion_tables", 1., onion_tables); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

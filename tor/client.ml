@@ -34,6 +34,10 @@ type hs_desc = {
   hd_pow_retry : float; (* its PoW parameters expired, and a fetch brought none newer: not fetched again for that before *)
 }
 
+(* How many new joins with onion services a client may begin (see
+   join_allowed): [burst] at once, then [rate] a second *)
+type joins = { burst : float; rate : float }
+
 (* An onion-service join under way (see hs_circuit_for): the clients that
    wait for it, the time it may still spend solving proofs of work, a proof
    solved but not sent yet (for a blinded key and seed), and the build slot
@@ -87,7 +91,8 @@ type t = {
   mutable paths : float; (* share of paths the held microdescriptors allow (see path_fraction) *)
   mutable guard : Netdoc.relay;
   mutable primary : Netdoc.relay; (* the guard chosen first (or pinned), returned to once it answers again *)
-  mutable tried_guards : string list; (* RSA ids of the guards used since boot: at most max_guards *)
+  mutable tried_guards : string list; (* RSA ids of the guards used since boot, or named by --guards, the last first: at most max_guards *)
+  mutable layer2 : (string * float) list; (* the relays that follow the guard in onion-service circuits (RSA ids), and until when: at most layer2_size *)
   mutable guard_failures : int; (* consecutive failed connections to the guard *)
   mutable guard_down_since : float; (* 0. while it answers *)
   mutable retry_primary_at : float;
@@ -129,8 +134,8 @@ type t = {
   hs_fetching : (string, (Hs.descriptor * string, exn) result Lwt.t) Hashtbl.t; (* by user and service key: the fetches under way *)
   hs_circs : (string, (Circuit.t * float * string) list) Hashtbl.t;
   hs_inflight : (string, Circuit.t Lwt.t * hs_job) Hashtbl.t;
-  hs_joins : (string, float * float) Hashtbl.t; (* by user: the new joins it may still begin, and when that was counted (see join_allowed) *)
-  hs_owner_joins : (string, float * float) Hashtbl.t; (* by owner: the same for all its users together *)
+  hs_joins : (string, float * float * joins) Hashtbl.t; (* by user: the new joins it may still begin, and when that was counted (see join_allowed) *)
+  hs_owner_joins : (string, float * float * joins) Hashtbl.t; (* by owner: the same for all its users together *)
   (* proof of work: introduction-circuit failures per client, service and
      introduction point (C's unreachable_count); one solve at a time, and
      per user and per owner one waiting for its turn (pow_turn) *)
@@ -965,10 +970,24 @@ let placeholder_guard fp =
   { Netdoc.nickname = "(none)"; rsa_id = (try Wire.of_hex fp with _ -> String.make 20 '\000');
     ip = Ipaddr.V4.any; or_port = 0; dir_port = 0; flags = []; bw = 0; md_digest = "" }
 
+(* The guards of an earlier run (--guards), for --guard's list form: at
+   most [max_guards] fingerprints with commas between them, the first one
+   preferred; what is no fingerprint is left out, with the one warning to
+   log. *)
+let guards_of_arg = function
+  | None -> ([], None)
+  | Some s ->
+      (* bound: once, at boot: the names in one option of the command line, which dom0 writes (kernelopts) *)
+      let words = List.filter (fun w -> w <> "") (List.map String.trim (String.split_on_char ',' s)) in
+      let fps = List.fold_left (fun acc w -> match valid_pin w with Some fp when not (List.mem fp acc) -> fp :: acc | _ -> acc) [] words in
+      let kept = List.filteri (fun i _ -> i < max_guards) (List.rev fps) in
+      (kept, if List.length kept = List.length words then None
+             else Some (Printf.sprintf "option guards: %d of %d names used" (List.length kept) (List.length words)))
+
 (* The guard for consensus [c]: the pinned one if it is usable (else no
    guard: blocked), or the current one while it is still a usable guard,
-   or a new one. *)
-let resolve_guard c ~pinned ~current =
+   or the first usable one of [keep] (hex), or a new one. *)
+let resolve_guard ?(keep = []) c ~pinned ~current =
   match pinned with
   | Some (Error raw) -> (placeholder_guard "", Some (Printf.sprintf "invalid --guard value %S" raw))
   | Some (Ok fp) -> (
@@ -977,14 +996,17 @@ let resolve_guard c ~pinned ~current =
       | Some r -> (r, Some ("pinned guard " ^ fp ^ " has lost the Guard, Running, Valid, Fast, Stable or V2Dir flag"))
       | None -> (placeholder_guard fp, Some ("pinned guard " ^ fp ^ " is not in the consensus")))
   | None -> (
-      let keep = match current with Some (g : Netdoc.relay) -> find_fp c (Wire.hex g.rsa_id) | None -> None in
-      match keep with
+      let same = match current with Some (g : Netdoc.relay) -> find_fp c (Wire.hex g.rsa_id) | None -> None in
+      match same with
       | Some r when guard_ok r -> (r, None)
       | _ -> (
           (match current with
            | Some g -> Log.warn (fun m -> m "guard %s left the consensus or lost its flags; choosing another" (Wire.hex g.rsa_id))
            | None -> ());
-          match pick c `Guard ~exclude:[] with Some g -> (g, None) | None -> (placeholder_guard "", Some "no guard candidates")))
+          match List.find_opt guard_ok (List.filter_map (find_fp c) keep) with
+          | Some r -> (r, None)
+          | None -> (
+              match pick c `Guard ~exclude:[] with Some g -> (g, None) | None -> (placeholder_guard "", Some "no guard candidates"))))
 
 let pin_of guard_id = Option.map (fun s -> match valid_pin s with Some fp -> Ok fp | None -> Error s) guard_id
 
@@ -1083,7 +1105,9 @@ let guard_md_round ?(skip_guard = false) t =
   t.paths <- path_fraction t;
   Lwt.return_unit
 
-let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = default_connect) ?(pow_min_effort = 0) net =
+(* [keep]: guards of earlier runs, see guards_of_arg; without effect beside
+   [guard_id]. *)
+let create ?(cache = no_cache) ?guard_id ?(keep = []) ?(max_dirtiness = 600.) ?(connect = default_connect) ?(pow_min_effort = 0) net =
   let pinned = pin_of guard_id in
   let* cached, certs = load_cached net cache in
   (* At bootstrap the guard's microdescriptor comes from the fallback, so
@@ -1094,7 +1118,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
      guard is asked next (update_mds, through a directory link, see
      guard_channel), then other sources (guard_md_round). *)
   let guard_md (c : Netdoc.consensus) circ =
-    let g, problem = resolve_guard c ~pinned ~current:None in
+    let g, problem = resolve_guard ~keep c ~pinned ~current:None in
     let tbl = Hashtbl.create 512 in
     let pool = Array.fold_left (fun acc (r : Netdoc.relay) -> if usable r then r.md_digest :: acc else acc) [] c.relays in
     let* () =
@@ -1117,15 +1141,25 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
            does with a cached consensus (update_mds below); no fallback is
            needed (one that did not answer used to leave the guard's
            microdescriptor missing, without a word) *)
-        let g, problem = resolve_guard c ~pinned ~current:None in
+        let g, problem = resolve_guard ~keep c ~pinned ~current:None in
         Lwt.return (c, certs, (g, problem, Hashtbl.create 512))
     | None -> bootstrap_dir ~connect net ~cache ~certs ~extra:guard_md 5
   in
   (match blocked with
    | Some why -> Log.warn (fun m -> m "no circuits will be built: %s" why)
    | None -> Log.info (fun m -> m "guard: %s %s (%a)" guard.nickname (Wire.hex guard.rsa_id) Ipaddr.V4.pp guard.ip));
+  (* the kept ones that still are guards count as used: one of them takes
+     over from a guard that is down, and a new one only when there are none *)
+  let others =
+    if pinned <> None then []
+    else
+      List.filter_map (find_fp consensus) keep
+      |> List.filter (fun (r : Netdoc.relay) -> guard_ok r && r.rsa_id <> guard.rsa_id)
+      |> List.filteri (fun i _ -> i < max_guards - 1)
+      |> List.map (fun (r : Netdoc.relay) -> r.rsa_id)
+  in
   let t =
-    { net; cache; consensus; certs; mds = first_mds; paths = 0.; guard; primary = guard; tried_guards = [ guard.rsa_id ];
+    { net; cache; consensus; certs; mds = first_mds; paths = 0.; guard; primary = guard; tried_guards = List.rev (guard.rsa_id :: others); layer2 = [];
       guard_failures = 0; guard_down_since = 0.; retry_primary_at = 0.; primary_backoff = 1800.; guard_ed = None;
       offline = false; connect_channel = connect net; pin = pinned;
       blocked; guard_chan = None; retired = []; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
@@ -1188,12 +1222,21 @@ let ready t =
         Error (Printf.sprintf "not enough directory information (%.0f%% of paths)" (100. *. t.paths))
       else Ok ()
 
+(* The guards to keep for the next run (--guards), the preferred one first:
+   none while one is pinned *)
+let kept_guards t =
+  if t.pin <> None then []
+  else
+    let ids = t.primary.rsa_id :: List.filter (fun id -> id <> t.primary.rsa_id) (List.rev t.tried_guards) in
+    List.filter (fun fp -> match find_fp t.consensus fp with Some r -> guard_ok r | None -> false) (List.map Wire.hex ids)
+
 (* One line for liteqube.TorStatus: ready, BLOCKED (a pin problem: needs
    the user), or NOT READY (waiting for directory information). *)
 let status t =
   let tail =
-    Printf.sprintf "guard=%s circuits=%d consensus-valid-until=%.0f paths=%.0f%%" (guard_fingerprint t)
+    Printf.sprintf "guard=%s circuits=%d consensus-valid-until=%.0f paths=%.0f%% guards=%s" (guard_fingerprint t)
       (Hashtbl.fold (fun _ ps acc -> acc + List.length ps) t.pool 0) t.consensus.valid_until (100. *. t.paths)
+      (String.concat "," (kept_guards t))
   in
   match t.blocked, ready t with
   | Some why, _ -> Printf.sprintf "BLOCKED (%s) %s" why tail
@@ -1551,7 +1594,8 @@ let refresh_once t =
     t.certs <- certs;
     let* () = store_cache t.cache text certs in
     let old = t.guard in
-    let g, problem = resolve_guard c ~pinned:t.pin ~current:(if t.pin = None then Some old else None) in
+    let keep = List.rev_map Wire.hex t.tried_guards in
+    let g, problem = resolve_guard ~keep c ~pinned:t.pin ~current:(if t.pin = None then Some old else None) in
     t.blocked <- problem;
     let* () =
       if not (Crypto.ct_equal g.rsa_id old.rsa_id) then begin
@@ -1671,38 +1715,39 @@ let hs_desc_in_use t key =
   Hashtbl.fold (fun k l used -> used || (its user k && (is_users ~user k || List.exists (fun (_, _, owner) -> owner = user) l))) t.hs_circs false
   || Hashtbl.fold (fun k (_, job) used -> used || its job.j_user k) t.hs_inflight false
 
-(* New joins of one [user] ([connect]): [join_burst] at once, [join_rate] a
-   second after that. A join costs a check of the service's key (over 1 ms
-   of the only thread, Hs.check_key) and circuits, and the streams of a
-   qrexec call pass no limit on new connections (Term.admit_syn is for
-   attached qubes'). Connections that share a circuit, or wait for a join
-   under way, are not counted. The users of one owner have [owner_joins]
-   times as much together: a new call begins with a full bucket, and a
-   qube gains nothing by ending its calls and making new ones. *)
-let join_rate = 2.
-let join_burst = 16.
+(* New joins of one [user] ([connect]). A join costs a check of the
+   service's key (over 1 ms of the only thread, Hs.check_key) and circuits,
+   and the streams of a qrexec call pass no limit on new connections
+   (Term.admit_syn is for attached qubes'). Each join also makes circuits
+   through middles chosen anew (no vanguards here), so there should be few
+   that no one needs. A call is one browser: [call_joins], more at once than
+   the circuits kept for a qube (max_hs_circuits_per_client), then two a
+   minute. An attached qube may be a gateway for many: [qube_joins].
+   Connections that share a circuit, or wait for a join under way, are not
+   counted. The users of one owner have [owner_joins] times as much
+   together: a new call begins with a full bucket, and a qube gains nothing
+   by ending its calls and making new ones. *)
+let qube_joins = { burst = 16.; rate = 2. }
+let call_joins = { burst = 32.; rate = 1. /. 30. }
 let owner_joins = 4.
+let joins_together j = { burst = owner_joins *. j.burst; rate = owner_joins *. j.rate }
 
-(* what a bucket holds [now], a wall clock: a step back takes nothing
-   away. [times]: an owner's, of a user's burst and rate *)
-let join_tokens ?(times = 1.) ~now (tokens, last) =
-  Float.min (times *. join_burst) (tokens +. (Float.max 0. (now -. last) *. times *. join_rate))
+(* what a bucket holds [now], a wall clock: a step back takes nothing away *)
+let join_tokens ~now (tokens, last, j) = Float.min j.burst (tokens +. (Float.max 0. (now -. last) *. j.rate))
 
-let join_allowed t ~owner user =
+let join_allowed t ~owner ~joins user =
   user = ""
   ||
   let now = t.net.now () in
-  let tokens = match Hashtbl.find_opt t.hs_joins user with Some b -> join_tokens ~now b | None -> join_burst in
-  let owners =
-    match Hashtbl.find_opt t.hs_owner_joins owner with
-    | Some b -> join_tokens ~times:owner_joins ~now b
-    | None -> owner_joins *. join_burst
-  in
+  let held tbl name j =
+    match Hashtbl.find_opt tbl name with Some (n, last, _) -> join_tokens ~now (n, last, j) | None -> j.burst in
+  let all = joins_together joins in
+  let tokens = held t.hs_joins user joins and owners = held t.hs_owner_joins owner all in
   let ok = tokens >= 1. && (owner = "" || owners >= 1.) in
-  (* bound: one per owner whose users asked for a new join in the last join_burst / join_rate (8) seconds (attached clients, and the qubes of open calls); removed by sweep_hs once full again *)
-  if owner <> "" then Hashtbl.replace t.hs_owner_joins owner ((if ok then owners -. 1. else owners), now);
-  (* bound: one per user that asked for a new join in the last join_burst / join_rate (8) seconds (open calls and attached clients, each by its one name); removed by sweep_hs once full again *)
-  Hashtbl.replace t.hs_joins user ((if ok then tokens -. 1. else tokens), now);
+  (* bound: one per owner whose users asked for a new join in the last burst / rate seconds (attached clients 8, the qubes of calls 960); removed by sweep_hs once full again *)
+  if owner <> "" then Hashtbl.replace t.hs_owner_joins owner ((if ok then owners -. 1. else owners), now, all);
+  (* bound: one per user that asked for a new join in the last burst / rate seconds (as above; a user is an attached client or a call, and each qube's calls began at most owner_joins * burst of them at once); removed by sweep_hs once full again *)
+  Hashtbl.replace t.hs_joins user ((if ok then tokens -. 1. else tokens), now, joins);
   ok
 
 (* Destroy circuits past max_dirtiness that carry no streams, and drop dead
@@ -1741,13 +1786,10 @@ let sweep_hs t =
     (fun _ l -> match List.filter (asked_lately ~now) l with [] -> None | l -> Some l)
     t.hs_asked;
   (* a bucket that is full again says nothing (nor does one from the future: the clock was stepped back) *)
-  Hashtbl.filter_map_inplace
-    (fun _ ((_, last) as b) -> if last > now || join_tokens ~now b >= join_burst then None else Some b)
-    t.hs_joins;
-  Hashtbl.filter_map_inplace
-    (fun _ ((_, last) as b) ->
-      if last > now || join_tokens ~times:owner_joins ~now b >= owner_joins *. join_burst then None else Some b)
-    t.hs_owner_joins
+  let sweep tbl =
+    Hashtbl.filter_map_inplace (fun _ ((_, last, j) as b) -> if last > now || join_tokens ~now b >= j.burst then None else Some b) tbl in
+  sweep t.hs_joins;
+  sweep t.hs_owner_joins
 
 (* What is remembered of the onion services of [user]: its descriptors,
    its requests to HSDirs and its introduction points' failures *)
@@ -2068,6 +2110,38 @@ exception Not_ready of string
 
 let () = Printexc.register_printer (function Not_ready m -> Some (Printf.sprintf "Failure(%S)" m) | _ -> None)
 
+(* The relays that stand between the guard and the rest of an
+   onion-service circuit, as C tor's vanguards-lite (proposal 333): four,
+   by their weight, each for 1 to 12 days. Whoever makes a client build
+   circuits again and again and sees the relay before its own then learns
+   these four, and not the guard behind them; with a new one each time, the
+   guard shows itself as soon as one of them is hostile. Kept in memory
+   only, as there. One that leaves the consensus or stops being usable is
+   replaced. Unlike there they are no relatives of the guard. *)
+let layer2_size = 4
+let layer2_days = (1., 12.)
+
+let layer2 t =
+  let now = t.net.now () in
+  let find id = Array.find_opt (fun (r : Netdoc.relay) -> r.rsa_id = id) t.consensus.relays in
+  let good (id, until) = now < until && (match find id with Some r -> usable r | None -> false) in
+  let rec fill held =
+    (* bound: layer2_size entries *)
+    if List.length held >= layer2_size then held
+    else
+      let candidate also =
+        pick t.consensus `Middle ~exclude:([ (fun (r : Netdoc.relay) -> List.mem_assoc r.rsa_id held); no_md t; kin t t.guard ] @ also)
+      in
+      let r = match candidate [ (fun r -> not (Netdoc.has_flag r "Stable")) ] with Some r -> Some r | None -> candidate [] in
+      match r with
+      | None -> held
+      | Some r ->
+          let least, most = layer2_days in
+          fill ((r.rsa_id, now +. (86400. *. (least +. ((most -. least) *. random_float ())))) :: held)
+  in
+  t.layer2 <- fill (List.filter good t.layer2);
+  List.filter_map (fun (id, _) -> find id) t.layer2
+
 (* guard -> m1 -> m2, all three ours: m2 is a rendezvous point, or the
    circuit is extended to a hop someone else chose (an HSDir the ring
    names, an introduction point the service names), as C tor's internal
@@ -2079,19 +2153,26 @@ let () = Printexc.register_printer (function Not_ready m -> Some (Printf.sprintf
    leaves the guard unrestricted there, guards_choose_guard). Not the guard
    itself: a relay does not extend back to the one before it (C chooses it
    now and then, and that circuit fails). Nor a MiddleOnly relay
-   (router_can_choose_node with CRN_FOR_HS). m1 is unrelated to both its
-   neighbours. *)
+   (router_can_choose_node with CRN_FOR_HS). m1 is one of a few relays that
+   stay the same for days (layer2), and unrelated to both its neighbours. *)
 let internal_circuit ?(avoid = []) t =
   match ready t with
   | Error why -> Lwt.fail (Not_ready why)
   | Ok () ->
       let c = t.consensus and g = t.guard in
       let not_last (x : Netdoc.relay) = x.rsa_id = g.rsa_id || Netdoc.has_flag x "MiddleOnly" in
+      let near = layer2 t in
+      let one_of m2 =
+        let out = [ no_md t; kin t g; kin t m2 ] @ avoid in
+        match List.filter (fun r -> not (List.exists (fun f -> f r) out)) near with
+        | [] -> None
+        | l -> Some (List.nth l (Wire.random_int (List.length l)))
+      in
       let rec attempt n =
         match pick c `Middle ~exclude:([ not_last; no_md t ] @ avoid) with
         | None -> Lwt.fail (Not_ready "no middle candidates")
         | Some m2 -> (
-            match pick c `Middle ~exclude:([ no_md t; kin t g; kin t m2 ] @ avoid) with
+            match one_of m2 with
             | None when n > 1 -> attempt (n - 1)
             | None -> Lwt.fail (Not_ready "no middle candidates")
             | Some m1 -> (
@@ -3099,7 +3180,7 @@ let wait_join job result ?gone () =
    bounds: one setup per key in hs_inflight, at most max_waiting at once
    (the owner's share each), removed when it ends; its waits: the slot
    within build_deadline, the join within build_deadline + pow_budget + 10 s *)
-let hs_circuit_for ?(owner = "") ?(user = owner) ?gone t ~isolation ~pubkey =
+let hs_circuit_for ?(owner = "") ?(user = owner) ?(joins = qube_joins) ?gone t ~isolation ~pubkey =
   match ready t with
   | Error why -> Lwt.fail_with why
   | Ok () -> (
@@ -3143,7 +3224,7 @@ let hs_circuit_for ?(owner = "") ?(user = owner) ?gone t ~isolation ~pubkey =
                 Lwt.fail_with "too many circuits waiting to be built for this client"
               else if t.waiting + 1 + reserved t t.client_waiting ~limit:max_waiting owner > max_waiting then
                 Lwt.fail_with "too many circuits waiting to be built (the rest is kept for other clients)"
-              else if not (join_allowed t ~owner user) then Lwt.fail_with "too many new onion-service connections from this client just now"
+              else if not (join_allowed t ~owner ~joins user) then Lwt.fail_with "too many new onion-service connections from this client just now"
               else if (room (); all_full ()) then Lwt.fail_with "too many onion-service circuits"
               else if own_full () then Lwt.fail_with "too many onion-service circuits for this client"
               else match Hs.check_key pubkey with
@@ -3222,12 +3303,12 @@ let hs_circuit_for ?(owner = "") ?(user = owner) ?gone t ~isolation ~pubkey =
 
 (* A stream to [port] on an onion service; a joined circuit that died
    meanwhile is replaced once. Never anything through an exit. *)
-let onion_stream ?gone t ~owner ~user ~isolation ~pubkey ~port =
+let onion_stream ?gone ?joins t ~owner ~user ~isolation ~pubkey ~port =
   (* not for a client that is gone: the new join would leave a descriptor
      after forget_user *)
   let gone_now () = match gone with Some g -> not (Lwt.is_sleeping g) | None -> false in
   let rec go n =
-    let* circ = hs_circuit_for ~owner ~user ?gone t ~isolation ~pubkey in
+    let* circ = hs_circuit_for ~owner ~user ?joins ?gone t ~isolation ~pubkey in
     Lwt.catch
       (fun () -> Circuit.connect_onion ~owner circ ~port)
       (function Circuit.Circuit_closed _ when n > 1 && not (gone_now ()) -> go (n - 1) | e -> Lwt.fail e)
@@ -3249,7 +3330,7 @@ let connect_deadline = 120.
    is remembered of the onion services it goes to: every key it uses is its
    own. [on_attach] is called with the circuit before each BEGIN
    (never for an onion service). *)
-let connect t ?(owner = "") ?(user = owner) ?(counted = true) ?(on_attach = fun (_ : pooled) -> ()) ?(keepalive = false)
+let connect t ?(owner = "") ?(user = owner) ?(counted = true) ?joins ?(on_attach = fun (_ : pooled) -> ()) ?(keepalive = false)
     ?(flags = 0) ?(isolation = "") ?gone ~host ~port () =
   if counted && t.open_streams >= max_streams then Lwt.fail_with "too many open streams"
   else if counted && owner <> "" && count t.client_streams owner >= max_streams_per_client then
@@ -3327,7 +3408,7 @@ let connect t ?(owner = "") ?(user = owner) ?(counted = true) ?(on_attach = fun 
         (* the key itself is checked where a join begins (hs_circuit_for) *)
         match Hs.parse_spelling host with
         | Error e -> Lwt.fail (Circuit.Stream_error e)
-        | Ok pubkey -> onion_stream ?gone t ~owner ~user ~isolation ~pubkey ~port
+        | Ok pubkey -> onion_stream ?gone ?joins t ~owner ~user ~isolation ~pubkey ~port
       else exit_stream ()
     in
     Lwt.catch

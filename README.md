@@ -309,9 +309,10 @@ netvm of the torified qubes:
   - 20 new connections a second (burst 100), 10 (burst 50) per client, of
     attached qubes; streams of `qtb.SocksMux` calls are not limited in this
     way; no new ones of either while memory is short;
-  - 2 new joins with onion services a second (burst 16) per attached client
-    and per call, and four times that for all calls of one qube together;
-    past that a connection that needs one is refused, before the service's
+  - new joins with onion services: 32 at once and then 2 a minute for each
+    call (a browser), four times that for all calls of one qube together;
+    16 at once and then 2 a second for an attached client, which may be a
+    gateway for many. Past that a connection that needs one is refused, before the service's
     key is checked. One that finds a circuit, or a join under way, is not
     counted (`regress onion_join_rate`, `onion_key_once`);
   - open connections: a share of the memory (512 in a 96 MB VM, 325 at
@@ -2870,8 +2871,13 @@ design, so 28 fail before:
   - *Credit.* The window is credited when the SENDME is encoded. At most
     10 are pending per circuit and per stream.
   - *What kills the circuit:* an exit sending past the window; DATA on
-    stream 0; DATA to streams that are not open beyond one window plus
-    what the streams we ended were still owed.
+    stream 0; DATA to streams that are not open beyond what the streams we
+    ended were still owed. Since then any other cell that nothing asked
+    for does too: padding (none is negotiated here), commands no client
+    gets, DATA on a `RESOLVE` stream, and cells to streams that are not
+    open, except the answer, the END and the SENDMEs that a stream we
+    ended may still get (`circuit_strict`). C tor drops most of these and
+    goes on.
   - *Not done.* There is no "kill beyond 10 pending" rule: an honest
     circuit's SENDMEs pile up during a write stall.
   - *Checks:* `sendme_unknown_flood`, `sendme_window`, and
@@ -2934,7 +2940,7 @@ design, so 28 fail before:
 
 ### The TCP and TLS stacks and the client side
 
-- **TLS and DER input** (new `patches/tls-2.0.3.patch` and
+- **TLS and DER input** (new `patches/tls-2.0.4.patch` and
   `patches/asn1-combinators-0.3.2.patch`). The relay, or the netvm in the
   middle, chooses this input before Tor authenticates anything.
   - *Handshake messages.* One announced over 64 KB is a fatal alert.
@@ -3482,7 +3488,8 @@ the old version, delete the stamp, and run the script again.
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
   - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise), best soon after a start: only the qube itself says which guard it uses, dom0 cannot check it. It shows the guard and where to look it up, warns when the qube named another one before (kept in dom0's `/var/lib/qubes/lq-mirage-tor/guards`), and asks before it writes (`--yes`: no question); it keeps `--uplink-tx-gso=on|off` (see [Sending aggregated frames](#sending-aggregated-frames-2026-12-22-branch-perfrx-gso)) and the test option `--pow-min-effort=N` (see [Proof of work](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) if they are set. A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - An exit is never taken from the guard's /16 or family. C tor avoids such a pair too, but from the other side: it chooses the exit first and then, for that circuit, another of its guards. Here there is only one guard, so the exits near it are missing for as long as it is used. Who sees very many circuits of one user could notice which exits never turn up, and so guess at the guard's surroundings.
-  - No prop-271 sampled or filtered guard sets, and no vanguards.
+  - No prop-271 sampled or filtered guard sets. `--guards=FP,FP,FP` names the guards of earlier runs, the preferred one first; the status names them as `guards=`. One that is still a guard is used again, the others when that one is down, and a new one is chosen only if none is left. Unlike `--guard` it never stops anything. gvpool keeps this list in dom0.
+  - Onion-service circuits go through one of four relays after the guard, each kept for 1 to 12 days (vanguards-lite, proposal 333), in memory only.
 - **Missing features.** No onion service hosting (the client side works, proof of work included), no client authorization for onion services, no bridges or pluggable transports, only parts of C tor's control port (onion-grater's Whonix profile, see [Control port](#control-port-whonix-workstations), and what Tor Browser asks inside `qtb.SocksMux`), no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
 - **Uplink changes.** A restarted or changed netvm is picked up without a
   restart (see Upstream above; not yet tested on Xen). A network outage
@@ -3633,10 +3640,9 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
 - Not supported: client authorization (a service that needs it fails with
   a message saying so), onion service hosting, SOCKS ExtendedErrors. Proof
   of work: see [below](#proof-of-work-onion-services).
-- Weaker than C tor: no vanguards-lite. C tor (0.4.7 on) picks the second
-  hop of onion-service circuits from a small, slowly rotating set, against
-  guard discovery through many onion circuits; here every middle is chosen
-  anew, as for exit circuits. The last hop before the service's or the
+- The second hop of onion-service circuits is one of four relays, each
+  kept for 1 to 12 days (C tor's vanguards-lite), against guard discovery
+  through many onion circuits; exit circuits choose it anew. The last hop before the service's or the
   HSDir's relay, and the rendezvous point, are chosen as in C tor: first,
   among all relays by their weight, the guard's /16 and family with them
   (what a service never sees there would point at the guard). Never the
@@ -4253,7 +4259,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
                                      #   checked and what is not: the comment in bootstrap-toolchain.sh)
     . scripts/env.sh
     scripts/vendor-tcpip.sh          # vendor/mirage-tcpip: tcpip 9.0.1 + patches/, used instead of the installed one
-    scripts/vendor-tls.sh            # vendor/ocaml-tls (tls, tls-lwt, tls-mirage 2.0.3), vendor/ocaml-x509 (1.0.6),
+    scripts/vendor-tls.sh            # vendor/ocaml-tls (tls, tls-lwt, tls-mirage 2.0.4), vendor/ocaml-x509 (1.0.6),
                                      #   vendor/ocaml-asn1-combinators (0.3.2): tls and asn1 patched, used instead of
                                      #   the installed ones (--pristine: unpatched, what libregress/tls's checks fail on)
     scripts/vendor-xenlibs.sh DUNIVERSE  # unix/libregress/xen/{src,gen}: the Xen-side libraries the image links,
@@ -4315,7 +4321,10 @@ configure`), and that runs `opam repo add`. `make lock` should give the
 same lock through the pins; it has not been run with them. Nor has this
 pull: the GSO build tree was the v0.2.0 one with mirage-net-xen and
 mirage-xen replaced by hand from their release tarballs (hashes checked
-against opam-repository) and the lock edited to match. A pull brings both
+against opam-repository) and the lock edited to match. So were arp 4.1.0,
+cstruct 6.3.0, digestif 1.4.2, mirage-crypto 2.4.1 and tls 2.0.4 later:
+`scripts/bootstrap-toolchain.sh` installs the same ones for the unix tests,
+from a newer commit of opam-repository. A pull brings both
 patched libraries back pristine; `make` (`Makefile.user`) patches them again,
 or run these from `unikernel/` before `dune build --profile release --root . dist`:
 
@@ -4561,7 +4570,7 @@ without a network.
                          xenstore-2.4.0.patch (scripts/patch-xenstore.sh),
                          vchan-6.0.2.patch (scripts/patch-vchan.sh),
                          mirage-qubes-2.1.0.patch (scripts/patch-qubes.sh),
-                         tls-2.0.3.patch (scripts/patch-tls.sh),
+                         tls-2.0.4.patch (scripts/patch-tls.sh),
                          asn1-combinators-0.3.2.patch (scripts/patch-asn1.sh)
     vendor/mirage-tcpip  patched tcpip for the unix harness (scripts/vendor-tcpip.sh; not in git)
     vendor/ocaml-tls, vendor/ocaml-x509, vendor/ocaml-asn1-combinators

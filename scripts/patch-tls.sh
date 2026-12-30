@@ -1,5 +1,5 @@
 #!/bin/bash
-# Apply patches/tls-2.0.3.patch to an ocaml-tls 2.0.3 source tree (the Xen
+# Apply patches/tls-2.0.4.patch to an ocaml-tls 2.0.4 source tree (the Xen
 # build's unikernel/duniverse/ocaml-tls, or vendor/ocaml-tls for the unix
 # harness). Idempotent: a tree patched with this version of the patch is
 # left alone (.qubes-mirage-tor-patch in it holds its hash and the patched files'). A
@@ -10,7 +10,7 @@
 # for vendor/).
 #
 # Why: the uplink's TLS connections are to relays, any of which may be
-# hostile, and through the netvm. ocaml-tls 2.0.3 kept a handshake message
+# hostile, and through the netvm. ocaml-tls 2.0.4 kept a handshake message
 # of any announced length (up to 16.7 MB a connection), each record of it
 # copying all those before; split a Certificate message by re-copying the
 # rest of it per entry, with no limit on the entries (2 MB: 305 s, 115 MB);
@@ -34,7 +34,7 @@
 # and DER input".
 set -euo pipefail
 dir=${1:?usage: patch-tls.sh OCAML_TLS_DIR}
-p=$(realpath "$(dirname "$0")/../patches/tls-2.0.3.patch")
-grep -q '^(version v2.0.3)' "$dir/dune-project" || { echo "patch-tls: $dir is not ocaml-tls 2.0.3" >&2; exit 1; }
-how="Start again from a pristine ocaml-tls 2.0.3 (patch -R -p1 the old version and delete $dir/.qubes-mirage-tor-patch; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or scripts/vendor-tls.sh)"
+p=$(realpath "$(dirname "$0")/../patches/tls-2.0.4.patch")
+grep -q '^(version v2.0.4)' "$dir/dune-project" || { echo "patch-tls: $dir is not ocaml-tls 2.0.4" >&2; exit 1; }
+how="Start again from a pristine ocaml-tls 2.0.4 (patch -R -p1 the old version and delete $dir/.qubes-mirage-tor-patch; or opam monorepo pull -l mirage/qubes-tor-xen.opam.locked -r . in unikernel/, or scripts/vendor-tls.sh)"
 exec "$(dirname "$0")/apply-patch.sh" patch-tls "$dir" "$p" "$how"

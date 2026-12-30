@@ -19,6 +19,9 @@ let guard =
   let doc = Arg.info ~doc:"Pin the entry guard (RSA fingerprint, hex). Set via qvm-prefs kernelopts." [ "guard" ] in
   Mirage_runtime.register_arg Arg.(value & opt (some string) None doc)
 
+(* The guards of earlier runs, as text (Tor.Client.guards_of_arg) *)
+let guards = Mirage_runtime.register_arg Bootopts.guards
+
 (* Testing only: the least proof-of-work effort for an onion service whose
    descriptor has v1 parameters with an unexpired seed (Tor.Client's
    pow_decision; capped at Tor.Client.pow_max_effort). Taken as a string,
@@ -366,9 +369,11 @@ let start () =
           Log.info (fun f -> f "%s" (Netstat.line ~secs:(now -. t0) ~uplink:(u0, u) ~clients:(c0, c)))));
   (* Retries back off from 30 s to 30 minutes: a wrong clock or a dead
      uplink should not mean a full consensus download every minute. *)
+  let keep, keep_warning = Tor.Client.guards_of_arg (guards ()) in
+  Option.iter (fun w -> Log.warn (fun f -> f "%s" w)) keep_warning;
   let rec boot n =
     Lwt.catch
-      (fun () -> Tor.Client.create ?guard_id:(guard ()) ~pow_min_effort net)
+      (fun () -> Tor.Client.create ?guard_id:(guard ()) ~keep ~pow_min_effort net)
       (fun e ->
         let delay = min 1800 (30 * (1 lsl min 6 (n - 1))) in
         let why = printable (Printexc.to_string e) in

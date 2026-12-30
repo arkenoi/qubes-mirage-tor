@@ -22,7 +22,7 @@ let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) ?(connect 
   Array.iter (fun (r : T.Netdoc.relay) -> if have r then Hashtbl.replace mds r.md_digest (Mock.md_of_relay r)) relays;
   let t =
     { T.Client.net; cache = T.Client.no_cache; consensus = Mock.consensus_of relays; certs = []; mds; paths = 1.;
-      guard = relays.(0); primary = relays.(0); tried_guards = [ relays.(0).rsa_id ]; guard_failures = 0;
+      guard = relays.(0); primary = relays.(0); tried_guards = [ relays.(0).rsa_id ]; layer2 = []; guard_failures = 0;
       guard_down_since = 0.; retry_primary_at = 0.; primary_backoff = 1800.; guard_ed = None; offline = false;
       connect_channel = connect;
       pin = Option.map (fun p -> Ok p) pin; blocked = None; guard_chan = chan; retired = []; chan_lock = Lwt_mutex.create ();
