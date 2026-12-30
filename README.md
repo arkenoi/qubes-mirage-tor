@@ -3598,9 +3598,13 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
   SHA3-256 digests and AES-256, and BEGIN `:port`. Descriptors are cached
   per client, and per call of `qtb.SocksMux` (a shared cache would let one
   qube, or one browser of a qube, time another's visits) for
-  the time period, an hour at most, 64 in all; the janitor drops one when
-  its time period is over, or when it is older than an hour and its client
-  has no joined circuit to the service (C tor keeps one until its period
+  the time period, an hour at most, 64 in all, and past that a client that
+  holds its part of them loses its own oldest, and takes one of another
+  only while it holds less; the calls of one qube have one client's part
+  together, and each of them its part of that (`regress onion_tables`; the
+  same for the HSDirs asked and the introduction points' failures, below); the
+  janitor drops one when its time period is over, or when it is older than
+  an hour and its client has no joined circuit to the service (C tor keeps one until its period
   is over, up to a day; what follows about revisions holds while it is
   kept). As in C tor's cache, a
   descriptor is never replaced by one with a lower revision counter for the

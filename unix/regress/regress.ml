@@ -9752,6 +9752,48 @@ let onion_key_once () =
       "on a circuit that is there: none", shares = 0 && shared ]
     " (checks: %d, %d, %d, %d, %d)" begins waits bad capped shares
 
+(* What is remembered of onion services has room for all users together. A
+   user that fills a table loses its own oldest entries, and one that comes
+   later gets its part from it, not from a user that has only a few. The
+   calls of one qube have one such part together. Before, the oldest entry
+   went, whoever it was of. *)
+let onion_tables () =
+  let clock = ref (Mock.now ()) in
+  let t = Compat.mk_client ~net:{ Mock.net with T.Io.now = (fun () -> !clock) } () in
+  let drive tbl ~most insert =
+    let key u i = T.Client.user_key u (string_of_int i) in
+    let add u n = for i = 1 to n do clock := !clock +. 0.001; insert (key u i) done in
+    let held u = Hashtbl.fold (fun k _ n -> if String.starts_with ~prefix:(T.Client.user_key u "") k then n + 1 else n) tbl 0 in
+    add "few" 2;
+    add "many" (most + 6);
+    let own = held "few" = 2 && held "many" = most - 2 in
+    add "later" (most / 2);
+    let f = held "few" and m = held "many" and l = held "later" in
+    let part = f = 2 && l = most / 3 && m = most - 2 - l in
+    let oldest = (not (Hashtbl.mem tbl (key "later" 1))) && Hashtbl.mem tbl (key "later" (most / 2)) in
+    (* eight calls of one qube have one part together, a quarter with four owners there: it comes from the one that holds most *)
+    let calls = List.init 8 (fun c -> Printf.sprintf "qube/%d" (c + 1)) in
+    List.iter (fun u -> add u (most / 4)) calls;
+    let q = List.fold_left (fun sum u -> sum + held u) 0 calls in
+    let qube = held "few" = 2 && held "later" = l && q = most / 4 && held "many" = m - q in
+    (own && part && oldest && qube, Printf.sprintf "%d/%d/%d, then %d for the calls of a qube" f m l q)
+  in
+  let tp = T.Hs.current_period t.consensus in
+  let fetch ~accept:_ = Lwt.return ({ T.Hs.intro_points = []; single_onion = false; revision = 1L; pow = None }, String.make 32 'b') in
+  let descs, d =
+    drive t.hs_descs ~most:T.Client.max_hs_descs (fun key ->
+        ignore (Lwt_main.run (T.Client.hs_cached_descriptor ~now:!clock ~tp ~fresh:false ~fetch t.hs_descs key)))
+  in
+  let hsdir = (Mock.relays ()).(0) in
+  let asked, a = drive t.hs_asked ~most:T.Client.max_hs_descs (fun key -> T.Client.note_asked t key hsdir) in
+  let intro, i =
+    drive t.hs_intro ~most:T.Hs_pow.Intro_state.max_entries (fun key ->
+        T.Hs_pow.Intro_state.note_unreachable t.hs_intro ~now:!clock key)
+  in
+  check_rules "onion_tables"
+    [ "descriptors", descs; "HSDirs asked", asked; "introduction points' failures", intro ]
+    " (held by a user with 2, one that fills the table, a later one: %s, %s, %s)" d a i
+
 (* New joins with onion services: 16 at once for each user (a call, or an
    attached qube), then 2 a second; what is past that is refused before the
    key is checked. Before, nothing limited how fast a call asked. The calls
@@ -9972,7 +10014,7 @@ let tests =
     ("mux_fuzz", 20., mux_fuzz); ("mux_window", 1., mux_window); ("mux_held", 50., mux_held); ("mux_stall", 5., mux_stall); ("mux_total", 1., mux_total); ("mux_tiny", 1., mux_tiny); ("mux_stuck", 1., mux_stuck);
     ("mux_limits", 10., mux_limits); ("mux_linger", 20., mux_linger); ("mux_yields", 1., mux_yields); ("mux_refused", 30., mux_refused);
     ("control_browser", 1., control_browser); ("control_refused", 1., control_refused); ("control_apart", 1., control_apart);
-    ("mux_onion", 5., mux_onion); ("onion_key_once", 5., onion_key_once); ("onion_join_rate", 1., onion_join_rate); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
+    ("mux_onion", 5., mux_onion); ("onion_key_once", 5., onion_key_once); ("onion_join_rate", 1., onion_join_rate); ("onion_tables", 1., onion_tables); ("control_newnym", 5., control_newnym); ("control_tcp", 1., control_tcp); ("control_limits", 20., control_limits) ]
 
 let () =
   Lwt.async_exception_hook := (fun e -> Printf.eprintf "async exception: %s\n%!" (Printexc.to_string e));

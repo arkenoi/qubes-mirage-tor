@@ -1638,8 +1638,8 @@ let owned t owner =
     t.pool (0, 0)
 
 (* Descriptors are kept for the time period, an hour at most before they
-   are fetched again, and for 64 services at most: a joined circuit needs
-   one only to be built. *)
+   are fetched again, and for 64 services at most, of which each user has a
+   part (Hs_pow.evict_for): a joined circuit needs one only to be built. *)
 let hs_desc_ttl = 3600.
 let max_hs_descs = 64
 
@@ -2189,12 +2189,8 @@ let hsdirs_left t key dirs =
 let note_asked t key (d : Netdoc.relay) =
   let l = Option.value ~default:[] (Hashtbl.find_opt t.hs_asked key) in
   let last = function (_, at) :: _ -> at | [] -> 0. in
-  if l = [] && Hashtbl.length t.hs_asked >= max_hs_descs then begin
-    match Hashtbl.fold (fun k l acc -> match acc with Some (_, at) when at <= last l -> acc | _ -> Some (k, last l)) t.hs_asked None with
-    | Some (k, _) -> Hashtbl.remove t.hs_asked k
-    | None -> ()
-  end;
-  (* bound: max_hs_descs (64) keys, the one asked for longest ago evicted just above; each the service's responsible HSDirs (6 with the consensus's usual parameters), once each (hsdirs_left); swept after hsdir_requery *)
+  if l = [] then Hs_pow.evict_for t.hs_asked ~most:max_hs_descs ~at:last key;
+  (* bound: max_hs_descs (64) keys, one evicted just above for one more (by when each was last asked for); each the service's responsible HSDirs (6 with the consensus's usual parameters), once each (hsdirs_left); swept after hsdir_requery *)
   Hashtbl.replace t.hs_asked key ((d.rsa_id, t.net.now ()) :: List.remove_assoc d.rsa_id l)
 
 (* [user]: the client it is for, whose requests are remembered; without
@@ -2786,12 +2782,8 @@ let hs_cached_descriptor ~now ~(tp : Hs.period) ~fresh ~fetch tbl key =
       let usable = match Hashtbl.find_opt tbl key with Some e when e.hd_tp = tp && not e.hd_failed -> Some e | _ -> None in
       match (r, usable) with
       | Ok (d, b), _ when hs_revision_ok ~floor:(floor ()) d.Hs.revision ->
-          if (not (Hashtbl.mem tbl key)) && Hashtbl.length tbl >= max_hs_descs then begin
-            match Hashtbl.fold (fun k e acc -> match acc with Some (_, a) when a <= e.hd_at -> acc | _ -> Some (k, e.hd_at)) tbl None with
-            | Some (k, _) -> Hashtbl.remove tbl k
-            | None -> ()
-          end;
-          (* bound: max_hs_descs (64), the oldest hd_at evicted just above; replaced, never added, below *)
+          if not (Hashtbl.mem tbl key) then Hs_pow.evict_for tbl ~most:max_hs_descs ~at:(fun e -> e.hd_at) key;
+          (* bound: max_hs_descs (64), one evicted just above for one more; replaced, never added, below *)
           Hashtbl.replace tbl key { hd_tp = tp; hd_desc = d; hd_blinded = b; hd_at = now; hd_failed = false; hd_pow_retry = pow_retry ~now d };
           Lwt.return (d, b, false)
       | Ok _, Some e ->
