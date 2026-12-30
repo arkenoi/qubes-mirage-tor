@@ -9308,10 +9308,11 @@ let mux_stall () =
   let kept = resets small = 0 && !taken = String.make 100 'u' and early = resets big in
   run_wait 25.;
   let late = resets big in
+  (* after its next one, at 90 s, it holds less than the limit and is read again: only then does it see that its caller is gone *)
+  run_wait 20.;
   big.hang_up ();
   small.hang_up ();
-  Raw.settle 0.05;
-  let nothing = share.bytes = 0 in
+  let nothing = until (fun () -> share.bytes = 0) in
   (* a call that holds more than a little waits with the others, and loses its own stream when nothing of it moves *)
   let share = Mux.new_share (Mux.new_pool ()) in
   let big = call share nobody and more = call share nobody in
