@@ -2789,6 +2789,15 @@ design, so 28 fail before:
     20 such calls took the whole window for other qubes' pages (4,096
     pages, for every call and netback), until the VM was restarted.
   - *Check:* `vchan_client_undo`.
+- **Calls have deadlines and a count outside their handler** (mirage-qubes
+  patch, 2026-12-30).
+  - *Before.* A caller that never wrote its vchan's xenstore nodes, never
+    said hello, or took nothing any more at the end of its call kept that
+    call for good, in no limit, and one of dom0's 128 ports for us.
+  - *Now.* 120 s for the vchan, 10 s for the hello and for the end. At most
+    96 calls are being set up, running or being closed, 48 of one domain;
+    dom0's own are not limited.
+  - *Check:* `rexec_deadline`, `rexec_call_cap`.
 
 ### The glue (`unikernel/`)
 
@@ -4249,7 +4258,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
     ./_build/default/unix/regress/regress.exe   # the regression checks (260, SocksMux and the browsers' control port among them; about 18 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (51; a few seconds)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (53; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes

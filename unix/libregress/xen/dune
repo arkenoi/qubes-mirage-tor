@@ -61,4 +61,9 @@
    api_answers.ml
    from
    (xr_tx_answers xr_netvm -> api_answers.patched.ml)
-   (-> api_answers.pristine.ml))))
+   (-> api_answers.pristine.ml))
+  (select
+   api_rexec.ml
+   from
+   (xr_rexec_sleep qubes -> api_rexec.patched.ml)
+   (-> api_rexec.pristine.ml))))

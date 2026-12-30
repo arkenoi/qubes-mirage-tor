@@ -1221,15 +1221,18 @@ let rexec_close_slow () =
 let () = add [ ("rexec_close", rexec_close); ("rexec_close_slow", rexec_close_slow) ]
 
 (* The other direction: calls of other qubes to us, which [handler]
-   answers. dom0's vchan. *)
-let answering handler =
+   answers. dom0's vchan. [sleep] is for the calls' deadlines, where the
+   library has them. *)
+let answering ?(sleep = fun (_ : int) -> fst (Lwt.task ())) handler =
   let conn = Qubes.RExec.connect ~domid:0 () in
   settle ();
   let base = Option.get (V.find ~port:"512") in
   V.peer_write base hello;
   settle ();
   let t = match Lwt.state conn with Lwt.Return t -> t | _ -> failwith ("connect " ^ state conn) in
-  ignore (Qubes.RExec.listen t ~handler () : unit Lwt.t);
+  (match Api_rexec.listen with
+  | Some listen -> listen t ~handler ~sleep
+  | None -> ignore (Qubes.RExec.listen t ~handler () : unit Lwt.t));
   base
 
 (* dom0 announces a call from [domid] on [port] *)
@@ -1272,6 +1275,87 @@ let rexec_close_raises () =
     calls !uncaught during after terminated
 
 let () = add [ ("rexec_close_raises", rexec_close_raises) ]
+
+(* Three callers that leave us waiting: one that never writes its vchan's
+   nodes (and then does, when it is too late), one that never says hello,
+   and one that takes nothing any more when its call ends. Each call is
+   given up at its deadline and not before, and leaves nothing open. *)
+let rexec_deadline () =
+  let timers = ref [] in
+  let sleep s =
+    let p, u = Lwt.task () in
+    timers := (s, p, u) :: !timers;
+    p
+  in
+  (* [s] seconds pass for every sleep there is *)
+  let pass s =
+    List.iter (fun (d, p, u) -> if d <= s && Lwt.is_sleeping p then Lwt.wakeup u ()) !timers;
+    settle ()
+  in
+  let over, finish = Lwt.wait () in
+  let base = answering ~sleep (fun ~user:_ _ _ -> Lwt.map (fun () -> 0) over) in
+  let ended = ref 0 in
+  (* the calls ended just before the deadline, at it, and the vchans open then *)
+  let at_deadline s =
+    let count () = ended := !ended + messages 0x211 (V.peer_read base); !ended in
+    pass (s - 1);
+    let before = count () in
+    pass s;
+    let after = count () in
+    (before, after, V.open_now ())
+  in
+  let gate, connects = Lwt.wait () in
+  V.connect_gate := Some gate;
+  call_from base ~domid:7 ~port:513;
+  let b1, a1, _ = at_deadline 120 in
+  Lwt.wakeup connects ();
+  settle ();
+  V.connect_gate := None;
+  let late = V.open_now () in
+  call_from base ~domid:7 ~port:514;
+  let b2, a2, o2 = at_deadline 10 in
+  call_from base ~domid:7 ~port:515;
+  let data = Option.get (V.find ~port:"515") in
+  V.peer_write data hello;
+  settle ();
+  data.V.on_write <- (fun () -> fst (Lwt.task ()));
+  Lwt.wakeup finish ();
+  settle ();
+  let b3, a3, o3 = at_deadline 10 in
+  check "rexec_deadline"
+    ((b1, a1, late) = (0, 1, 1) && (b2, a2, o2) = (1, 2, 1) && (b3, a3, o3) = (2, 3, 1))
+    "calls ended before and at the deadline, and vchans open then (the agent's own is 1): no vchan in 120 s: %d, %d (%d once it connects after all); no hello in 10 s: %d, %d (%d); the end not taken in 10 s: %d, %d (%d)"
+    b1 a1 late b2 a2 o2 b3 a3 o3
+
+(* Calls that never get as far as their handler are counted: at most 48 of
+   one domain and 96 in all, the next ones refused at once; dom0's always
+   go through, and a call that is over makes room. *)
+let rexec_call_cap () =
+  let base = answering (fun ~user:_ _ _ -> Lwt.return 0) in
+  let port = ref 512 in
+  let refused ~domid n =
+    for _ = 1 to n do
+      incr port;
+      call_from base ~domid ~port:!port
+    done;
+    messages 0x211 (V.peer_read base)
+  in
+  let r7 = refused ~domid:7 60 in
+  let r8 = refused ~domid:8 60 in
+  let r9 = refused ~domid:9 1 in
+  let r0 = refused ~domid:0 1 in
+  let most = V.open_now () in
+  List.iter (fun f -> if f != base then V.peer_eof f) !V.all;
+  settle ();
+  ignore (V.peer_read base : string);
+  let left = V.open_now () in
+  let again = refused ~domid:9 1 in
+  check "rexec_call_cap"
+    (r7 = 12 && r8 = 12 && r9 = 1 && r0 = 0 && most = 98 && left = 1 && again = 0)
+    "calls that never say hello: %d refused of one domain's 60, %d of another's 60, %d of a third's 1, %d of dom0's 1; %d vchans open (the agent's own is 1), %d once they are over, and then %d of 1 refused"
+    r7 r8 r9 r0 most left again
+
+let () = add [ ("rexec_deadline", rexec_deadline); ("rexec_call_cap", rexec_call_cap) ]
 
 (* ==== msgchan ==== *)
 

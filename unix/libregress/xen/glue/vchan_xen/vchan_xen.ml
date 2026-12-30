@@ -37,7 +37,15 @@ let make ~domid ~port =
   t
 
 let server ~domid ~port ?read_size:_ ?write_size:_ () = Lwt.return (make ~domid ~port)
-let client ~domid ~port () = Lwt.return (make ~domid ~port)
+
+(* while [connect_gate] is a pending promise, a client connects only once
+   it resolves, as one whose server has not written its nodes yet *)
+let connect_gate : unit Lwt.t option ref = ref None
+
+let client ~domid ~port () =
+  match !connect_gate with
+  | None -> Lwt.return (make ~domid ~port)
+  | Some gate -> Lwt.map (fun () -> make ~domid ~port) gate
 
 let rec read t =
   if t.closed then Lwt.return (Ok `Eof)
