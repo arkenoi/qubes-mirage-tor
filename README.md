@@ -3517,7 +3517,14 @@ waits for its next try begins at once.
 - Steps back are only told of in the log: deadlines all over the client are
   times of day, and would last longer by as much. A clock that dom0 first set
   too far forward stays so until the next start.
-- Checks: `wallclock` and `refresh_after_sleep` in `unix/regress`.
+- The times in the console log stay solo5's, so they are late after a sleep.
+- Checks: `wallclock` and `refresh_after_sleep` in `unix/regress`. On emulated
+  Xen (2026-12-31, dom0's clock moved with `date -s`, the live Tor network):
+  started nine hours late, the bootstrap failed ("not yet valid"); 1 s after the
+  clock was put right it was noticed, and Tor was ready 16 s later. Moved on by
+  five hours, the refresh began 10 s after that; 20 s changed nothing. A real
+  sleep has not been tried; that Xen sets the wall clock when it wakes is
+  read from its source (`time_resume`).
 
 **Measurement** (`tor/timesync.ml`, 2026-12-14). This is the first step, and
 the only one testable before a Xen boot.
