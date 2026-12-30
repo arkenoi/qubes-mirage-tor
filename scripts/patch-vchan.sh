@@ -17,6 +17,11 @@
 #
 # And an end that we had closed was still read and written: a client's
 # pages are unmapped by then, a page fault. It now says that it is closed.
+#
+# And what the peer wrote to the shared page after the set-up (a live byte
+# that is none, another ring order, indices that cannot be) made reads and
+# writes raise. The vchan is closed then, and the rings have the size they
+# were set up with.
 # See the patch's PATCH comments.
 set -euo pipefail
 dir=${1:?usage: patch-vchan.sh OCAML_VCHAN_DIR}

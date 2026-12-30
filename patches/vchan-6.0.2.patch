@@ -1,28 +1,96 @@
 diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
 --- a/lib/endpoint.ml
 +++ b/lib/endpoint.ml
-@@ -226,7 +226,12 @@
+@@ -185,13 +185,13 @@
+   | Client _ -> get_lc vch.shared_page
+   | Server _ -> get_rc vch.shared_page
+ 
+-let wr_ring_size vch = match vch.role with
+-  | Client _ -> 1 lsl get_lo vch.shared_page
+-  | Server _ -> 1 lsl get_ro vch.shared_page
+-
+-let rd_ring_size vch = match vch.role with
+-  | Client _ -> 1 lsl get_ro vch.shared_page
+-  | Server _ -> 1 lsl get_lo vch.shared_page
++(* PATCH (qubes-mirage-tor): the rings are as long as they were when the
++   vchan was set up. The orders in the shared page are the peer's to change
++   at any time, and one changed later sent _write_noblock and _read_one
++   past the end of a ring: an exception out of [write] and [read]. *)
++let wr_ring_size vch = Cstruct.length vch.write
++
++let rd_ring_size vch = Cstruct.length vch.read
+ 
+ (* Request notify to the other endpoint. If client, request to server,
+    and vice versa. *)
+@@ -226,16 +226,22 @@
        wr_ring_size vch - Int32.(wr_prod vch - wr_cons vch |> to_int)
      )
  
 +(* PATCH (qubes-mirage-tor): an end that we closed has given its pages and
 +   its event channel back. A client's pages are unmapped then, and to look at
 +   them is a page fault, which ends the unikernel. So [vch.closed] comes
-+   before any look at them, here (for [write]) and in [read]. *)
++   before any look at them, here (for [write]) and in [read].
++
++   And the live bytes are the peer's word: one that is none of the three
++   states is an end that is gone. 6.0.2 raised Invalid_argument, out of
++   every read and write. *)
  let state vch =
+-  let client_state =
+-    match state_of_live (get_vchan_interface_cli_live vch.shared_page)
+-    with Ok st -> st | _ -> raise (Invalid_argument "cli_live")
+-  and server_state =
+-    match state_of_live (get_vchan_interface_srv_live vch.shared_page)
+-    with Ok st -> st | _ -> raise (Invalid_argument "srv_live") in
+-  match vch.role with
+-  | Server _ -> client_state
+-  | Client _ -> server_state
 +  if vch.closed then Exited else
-   let client_state =
-     match state_of_live (get_vchan_interface_cli_live vch.shared_page)
-     with Ok st -> st | _ -> raise (Invalid_argument "cli_live")
-@@ -277,6 +282,7 @@
++  let live = match vch.role with
++    | Server _ -> get_vchan_interface_cli_live vch.shared_page
++    | Client _ -> get_vchan_interface_srv_live vch.shared_page in
++  match state_of_live live with
++  | Ok st -> st
++  | Error _ -> Exited
+ 
+ (* Write as much data as we can without blocking *)
+ let _write_noblock vch buf =
+@@ -251,14 +257,22 @@
+   set_wr_prod vch Int32.(wr_prod vch + of_int len);
+   send_notify vch Write
+ 
+-(* Write a whole buffer in a blocking fashion *)
++(* Write a whole buffer in a blocking fashion.
++   PATCH (qubes-mirage-tor): the indices are in the page the peer can
++   write: with ones that leave more room than the ring has, or less than
++   none, the vchan is of no more use, and [write] says that it is closed
++   ([_read_one] the same, of the data ready). *)
+ let write vch buf =
+   let len = Cstruct.length buf in
+   let rec inner pos event =
+     if state vch <> Connected
+     then Lwt.return @@ Error `Closed
+     else
+-      let avail = min (fast_get_buffer_space vch (len - pos)) (len - pos) in
++      let space = fast_get_buffer_space vch (len - pos) in
++      if space < 0 || space > wr_ring_size vch
++      then Lwt.return @@ Error `Closed
++      else
++      let avail = min space (len - pos) in
+       if avail > 0 then _write_noblock vch (Cstruct.sub buf pos avail);
+       let pos = pos + avail in
+       if pos = len
+@@ -277,8 +291,10 @@
  (* Read a chunk in a blocking fashion. Note this returns a
     reference to the data in the ring. *)
  let rec _read_one vch event =
 +  if vch.closed then Lwt.return `Eof else
    (* wait until at least 1 byte is available or the connection has closed *)
    let avail = fast_get_data_ready vch 1 in
++  if avail < 0 || avail > rd_ring_size vch then Lwt.return `Eof else
    let state = state vch in
-@@ -300,8 +306,10 @@
+   if avail = 0 && state = Connected
+   then E.recv vch.evtchn event >>= fun event -> _read_one vch event
+@@ -300,8 +316,10 @@
  
  let read vch =
    (* signal the remote that we've consumed the last block of data it sent us *)
@@ -35,7 +103,7 @@ diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
    (* get the fresh data *)
    _read_one vch E.initial >>= function
    | `Ok buf ->
-@@ -405,12 +413,25 @@
+@@ -405,12 +423,25 @@
    let mapping = M.map ~domid ~grant:(M.grant_of_int32 (Int32.of_string gntref)) ~rw:true in
    let v = Io_page.to_cstruct (M.buf_of_mapping mapping) in
  
@@ -67,7 +135,7 @@ diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
  
    (* Bind the event channel *)
    let evtchn = E.connect domid unbound_port in
-@@ -418,6 +439,7 @@
+@@ -418,6 +449,7 @@
    (* Unmarshal grant references into a form suitable for M.mapv.
       Note: we only call mapv on non-empty lists *)
    let unmarshal offset nb =

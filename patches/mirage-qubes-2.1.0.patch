@@ -137,6 +137,31 @@ diff -ruN a/lib/rExec.ml b/lib/rExec.ml
        | `Ok t ->
          let drain_stdout () =
            let output = t.stdout_buf in
+@@ -237,10 +259,21 @@
+   version
+ 
+ 
++(* PATCH (qubes-mirage-tor): the close of a call never fails. [with_flow]
++   calls this where no handler of its own is left, so what a write to the
++   caller's vchan raised here went on to exec's Lwt.async, for the
++   unikernel an uncaught exception; and the caller decides whether it
++   raises (its shared page). The vchan is closed all the same: Flow.close
++   has done it by then, and doing it twice does nothing. *)
+ let try_close flow return_code =
+-  Flow.close flow return_code >|= function
+-  | `Ok () -> ()
+-  | `Eof -> Log.warn (fun f -> f "End-of-file while closing flow (with exit status %d)" return_code)
++  Lwt.catch
++    (fun () ->
++      Flow.close flow return_code >|= function
++      | `Ok () -> ()
++      | `Eof -> Log.warn (fun f -> f "End-of-file while closing flow (with exit status %d)" return_code))
++    (fun ex ->
++      Log.warn (fun f -> f "closing flow (with exit status %d): %s" return_code (Printexc.to_string ex));
++      QV.disconnect flow.Flow.dstream)
+ 
+ let with_flow ~ty ~domid ~port fn =
+   Lwt.try_bind
 diff -ruN a/lib/rExec.mli b/lib/rExec.mli
 --- a/lib/rExec.mli
 +++ b/lib/rExec.mli
