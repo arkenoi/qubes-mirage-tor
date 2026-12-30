@@ -1695,6 +1695,71 @@ let vchan_peer_page () =
 
 let () = add [ ("vchan_peer_page", vchan_peer_page) ]
 
+(* A server whose event channel port, or one of whose rings' grant
+   references, is bad: [refuse] is the step of the client's set-up that
+   raises (0 the event channel, 1 the first ring, 2 the second). What the
+   client maps and binds is counted. *)
+module Refusing = struct
+  let refuse = ref (-1)
+  let step = ref 0
+  let next () =
+    let s = !step in
+    incr step;
+    if s = !refuse then failwith "refused"
+end
+
+module Refusing_memory = struct
+  include Hostile_memory
+
+  let mapped = ref 0
+
+  let map ~domid:_ ~grant:_ ~rw:_ =
+    let v = Io_page.to_cstruct (Lazy.force shared) in
+    Cstruct.LE.set_uint16 v 16 12;
+    Cstruct.LE.set_uint16 v 18 13;
+    incr mapped;
+    Lazy.force shared
+
+  let mapv ~grants ~rw:_ = Refusing.next (); incr mapped; Io_page.get (List.length grants)
+  let unmap _ = decr mapped
+end
+
+module Refusing_events = struct
+  include Bell
+
+  let bound = ref 0
+  let connect domid port = Refusing.next (); incr bound; Bell.connect domid port
+  let close c = decr bound; Bell.close c
+end
+
+module Refused = Vchan.Endpoint.Make (Refusing_events) (Refusing_memory) (Hostile_config)
+
+let vchan_client_undo () =
+  let attempt what refuse =
+    Refusing.refuse := refuse;
+    Refusing.step := 0;
+    Refusing_memory.mapped := 0;
+    Refusing_events.bound := 0;
+    let r =
+      Lwt_main.run
+        (Lwt.catch
+           (fun () -> Lwt.bind (Refused.client ~domid:0 ~port:(vport "730") ()) (fun c -> Lwt.map (fun () -> "connected, and closed") (Refused.close c)))
+           (fun e -> Lwt.return (Printexc.to_string e)))
+    in
+    (what, r, !Refusing_memory.mapped, !Refusing_events.bound)
+  in
+  let refused = [ attempt "a bad event channel port" 0; attempt "a bad first ring" 1; attempt "a bad second ring" 2 ] in
+  let honest = attempt "a good server" (-1) in
+  let why = Printexc.to_string (Failure "refused") in
+  let kept (_, _, m, b) = m <> 0 || b <> 0 in
+  check "vchan_client_undo"
+    (List.for_all (fun ((_, r, _, _) as a) -> r = why && not (kept a)) refused
+    && (let _, r, _, _ = honest in r = "connected, and closed") && not (kept honest))
+    "what a client still has mapped and bound after its set-up: %s"
+    (String.concat "; " (List.map (fun (what, r, m, b) -> Printf.sprintf "%s (%s): %d mappings, %d event channels" what r m b) (refused @ [ honest ])))
+
+let () = add [ ("vchan_client_undo", vchan_client_undo) ]
+
 (* ==== netfront-gso ==== *)
 
 (* ---------- the uplink's netfront receiving aggregated frames ---------- *)

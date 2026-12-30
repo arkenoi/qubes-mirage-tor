@@ -22,6 +22,10 @@
 # that is none, another ring order, indices that cannot be) made reads and
 # writes raise. The vchan is closed then, and the rings have the size they
 # were set up with.
+#
+# And a client whose set-up failed half way (a bad event channel port or
+# grant reference) kept what it had mapped and bound by then. It gives
+# that back.
 # See the patch's PATCH comments.
 set -euo pipefail
 dir=${1:?usage: patch-vchan.sh OCAML_VCHAN_DIR}

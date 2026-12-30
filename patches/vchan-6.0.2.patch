@@ -103,7 +103,7 @@ diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
    (* get the fresh data *)
    _read_one vch E.initial >>= function
    | `Ok buf ->
-@@ -405,12 +423,25 @@
+@@ -405,19 +423,44 @@
    let mapping = M.map ~domid ~grant:(M.grant_of_int32 (Int32.of_string gntref)) ~rw:true in
    let v = Io_page.to_cstruct (M.buf_of_mapping mapping) in
  
@@ -132,10 +132,22 @@ diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
 +  (match checked with Error _ -> M.unmap mapping | Ok _ -> ());
 +  checked
 +  >>|= fun (lo, ro, nb_left_pages, nb_right_pages) ->
++
++  (* PATCH (qubes-mirage-tor): the event channel's port and the grant
++     references are the server's word too, and connect and mapv raise for
++     bad ones, mapv also when there is no room to map in. Nothing gave
++     back what the client had by then (the page, the event channel, one of
++     the rings): no finaliser unmaps, and about 20 such calls took all the
++     room there is to map other domains' pages in, for good. Each step
++     that fails gives back what the ones before it took. *)
++  let or_undo undo f = try f () with ex -> undo (); raise ex in
  
    (* Bind the event channel *)
-   let evtchn = E.connect domid unbound_port in
-@@ -418,6 +449,7 @@
+-  let evtchn = E.connect domid unbound_port in
++  let evtchn =
++    or_undo (fun () -> M.unmap mapping) (fun () -> E.connect domid unbound_port) in
++  let undo () = M.unmap mapping; E.close evtchn in
+ 
    (* Unmarshal grant references into a form suitable for M.mapv.
       Note: we only call mapv on non-empty lists *)
    let unmarshal offset nb =
@@ -143,6 +155,26 @@ diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
      Array.init nb
        (fun i ->
          (offset + i * 4)
+@@ -429,14 +472,15 @@
+   let lgrants = unmarshal sizeof_vchan_interface nb_left_pages in
+   let rgrants = unmarshal (sizeof_vchan_interface + nb_left_pages*4) nb_right_pages in
+ 
+-  let map_locations grants l = match l with
++  let map_locations undo grants l = match l with
+   | Location.Within_shared_page offset ->
+     None, Cstruct.sub v (Location.to_offset offset) (Location.to_length l)
+   | Location.External _n ->
+-    let mapping = M.mapv ~grants ~rw:true in
++    let mapping = or_undo undo (fun () -> M.mapv ~grants ~rw:true) in
+     Some mapping, Io_page.to_cstruct (M.buf_of_mapping mapping) in
+-  let w_map, w_buf = map_locations lgrants lo in
+-  let r_map, r_buf = map_locations rgrants ro in
++  let w_map, w_buf = map_locations undo lgrants lo in
++  let r_map, r_buf =
++    map_locations (fun () -> Opt.iter M.unmap w_map; undo ()) rgrants ro in
+ 
+   (* Signal the server so it knows we have connected *)
+   set_vchan_interface_cli_live v (live_of_state Connected);
 diff -ruN a/lib/location.ml b/lib/location.ml
 --- a/lib/location.ml
 +++ b/lib/location.ml

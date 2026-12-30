@@ -2780,6 +2780,13 @@ design, so 28 fail before:
   - *Now.* Such a vchan reads as closed, the rings have the size they were
     set up with, and closing a call never fails.
   - *Check:* `vchan_peer_page`, `rexec_close_raises`.
+- **A vchan that fails to set up gives back what it took** (vchan patch,
+  2026-12-30).
+  - *Before.* A bad event channel port or grant reference left the shared
+    page, a ring of up to 256 pages and the event channel in place. About
+    20 such calls took the whole window for other qubes' pages (4,096
+    pages, for every call and netback), until the VM was restarted.
+  - *Check:* `vchan_client_undo`.
 
 ### The glue (`unikernel/`)
 
@@ -4240,7 +4247,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
     ./_build/default/unix/regress/regress.exe   # the regression checks (260, SocksMux and the browsers' control port among them; about 18 minutes)
-    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (50; a few seconds)
+    ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (51; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
     ./_build/default/unix/libregress/xen/xenregress.exe bench netfront 512      # the uplink's netfront receiving, frames of 1514 to 65549 bytes
