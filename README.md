@@ -2760,8 +2760,10 @@ design, so 28 fail before:
 - **vchan ring orders** (new `patches/vchan-6.0.2.patch`).
   - *Before.* A server's order of 33 to 40 made a client allocate
     16 MB to 2 GB before any check.
-  - *Now.* An order above 20 is refused before anything is allocated,
-    and the page is unmapped.
+  - *Now.* An order above 16 (64 KB rings, what Qubes uses; 20 until
+    2026-12-30) is refused before anything is allocated, and the page is
+    unmapped. Seven vchans of order 20 filled the window for other qubes'
+    pages (4,096), before any limit on calls was looked at.
   - *Check:* `vchan_order`.
 - **A closed vchan is left alone** (vchan patch). An end that we had
   closed still looked at its pages when it was read or written, or when a

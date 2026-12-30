@@ -1512,20 +1512,23 @@ let vchan_order () =
   in
   let r34, w34 = attempt 34 in
   let r21, w21 = attempt 21 in
+  let r17, _ = attempt 17 in
   let unmapped = !Hostile_memory.mapped = 0 in
-  (* an honest pair, 1 MB rings (order 20), still connects *)
+  (* refused for its order, before anything else is looked at *)
+  let refused17 = r17 = Printexc.to_string (Failure "Invalid ring order: 17") in
+  (* an honest pair, 64 KB rings (order 16) as Qubes' own, still connects *)
   let honest =
     Lwt_main.run
       (Lwt.catch
          (fun () ->
-           let s = Vchan.In_memory.server ~domid:0 ~port:(vport "701") ~read_size:(1 lsl 20) ~write_size:(1 lsl 20) () in
+           let s = Vchan.In_memory.server ~domid:0 ~port:(vport "701") ~read_size:(1 lsl 16) ~write_size:(1 lsl 16) () in
            Lwt.bind (Vchan.In_memory.client ~domid:0 ~port:(vport "701") ()) (fun c ->
                Lwt.bind s (fun s -> Lwt.bind (Vchan.In_memory.close c) (fun () -> Lwt.map (fun () -> true) (Vchan.In_memory.close s)))))
          (fun _ -> Lwt.return false))
   in
-  check "vchan_order" (w34 < 100_000 && w21 < 100_000 && r34 <> "connected" && r21 <> "connected" && unmapped && honest)
-    "a server announcing ring order 34: %s, %d words allocated; order 21: %s, %d words; its page unmapped %b; an honest pair with 1 MB rings connects %b"
-    r34 w34 r21 w21 unmapped honest
+  check "vchan_order" (w34 < 100_000 && w21 < 100_000 && r34 <> "connected" && r21 <> "connected" && refused17 && unmapped && honest)
+    "a server announcing ring order 34: %s, %d words allocated; order 21: %s, %d words; order 17: %s; its page unmapped %b; an honest pair with 64 KB rings connects %b"
+    r34 w34 r21 w21 r17 unmapped honest
 
 let () = add [ ("vchan_order", vchan_order) ]
 

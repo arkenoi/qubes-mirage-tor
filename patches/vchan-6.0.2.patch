@@ -151,7 +151,7 @@ diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
    (* Unmarshal grant references into a form suitable for M.mapv.
       Note: we only call mapv on non-empty lists *)
    let unmarshal offset nb =
-+    (* bound: nb <= 256 (Location.max_order), the page checked above *)
++    (* bound: nb <= 16 (Location.max_order), the page checked above *)
      Array.init nb
        (fun i ->
          (offset + i * 4)
@@ -178,7 +178,7 @@ diff -ruN a/lib/endpoint.ml b/lib/endpoint.ml
 diff -ruN a/lib/location.ml b/lib/location.ml
 --- a/lib/location.ml
 +++ b/lib/location.ml
-@@ -36,10 +36,19 @@
+@@ -36,10 +36,21 @@
    | Within_shared_page Second -> 11
    | External n -> n + 12
  
@@ -186,10 +186,12 @@ diff -ruN a/lib/location.ml b/lib/location.ml
 +   the server's from the shared page), and Endpoint.client allocated
 +   2^(order - 12) grant references (Array.init) before anything checked
 +   them against the page they come from: an order of 33 to 40 took 16 MB to
-+   2 GB at once. 20 (1 MB rings, 256 pages) is the most this library offers
-+   as a server ([all] below) and the most libxenvchan accepts
-+   (MAX_RING_SHIFT). *)
-+let max_order = 20
++   2 GB at once. Only the client reads an order, and 16 (64 KB rings, 16
++   pages) is the most it takes: Qubes' servers ask for no more, and all
++   pages of other domains are mapped in one window of 4096. With 20 (the
++   most this library offers as a server, [all] below, and the most that
++   libxenvchan accepts) seven vchans filled it, with 16 it holds 124. *)
++let max_order = 16
 +
  let of_order = function
    | 10 -> Ok (Within_shared_page First)
