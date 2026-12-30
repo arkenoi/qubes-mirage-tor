@@ -29,6 +29,13 @@ let pow_min_effort =
       "Testing only: solve proofs of work at effort N at least (capped) for onion services whose descriptor has v1 \
        proof-of-work parameters with an unexpired seed; 0 (the default) is off. Set via qvm-prefs kernelopts."
 
+let guards =
+  text "guards" ~docv:"FP,FP,FP"
+    ~doc:
+      "The entry guards of earlier runs (RSA fingerprints, hex; three at most), the preferred one first, as guards= in the \
+       status names them. One that is no guard any more is left out, and a new one is chosen when none is left. Without \
+       effect beside --guard. Set via qvm-prefs kernelopts."
+
 let uplink_tx_gso =
   text "uplink-tx-gso" ~docv:"on|off"
     ~doc:

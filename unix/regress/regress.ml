@@ -8097,6 +8097,15 @@ let bootopts () =
   let bad = List.filter (fun (argv, want) -> parse all argv <> want) cases in
   let taken = List.filter (fun argv -> parse all argv <> Error "refused") refused in
   let bare = T.Client.pow_min_effort_of_arg (Some "") in
+  (* --guards beside --guard, of which it is no abbreviation *)
+  let both = Cmdliner.Term.(const (fun g l -> (g, l)) $ guard $ Bootopts.guards) in
+  let bad =
+    bad
+    @ List.filter_map
+        (fun (argv, want) -> if parse both argv = want then None else Some (argv, Error "guards"))
+        [ ([ "--guard=A"; "--guards=B,C" ], Ok (Some "A", Some "B,C")); ([ "--guards=B" ], Ok (None, Some "B")); ([ "--guard=A" ], Ok (Some "A", None));
+          ([ "--guards" ], Ok (None, Some "")); ([ "--guards=B"; "--guards=C" ], Ok (None, Some "C")) ]
+  in
   check "bootopts" (bad = [] && taken = [] && fst bare = 0 && snd bare <> None)
     "%d argument vectors parsed as expected (bare, twice: the last counts; a space before the value; a prefix of the name)%s; %d refused as at boot%s; --pow-min-effort bare: %d, %s"
     (List.length cases - List.length bad) (if bad = [] then "" else "; wrong: " ^ String.concat " | " (List.map (fun (a, _) -> String.concat " " a) bad))
@@ -8444,6 +8453,71 @@ let onion_middles () =
     (String.concat "; "
        (List.map (fun (d, miss, b) -> Printf.sprintf "to %s never %s, bad paths %d" d (if miss = [] then "(none missing)" else String.concat "," miss) b) dirs))
     (String.concat "; " (List.map (fun (d, w) -> Printf.sprintf "to %s bad paths %d" d w) intros))
+
+(* The relay after the guard in onion-service circuits is one of four, for
+   days: 300 circuits, the same after 23 hours, all others after 13 days,
+   and another in the place of one that has left the consensus. *)
+let onion_layer2 () =
+  let relays = Mock.relays ~middles:30 () in
+  let flow, m = Mock.mk_link () in
+  let shift = ref 0. in
+  let net = { Mock.net with T.Io.now = (fun () -> Mock.now () +. !shift) } in
+  let t = Compat.mk_client ~net ~chan:(Compat.mk_chan flow) ~relays () in
+  let seen n =
+    List.sort_uniq compare
+      (List.init n (fun _ ->
+           m.extended <- [];
+           Lwt_main.run (let* c, _, _ = T.Client.internal_circuit t in T.Circuit.destroy c);
+           snd (List.nth (List.rev m.extended) 0)))
+  in
+  let later days =
+    shift := days *. 86400.;
+    t.consensus <- { t.consensus with valid_until = Mock.now () +. !shift +. 7200. }
+  in
+  let first = seen 300 in
+  later (23. /. 24.);
+  let same = seen 300 in
+  let gone = List.hd first in
+  let without = Array.of_list (List.filter (fun (r : T.Netdoc.relay) -> r.rsa_id <> gone) (Array.to_list relays)) in
+  t.consensus <- { t.consensus with relays = without };
+  let replaced = seen 300 in
+  t.consensus <- { t.consensus with relays };
+  later 13.;
+  let new_ = seen 300 in
+  let common a b = List.length (List.filter (fun x -> List.mem x b) a) in
+  let untils = List.map (fun (_, u) -> (u -. t.net.now ()) /. 86400.) t.layer2 in
+  check "onion_layer2"
+    (List.length first = 4 && same = first && List.length replaced = 4 && common first replaced = 3 && List.length new_ = 4
+     && List.for_all (fun d -> d > 0.99 && d <= 12.) untils && not (List.mem relays.(0).rsa_id (first @ new_)))
+    "300 circuits use %d relays after the guard; 23 hours later the same: %b; one gone from the consensus: %d of them stay, %d in all; after 13 days %d, for %s days"
+    (List.length first) (same = first) (common first replaced) (List.length replaced) (List.length new_)
+    (String.concat ", " (List.map (Printf.sprintf "%.1f") untils))
+
+(* The guards of an earlier run: read from the option, the first usable one
+   taken, the others before any new one, and named again for the next run. *)
+let guards_kept () =
+  let relays = Mock.relays ~guards:4 () in
+  let c = Mock.consensus_of relays in
+  let fp i = T.Wire.hex relays.(i).rsa_id in
+  let gone = String.make 40 'A' and middle = fp 5 in
+  let parse s = T.Client.guards_of_arg (Some s) in
+  let read =
+    parse (String.concat "," [ fp 1; String.lowercase_ascii (fp 2); fp 1; "junk"; fp 3; fp 4 ]) = ([ fp 1; fp 2; fp 3 ], Some "option guards: 3 of 6 names used")
+    && parse "" = ([], None) && T.Client.guards_of_arg None = ([], None) && parse (" " ^ fp 2 ^ " ,") = ([ fp 2 ], None)
+  in
+  let chosen keep = List.init 40 (fun _ -> let g, why = T.Client.resolve_guard ~keep c ~pinned:None ~current:None in (T.Wire.hex g.rsa_id, why)) in
+  let first = List.for_all (fun x -> x = (fp 3, None)) (chosen [ gone; middle; fp 3; fp 1 ]) in
+  let new_ = List.length (List.sort_uniq compare (chosen [ gone; middle ])) > 1 in
+  let pinned = fst (T.Client.resolve_guard ~keep:[ fp 3 ] c ~pinned:(Some (Ok (fp 1))) ~current:None) in
+  let t = Compat.mk_client ~relays () in
+  t.tried_guards <- [ relays.(2).rsa_id; relays.(3).rsa_id; relays.(0).rsa_id ];
+  let named = T.Client.kept_guards t in
+  let in_status = contains (T.Client.status t) (" guards=" ^ String.concat "," named) in
+  let p = Compat.mk_client ~relays ~pin:(fp 0) () in
+  check "guards_kept"
+    (read && first && new_ && T.Wire.hex pinned.rsa_id = fp 1 && named = [ fp 0; fp 3; fp 2 ] && in_status && T.Client.kept_guards p = [])
+    "the option read: %b; the first usable of four taken: %b; a new one when none is: %b; the status names %d, the preferred one first: %b; none while one is pinned: %b"
+    read first new_ (List.length named) in_status (T.Client.kept_guards p = [])
 
 (* "Network down" ends with the first sign that it is not: after the first
    guard was taken back, after a consensus refreshed through a fallback
@@ -10060,7 +10134,7 @@ let tests =
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the Tor side: memory levels, onion services, the guard's link (2026-12-24) *)
-    ("mem_swings", 1., mem_swings); ("mem_after_peak", 1., mem_after_peak); ("onion_middles", 1., onion_middles); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale); ("hs_requery", 100., hs_requery); ("hs_requery_end", 100., hs_requery_end); ("hs_forget", 100., hs_forget); ("link_certs", 1., fun () -> let ok, m = Checks_link.link_certs () in check "link_certs" ok "%s" m); ("link_handshake", 10., fun () -> let ok, m = Checks_link.link_handshake () in check "link_handshake" ok "%s" m);
+    ("mem_swings", 1., mem_swings); ("mem_after_peak", 1., mem_after_peak); ("onion_middles", 1., onion_middles); ("onion_layer2", 1., onion_layer2); ("guards_kept", 1., guards_kept); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale); ("hs_requery", 100., hs_requery); ("hs_requery_end", 100., hs_requery_end); ("hs_forget", 100., hs_forget); ("link_certs", 1., fun () -> let ok, m = Checks_link.link_certs () in check "link_certs" ok "%s" m); ("link_handshake", 10., fun () -> let ok, m = Checks_link.link_handshake () in check "link_handshake" ok "%s" m);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);

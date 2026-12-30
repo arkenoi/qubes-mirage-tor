@@ -91,7 +91,8 @@ type t = {
   mutable paths : float; (* share of paths the held microdescriptors allow (see path_fraction) *)
   mutable guard : Netdoc.relay;
   mutable primary : Netdoc.relay; (* the guard chosen first (or pinned), returned to once it answers again *)
-  mutable tried_guards : string list; (* RSA ids of the guards used since boot: at most max_guards *)
+  mutable tried_guards : string list; (* RSA ids of the guards used since boot, or named by --guards, the last first: at most max_guards *)
+  mutable layer2 : (string * float) list; (* the relays that follow the guard in onion-service circuits (RSA ids), and until when: at most layer2_size *)
   mutable guard_failures : int; (* consecutive failed connections to the guard *)
   mutable guard_down_since : float; (* 0. while it answers *)
   mutable retry_primary_at : float;
@@ -969,10 +970,23 @@ let placeholder_guard fp =
   { Netdoc.nickname = "(none)"; rsa_id = (try Wire.of_hex fp with _ -> String.make 20 '\000');
     ip = Ipaddr.V4.any; or_port = 0; dir_port = 0; flags = []; bw = 0; md_digest = "" }
 
+(* The guards of an earlier run (--guards), for --guard's list form: at
+   most [max_guards] fingerprints with commas between them, the first one
+   preferred; what is no fingerprint is left out, with the one warning to
+   log. *)
+let guards_of_arg = function
+  | None -> ([], None)
+  | Some s ->
+      let words = List.filter (fun w -> w <> "") (List.map String.trim (String.split_on_char ',' s)) in
+      let fps = List.fold_left (fun acc w -> match valid_pin w with Some fp when not (List.mem fp acc) -> fp :: acc | _ -> acc) [] words in
+      let kept = List.filteri (fun i _ -> i < max_guards) (List.rev fps) in
+      (kept, if List.length kept = List.length words && words <> [] then None
+             else Some (Printf.sprintf "option guards: %d of %d names used" (List.length kept) (List.length words)))
+
 (* The guard for consensus [c]: the pinned one if it is usable (else no
    guard: blocked), or the current one while it is still a usable guard,
-   or a new one. *)
-let resolve_guard c ~pinned ~current =
+   or the first usable one of [keep] (hex), or a new one. *)
+let resolve_guard ?(keep = []) c ~pinned ~current =
   match pinned with
   | Some (Error raw) -> (placeholder_guard "", Some (Printf.sprintf "invalid --guard value %S" raw))
   | Some (Ok fp) -> (
@@ -981,14 +995,17 @@ let resolve_guard c ~pinned ~current =
       | Some r -> (r, Some ("pinned guard " ^ fp ^ " has lost the Guard, Running, Valid, Fast, Stable or V2Dir flag"))
       | None -> (placeholder_guard fp, Some ("pinned guard " ^ fp ^ " is not in the consensus")))
   | None -> (
-      let keep = match current with Some (g : Netdoc.relay) -> find_fp c (Wire.hex g.rsa_id) | None -> None in
-      match keep with
+      let same = match current with Some (g : Netdoc.relay) -> find_fp c (Wire.hex g.rsa_id) | None -> None in
+      match same with
       | Some r when guard_ok r -> (r, None)
       | _ -> (
           (match current with
            | Some g -> Log.warn (fun m -> m "guard %s left the consensus or lost its flags; choosing another" (Wire.hex g.rsa_id))
            | None -> ());
-          match pick c `Guard ~exclude:[] with Some g -> (g, None) | None -> (placeholder_guard "", Some "no guard candidates")))
+          match List.find_opt guard_ok (List.filter_map (find_fp c) keep) with
+          | Some r -> (r, None)
+          | None -> (
+              match pick c `Guard ~exclude:[] with Some g -> (g, None) | None -> (placeholder_guard "", Some "no guard candidates"))))
 
 let pin_of guard_id = Option.map (fun s -> match valid_pin s with Some fp -> Ok fp | None -> Error s) guard_id
 
@@ -1087,7 +1104,9 @@ let guard_md_round ?(skip_guard = false) t =
   t.paths <- path_fraction t;
   Lwt.return_unit
 
-let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = default_connect) ?(pow_min_effort = 0) net =
+(* [keep]: guards of earlier runs, see guards_of_arg; without effect beside
+   [guard_id]. *)
+let create ?(cache = no_cache) ?guard_id ?(keep = []) ?(max_dirtiness = 600.) ?(connect = default_connect) ?(pow_min_effort = 0) net =
   let pinned = pin_of guard_id in
   let* cached, certs = load_cached net cache in
   (* At bootstrap the guard's microdescriptor comes from the fallback, so
@@ -1098,7 +1117,7 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
      guard is asked next (update_mds, through a directory link, see
      guard_channel), then other sources (guard_md_round). *)
   let guard_md (c : Netdoc.consensus) circ =
-    let g, problem = resolve_guard c ~pinned ~current:None in
+    let g, problem = resolve_guard ~keep c ~pinned ~current:None in
     let tbl = Hashtbl.create 512 in
     let pool = Array.fold_left (fun acc (r : Netdoc.relay) -> if usable r then r.md_digest :: acc else acc) [] c.relays in
     let* () =
@@ -1121,15 +1140,25 @@ let create ?(cache = no_cache) ?guard_id ?(max_dirtiness = 600.) ?(connect = def
            does with a cached consensus (update_mds below); no fallback is
            needed (one that did not answer used to leave the guard's
            microdescriptor missing, without a word) *)
-        let g, problem = resolve_guard c ~pinned ~current:None in
+        let g, problem = resolve_guard ~keep c ~pinned ~current:None in
         Lwt.return (c, certs, (g, problem, Hashtbl.create 512))
     | None -> bootstrap_dir ~connect net ~cache ~certs ~extra:guard_md 5
   in
   (match blocked with
    | Some why -> Log.warn (fun m -> m "no circuits will be built: %s" why)
    | None -> Log.info (fun m -> m "guard: %s %s (%a)" guard.nickname (Wire.hex guard.rsa_id) Ipaddr.V4.pp guard.ip));
+  (* the kept ones that still are guards count as used: one of them takes
+     over from a guard that is down, and a new one only when there are none *)
+  let others =
+    if pinned <> None then []
+    else
+      List.filter_map (find_fp consensus) keep
+      |> List.filter (fun (r : Netdoc.relay) -> guard_ok r && r.rsa_id <> guard.rsa_id)
+      |> List.filteri (fun i _ -> i < max_guards - 1)
+      |> List.map (fun (r : Netdoc.relay) -> r.rsa_id)
+  in
   let t =
-    { net; cache; consensus; certs; mds = first_mds; paths = 0.; guard; primary = guard; tried_guards = [ guard.rsa_id ];
+    { net; cache; consensus; certs; mds = first_mds; paths = 0.; guard; primary = guard; tried_guards = List.rev (guard.rsa_id :: others); layer2 = [];
       guard_failures = 0; guard_down_since = 0.; retry_primary_at = 0.; primary_backoff = 1800.; guard_ed = None;
       offline = false; connect_channel = connect net; pin = pinned;
       blocked; guard_chan = None; retired = []; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
@@ -1192,12 +1221,21 @@ let ready t =
         Error (Printf.sprintf "not enough directory information (%.0f%% of paths)" (100. *. t.paths))
       else Ok ()
 
+(* The guards to keep for the next run (--guards), the preferred one first:
+   none while one is pinned *)
+let kept_guards t =
+  if t.pin <> None then []
+  else
+    let ids = t.primary.rsa_id :: List.filter (fun id -> id <> t.primary.rsa_id) (List.rev t.tried_guards) in
+    List.filter (fun fp -> match find_fp t.consensus fp with Some r -> guard_ok r | None -> false) (List.map Wire.hex ids)
+
 (* One line for liteqube.TorStatus: ready, BLOCKED (a pin problem: needs
    the user), or NOT READY (waiting for directory information). *)
 let status t =
   let tail =
-    Printf.sprintf "guard=%s circuits=%d consensus-valid-until=%.0f paths=%.0f%%" (guard_fingerprint t)
+    Printf.sprintf "guard=%s circuits=%d consensus-valid-until=%.0f paths=%.0f%% guards=%s" (guard_fingerprint t)
       (Hashtbl.fold (fun _ ps acc -> acc + List.length ps) t.pool 0) t.consensus.valid_until (100. *. t.paths)
+      (String.concat "," (kept_guards t))
   in
   match t.blocked, ready t with
   | Some why, _ -> Printf.sprintf "BLOCKED (%s) %s" why tail
@@ -1555,7 +1593,8 @@ let refresh_once t =
     t.certs <- certs;
     let* () = store_cache t.cache text certs in
     let old = t.guard in
-    let g, problem = resolve_guard c ~pinned:t.pin ~current:(if t.pin = None then Some old else None) in
+    let keep = List.rev_map Wire.hex t.tried_guards in
+    let g, problem = resolve_guard ~keep c ~pinned:t.pin ~current:(if t.pin = None then Some old else None) in
     t.blocked <- problem;
     let* () =
       if not (Crypto.ct_equal g.rsa_id old.rsa_id) then begin
@@ -2070,6 +2109,38 @@ exception Not_ready of string
 
 let () = Printexc.register_printer (function Not_ready m -> Some (Printf.sprintf "Failure(%S)" m) | _ -> None)
 
+(* The relays that stand between the guard and the rest of an
+   onion-service circuit, as C tor's vanguards-lite (proposal 333): four,
+   by their weight, each for 1 to 12 days. Whoever makes a client build
+   circuits again and again and sees the relay before its own then learns
+   these four, and not the guard behind them; with a new one each time, the
+   guard shows itself as soon as one of them is hostile. Kept in memory
+   only, as there. One that leaves the consensus or stops being usable is
+   replaced. Unlike there they are no relatives of the guard. *)
+let layer2_size = 4
+let layer2_days = (1., 12.)
+
+let layer2 t =
+  let now = t.net.now () in
+  let find id = Array.find_opt (fun (r : Netdoc.relay) -> r.rsa_id = id) t.consensus.relays in
+  let good (id, until) = now < until && (match find id with Some r -> usable r | None -> false) in
+  let rec fill held =
+    (* bound: layer2_size entries *)
+    if List.length held >= layer2_size then held
+    else
+      let candidate also =
+        pick t.consensus `Middle ~exclude:([ (fun (r : Netdoc.relay) -> List.mem_assoc r.rsa_id held); no_md t; kin t t.guard ] @ also)
+      in
+      let r = match candidate [ (fun r -> not (Netdoc.has_flag r "Stable")) ] with Some r -> Some r | None -> candidate [] in
+      match r with
+      | None -> held
+      | Some r ->
+          let least, most = layer2_days in
+          fill ((r.rsa_id, now +. (86400. *. (least +. ((most -. least) *. random_float ())))) :: held)
+  in
+  t.layer2 <- fill (List.filter good t.layer2);
+  List.filter_map (fun (id, _) -> find id) t.layer2
+
 (* guard -> m1 -> m2, all three ours: m2 is a rendezvous point, or the
    circuit is extended to a hop someone else chose (an HSDir the ring
    names, an introduction point the service names), as C tor's internal
@@ -2081,19 +2152,26 @@ let () = Printexc.register_printer (function Not_ready m -> Some (Printf.sprintf
    leaves the guard unrestricted there, guards_choose_guard). Not the guard
    itself: a relay does not extend back to the one before it (C chooses it
    now and then, and that circuit fails). Nor a MiddleOnly relay
-   (router_can_choose_node with CRN_FOR_HS). m1 is unrelated to both its
-   neighbours. *)
+   (router_can_choose_node with CRN_FOR_HS). m1 is one of a few relays that
+   stay the same for days (layer2), and unrelated to both its neighbours. *)
 let internal_circuit ?(avoid = []) t =
   match ready t with
   | Error why -> Lwt.fail (Not_ready why)
   | Ok () ->
       let c = t.consensus and g = t.guard in
       let not_last (x : Netdoc.relay) = x.rsa_id = g.rsa_id || Netdoc.has_flag x "MiddleOnly" in
+      let near = layer2 t in
+      let one_of m2 =
+        let out = [ no_md t; kin t g; kin t m2 ] @ avoid in
+        match List.filter (fun r -> not (List.exists (fun f -> f r) out)) near with
+        | [] -> None
+        | l -> Some (List.nth l (Wire.random_int (List.length l)))
+      in
       let rec attempt n =
         match pick c `Middle ~exclude:([ not_last; no_md t ] @ avoid) with
         | None -> Lwt.fail (Not_ready "no middle candidates")
         | Some m2 -> (
-            match pick c `Middle ~exclude:([ no_md t; kin t g; kin t m2 ] @ avoid) with
+            match one_of m2 with
             | None when n > 1 -> attempt (n - 1)
             | None -> Lwt.fail (Not_ready "no middle candidates")
             | Some m1 -> (

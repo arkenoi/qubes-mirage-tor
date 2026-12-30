@@ -3488,7 +3488,8 @@ the old version, delete the stamp, and run the script again.
   - The guard does not decide what we know: microdescriptors it leaves out, and the consensus refresh, come from random directory caches over three-hop circuits.
   - It has no disk, so the guard persists only if pinned with `--guard=FP`. Use `lq-mirage-tor.sh pin-guard` while the status says `ready` (it refuses otherwise), best soon after a start: only the qube itself says which guard it uses, dom0 cannot check it. It shows the guard and where to look it up, warns when the qube named another one before (kept in dom0's `/var/lib/qubes/lq-mirage-tor/guards`), and asks before it writes (`--yes`: no question); it keeps `--uplink-tx-gso=on|off` (see [Sending aggregated frames](#sending-aggregated-frames-2026-12-22-branch-perfrx-gso)) and the test option `--pow-min-effort=N` (see [Proof of work](#diagnostics-and-the-test-option-pow-min-effort-2026-12-18-branch-featpow-diag)) if they are set. A pinned guard is never replaced: unreachable, the status says so. A pinned guard that is malformed, missing or no longer a usable guard stops all circuits and closes the guard link (fail closed); the status then says `BLOCKED` and why, and the consensus is refreshed from a fallback every 3 hours (never, for a malformed value).
   - An exit is never taken from the guard's /16 or family. C tor avoids such a pair too, but from the other side: it chooses the exit first and then, for that circuit, another of its guards. Here there is only one guard, so the exits near it are missing for as long as it is used. Who sees very many circuits of one user could notice which exits never turn up, and so guess at the guard's surroundings.
-  - No prop-271 sampled or filtered guard sets, and no vanguards.
+  - No prop-271 sampled or filtered guard sets. `--guards=FP,FP,FP` names the guards of earlier runs, the preferred one first; the status names them as `guards=`. One that is still a guard is used again, the others when that one is down, and a new one is chosen only if none is left. Unlike `--guard` it never stops anything. gvpool keeps this list in dom0.
+  - Onion-service circuits go through one of four relays after the guard, each kept for 1 to 12 days (vanguards-lite, proposal 333), in memory only.
 - **Missing features.** No onion service hosting (the client side works, proof of work included), no client authorization for onion services, no bridges or pluggable transports, only parts of C tor's control port (onion-grater's Whonix profile, see [Control port](#control-port-whonix-workstations), and what Tor Browser asks inside `qtb.SocksMux`), no HTTP CONNECT ports. IPv6: a SOCKS port with `IPv6Traffic` tells the exit that IPv6 is fine, but exits are chosen by their IPv4 policy only.
 - **Uplink changes.** A restarted or changed netvm is picked up without a
   restart (see Upstream above; not yet tested on Xen). A network outage
@@ -3639,10 +3640,9 @@ Client side of onion services v3 (rend-spec-v3), branch `feat/onion-client`:
 - Not supported: client authorization (a service that needs it fails with
   a message saying so), onion service hosting, SOCKS ExtendedErrors. Proof
   of work: see [below](#proof-of-work-onion-services).
-- Weaker than C tor: no vanguards-lite. C tor (0.4.7 on) picks the second
-  hop of onion-service circuits from a small, slowly rotating set, against
-  guard discovery through many onion circuits; here every middle is chosen
-  anew, as for exit circuits. The last hop before the service's or the
+- The second hop of onion-service circuits is one of four relays, each
+  kept for 1 to 12 days (C tor's vanguards-lite), against guard discovery
+  through many onion circuits; exit circuits choose it anew. The last hop before the service's or the
   HSDir's relay, and the rendezvous point, are chosen as in C tor: first,
   among all relays by their weight, the guard's /16 and family with them
   (what a service never sees there would point at the guard). Never the
