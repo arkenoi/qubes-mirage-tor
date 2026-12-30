@@ -438,6 +438,6 @@ let tor_net holder =
         match holder.current with
         | Some t -> connect_tls t ip port
         | None -> Lwt.return (Error "no uplink (the netvm is down or changing)"));
-    now = (fun () -> Ptime.to_float_s (Mirage_ptime.now ()));
+    now = (fun () -> Wallclock.now (Ptime.to_float_s (Mirage_ptime.now ())));
     (* bound: the sleep given to Tor (Tor.Io.net), whose callers bound their own timers *)
     sleep = (fun s -> Mirage_sleep.ns (Int64.of_float (s *. 1e9))) }

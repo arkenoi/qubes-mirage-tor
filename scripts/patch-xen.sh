@@ -34,6 +34,9 @@
 # OCaml runtime's pools in use and their high-water mark), from
 # lib/bindings/memstat.c. See the patch's PATCH comments and README
 # "Memory".
+#
+# And Wallclock.base_ns (lib/bindings/wallclock.c) reads Xen's wall clock as
+# it is now, which Solo5 does only at boot: README "Clock".
 set -euo pipefail
 dir=${1:?usage: patch-xen.sh MIRAGE_XEN_DIR}
 p=$(realpath "$(dirname "$0")/../patches/mirage-xen-9.0.1.patch")

@@ -28,7 +28,7 @@ let mk_client ?(net = Mock.net) ?chan ?relays ?(have = fun _ -> true) ?(connect 
       pin = Option.map (fun p -> Ok p) pin; blocked = None; guard_chan = chan; retired = []; chan_lock = Lwt_mutex.create ();
       pool = Hashtbl.create 7; inflight = Hashtbl.create 7; building = 0; waiting = 0; open_streams = 0; client_streams = Hashtbl.create 7; client_waiting = Hashtbl.create 7; client_building = Hashtbl.create 7;
       slot = Lwt_condition.create ();
-      max_dirtiness = 600.; refresh_failures = 0; md_failures = 0; md_retry_at = 0.;
+      max_dirtiness = 600.; refresh_failures = 0; clock_moved = Lwt_condition.create (); md_failures = 0; md_retry_at = 0.;
       gmd_asked = 0; gmd_rounds = 0; gmd_next = 0.; gmd_pos = 0;
       hs_descs = Hashtbl.create 7; hs_asked = Hashtbl.create 7; hs_fetching = Hashtbl.create 7; hs_circs = Hashtbl.create 7; hs_inflight = Hashtbl.create 7; hs_joins = Hashtbl.create 7; hs_owner_joins = Hashtbl.create 7;
       hs_intro = T.Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create (); pow_queue = Hashtbl.create 7;

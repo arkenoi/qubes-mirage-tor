@@ -3500,9 +3500,24 @@ the old version, delete the stamp, and run the script again.
 ## Clock
 
 For the unikernel to be the only Tor, it has to keep its own clock and become
-liteqube's clockvm. Today its clock is dom0's, read once at boot (solo5 on Xen
-only adds monotonic time after that). It also accepts a consensus only within
-an hour of the consensus's validity window.
+liteqube's clockvm. Today its clock is dom0's. It also accepts a consensus only
+within an hour of the consensus's validity window.
+
+**After a sleep** (2026-12-31). solo5 reads Xen's wall clock once, at boot, and
+adds the monotonic clock, which stands still while the computer sleeps. So
+after a night's sleep the clock was a night late: every new consensus was "not
+yet valid", and a day after the old one's end no circuit could be built, until
+`core-tor-u` was started again. Now `unikernel/wallclock.ml` compares it every
+5 s with Xen's wall clock (which Xen puts right when it wakes; read through a
+patch to mirage-xen) and follows a step forward of 30 s or more. The link to
+the guard is dropped then, since the relay has given it up, and a consensus
+that went out of date is refreshed within seconds. While nothing works without
+a newer one, the tries are at most about 7 minutes apart. A bootstrap that
+waits for its next try begins at once.
+- Steps back are only told of in the log: deadlines all over the client are
+  times of day, and would last longer by as much. A clock that dom0 first set
+  too far forward stays so until the next start.
+- Checks: `wallclock` and `refresh_after_sleep` in `unix/regress`.
 
 **Measurement** (`tor/timesync.ml`, 2026-12-14). This is the first step, and
 the only one testable before a Xen boot.
@@ -3567,8 +3582,7 @@ Live results from this AppVM, whose clock is not NTP-synced:
 - 2 of 61 attempts timed out.
 
 **Not built yet**, in order:
-1. One adjustable offset in the time source at `unikernel/uplink.ml:76`, used
-   by every time check.
+1. The measured offset added in `Wallclock.now`, which every time check uses.
 2. A rough correction when a consensus has valid signatures but lies outside
    our window: the middle of its validity range, never earlier than the build
    date. This is used only to get circuits built, because an old but genuinely
@@ -3578,7 +3592,6 @@ Live results from this AppVM, whose clock is not NTP-synced:
    successful measurement, so that dom0 keeps its own clock.
 4. A new measurement every hour, and after any skew warning or
    consensus-window failure.
-5. Finding out whether the monotonic clock stops while the host is suspended.
 
 Whonix workstations' sdwdate needs no time source from us: its onion time
 sources are reachable (see [Onion services](#onion-services)), and the
@@ -4283,7 +4296,7 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
     ./_build/default/unix/powtest.exe bench     # proof of work: speed on this machine
     ./_build/default/unix/controltest.exe       # offline checks of the control port (114, with a short fuzz run)
     ./_build/default/unix/controltest.exe fuzz 1000000   # a longer fuzz run
-    ./_build/default/unix/regress/regress.exe   # the regression checks (260, SocksMux and the browsers' control port among them; about 18 minutes)
+    ./_build/default/unix/regress/regress.exe   # the regression checks (262, SocksMux and the browsers' control port among them; about 18 minutes)
     ./_build/default/unix/libregress/xen/xenregress.exe   # checks of the Xen-side libraries' patches (54; a few seconds)
     ./_build/default/unix/libregress/xen/xenregress.exe bench ring 100000000    # the ring, both ends
     ./_build/default/unix/libregress/xen/xenregress.exe bench netback 1000000   # netback to an honest client
@@ -4585,7 +4598,7 @@ without a network.
                          attempts' deadline and relay connections; no Xen, linked into unix/regress), relay_tls (the
                          TLS client configuration for relays, no DHE; linked by unikernel-virtio, unix and
                          unix/libregress/tls), torsignal (notices to dom0, one at a time),
-                         frames (uplink frame checks), clients, term, socks,
+                         frames (uplink frame checks), wallclock (the time of day over a sleep), clients, term, socks,
                          control (the control port's lines, caps and NEWNYM rate limit; pure), mux (qtb.SocksMux),
                          browserctl (the control port for browsers), conn (a TCP or a mux connection), command;
                          cleanup copied, dao/command/memory_pressure adapted from qubes-mirage-firewall (BSD-2)

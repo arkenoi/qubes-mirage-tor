@@ -6,7 +6,7 @@ diff -ruN a/lib/bindings/Makefile b/lib/bindings/Makefile
  CC=ocamlfind -toolchain solo5 ocamlopt
  CFLAGS=-ccopt "-I ./include/ -O2 -std=c99 -Wall -D__XEN_INTERFACE_VERSION__=__XEN_LATEST_INTERFACE_VERSION__"
 -OBJS=bmap.o clock_stubs.o evtchn.o gnttab.o main.o
-+OBJS=bmap.o clock_stubs.o evtchn.o gnttab.o main.o memstat.o
++OBJS=bmap.o clock_stubs.o evtchn.o gnttab.o main.o memstat.o wallclock.o
  
  libmirage-xen_bindings.a: $(OBJS)
  	$(AR) r $@ $^
@@ -99,6 +99,43 @@ diff -ruN a/lib/bindings/memstat.c b/lib/bindings/memstat.c
 +    struct gc_stats s;
 +    caml_compute_gc_stats(&s);
 +    return Val_long(s.heap_stats.pool_max_words);
++}
+diff -ruN a/lib/bindings/wallclock.c b/lib/bindings/wallclock.c
+--- a/lib/bindings/wallclock.c
++++ b/lib/bindings/wallclock.c
+@@ -0,0 +1,33 @@
++/*
++ * PATCH (qubes-mirage-tor): Xen's wall clock as it is now. Solo5 reads it
++ * once, at boot, and adds the monotonic clock to it from then on; that clock
++ * stands still while the computer sleeps, so after a sleep the time was late
++ * by as much. Xen writes the shared page's figure again when it wakes and
++ * whenever dom0 sets the clock.
++ */
++#include "bindings.h"
++
++#define CAML_NAME_SPACE
++#include <caml/mlvalues.h>
++#include <caml/alloc.h>
++
++/* The time of day (ns since 1970) at which the monotonic clock was 0.
++   Caller: OS.Wallclock */
++CAMLprim value
++mirage_xen_wallclock_base(value v_unit)
++{
++    volatile struct shared_info *s = SHARED_INFO();
++    uint32_t version, sec, sec_hi, nsec;
++
++    /* odd while Xen writes it, and another number afterwards */
++    do {
++        version = s->wc_version;
++        cpu_read_barrier();
++        sec = s->wc_sec;
++        sec_hi = s->wc_sec_hi;
++        nsec = s->wc_nsec;
++        cpu_read_barrier();
++    } while ((version & 1) || s->wc_version != version);
++    return caml_copy_int64(
++        (int64_t)((((uint64_t)sec_hi << 32) | sec) * 1000000000ULL + nsec));
 +}
 diff -ruN a/lib/main.ml b/lib/main.ml
 --- a/lib/main.ml
@@ -269,17 +306,23 @@ diff -ruN a/lib/xen.ml b/lib/xen.ml
 diff -ruN a/lib/xen_os.ml b/lib/xen_os.ml
 --- a/lib/xen_os.ml
 +++ b/lib/xen_os.ml
-@@ -5,5 +5,6 @@
+@@ -5,5 +5,12 @@
  module Lifecycle = Lifecycle
  module Main = Main
  module Memory = Memory
 +module Time = Time
++
++(* PATCH (qubes-mirage-tor): bindings/wallclock.c *)
++module Wallclock = struct
++  external base_ns : unit -> int64 = "mirage_xen_wallclock_base"
++end
++
  module Xen = Xen
  module Xs = Xs
 diff -ruN a/lib/xen_os.mli b/lib/xen_os.mli
 --- a/lib/xen_os.mli
 +++ b/lib/xen_os.mli
-@@ -32,6 +32,14 @@
+@@ -32,6 +32,22 @@
    val run : unit Lwt.t -> unit
  end
  
@@ -291,10 +334,18 @@ diff -ruN a/lib/xen_os.mli b/lib/xen_os.mli
 +      One pass over the heap. *)
 +end
 +
++(** PATCH (qubes-mirage-tor): Xen's wall clock, read anew at every call. *)
++module Wallclock : sig
++  val base_ns : unit -> int64
++  (** The time of day (ns since 1970) at which the monotonic clock was 0. It
++      moves when dom0 sets the clock, and by the length of a sleep when the
++      computer wakes, as the monotonic clock stands still meanwhile. *)
++end
++
  module Memory : sig
    (** Memory management operations. *)
  
-@@ -60,6 +68,14 @@
+@@ -60,6 +76,14 @@
    (** [trim ()] release free memory from the heap (may update the value returned
        by {!quick_stat}) *)
  
@@ -309,7 +360,7 @@ diff -ruN a/lib/xen_os.mli b/lib/xen_os.mli
    val metrics :
      ?quick:bool ->
      tags:'a Metrics.Tags.t ->
-@@ -362,10 +378,13 @@
+@@ -362,10 +386,13 @@
      (** {2 Low-level interface} *)
  
      val get : unit -> Gntref.t Lwt.t

@@ -61,6 +61,21 @@ let on_async_exception e =
 
 let mono () = Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9
 
+(* Xen's wall clock as Solo5 took it at boot, near enough (wallclock.ml) *)
+let clock_base = Xen_os.Wallclock.base_ns ()
+
+(* [Wallclock.check], every 5 s for ever; [on_forward] after a step forward *)
+let rec follow_clock on_forward =
+  (* bound: one sleeper, 5 s at a time *)
+  let* () = Mirage_sleep.ns (Duration.of_sec 5) in
+  (match Wallclock.check (Int64.to_float (Int64.sub (Xen_os.Wallclock.base_ns ()) clock_base) /. 1e9) with
+   | `Same -> ()
+   | `Forward by ->
+       Log.warn (fun f -> f "the clock went %.0f s forward (the computer slept, or dom0 set it): connections made before are dropped" by);
+       on_forward ()
+   | `Back by -> Log.warn (fun f -> f "dom0 set its clock %.0f s back: not followed until the next start" by));
+  follow_clock on_forward
+
 (* What may reach the status line from an error: letters, digits and a
    little punctuation, 160 characters at most. Directory errors carry only
    status codes now; this keeps any other text out of what dom0's
@@ -371,6 +386,7 @@ let start () =
      uplink should not mean a full consensus download every minute. *)
   let keep, keep_warning = Tor.Client.guards_of_arg (guards ()) in
   Option.iter (fun w -> Log.warn (fun f -> f "%s" w)) keep_warning;
+  let clock_forward = Lwt_condition.create () in
   let rec boot n =
     Lwt.catch
       (fun () -> Tor.Client.create ?guard_id:(guard ()) ~keep ~pow_min_effort net)
@@ -379,10 +395,16 @@ let start () =
         let why = printable (Printexc.to_string e) in
         Log.warn (fun f -> f "Tor bootstrap failed (%s); next try in %d s" why delay);
         Command.status := (fun () -> Printf.sprintf "bootstrap failed (%s), retrying; %s %s" why (Clients.status clients) (mem_status mem alert clients));
-        (* bound: one sleeper: the bootstrap loop waits here alone, 30 minutes at most *)
-        let* () = Mirage_sleep.ns (Duration.of_sec delay) in
-        boot (n + 1))
+        (* a clock put right is worth a try at once: a wrong one may be why it failed *)
+        (* bound: one sleeper and one waiter: the bootstrap loop waits here alone, 30 minutes at most *)
+        let* n = Lwt.pick [ (let* () = Mirage_sleep.ns (Duration.of_sec delay) in Lwt.return (n + 1)); (let* () = Lwt_condition.wait clock_forward in Lwt.return 1) ] in
+        boot n)
   in
+  (* bound: once, at boot *)
+  Lwt.async (fun () ->
+      follow_clock (fun () ->
+          Lwt_condition.broadcast clock_forward ();
+          match Lwt.state tor with Lwt.Return client -> Tor.Client.clock_forward client | _ -> ()));
   (* bound: once, at boot *)
   Lwt.async (fun () ->
       let* client = boot 1 in

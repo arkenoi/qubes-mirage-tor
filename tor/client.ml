@@ -117,6 +117,7 @@ type t = {
   slot : unit Lwt_condition.t;
   max_dirtiness : float;
   mutable refresh_failures : int;
+  clock_moved : unit Lwt_condition.t; (* the refresher's pauses end ([clock_forward]) *)
   mutable md_failures : int; (* consecutive rounds that left too few microdescriptors *)
   mutable md_retry_at : float;
   (* the guard's own microdescriptor while it is missing (guard_md_round):
@@ -1165,7 +1166,7 @@ let create ?(cache = no_cache) ?guard_id ?(keep = []) ?(max_dirtiness = 600.) ?(
       blocked; guard_chan = None; retired = []; chan_lock = Lwt_mutex.create (); pool = Hashtbl.create 7; inflight = Hashtbl.create 7;
       building = 0; waiting = 0; open_streams = 0; client_streams = Hashtbl.create 7; client_waiting = Hashtbl.create 7;
       client_building = Hashtbl.create 7; attached = (fun () -> []);
-      slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0;
+      slot = Lwt_condition.create (); max_dirtiness; refresh_failures = 0; clock_moved = Lwt_condition.create ();
       md_failures = 0; md_retry_at = 0.; gmd_asked = 0; gmd_rounds = 0; gmd_next = 0.; gmd_pos = 0;
       hs_descs = Hashtbl.create 7; hs_asked = Hashtbl.create 7; hs_fetching = Hashtbl.create 7; hs_circs = Hashtbl.create 7;
       hs_inflight = Hashtbl.create 7; hs_joins = Hashtbl.create 7; hs_owner_joins = Hashtbl.create 7; hs_intro = Hs_pow.Intro_state.create (); pow_lock = Lwt_mutex.create ();
@@ -1520,6 +1521,14 @@ let uplink_changed t =
   t.guard_down_since <- 0.;
   t.offline <- false
 
+(* The clock went forward: the computer slept, for a relay closes a link that
+   is silent for minutes, and ours do not know. The refresher looks at the
+   time again. *)
+let clock_forward t =
+  uplink_changed t;
+  t.refresh_failures <- 0;
+  Lwt_condition.broadcast t.clock_moved ()
+
 (* ---------- Consensus refresh ---------- *)
 
 (* Refresh the consensus from a random directory cache over a three-hop
@@ -1632,11 +1641,20 @@ let rec wait_for_memory t n =
   end
   else Lwt.return_unit
 
+(* The refresher's pause of [s] seconds, or until the clock goes forward *)
+let pause t s =
+  (* bound: one sleeper and one waiter: the refresher's *)
+  Lwt.pick [ Lwt.map (fun () -> `Over) (t.net.sleep s); Lwt.map (fun () -> `Clock) (Lwt_condition.wait t.clock_moved) ]
+
 (* Next refresh: after fresh-until when we got a new one; 5 to 10 minutes
    when the directory had nothing newer and ours is valid; backing off up to
    30 minutes after failures, so a failing directory does not cost a full download a minute.
    A malformed pin never refreshes (nothing would change it); another
-   BLOCKED pin refreshes through a fallback every 3 hours (RD7). *)
+   BLOCKED pin refreshes through a fallback every 3 hours (RD7).
+   A sleep ([clock_forward]) ends the pause. If the consensus went out of
+   date meanwhile the next one is a few seconds, which the netvm may need as
+   well; and once no circuit can be built without a newer consensus, the
+   pauses after failures go up to 5 minutes only. *)
 let rec refresher t =
   match t.pin, t.blocked with
   (* bound: one sleeper: the refresher thread, a day at a time *)
@@ -1647,11 +1665,14 @@ let rec refresher t =
       let delay =
         if t.blocked <> None then 10800.
         else if t.refresh_failures > 0 then
-          Float.min 1800. (60. *. (2. ** float_of_int (t.refresh_failures - 1))) *. (0.5 +. random_float ())
+          let most = if now > c.valid_until +. live_grace then 300. else 1800. in
+          Float.min most (60. *. (2. ** float_of_int (t.refresh_failures - 1))) *. (0.5 +. random_float ())
+        else if now > c.valid_until then 5. +. (10. *. random_float ())
         else max 60. (c.fresh_until -. now +. (random_float () *. max 60. ((c.valid_until -. c.fresh_until) *. 0.5)))
       in
       (* bound: one sleeper: the refresher thread, delay at most 3 hours *)
-      let* () = t.net.sleep delay in
+      let* why = pause t delay in
+      if why = `Clock then refresher t else
       let* () = wait_for_memory t 0 in
       let* r = refresh_result t in
       (match r with
@@ -1659,7 +1680,7 @@ let rec refresher t =
        | `Same -> t.refresh_failures <- 0; ()
        | `Failed -> t.refresh_failures <- t.refresh_failures + 1);
       (* bound: one sleeper: the refresher thread, at most 10 minutes *)
-      let* () = if r = `Same then t.net.sleep (300. +. (300. *. random_float ())) else Lwt.return_unit in
+      let* _ = if r = `Same then pause t (300. +. (300. *. random_float ())) else Lwt.return `Over in
       refresher t
 
 let fresh t p = Circuit.alive p.circ && t.net.now () -. p.dirty_at < t.max_dirtiness

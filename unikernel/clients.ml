@@ -378,7 +378,7 @@ let create ~gw ~dns_ips ~control_port ~tor =
           ~stack_budget:(Tor.Membudget.client_stack_budget arena) ~automap_cap:(Tor.Membudget.automap_cap arena)
           ~memory:(fun () -> match Memory_pressure.status () with `Ok -> `Ok | `Memory_critical -> `Critical)
           ~mono:(fun () -> Int64.to_float (Mirage_mtime.elapsed_ns ()) /. 1e9)
-          ~now:(fun () -> Ptime.to_float_s (Mirage_ptime.now ()))
+          ~now:(fun () -> Wallclock.now (Ptime.to_float_s (Mirage_ptime.now ())))
           (* bound: the sleep given to Term, which bounds its own timers (one watchdog per flow, max_flows) *)
           ~sleep:(fun s -> Mirage_sleep.ns (Duration.of_f s)) () }
   in

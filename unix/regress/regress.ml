@@ -8669,6 +8669,72 @@ let refresh_stale () =
      && c <> [] && List.for_all (( = ) "cache") (kinds c) && rc = `Same)
     "every relay answers 304; asked for a consensus two hours out of date: %s; 30 hours: %s; one that is valid: %s; the consensus held sent once more: %s" (show a) (show b) (show c) (show d)
 
+(* The time of day over a sleep of the computer: Xen's wall clock jumps, and
+   Solo5's does not (Wallclock). Small corrections and steps back are left
+   out, the latter told of once. *)
+let wallclock () =
+  let show = function `Same -> "same" | `Forward by -> Printf.sprintf "forward %.0f" by | `Back by -> Printf.sprintf "back %.0f" by in
+  let l =
+    List.map
+      (fun (moved, want, ahead) ->
+        let got = show (Wallclock.check moved) in
+        (got = want && Wallclock.now 1000. = 1000. +. ahead, Printf.sprintf "%.0f: %s, %.0f ahead" moved got !Wallclock.ahead))
+      [ (0., "same", 0.); (2., "same", 0.); (-3., "same", 0.); (28801., "forward 28801", 28801.); (28802., "same", 28801.);
+        (* many small corrections add up to one step *)
+        (28825., "same", 28801.); (28835., "forward 34", 28835.);
+        (* an hour back, told of once; right again; and an hour back once more *)
+        (25235., "back 3600", 28835.); (25234., "same", 28835.); (28834., "same", 28835.); (25235., "back 3600", 28835.);
+        (32435., "forward 3600", 32435.) ]
+  in
+  check "wallclock" (List.for_all fst l) "Xen's clock moved by: %s" (String.concat "; " (List.map snd l))
+
+(* The refresher after a sleep ([clock_forward]): the guard's link, dead by
+   then, is dropped, and a consensus that went out of date is refreshed in
+   seconds, not when the pause begun before the sleep ends (an hour or
+   more). Past the day of grace, when nothing works without a new one, it is
+   tried every few minutes. After a short sleep nothing is asked. *)
+let refresh_after_sleep () =
+  let relays = Mock.relays () in
+  let run ~slept ~minutes =
+    let jumped = ref 0. in
+    let now () = Mock.now () +. !jumped in
+    let links = ref [] in
+    let connect ~addr:_ ~port:_ ~rsa_id ~ed_id:_ =
+      let relay = Array.find_opt (fun (r : T.Netdoc.relay) -> T.Crypto.ct_equal r.rsa_id rsa_id) relays in
+      let flow, r = Mock.mk_link () in
+      r.not_modified <- relay <> None;
+      links := r :: !links;
+      Lwt.return (Ok (Compat.mk_chan ~rsa_id ?ed_id:(Option.bind relay (fun r -> (Mock.md_of_relay r).ed_id)) flow))
+    in
+    let t = Compat.mk_client ~net:{ Mock.net with now } ~relays ~connect () in
+    let start = now () in
+    t.consensus <- { t.consensus with valid_after = start -. 600.; fresh_until = start +. 3000.; valid_until = start +. 10200. };
+    let dropped = ref false in
+    let woke = ref 0. in
+    Lwt_main.run
+      (Lwt.pick
+         [ T.Client.refresher t;
+           (let* chan = T.Client.guard_channel ~dir:true t in
+            let* () = wait 300. in
+            jumped := slept;
+            woke := Mock.now ();
+            T.Client.clock_forward t;
+            dropped := (not (T.Channel.alive chan)) && t.guard_chan = None;
+            wait (60. *. minutes)) ]);
+    let asked = List.concat_map (fun (r : Mock.relay) -> r.dir_at) !links |> List.map (fun at -> at -. !woke) |> List.sort compare in
+    (!dropped, asked)
+  in
+  let show l = String.concat " " (List.map (Printf.sprintf "%.0f") l) in
+  let d1, short = run ~slept:600. ~minutes:20. in
+  let d2, night = run ~slept:36000. ~minutes:5. in
+  let d3, days = run ~slept:200000. ~minutes:60. in
+  let soon = function at :: _ -> at > 4. && at < 25. | [] -> false in
+  let rec gaps = function a :: (b :: _ as l) -> (b -. a) :: gaps l | _ -> [] in
+  check "refresh_after_sleep"
+    (d1 && d2 && d3 && short = [] && soon night && soon days && List.for_all (fun g -> g < 480.) (gaps days) && List.fold_left max 0. days > 3000.)
+    "asked for a consensus (s after waking), after 10 minutes: [%s], 10 hours: [%s], two days: [%s]; the old link dropped: %b %b %b" (show short)
+    (show night) (show days) d1 d2 d3
+
 (* ---------- What is remembered of a client's onion services ---------- *)
 
 (* a client with eight HSDirs, every one of them responsible *)
@@ -10134,7 +10200,7 @@ let tests =
     ("mem_insurance_heavy", 1., mem_insurance_heavy); ("mem_gate_full", 1., mem_gate_full); ("net_line", 1., net_line); ("mem_fields", 1., mem_fields); ("refresh_keeps_old", 10., refresh_keeps_old); ("refresh_peak", 1., refresh_peak); ("sendme_window", 1., sendme_window); ("md_crowded", 1., md_crowded);
     ("md_families_table", 1., md_families_table);
     (* the Tor side: memory levels, onion services, the guard's link (2026-12-24) *)
-    ("mem_swings", 1., mem_swings); ("mem_after_peak", 1., mem_after_peak); ("onion_middles", 1., onion_middles); ("onion_layer2", 1., onion_layer2); ("guards_kept", 1., guards_kept); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale); ("hs_requery", 100., hs_requery); ("hs_requery_end", 100., hs_requery_end); ("hs_forget", 100., hs_forget); ("link_certs", 1., fun () -> let ok, m = Checks_link.link_certs () in check "link_certs" ok "%s" m); ("link_handshake", 10., fun () -> let ok, m = Checks_link.link_handshake () in check "link_handshake" ok "%s" m);
+    ("mem_swings", 1., mem_swings); ("mem_after_peak", 1., mem_after_peak); ("onion_middles", 1., onion_middles); ("onion_layer2", 1., onion_layer2); ("guards_kept", 1., guards_kept); ("offline_ends", 100., offline_ends); ("refresh_stale", 300., refresh_stale); ("wallclock", 1., wallclock); ("refresh_after_sleep", 200., refresh_after_sleep); ("hs_requery", 100., hs_requery); ("hs_requery_end", 100., hs_requery_end); ("hs_forget", 100., hs_forget); ("link_certs", 1., fun () -> let ok, m = Checks_link.link_certs () in check "link_certs" ok "%s" m); ("link_handshake", 10., fun () -> let ok, m = Checks_link.link_handshake () in check "link_handshake" ok "%s" m);
     (* the client side's bounds, and levels that end (2026-12-17, second round) *)
     ("cwnd_pin", 1., cwnd_pin); ("stack_budget", 1., stack_budget); ("half_open", 100., half_open); ("listeners", 1., listeners);
     ("gate_leak", 1., gate_leak); ("gate_share", 1., gate_share); ("gate_batch", 1., gate_batch); ("mem_latch", 1., mem_latch); ("refresh_304_streams", 1., refresh_304_streams); ("client_bounds", 1., client_bounds);
