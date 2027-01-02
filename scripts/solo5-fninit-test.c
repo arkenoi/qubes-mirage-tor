@@ -1,8 +1,10 @@
 /* Does a unikernel's start code get along with the x87 state that Xen gives a
    new vCPU? QEMU's own processor does not notice x87 stack overflows, so this
    runs on the real one: for each state it runs what the image has between
-   setting CR4 and loading MXCSR (fninit, or nothing), then one `fldl; fstpt` as
-   printf does it, and a division with an inexact result.
+   setting CR4 and loading MXCSR (fninit, or nothing), then `fldl; fstpt` as
+   printf does it, with 0.1 and with a number below 2.2e-308. Without fninit,
+   4.22 stops at the first; 4.19 only at the second, which hardly any image
+   ever prints.
      cc -O1 -o t solo5-fninit-test.c && ./t IMAGE...      exit 1 if one fails */
 #define _GNU_SOURCE
 #include <setjmp.h>
@@ -18,13 +20,12 @@ static void fpe(int sig) { siglongjmp(back, sig); }
 
 /* an FXSAVE image: control word, abridged tag word (a bit for each full register) */
 static uint8_t state[512] __attribute__((aligned(16)));
-static double in = 0.1;
+static double in = 0.1, tiny = 5e-324;
 static long double out;
 static const char *volatile at;
 
 static int run(void (*start)(void), uint8_t tags)
 {
-	static const double three = 3.0;
 	int sig;
 
 	memset(state, 0, sizeof state);
@@ -36,8 +37,8 @@ static int run(void (*start)(void), uint8_t tags)
 	start();
 	at = "the first load";
 	__asm__ volatile("fldl %1; fstpt %0; fwait" : "=m"(out) : "m"(in));
-	at = "an inexact result";
-	__asm__ volatile("fldl %1; fdivl %2; fstpt %0; fwait" : "=m"(out) : "m"(in), "m"(three));
+	at = "the load of 5e-324";
+	__asm__ volatile("fldl %1; fstpt %0; fwait" : "=m"(out) : "m"(tiny));
 	__asm__ volatile("fninit");
 	return 0;
 }
