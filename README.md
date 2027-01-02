@@ -4311,6 +4311,18 @@ Everything is unprivileged: opam goes in `~/bin`, gmp and libseccomp go in
                                                 #    refusing while a growth site lacks its bound note, patches the
                                                 #    nine libraries below and checks them, first)
 
+`make` also corrects the switch's solo5 in two places before it links: the
+linker script (static variables start at zero) and the start code
+(`scripts/solo5-fninit.sh`). Solo5 initialises SSE but not the x87 unit, and
+Xen 4.22, which Qubes 4.4 has, starts a qube with that unit's registers marked
+as full: without the added `fninit` the image stops within a second with
+"Solo5: trap: type=#MF". Xen 4.19 (Qubes 4.3) marks them as empty, which hid
+it. To check a finished image, and to run its start code on this machine's
+processor from both states:
+
+    scripts/solo5-fninit.sh unikernel/dist/qubes-tor.xen
+    cc -O1 -o fninit-test scripts/solo5-fninit-test.c && ./fninit-test unikernel/dist/qubes-tor.xen
+
 `config.ml` pins mirage-qubes 2.1.0 to a commit, since the pinned
 opam-repository stops at 2.0.0, and mirage-net-xen 2.1.9 and mirage-xen
 9.0.1 to their release tarballs (it stops at 2.1.6 and 9.0.0). The lock is

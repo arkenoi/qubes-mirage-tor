@@ -12,7 +12,7 @@
 # mtime must not be missed (RU6). pack-tor.sh refuses to write it while a
 # growth site in tor/ or unikernel/ has no bound note (README "Bounded growth").
 .PHONY: tor.ml
-build:: tor.ml libs-checked bss-loaded
+build:: tor.ml libs-checked bss-loaded x87-started
 	@:
 
 tor.ml:
@@ -91,3 +91,11 @@ bss-loaded:
 	@sed -i 's/^\( *bss PT_LOAD\) FLAGS(0);/\1 FLAGS(6);/' "$(shell opam var lib)/x86_64-solo5-none-static/solo5_xen.lds"
 	@if [ -e _build/solo5/main.exe ] && readelf -lW _build/solo5/main.exe | \
 	    grep -q 'LOAD .* 0x[0-9a-f]*  *0x[0-9a-f]*$$'; then rm -f _build/solo5/main.exe; fi
+
+# solo5 does not initialise the x87 unit: with Xen 4.22 (Qubes 4.4) the image
+# stops at its first x87 instruction. The switch's solo5_xen.o is built again
+# with the fix; a program linked with the old one is removed, as above.
+.PHONY: x87-started
+x87-started:
+	../scripts/solo5-fninit.sh --fix-bindings "$(shell opam var lib)/x86_64-solo5-none-static"
+	@if [ -e _build/solo5/main.exe ] && ! ../scripts/solo5-fninit.sh _build/solo5/main.exe 2> /dev/null; then rm -f _build/solo5/main.exe; fi
