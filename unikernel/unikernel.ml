@@ -309,8 +309,8 @@ let start () =
   (* as core-tor's monitor starts: nothing logged yet counts as 200 *)
   (* bound: one watch loop for the VM's life *)
   Lwt.async (fun () -> watch_tor signals ~current:current_tor ~last:Torsignal.Disconnected);
-  Command.tor_monitor :=
-    (fun () -> match Torsignal.resend (current_tor ()) with Some n -> Torsignal.send signals n | None -> ());
+  (* the state again, whatever it is: 200, too, as core-tor's liteqube.TorMonitor does *)
+  Command.tor_monitor := (fun () -> Torsignal.send signals (Torsignal.code (current_tor ())));
   let* clients = Clients.create ~gw:config.our_ip ~dns_ips:[ config.dns; config.dns2 ] ~control_port:(control_port ()) ~tor in
   clients_ref := Some clients;
   Lwt.wakeup_later Command.set_socks_mux (Clients.serve_call clients);

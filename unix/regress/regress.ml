@@ -1820,7 +1820,7 @@ let torsignal () =
   let boot = run [ Bootstrapping 0; Bootstrapping 0; Connected; Connected; Disconnected; Disconnected; Connected ] in
   let failing = run [ Bootstrapping 0; Bootstrapping 0; Bootstrapping 0 ] in
   let ok =
-    boot = [ 0; 100; 200; 100 ] && failing = [ 0 ] && resend Connected = Some 100 && resend Disconnected = None
+    boot = [ 0; 100; 200; 100 ] && failing = [ 0 ] && code Connected = 100 && code Disconnected = 200
     && service 100 = "liteqube.SignalTor+100"
   in
   check "torsignal" ok "boot, ready, outage, back: sent %s; a bootstrap that keeps failing: %s"

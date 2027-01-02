@@ -18,10 +18,6 @@ let to_send ~last ~now =
   if (l = 100 && n <> 100) || (l <> 100 && n = 100) || (l = 200 && n <> 200) || (l <> 200 && n = 200) then Some n
   else None
 
-(* liteqube.TorMonitor: the current state again, unless it is 200 (as
-   core-tor's liteqube.TorMonitor does) *)
-let resend now = if code now = 200 then None else Some (code now)
-
 let service n = Printf.sprintf "liteqube.SignalTor+%d" n
 
 (* One notice in flight at a time. The unikernel started a qrexec call per
